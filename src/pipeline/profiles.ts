@@ -16,7 +16,7 @@
  * it still runs.
  */
 
-import { builtinReviewCatalog, deepFreeze } from './catalog.js';
+import { builtinReviewCatalog } from './catalog.js';
 import {
   BUILTIN_REVIEW_PROFILE_IDS,
   type ReviewProfile,
@@ -49,11 +49,13 @@ export const DEFAULT_REVIEW_PROFILE: ReviewProfile = 'standard';
  * definitions.
  */
 function coverageOfBuiltin(id: ReviewProfile): Readonly<ReviewProfileCoverage> {
-  const profile = builtinReviewCatalog().profiles.get(id);
+  const profile = builtinReviewCatalog().profiles[id];
   if (!profile) {
     throw new Error(`The built-in review profile "${id}" is missing from the catalog`);
   }
-  return deepFreeze(profile.coverage);
+  // The coverage is frozen in the catalog: it enters the catalog frozen, and
+  // the catalog hands out frozen definitions.
+  return profile.coverage;
 }
 
 /**
@@ -140,8 +142,6 @@ export function invalidProfileError(value: unknown): Error {
 export function profileCoverage(profile: ReviewProfile): string {
   const catalog = builtinReviewCatalog();
   return (
-    catalog.profiles.get(profile)?.summary ??
-    catalog.profiles.get(DEFAULT_REVIEW_PROFILE)?.summary ??
-    ''
+    catalog.profiles[profile]?.summary ?? catalog.profiles[DEFAULT_REVIEW_PROFILE]?.summary ?? ''
   );
 }

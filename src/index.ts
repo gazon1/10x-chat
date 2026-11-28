@@ -58,6 +58,7 @@ export {
   loadReviewCatalog,
   type ReviewCatalog,
   ReviewCatalogError,
+  type ReviewCatalogRecord,
   type ReviewProfileDefinition,
   type ReviewPromptDefinition,
   stageInstructions,
@@ -80,7 +81,12 @@ export {
 } from './pipeline/profiles.js';
 export {
   APPLICATION_CONTRACT,
+  APPLICATION_OWNED_REVIEW_STAGE_IDS,
+  CONFIGURABLE_REVIEW_STAGE_IDS,
+  type ConfigurableReviewStageId,
+  type ConfigurableStagePromptInput,
   composeStagePrompt,
+  isConfigurableStage,
   REVIEW_STAGE_IDS,
   type ReviewStageId,
   type StagePromptInput,

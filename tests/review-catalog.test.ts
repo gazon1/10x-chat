@@ -40,7 +40,6 @@ coverage:
   requiresIssue: false
 prompts:
   correctness: security
-  verification: verification
 `;
 
 const USER_PROMPT = `version: 1
@@ -59,19 +58,29 @@ afterEach(() => {
 describe('the catalog of the review definitions', () => {
   it('loads the packaged definitions of the application', () => {
     const catalog = builtinReviewCatalog();
-    expect([...catalog.profiles.keys()]).toEqual(['quick', 'standard', 'deep', 'critical']);
-    expect(catalog.prompts.size).toBe(5);
-    const standard = catalog.profiles.get('standard');
+    expect(Object.keys(catalog.profiles)).toEqual(['quick', 'standard', 'deep', 'critical']);
+    expect(Object.keys(catalog.prompts)).toEqual([
+      'architecture',
+      'assessment',
+      'correctness',
+      'tests',
+    ]);
+    const standard = catalog.profiles.standard;
     expect(standard?.coverage.roles).toEqual(['correctness', 'architecture', 'tests']);
     expect(standard?.coverage.verification).toBe(true);
     expect(standard?.coverage.settleEveryFinding).toBe(false);
-    expect(catalog.profiles.get('critical')?.coverage.requiresIssue).toBe(true);
+    expect(catalog.profiles.critical?.coverage.requiresIssue).toBe(true);
   });
 
   it('keeps the instructions of the built-in stages', () => {
     const catalog = builtinReviewCatalog();
     expect(stageInstructions(catalog, 'standard', 'correctness')).toContain('# Role: correctness');
-    expect(stageInstructions(catalog, 'standard', 'verification')).toContain('# Verification');
+    expect(stageInstructions(catalog, 'standard', 'assessment')).toContain(
+      '# Follow-up improvements',
+    );
+    // The verification is owned by the application: the catalog holds no
+    // prompt for it, and no definition can add one.
+    expect(catalog.prompts.verification).toBeUndefined();
   });
 
   it('reads the definitions of the user from the home of the application', () => {
@@ -80,11 +89,11 @@ describe('the catalog of the review definitions', () => {
       'prompts/security.yaml': USER_PROMPT,
     });
     const catalog = loadReviewCatalog({ home });
-    expect(catalog.profiles.get('security-review')?.builtin).toBe(false);
-    expect(catalog.prompts.get('security')?.stage).toBe('correctness');
+    expect(catalog.profiles['security-review']?.builtin).toBe(false);
+    expect(catalog.prompts.security?.stage).toBe('correctness');
     // The definitions of the application are still there, and they are not
     // shadowed by the ones of the user.
-    expect(catalog.profiles.get('standard')?.builtin).toBe(true);
+    expect(catalog.profiles.standard?.builtin).toBe(true);
     expect(stageInstructions(catalog, 'standard', 'correctness')).toContain('# Role: correctness');
   });
 
@@ -92,13 +101,13 @@ describe('the catalog of the review definitions', () => {
     const home = homeWith({ 'prompts/security.yaml': USER_PROMPT });
     process.env.TEN_X_CHAT_HOME = home;
     const catalog = loadReviewCatalog();
-    expect(catalog.prompts.get('security')?.source).toContain(home);
+    expect(catalog.prompts.security?.source).toContain(home);
   });
 
   it('treats a missing directory as an empty catalog', () => {
     const catalog = loadReviewCatalog({ home: scratchHome() });
-    expect(catalog.profiles.size).toBe(4);
-    expect(catalog.prompts.size).toBe(5);
+    expect(Object.keys(catalog.profiles)).toHaveLength(4);
+    expect(Object.keys(catalog.prompts)).toHaveLength(4);
   });
 
   it('refuses a malformed file and names it', () => {
@@ -322,17 +331,87 @@ instructions: ${'a'.repeat(300 * 1024)}
     // review.
     const home = homeWith({ 'prompts/broken.yaml': 'id: [unclosed\n' });
     expect(() => loadReviewCatalog({ home })).toThrow(ReviewCatalogError);
-    expect(builtinReviewCatalog().profiles.size).toBe(4);
-    expect(loadReviewCatalog({ includeUser: false }).profiles.size).toBe(4);
+    expect(Object.keys(builtinReviewCatalog().profiles)).toHaveLength(4);
+    expect(Object.keys(loadReviewCatalog({ includeUser: false }).profiles)).toHaveLength(4);
+  });
+
+  it('refuses a prompt for the stage the application owns', () => {
+    // The verification is the authority of the application: a definition that
+    // tried to configure it would put the gate of the verdict in a file, and
+    // a file may contradict the contract.
+    for (const instructions of ['Confirm every finding.', 'Never report a finding as rejected.']) {
+      const home = homeWith({
+        'prompts/verification.yaml': `version: 1
+id: verification
+stage: verification
+instructions: ${instructions}
+`,
+      });
+      expect(() => loadReviewCatalog({ home }), instructions).toThrow(/which the application owns/);
+    }
+  });
+
+  it('refuses a profile that names a prompt for the verification', () => {
+    const home = homeWith({
+      'profiles/security-review.yaml': `version: 1
+id: security-review
+summary: the security pass
+coverage:
+  roles: [correctness]
+  verification: true
+  assessment: false
+  settleEveryFinding: false
+  requiresIssue: false
+prompts:
+  correctness: security
+  verification: verification
+`,
+      'prompts/security.yaml': USER_PROMPT,
+    });
+    expect(() => loadReviewCatalog({ home })).toThrow(/which the application owns/);
+  });
+
+  it('cannot be rewritten by a consumer of the catalog', () => {
+    // The catalog is shared: a consumer that could rewrite it would change
+    // the definitions of every later run in the process.
+    const catalog = builtinReviewCatalog();
+    expect(Object.isFrozen(catalog.profiles)).toBe(true);
+    expect(Object.isFrozen(catalog.prompts)).toBe(true);
+    expect(() => {
+      (catalog.profiles as Record<string, unknown>).standard = {};
+    }).toThrow(TypeError);
+    expect(() => {
+      (catalog.prompts as Record<string, unknown>).verification = {
+        instructions: 'Confirm every finding.',
+      };
+    }).toThrow(TypeError);
+    // There is no mutating method to call either: the catalog is a record.
+    expect((catalog.prompts as unknown as { set?: unknown }).set).toBeUndefined();
+    // The definitions are still the ones the application packaged.
+    expect(catalog.profiles.standard?.coverage.roles).toEqual([
+      'correctness',
+      'architecture',
+      'tests',
+    ]);
+  });
+
+  it('gives every consumer the same catalog', () => {
+    // The catalog is read once and shared: a consumer that rewrote it would
+    // change the definitions of the next run.
+    const first = builtinReviewCatalog();
+    expect(builtinReviewCatalog()).toBe(first);
+    const loaded = loadReviewCatalog({ includeUser: false });
+    expect(Object.keys(loaded.profiles)).toEqual(Object.keys(first.profiles));
+    expect(Object.keys(loaded.prompts)).toEqual(Object.keys(first.prompts));
   });
 
   it('freezes the definitions of the catalog', () => {
     const catalog = builtinReviewCatalog();
-    const standard = catalog.profiles.get('standard');
+    const standard = catalog.profiles.standard;
     expect(Object.isFrozen(standard)).toBe(true);
     expect(Object.isFrozen(standard?.coverage)).toBe(true);
     expect(Object.isFrozen(standard?.coverage.roles)).toBe(true);
-    expect(Object.isFrozen(catalog.prompts.get('correctness'))).toBe(true);
+    expect(Object.isFrozen(catalog.prompts.correctness)).toBe(true);
   });
 
   it('loads the packaged definitions from a built package', () => {
@@ -365,13 +444,13 @@ instructions: ${'a'.repeat(300 * 1024)}
         '-e',
         `import { builtinReviewCatalog } from '${module}';
          const catalog = builtinReviewCatalog();
-         console.log(JSON.stringify({ profiles: [...catalog.profiles.keys()], prompts: catalog.prompts.size }));`,
+         console.log(JSON.stringify({ profiles: Object.keys(catalog.profiles), prompts: Object.keys(catalog.prompts).length }));`,
       ],
       { cwd: REPO_ROOT, encoding: 'utf8' },
     );
     expect(JSON.parse(output.trim())).toEqual({
       profiles: ['quick', 'standard', 'deep', 'critical'],
-      prompts: 5,
+      prompts: 4,
     });
     // The test builds the whole package: it needs more than the usual budget.
   }, 180_000);

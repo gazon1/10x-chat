@@ -556,8 +556,6 @@ async function verifyCandidates(options: {
   headSha: string;
   /** The requirements of the change — the governing Issue, when there is one. */
   requirements?: IssueRequirements;
-  /** The configured instructions of the verification stage. */
-  instructions: string;
   model?: string;
   timeoutMs?: number;
   chatgptProject?: string;
@@ -716,8 +714,9 @@ async function verifyCandidates(options: {
     // The verifier judges the claims against the same requirements the
     // reviewers got: a claim about the requirements of the change is settled
     // against the Issue and not against the memory of a reviewer.
+    // The verification is owned by the application: its prompt carries no
+    // configured instructions, and nothing a definition says reaches it.
     prompt: composeStagePrompt('verification', {
-      instructions: options.instructions,
       context: [
         ...(options.requirements ? [requirementsBlock(options.requirements)] : []),
         ...material,
@@ -868,9 +867,10 @@ export async function runReviewPipeline(options: ReviewPipelineOptions): Promise
   // the caller waits for it before learning the name was wrong.
   const profile = profileOf(options.profile);
   const coverage = coverageOf(profile);
-  // The catalog holds the configured instructions of every stage — the
-  // packaged definitions of the application. The contract of the stages
-  // belongs to the application and is added to them by `composeStagePrompt`.
+  // The catalog holds the configured instructions of the configurable stages
+  // — the packaged definitions of the application. The contract of the stages
+  // belongs to the application and is added to them by `composeStagePrompt`,
+  // and the verification has no configured part at all.
   const catalog = builtinReviewCatalog();
 
   // ── collect-context ───────────────────────────────────────────
@@ -1162,7 +1162,6 @@ export async function runReviewPipeline(options: ReviewPipelineOptions): Promise
       secret: new Set(context?.secretFiles ?? []),
       baseSha: context?.baseSha ?? '',
       headSha: context?.headSha ?? '',
-      instructions: stageInstructions(catalog, profile, 'verification'),
       ...(context?.requirements ? { requirements: context.requirements } : {}),
       ...(options.model ? { model: options.model } : {}),
       ...(options.timeoutMs !== undefined ? { timeoutMs: options.timeoutMs } : {}),

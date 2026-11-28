@@ -16,8 +16,10 @@
  * review the user did not ask for.
  *
  * The instructions of a stage are the only part of a prompt that a
- * definition owns. The schemas, the fencing and the semantics of the
- * verification belong to the application and live in `prompts.ts`.
+ * definition owns — and only the configurable stages have one: the
+ * verification is owned by the application, and a definition that claims it
+ * is refused. The schemas, the fencing and the semantics of the verification
+ * belong to the application and live in `prompts.ts`.
  */
 
 import { lstatSync, readdirSync, readFileSync, realpathSync, statSync } from 'node:fs';
@@ -26,7 +28,12 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import type { z } from 'zod';
 import { getReviewProfilesDir, getReviewPromptsDir } from '../paths.js';
-import { REVIEW_STAGE_IDS, type ReviewStageId } from './prompts.js';
+import {
+  type ConfigurableReviewStageId,
+  isConfigurableStage,
+  REVIEW_STAGE_IDS,
+  type ReviewStageId,
+} from './prompts.js';
 import { BUILTIN_REVIEW_PROFILE_IDS, type ReviewProfileCoverage } from './types.js';
 
 /**
@@ -117,12 +124,22 @@ export interface ReviewProfileDefinition {
   builtin: boolean;
 }
 
+/**
+ * A read-only record of the definitions of the catalog, by id.
+ *
+ * A record and not a map: `Object.freeze` on a map freezes the map and not
+ * what it holds, so a `.set()` on a frozen map still rewrites the catalog.
+ * A frozen record cannot be rewritten at all, and the definitions it holds
+ * are frozen with it.
+ */
+export type ReviewCatalogRecord<T> = Readonly<Record<string, T | undefined>>;
+
 /** The definitions of the application and of the user. */
 export interface ReviewCatalog {
   /** The profiles of the catalog, by id. */
-  readonly profiles: ReadonlyMap<string, ReviewProfileDefinition>;
+  readonly profiles: ReviewCatalogRecord<ReviewProfileDefinition>;
   /** The prompts of the catalog, by id. */
-  readonly prompts: ReadonlyMap<string, ReviewPromptDefinition>;
+  readonly prompts: ReviewCatalogRecord<ReviewPromptDefinition>;
 }
 
 /**
@@ -133,12 +150,25 @@ export interface ReviewCatalog {
  * could be rewritten in place would let a consumer weaken the gate of a later
  * run in the process while the report still claims the profile it was told.
  */
-export function deepFreeze<T>(value: T): T {
+function deepFreeze<T>(value: T): T {
   if (value !== null && typeof value === 'object') {
     for (const held of Object.values(value)) deepFreeze(held);
     Object.freeze(value);
   }
   return value;
+}
+
+/**
+ * The definitions of a map as a frozen record.
+ *
+ * The map stays inside the loader: it is what the loader builds and what it
+ * resolves the references with. What it hands out is the record — frozen,
+ * and holding frozen definitions.
+ */
+function recordOf<T>(definitions: Map<string, T>): ReviewCatalogRecord<T> {
+  const record = Object.create(null) as Record<string, T>;
+  for (const [id, definition] of definitions) record[id] = definition;
+  return deepFreeze(record);
 }
 
 /* ── the schemas ─────────────────────────────────────────────────────── */
@@ -388,6 +418,57 @@ function addDefinition<T extends { id: string; source: string }>(
 }
 
 /**
+ * A prompt definition, read from a file.
+ *
+ * The stage of a prompt is checked against the ownership of the stages: the
+ * application owns the verification, and a definition that claims it would be
+ * a definition that contradicts the contract of the application.
+ */
+function readPrompt(file: string, builtin: boolean): ReviewPromptDefinition {
+  const parsed = validate(schemas().promptSchema, parseDefinition(file), file);
+  if (!isConfigurableStage(parsed.stage)) {
+    throw new ReviewCatalogError(
+      `names the stage "${parsed.stage}", which the application owns — that stage takes no prompt of its own`,
+      file,
+    );
+  }
+  const prompt: ReviewPromptDefinition = {
+    id: parsed.id,
+    stage: parsed.stage,
+    instructions: parsed.instructions,
+    source: file,
+    builtin,
+  };
+  if (prompt.id !== expectedId(file)) {
+    throw new ReviewCatalogError(
+      `has the id "${prompt.id}", but the file is named "${expectedId(file)}"`,
+      file,
+    );
+  }
+  return prompt;
+}
+
+/** A profile definition, read from a file. */
+function readProfile(file: string, builtin: boolean): ReviewProfileDefinition {
+  const parsed = validate(schemas().profileSchema, parseDefinition(file), file);
+  const profile: ReviewProfileDefinition = {
+    id: parsed.id,
+    summary: parsed.summary,
+    coverage: parsed.coverage as ReviewProfileCoverage,
+    prompts: parsed.prompts as Partial<Record<ReviewStageId, string>>,
+    source: file,
+    builtin,
+  };
+  if (profile.id !== expectedId(file)) {
+    throw new ReviewCatalogError(
+      `has the id "${profile.id}", but the file is named "${expectedId(file)}"`,
+      file,
+    );
+  }
+  return profile;
+}
+
+/**
  * Load the catalog of the review definitions.
  *
  * The packaged definitions are loaded first: their ids are reserved, and a
@@ -399,40 +480,11 @@ export function loadReviewCatalog(options: LoadReviewCatalogOptions = {}): Revie
   const profiles = new Map<string, ReviewProfileDefinition>();
 
   for (const file of definitionFiles(path.join(builtinDir(), 'prompts'), true)) {
-    const parsed = validate(schemas().promptSchema, parseDefinition(file), file);
-    const prompt: ReviewPromptDefinition = {
-      id: parsed.id,
-      stage: parsed.stage,
-      instructions: parsed.instructions,
-      source: file,
-      builtin: true,
-    };
-    if (prompt.id !== expectedId(file)) {
-      throw new ReviewCatalogError(
-        `has the id "${prompt.id}", but the file is named "${expectedId(file)}"`,
-        file,
-      );
-    }
-    addDefinition(prompts, prompt);
+    addDefinition(prompts, readPrompt(file, true));
   }
 
   for (const file of definitionFiles(path.join(builtinDir(), 'profiles'), true)) {
-    const parsed = validate(schemas().profileSchema, parseDefinition(file), file);
-    const profile: ReviewProfileDefinition = {
-      id: parsed.id,
-      summary: parsed.summary,
-      coverage: parsed.coverage as ReviewProfileCoverage,
-      prompts: parsed.prompts as Partial<Record<ReviewStageId, string>>,
-      source: file,
-      builtin: true,
-    };
-    if (profile.id !== expectedId(file)) {
-      throw new ReviewCatalogError(
-        `has the id "${profile.id}", but the file is named "${expectedId(file)}"`,
-        file,
-      );
-    }
-    addDefinition(profiles, profile);
+    addDefinition(profiles, readProfile(file, true));
   }
 
   // The built-in ids are reserved: the profiles of the application are exactly
@@ -452,44 +504,15 @@ export function loadReviewCatalog(options: LoadReviewCatalogOptions = {}): Revie
   if (options.includeUser !== false) {
     const home = options.home;
     for (const file of definitionFiles(getReviewProfilesDir(home), false)) {
-      const parsed = validate(schemas().profileSchema, parseDefinition(file), file);
-      const profile: ReviewProfileDefinition = {
-        id: parsed.id,
-        summary: parsed.summary,
-        coverage: parsed.coverage as ReviewProfileCoverage,
-        prompts: parsed.prompts as Partial<Record<ReviewStageId, string>>,
-        source: file,
-        builtin: false,
-      };
-      if (profile.id !== expectedId(file)) {
-        throw new ReviewCatalogError(
-          `has the id "${profile.id}", but the file is named "${expectedId(file)}"`,
-          file,
-        );
-      }
-      addDefinition(profiles, profile);
+      addDefinition(profiles, readProfile(file, false));
     }
     for (const file of definitionFiles(getReviewPromptsDir(home), false)) {
-      const parsed = validate(schemas().promptSchema, parseDefinition(file), file);
-      const prompt: ReviewPromptDefinition = {
-        id: parsed.id,
-        stage: parsed.stage,
-        instructions: parsed.instructions,
-        source: file,
-        builtin: false,
-      };
-      if (prompt.id !== expectedId(file)) {
-        throw new ReviewCatalogError(
-          `has the id "${prompt.id}", but the file is named "${expectedId(file)}"`,
-          file,
-        );
-      }
-      addDefinition(prompts, prompt);
+      addDefinition(prompts, readPrompt(file, false));
     }
   }
 
   resolveProfiles(profiles, prompts);
-  return { profiles: orderProfiles(profiles), prompts };
+  return { profiles: recordOf(orderProfiles(profiles)), prompts: recordOf(prompts) };
 }
 
 /**
@@ -531,6 +554,15 @@ function resolveProfiles(
     // the reference breaks the day the profile runs that stage.
     for (const [stage, promptId] of Object.entries(profile.prompts)) {
       if (!promptId) continue;
+      // The application owns some stages: a profile that names a prompt for
+      // one of them asks the configuration to decide what the application
+      // owns, and that is refused before anything is read.
+      if (!isConfigurableStage(stage)) {
+        throw new ReviewCatalogError(
+          `names a prompt for the stage "${stage}", which the application owns — that stage takes no prompt of its own`,
+          profile.source,
+        );
+      }
       const prompt = prompts.get(promptId);
       if (!prompt) {
         throw new ReviewCatalogError(
@@ -546,9 +578,10 @@ function resolveProfiles(
       }
     }
 
-    // Every stage the profile runs must have a prompt of its own.
+    // Every stage the profile runs must have a prompt of its own. The
+    // application-owned stages are not among them: they carry no prompt, and
+    // the application composes them.
     const stages: ReviewStageId[] = [...profile.coverage.roles];
-    if (profile.coverage.verification) stages.push('verification');
     if (profile.coverage.assessment) stages.push('assessment');
 
     for (const stage of stages) {
@@ -576,14 +609,15 @@ function resolveProfiles(
  * The instructions of a stage of a profile — the configured part of its prompt.
  *
  * The contract of the stage is not here: it belongs to the application and
- * `composeStagePrompt` adds it to whatever this returns.
+ * `composeStagePrompt` adds it to whatever this returns. An application-owned
+ * stage has no configured part at all, and this function does not take it.
  */
 export function stageInstructions(
   catalog: ReviewCatalog,
   profileId: string,
-  stage: ReviewStageId,
+  stage: ConfigurableReviewStageId,
 ): string {
-  const profile = catalog.profiles.get(profileId);
+  const profile = catalog.profiles[profileId];
   if (!profile) {
     throw new ReviewCatalogError(`the profile "${profileId}" is not defined`, 'catalog');
   }
@@ -594,7 +628,7 @@ export function stageInstructions(
       profile.source,
     );
   }
-  const prompt = catalog.prompts.get(promptId);
+  const prompt = catalog.prompts[promptId];
   if (!prompt) {
     throw new ReviewCatalogError(`the prompt "${promptId}" is not defined`, profile.source);
   }

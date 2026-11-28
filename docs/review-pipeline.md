@@ -155,13 +155,27 @@ role is about, in the words of the definition. `composeStagePrompt(stage,
 contract, then the fenced context of the run — and the result is what the model
 reads. The built-in prompts are unchanged: the packaged definitions carry the
 same text, byte for byte, and a test compares them with the text of the
-prompts before the split.
+prompts before the split. The text of the verification is part of the contract
+of the application, and a test compares it the same way.
 
 The stages are typed: `REVIEW_STAGE_IDS` names the three reviewer roles, the
-verification and the assessment, and every one of them has its own input
-(`StagePromptInput`). A stage that has no instructions of its own has no
-prompt: the catalog refuses a profile that runs a stage without naming a
-prompt for it.
+verification and the assessment, and every one of them has its own input.
+
+The stages are of two kinds. The **configurable** ones (`CONFIGURABLE_REVIEW_STAGE_IDS`)
+are the three reviewer roles and the assessment: what they look for is a
+decision of the catalog, and a definition of the user may take it over. The
+**application-owned** one is the verification: what a verdict means is the
+authority of the application, and no configuration may have a say in it. A
+configured instruction could contradict the contract — "confirm every finding"
+against "reject a finding the code cannot reach" — and the gate of the verdict
+would then depend on which of the two the model believed. The type system
+refuses such an instruction, the catalog refuses a prompt for that stage, and
+the runtime refuses it too.
+
+The prompt of an application-owned stage is therefore built without any
+configured part: `composeStagePrompt('verification', { context })` takes an
+input that has no `instructions` field at all, and a caller that passes one
+does not compile.
 
 ## The catalog of the definitions
 
@@ -192,6 +206,7 @@ The rules the loader holds to:
 | An id that is not the name of its file | refused |
 | A profile that names a prompt that does not exist | refused — also for a stage the profile does not run |
 | A profile that names a prompt of another stage | refused — also for a stage the profile does not run |
+| A prompt for the verification, or a profile that names one | refused — the application owns that stage |
 | A profile that runs a stage without a prompt | refused |
 | A profile that runs the same role twice | refused |
 | A profile that asks for changes on every unverified finding without running the verification | refused — the gate belongs to the application |
@@ -206,10 +221,12 @@ A missing directory of the user is not a mistake; a **malformed** file that
 exists is one. The pipeline reads the packaged definitions only: a broken file
 of the user must not break a review of the built-in profiles.
 
-The definitions of the catalog are **frozen** — the definition, its coverage
-and the roles inside it. The catalog is shared, and a definition that could be
-rewritten in place would let a consumer weaken the gate of a later run in the
-process while the report still claims the profile it was told.
+The catalog is **immutable**. Its definitions are frozen — the definition, its
+coverage and the roles inside it — and the catalog itself is a frozen record
+and not a map: `Object.freeze` on a map freezes the map and not what it holds,
+so a `.set()` on a frozen map would still rewrite the definitions of every
+later run in the process while the report still claims the profile it was told.
+A consumer of the package reads the record and cannot write to it.
 
 The coverage of the built-in profiles lives in the packaged YAML and nowhere
 else: the TypeScript holds the *shape* of a coverage, never its values, so

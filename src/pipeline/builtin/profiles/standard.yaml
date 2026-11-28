@@ -12,5 +12,4 @@ prompts:
   correctness: correctness
   architecture: architecture
   tests: tests
-  verification: verification
   assessment: assessment
