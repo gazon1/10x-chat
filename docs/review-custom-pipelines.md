@@ -127,6 +127,11 @@ So a **partial profile** — one reviewer pass and no verification — is a chea
 look at the change and never an approval. The `quick` profile of the
 application is exactly that.
 
+A profile that keeps the verification but narrows the passes is a different
+animal: the stages it omits are its coverage and not unfinished work, so it
+may approve a change — the `security-review` profile of the examples below
+runs one pass, verifies what it found and can return `APPROVE`.
+
 ## The examples
 
 Four complete profiles and prompts. Copy them into the directories of the

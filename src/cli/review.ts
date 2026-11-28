@@ -5,6 +5,7 @@ import { loadConfig } from '../config.js';
 import { inspectReviewCatalog, ReviewCatalogError } from '../pipeline/catalog.js';
 import { DEFAULT_REVIEW_PROFILE, gateOf, resolveCatalogProfile } from '../pipeline/profiles.js';
 import { runReviewPipeline } from '../pipeline/review.js';
+import { unfinishedSteps } from '../pipeline/stages.js';
 import { createReviewProfilesCommand, createReviewPromptsCommand } from './review-catalog.js';
 
 /**
@@ -187,10 +188,9 @@ export function createReviewCommand(): Command {
 
         // A review that could not collect its context, or whose reviewer or
         // verification did not run, is a failed review — not a review with
-        // nothing to say.
-        const incomplete = run.steps.find(
-          (step) => step.id !== 'render-report' && step.status !== 'passed',
-        );
+        // nothing to say. A stage the profile omits is its coverage and not
+        // a failure of the run.
+        const incomplete = unfinishedSteps(run.steps).find((step) => step.id !== 'render-report');
         if (incomplete) {
           console.error(
             chalk.red(

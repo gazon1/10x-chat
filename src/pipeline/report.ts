@@ -1,4 +1,5 @@
 import { coverageOf, gateOf, knownProfile, profileCoverage } from './profiles.js';
+import { unfinishedSteps } from './stages.js';
 import type {
   DecisionKind,
   Finding,
@@ -349,9 +350,13 @@ function decisionsSection(run: ReviewRun): string[] {
     (a, b) => Number(b.needsHuman) - Number(a.needsHuman),
   );
   // The audit belongs to every role: a role that did not finish leaves the
-  // audit unfinished, whatever the other roles reported.
+  // audit unfinished, whatever the other roles reported. A role the profile
+  // does not run is its coverage and not an unfinished audit.
   const unfinished = run.steps.filter(
-    (candidate) => candidate.id.startsWith('review-') && candidate.status !== 'passed',
+    (candidate) =>
+      candidate.id.startsWith('review-') &&
+      candidate.status !== 'passed' &&
+      candidate.omittedByProfile !== true,
   );
   if (decisions.length === 0) {
     lines.push(
@@ -406,8 +411,10 @@ function findingsOfRole(run: ReviewRun, role: string): Finding[] {
  * nothing is not an approval.
  *
  * The profile raises the gate: `deep` and `critical` refuse an unverified
- * finding of any severity, and every profile but `standard` refuses a change
- * that omitted a stage — a review that skipped work is not an approval.
+ * finding of any severity, and a profile that does not verify the findings
+ * cannot approve a change at all. The stages a profile omits are its coverage
+ * and not unfinished work: the coverage decides what the run may approve, and
+ * a stage the profile skipped on purpose does not block the verdict.
  */
 export function verdictOf(run: ReviewRun): { verdict: ReviewVerdict; reason: string } {
   // A record whose profile this version cannot read is not judged at all. The
@@ -458,10 +465,7 @@ export function verdictOf(run: ReviewRun): { verdict: ReviewVerdict; reason: str
         '.',
     };
   }
-  const incomplete = run.steps.filter(
-    (step) =>
-      step.status === 'failed' || step.status === 'skipped' || step.status === 'unavailable',
-  );
+  const incomplete = unfinishedSteps(run.steps);
   if (incomplete.length > 0) {
     return {
       verdict: 'REQUEST CHANGES',

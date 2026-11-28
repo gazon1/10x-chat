@@ -5053,7 +5053,8 @@ describe('the review profiles', () => {
 
   it('cannot pass a quick review off as an approval', async () => {
     // The correctness pass found nothing, and the change still is not
-    // approved: the missing stages are the reason, and the report says so.
+    // approved: the coverage of the profile is the reason — it verifies
+    // nothing — and the report names the stages it does not run.
     const run = await runReviewPipeline({
       backend: createFakeBackend(CLEAN),
       target: { cwd: repo },
@@ -5062,7 +5063,7 @@ describe('the review profiles', () => {
     });
 
     expect(run.verdict).toBe('REQUEST CHANGES');
-    expect(run.verdictReason).toContain('review-architecture');
+    expect(run.verdictReason).toContain('does not verify the findings');
     expect(run.report).toContain('cannot approve a change');
     expect(run.report).toContain('| review-architecture | `backend.ask(architecture)` | SKIPPED |');
   });
@@ -5979,6 +5980,33 @@ instructions: |-
     expect(run.report).toContain('- Profile: security-review');
     expect(run.report).toContain('## Provenance');
     expect(run.report).toContain('Definitions: security-review (user)');
+  });
+
+  it('approves a change with a profile that runs one pass and verifies the findings', async () => {
+    // The coverage of the profile decides what the run may approve: the
+    // stages it omits are its coverage and not unfinished work.
+    await writeDefinition('profiles', 'security-review.yaml', USER_PROFILE);
+    await writeDefinition('prompts', 'security.yaml', USER_PROMPT);
+
+    const run = await runReviewPipeline({
+      backend: createFakeBackend([
+        { prompt: '# Role: correctness', answer: answerWith([]) },
+        { prompt: '# Verification', answer: JSON.stringify({ verdicts: [] }) },
+      ]),
+      target: { cwd: repo },
+      collect: async () => contextOf(),
+      profile: 'security-review',
+    });
+
+    expect(run.verdict).toBe('APPROVE');
+    // The stages the profile omits are in the record — and they are not
+    // unfinished work: the review is not incomplete.
+    const byId = new Map(run.steps.map((step) => [step.id, step]));
+    expect(byId.get('review-architecture')?.status).toBe('skipped');
+    expect(byId.get('review-architecture')?.omittedByProfile).toBe(true);
+    expect(byId.get('review-tests')?.omittedByProfile).toBe(true);
+    expect(run.report).not.toContain('the review is incomplete');
+    expect(run.report).not.toContain('The audit is incomplete');
   });
 
   it('stores the snapshot of the configuration with the run', async () => {

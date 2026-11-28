@@ -16,7 +16,12 @@
  */
 
 import { type ReviewCatalog, ReviewCatalogError, stageInstructions } from './catalog.js';
-import { REVIEW_ROLES, type ReviewProfileCoverage, type ReviewRole } from './types.js';
+import {
+  REVIEW_ROLES,
+  type ReviewProfileCoverage,
+  type ReviewRole,
+  type StepOutcome,
+} from './types.js';
 
 /**
  * The kinds of stage the application owns.
@@ -164,6 +169,22 @@ export function resolveReviewProfile(
     coverage: profile.coverage,
     stages: Object.freeze(stages.map((stage) => Object.freeze(stage))),
   });
+}
+
+/**
+ * The steps of a record that did not do their work.
+ *
+ * A step that the profile of the run omitted on purpose is not unfinished
+ * work: it is the coverage the caller asked for. Every other step that did
+ * not pass — a failure, a stage that could not run, a backend that was not
+ * there — is unfinished, and a run with one of them is incomplete.
+ *
+ * The gate of the verdict is a rule of its own and stays where it is: a
+ * profile that does not verify the findings cannot approve a change, whatever
+ * its stages did.
+ */
+export function unfinishedSteps(steps: readonly StepOutcome[]): StepOutcome[] {
+  return steps.filter((step) => step.status !== 'passed' && step.omittedByProfile !== true);
 }
 
 /**

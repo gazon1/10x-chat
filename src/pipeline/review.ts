@@ -34,6 +34,7 @@ import {
   type ResolvedReviewProfile,
   type ResolvedVerificationStage,
   resolveReviewProfile,
+  unfinishedSteps,
 } from './stages.js';
 import {
   type Decision,
@@ -1409,9 +1410,10 @@ export async function runReviewPipeline(options: ReviewPipelineOptions): Promise
     );
 
     const updateStart = now();
-    // Every step of the review must have passed: an incomplete run has not
-    // judged the requirements, and it must not advance their baseline.
-    const complete = steps.every((candidate) => candidate.status === 'passed');
+    // Every step the profile runs must have passed: an incomplete run has not
+    // judged the requirements, and it must not advance their baseline. A
+    // stage the profile omits is its coverage, not unfinished work.
+    const complete = unfinishedSteps(steps).length === 0;
     if (!complete) {
       steps.push(
         step(

@@ -619,8 +619,8 @@ it('runs a quick review as an explicitly incomplete review', async () => {
       };
 
       // The only reviewer pass finds nothing, and the run still is not an
-      // approval: the stages the profile omits are named, and the exit code
-      // says the review is incomplete.
+      // approval: the stages the profile omits are named, and the reason is
+      // the coverage of the profile — it verifies nothing.
       const quick = await runCli(
         ['review', '--base', 'main', '--head', 'feature', '--profile', 'quick'],
         { ...env, FAKE_REVIEW_FINDINGS: 'none' },
@@ -631,7 +631,7 @@ it('runs a quick review as an explicitly incomplete review', async () => {
       expect(quick.output).toContain('REQUEST CHANGES');
       expect(quick.output).toContain('Profile: quick');
       expect(quick.output).toContain('cannot approve a change');
-      expect(quick.output).toContain('the review is incomplete');
+      expect(quick.output).toContain('does not verify the findings');
     } finally {
       await rm(repo, { recursive: true, force: true });
     }

@@ -123,7 +123,7 @@ not skip verification because reviewer outputs agree.
 
 | Profile | Reviewer passes | Verification | Advisory assessment | Verdict gate |
 |---|---|---|---|---|
-| `quick` | correctness only | **skipped** | **skipped** | every stage must pass — and the skipped ones never do |
+| `quick` | correctness only | **skipped** | **skipped** | every stage it runs must pass — and it verifies nothing, so it never approves |
 | `standard` (default) | correctness, architecture, tests | yes | yes | `BLOCKING`/`MAJOR` not rejected |
 | `deep` | correctness, architecture, tests | yes | yes | `BLOCKING`/`MAJOR` not rejected, **and** no finding left unverified |
 | `critical` | correctness, architecture, tests | yes | yes | the gate of `deep`, **and** the governing Issue is required |
@@ -135,15 +135,22 @@ a change, whatever the instructions of its stages say.
 
 An omitted stage keeps its id and is `skipped` with the reason in the
 *Checks* table, so a reader never sees a shorter list and wonders what
-happened. Because `verdictOf` refuses a review that has any step not passed, a
-`quick` run **cannot** return `APPROVE`: the omitted stages are the stated
-reason. That is the property the profile exists for — a cheap run is a
-loudly incomplete review, not a quiet approval.
+happened. An omitted stage is the coverage of the profile and not unfinished
+work: `verdictOf` refuses a review that did not pass every step it ran, and a
+step the profile skipped on purpose does not count as one of them. A partial
+profile that verifies its findings may therefore return `APPROVE`.
 
-`quick` is the only profile that runs fewer stages. `standard`, `deep` and
-`critical` run all of them; `deep` and `critical` differ from `standard` only
+A `quick` run **cannot** return `APPROVE`, but not because of its omitted
+stages — it has no verification, and the gate of a profile without a
+verification never approves. That is the property the profile exists for — a
+cheap run is a loudly incomplete review, not a quiet approval.
+
+`quick` is the only packaged profile that runs fewer stages. `standard`,
+`deep` and `critical` run all of them; `deep` and `critical` differ from
+`standard` only
 in how strict the gate is, so any of the three can still return `APPROVE` when
-nothing is left above its gate. Its advisory assessment
+nothing is left above its gate. A profile of the user may name fewer stages —
+that is its coverage, not unfinished work. Its advisory assessment
 records `unavailable` with the reason, and the report's *Follow-up
 improvements* section says the assessment did not run.
 
