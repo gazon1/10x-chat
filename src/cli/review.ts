@@ -104,8 +104,18 @@ export function createReviewCommand(): Command {
       // it, every stage it runs and its gate — and it is refused here, before
       // the repository is read. A definition of the user that is broken and
       // that this run does not use does not break the run: the validator
-      // (`review profiles validate`) is where every problem is named.
-      const { catalog, errors } = inspectReviewCatalog();
+      // (`review profiles validate`) is where every problem is named. A broken
+      // packaged definition is a broken installation, and it refuses the run.
+      const { catalog, errors } = (() => {
+        try {
+          return inspectReviewCatalog();
+        } catch (error) {
+          console.error(
+            chalk.red(`Error: ${error instanceof Error ? error.message : String(error)}`),
+          );
+          process.exit(1);
+        }
+      })();
 
       const profile = (() => {
         const value =

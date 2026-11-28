@@ -751,7 +751,7 @@ function fail(problems: ReviewCatalogError[] | undefined, error: unknown): void 
 function filesOf(
   dir: string,
   required: boolean,
-  problems: ReviewCatalogError[] | undefined,
+  problems?: ReviewCatalogError[],
 ): DefinitionFile[] {
   try {
     return definitionFiles(dir, required);
@@ -857,10 +857,11 @@ export function loadReviewCatalog(options: LoadReviewCatalogOptions = {}): Revie
   const problems = options.errors;
   const prompts = new Map<string, ReviewPromptDefinition>();
   const profiles = new Map<string, ReviewProfileDefinition>();
-  // The ids of the definitions that could not be read: a reference to one of
-  // them is a reference to a broken definition, and not to a missing one.
+  // The ids of the prompts that could not be read: a reference to one of them
+  // is a reference to a broken definition, and not to a missing one. A profile
+  // that could not be read is found by the name of its file in the problems of
+  // the catalog.
   const invalidPrompts = new Set<string>();
-  const invalidProfiles = new Set<string>();
   // The ids every file claims: a file that is refused still claims the id it
   // declares, and an id that two files claim is ambiguous.
   const profileClaims: Claims = new Map();
@@ -869,23 +870,16 @@ export function loadReviewCatalog(options: LoadReviewCatalogOptions = {}): Revie
   const claimPrompt = claimer(promptClaims);
   const readChunk = options.readChunk ?? readFileChunk;
 
-  for (const file of filesOf(path.join(builtinDir(), 'prompts'), true, problems)) {
-    try {
-      addDefinition(prompts, readPrompt(file, true, readChunk, claimPrompt));
-    } catch (error) {
-      fail(problems, error);
-      invalidPrompts.add(expectedId(file.path));
-    }
+  // The packaged definitions are the ones every review uses: a broken one is a
+  // broken installation, and it is not tolerated like a broken file of the
+  // user. The directory of the application is read or the load refuses.
+  for (const file of filesOf(path.join(builtinDir(), 'prompts'), true)) {
+    addDefinition(prompts, readPrompt(file, true, readChunk, claimPrompt));
   }
   const builtinPromptIds = new Set(prompts.keys());
 
-  for (const file of filesOf(path.join(builtinDir(), 'profiles'), true, problems)) {
-    try {
-      addDefinition(profiles, readProfile(file, true, readChunk, claimProfile));
-    } catch (error) {
-      fail(problems, error);
-      invalidProfiles.add(expectedId(file.path));
-    }
+  for (const file of filesOf(path.join(builtinDir(), 'profiles'), true)) {
+    addDefinition(profiles, readProfile(file, true, readChunk, claimProfile));
   }
   const builtinProfileIds = new Set(profiles.keys());
 
@@ -897,12 +891,11 @@ export function loadReviewCatalog(options: LoadReviewCatalogOptions = {}): Revie
   const missing = reserved.filter((id) => !builtinIds.includes(id));
   const extra = builtinIds.filter((id) => !reserved.includes(id));
   if (missing.length > 0 || extra.length > 0) {
-    fail(
-      problems,
-      new ReviewCatalogError(
-        `the packaged profiles are not the built-in ones (missing: ${missing.join(', ') || 'none'}; unknown: ${extra.join(', ') || 'none'})`,
-        path.join(builtinDir(), 'profiles'),
-      ),
+    // A broken installation is not a problem of the catalog of the user: it
+    // refuses the load, and every command that reads the catalog says so.
+    throw new ReviewCatalogError(
+      `the packaged profiles are not the built-in ones (missing: ${missing.join(', ') || 'none'}; unknown: ${extra.join(', ') || 'none'})`,
+      path.join(builtinDir(), 'profiles'),
     );
   }
 
@@ -923,7 +916,6 @@ export function loadReviewCatalog(options: LoadReviewCatalogOptions = {}): Revie
         addDefinition(profiles, readProfile(file, false, readChunk, claimProfile));
       } catch (error) {
         fail(problems, error);
-        invalidProfiles.add(expectedId(file.path));
       }
     }
     for (const file of promptFiles) {

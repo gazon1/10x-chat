@@ -153,6 +153,28 @@ describe('the catalog commands of the review', () => {
     expect(prompts.output).not.toContain('security');
   });
 
+  it('says that a list with a broken definition is not the whole catalog', async () => {
+    // A broken file of the user does not break a listing — but a listing that
+    // looks complete when it is not is a lie, and the warning says so.
+    await writeDefinition('prompts', 'security.yaml', USER_PROMPT);
+    await writeDefinition('prompts', 'broken.yaml', 'id: [unclosed\n');
+
+    for (const args of [
+      ['profiles', 'list'],
+      ['prompts', 'list'],
+    ]) {
+      const list = await run(args);
+      expect(list.code).toBe(0);
+      expect(list.output).toContain('not the whole catalog');
+      expect(list.output).toContain('review profiles validate');
+    }
+
+    // The validator is where every problem of the catalog is named.
+    const validate = await run(['profiles', 'validate']);
+    expect(validate.code).toBe(1);
+    expect(validate.output).toContain('broken.yaml');
+  });
+
   it('lists the prompts and shows the instructions of one of them', async () => {
     await writeDefinition('prompts', 'security.yaml', USER_PROMPT);
 

@@ -10,7 +10,12 @@
 
 import chalk from 'chalk';
 import { Command } from 'commander';
-import { inspectReviewCatalog, type ReviewCatalog } from '../pipeline/catalog.js';
+import {
+  inspectReviewCatalog,
+  type ReviewCatalog,
+  type ReviewCatalogError,
+  type ReviewCatalogInspection,
+} from '../pipeline/catalog.js';
 import { gateOf } from '../pipeline/profiles.js';
 import { omittedStepIds, resolveReviewProfile } from '../pipeline/stages.js';
 
@@ -36,14 +41,37 @@ function table(rows: string[][]): string[] {
   );
 }
 
-/** The catalog of the review definitions — the packaged ones and the user's. */
-function catalogOrExit(): ReviewCatalog {
+/**
+ * The catalog of the review definitions — and every problem of it.
+ *
+ * A broken packaged definition is a broken installation: it is not a problem of
+ * the catalog of the user, and the command refuses instead of listing what is
+ * left of a catalog every review depends on.
+ */
+function inspectionOrExit(): ReviewCatalogInspection {
   try {
-    return inspectReviewCatalog().catalog;
+    return inspectReviewCatalog();
   } catch (error) {
     console.error(chalk.red(`Error: ${error instanceof Error ? error.message : String(error)}`));
     process.exit(1);
   }
+}
+
+/**
+ * Say that the list above is not the whole catalog.
+ *
+ * A broken file of the user does not break a review of a profile that does not
+ * use it — and it does not break the listing either. But a list that looks
+ * complete when it is not is a lie, and the validator is where every problem of
+ * the catalog is named.
+ */
+function warnAbout(errors: readonly ReviewCatalogError[]): void {
+  if (errors.length === 0) return;
+  console.error(
+    chalk.yellow(
+      `${errors.length} problem(s) in the catalog — the list above is not the whole catalog. Run \`10x-chat review profiles validate\` to see them.`,
+    ),
+  );
 }
 
 /**
@@ -94,7 +122,7 @@ export function createReviewProfilesCommand(): Command {
     .command('list')
     .description('List every profile the catalog knows')
     .action(() => {
-      const catalog = catalogOrExit();
+      const { catalog, errors } = inspectionOrExit();
       const rows: string[][] = [['ID', 'SOURCE', 'APPROVES', 'STAGES']];
       for (const profile of Object.values(catalog.profiles)) {
         if (!profile) continue;
@@ -107,13 +135,14 @@ export function createReviewProfilesCommand(): Command {
         ]);
       }
       console.log(table(rows).join('\n'));
+      warnAbout(errors);
     });
 
   profiles
     .command('show <id>')
     .description('Show the effective stages, the prompts and the gate of a profile')
     .action((id: string) => {
-      const catalog = catalogOrExit();
+      const { catalog } = inspectionOrExit();
       const profile = catalog.profiles[id];
       if (!profile) {
         console.error(
@@ -151,7 +180,7 @@ export function createReviewProfilesCommand(): Command {
     .command('validate')
     .description('Check every definition of the catalog and report every problem')
     .action(() => {
-      const { catalog, errors } = inspectReviewCatalog();
+      const { catalog, errors } = inspectionOrExit();
       const profiles = Object.values(catalog.profiles).filter(
         (profile): profile is NonNullable<typeof profile> => Boolean(profile),
       );
@@ -187,20 +216,21 @@ export function createReviewPromptsCommand(): Command {
     .command('list')
     .description('List every prompt the catalog knows')
     .action(() => {
-      const catalog = catalogOrExit();
+      const { catalog, errors } = inspectionOrExit();
       const rows: string[][] = [['ID', 'SOURCE', 'STAGE']];
       for (const prompt of Object.values(catalog.prompts)) {
         if (!prompt) continue;
         rows.push([prompt.id, sourceOf(prompt.builtin), prompt.stage]);
       }
       console.log(table(rows).join('\n'));
+      warnAbout(errors);
     });
 
   prompts
     .command('show <id>')
     .description('Show the instructions of a prompt')
     .action((id: string) => {
-      const catalog = catalogOrExit();
+      const { catalog } = inspectionOrExit();
       const prompt = catalog.prompts[id];
       if (!prompt) {
         console.error(

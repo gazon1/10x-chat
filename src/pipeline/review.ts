@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { chmod, mkdir, rename, writeFile } from 'node:fs/promises';
+import { chmod, mkdir, rename, rm, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import type { AiBackend, BackendOutcome, BackendResponse } from '../backend/contract.js';
 import { fenceFor } from '../core/bundle.js';
@@ -1670,9 +1670,12 @@ export const DEFINITION_SNAPSHOT_FILE = 'definition.json';
  * Write the snapshot of the configuration of a run and describe it.
  *
  * The write is atomic: the file is written beside its final name and moved
- * onto it, so a reader never sees a half-written snapshot. The provenance the
- * run carries says whether the snapshot is on the disk — a run whose snapshot
- * could not be written does not claim that it can be reproduced.
+ * onto it, so a reader never sees a half-written snapshot. The name of the
+ * temporary file is unique — two writers of the same run directory never share
+ * one — and it is removed when the write fails, so a snapshot that could not
+ * be written leaves nothing behind. The provenance the run carries says
+ * whether the snapshot is on the disk — a run whose snapshot could not be
+ * written does not claim that it can be reproduced.
  */
 async function persistDefinition(
   snapshot: ReviewDefinitionSnapshot,
@@ -1695,11 +1698,14 @@ async function persistDefinition(
       builtin: prompt.builtin,
     })),
   };
+  const file = path.join(dir, DEFINITION_SNAPSHOT_FILE);
+  // The name of the temporary file is unique: two writers of the same run
+  // directory never write the same file, and neither of them can move the
+  // half-written file of the other onto the snapshot.
+  const temporary = `${file}.${randomUUID()}.tmp`;
   try {
     await mkdir(dir, { recursive: true, mode: 0o700 });
     if (process.platform !== 'win32') await chmod(dir, 0o700);
-    const file = path.join(dir, DEFINITION_SNAPSHOT_FILE);
-    const temporary = `${file}.${process.pid}.tmp`;
     await writeFile(temporary, `${JSON.stringify(snapshot, null, 2)}\n`, {
       encoding: 'utf-8',
       mode: 0o600,
@@ -1707,6 +1713,9 @@ async function persistDefinition(
     await rename(temporary, file);
     if (process.platform !== 'win32') await chmod(file, 0o600);
   } catch (error) {
+    // The temporary file is removed: a snapshot that could not be written must
+    // not leave a half-written file behind.
+    await rm(temporary, { force: true }).catch(() => undefined);
     return {
       ...provenance,
       persisted: false,

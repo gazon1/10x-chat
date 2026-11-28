@@ -2,6 +2,7 @@ import {
   chmod,
   mkdir,
   mkdtemp,
+  readdir,
   readFile,
   rm,
   stat,
@@ -6112,6 +6113,27 @@ instructions: |-
     };
     expect(snapshot.profileId).toBe('standard');
     expect(run.definition?.persisted).toBe(true);
+  });
+
+  it('leaves nothing behind when the snapshot of the run cannot be written', async () => {
+    // The snapshot is written beside its final name and moved onto it. When
+    // the move fails, the temporary file is removed: a run whose snapshot
+    // could not be written leaves nothing behind, and it says so.
+    const runDir = path.join(home, 'reviews', 'blocked-run');
+    await mkdir(path.join(runDir, 'definition.json'), { recursive: true });
+
+    const run = await runReviewPipeline({
+      backend: createFakeBackend([{ prompt: '# Role: correctness', answer: answerWith([]) }]),
+      target: { cwd: repo },
+      collect: async () => contextOf(),
+      runDir,
+    });
+
+    expect(run.definition?.persisted).toBe(false);
+    expect(run.definition?.error).toBeDefined();
+    // The temporary file of the snapshot is gone.
+    const left = await readdir(runDir);
+    expect(left.filter((name) => name.endsWith('.tmp'))).toEqual([]);
   });
 
   it('reads a record of an older version, which carries no snapshot', async () => {

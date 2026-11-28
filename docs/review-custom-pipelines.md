@@ -385,3 +385,13 @@ The validator is where every problem of the catalog is named:
 
 It reports every problem of every file it found, and it exits with a non-zero
 code while there is one.
+
+The listings say so as well: `review profiles list` and `review prompts list`
+keep working — a broken file of yours does not break a listing — but they warn
+on stderr that the list above is not the whole catalog, and they point at the
+validator.
+
+The packaged definitions are the ones every review uses. A packaged file that
+is broken, or a package without its definitions, is a **broken installation**:
+the loader refuses it, and every command that reads the catalog says so
+instead of listing what is left of a catalog every review depends on.

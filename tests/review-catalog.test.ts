@@ -1,5 +1,6 @@
 import { execFileSync } from 'node:child_process';
 import {
+  cpSync,
   fstatSync,
   mkdirSync,
   mkdtempSync,
@@ -78,6 +79,31 @@ function homeWithBytes(name: string, content: Buffer): string {
 }
 
 const previousHome = process.env.TEN_X_CHAT_HOME;
+
+/**
+ * Run a snippet of code in a built package and tell what it printed.
+ *
+ * The package is read by node itself, the way an installed package is: the
+ * definitions it reads are the ones next to its compiled module.
+ */
+function runInPackage(snippet: string): { stdout: string; stderr: string; failed: boolean } {
+  try {
+    const stdout = execFileSync(process.execPath, ['--input-type=module', '-e', snippet], {
+      cwd: REPO_ROOT,
+      encoding: 'utf8',
+      // The output of the child is captured, not printed: a refusal is the
+      // result of the test, not noise of it.
+      stdio: ['ignore', 'pipe', 'pipe'],
+      // The home of the application is a scratch one: the definitions of the
+      // user of the machine are none of the business of the test.
+      env: { ...process.env, TEN_X_CHAT_HOME: scratchHome() },
+    });
+    return { stdout, stderr: '', failed: false };
+  } catch (caught) {
+    const error = caught as { stdout?: string; stderr?: string };
+    return { stdout: error.stdout ?? '', stderr: error.stderr ?? '', failed: true };
+  }
+}
 
 afterEach(() => {
   if (previousHome === undefined) delete process.env.TEN_X_CHAT_HOME;
@@ -690,7 +716,7 @@ prompts:
     // The test builds the whole package: it needs more than the usual budget.
   }, 180_000);
 
-  it('refuses a package whose definitions are missing', () => {
+  it('refuses a package whose definitions are missing or broken', () => {
     // A package without its definitions is a broken installation, and the
     // loader says so instead of running a review with no profile.
     const base = path.join(REPO_ROOT, 'build', 'tmp');
@@ -708,26 +734,42 @@ prompts:
       { cwd: REPO_ROOT, stdio: 'ignore' },
     );
     const module = pathToFileURL(path.join(out, 'pipeline', 'catalog.js')).href;
+
     // The definitions are not copied: the package cannot read its own
     // profiles, and the loader must name the failure.
-    let failure: unknown;
-    try {
-      execFileSync(
-        process.execPath,
-        [
-          '--input-type=module',
-          '-e',
-          `import { builtinReviewCatalog } from '${module}'; builtinReviewCatalog();`,
-        ],
-        { cwd: REPO_ROOT, encoding: 'utf8' },
-      );
-    } catch (caught) {
-      failure = caught;
-    }
-    expect(failure).toBeDefined();
-    expect(String((failure as { stderr?: string }).stderr ?? '')).toContain(
-      'the packaged definitions are missing',
+    const missing = runInPackage(
+      `import { builtinReviewCatalog } from '${module}'; builtinReviewCatalog();`,
     );
+    expect(missing.failed).toBe(true);
+    expect(missing.stderr).toContain('the packaged definitions are missing');
+
+    // The tolerant path is for the files of the user: a broken package is a
+    // broken installation, and the inspection refuses it as well.
+    const tolerant = runInPackage(
+      `import { inspectReviewCatalog } from '${module}'; inspectReviewCatalog();`,
+    );
+    expect(tolerant.failed).toBe(true);
+    expect(tolerant.stderr).toContain('the packaged definitions are missing');
+
+    // A packaged file that is broken is a broken installation too: it is not
+    // tolerated like a file of the user.
+    cpSync(
+      path.join(REPO_ROOT, 'src', 'pipeline', 'builtin'),
+      path.join(out, 'pipeline', 'builtin'),
+      {
+        recursive: true,
+      },
+    );
+    writeFileSync(
+      path.join(out, 'pipeline', 'builtin', 'prompts', 'correctness.yaml'),
+      'version: 1\nid: correctness\nstage: nonsense\ninstructions: x\n',
+    );
+    const broken = runInPackage(
+      `import { inspectReviewCatalog } from '${module}'; inspectReviewCatalog();`,
+    );
+    expect(broken.failed).toBe(true);
+    expect(broken.stderr).toContain('correctness.yaml');
+    expect(broken.stderr).toContain('does not match the schema');
     // The test builds the whole package: it needs more than the usual budget.
   }, 180_000);
 });

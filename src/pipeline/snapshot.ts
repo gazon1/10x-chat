@@ -126,14 +126,18 @@ export function buildDefinitionSnapshot(
   }
   const plan = resolveReviewProfile(catalog, profileId);
 
-  const stages: ReviewSnapshotStage[] = plan.stages.map((stage) => ({
-    id: stage.id,
-    kind: stage.kind,
-    ...(stage.kind === 'reviewer' ? { role: stage.role } : {}),
-    ...(stage.kind === 'reviewer' || stage.kind === 'assessment'
-      ? { promptId: profile.prompts[stage.kind === 'reviewer' ? stage.role : 'assessment'] }
-      : {}),
-  }));
+  const stages: ReviewSnapshotStage[] = plan.stages.map((stage) =>
+    // Every stage is frozen on its own: the snapshot is a value, and a value
+    // that a consumer could rewrite in place is not the snapshot of the run.
+    Object.freeze({
+      id: stage.id,
+      kind: stage.kind,
+      ...(stage.kind === 'reviewer' ? { role: stage.role } : {}),
+      ...(stage.kind === 'reviewer' || stage.kind === 'assessment'
+        ? { promptId: profile.prompts[stage.kind === 'reviewer' ? stage.role : 'assessment'] }
+        : {}),
+    }),
+  );
 
   const prompts: ReviewSnapshotPrompt[] = [];
   const seen = new Set<string>();
@@ -148,21 +152,31 @@ export function buildDefinitionSnapshot(
         profile.source,
       );
     }
-    prompts.push({
-      id: prompt.id,
-      stage: prompt.stage,
-      instructions: prompt.instructions,
-      hash: hashOfPrompt(prompt),
-      builtin: prompt.builtin,
-      source: prompt.source,
-    });
+    prompts.push(
+      Object.freeze({
+        id: prompt.id,
+        stage: prompt.stage,
+        instructions: prompt.instructions,
+        hash: hashOfPrompt(prompt),
+        builtin: prompt.builtin,
+        source: prompt.source,
+      }),
+    );
   }
+
+  // The coverage of the snapshot is a value of its own: a copy of the one of
+  // the catalog, frozen with its roles. The snapshot does not share a mutable
+  // object with the catalog it was resolved from.
+  const coverage: ReviewProfileCoverage = Object.freeze({
+    ...profile.coverage,
+    roles: Object.freeze([...profile.coverage.roles]),
+  });
 
   const profileHash = sha256(
     canonicalJson({
       id: profile.id,
       summary: profile.summary,
-      coverage: profile.coverage,
+      coverage,
       prompts: profile.prompts,
     }),
   );
@@ -174,7 +188,7 @@ export function buildDefinitionSnapshot(
   const hash = sha256(
     canonicalJson({
       profileId: profile.id,
-      coverage: profile.coverage,
+      coverage,
       stages: stages.map((stage) => ({
         id: stage.id,
         kind: stage.kind,
@@ -192,7 +206,7 @@ export function buildDefinitionSnapshot(
     builtin: profile.builtin,
     source: profile.source,
     profileHash,
-    coverage: profile.coverage,
+    coverage,
     stages: Object.freeze(stages),
     prompts: Object.freeze(prompts),
     hash,
