@@ -554,6 +554,30 @@ describe('the review pipeline', () => {
     expect(run.decisions[0].kind).toBe('behavior_change');
   });
 
+  it('takes the kind of a phrase that carries one family of a kind', () => {
+    // Observed against the real backend: a reviewer answers "an explicit
+    // behavioral change" and "an intentional decision" — the kind of the
+    // schema, written as a phrase. The family of the kind is read when it is
+    // the only one the phrase carries; the union of the kinds carries all of
+    // them and stays the example of the schema.
+    const phrases: Array<[string, string]> = [
+      ['an explicit behavioral change', 'behavior_change'],
+      ['intentional', 'intended'],
+      ['an implicit decision', 'implicit'],
+      ['an unverified assumption', 'assumption'],
+    ];
+
+    for (const [kind, expected] of phrases) {
+      const parsed = parseReviewerDecisions(
+        answerWithDecisions([{ ...DECISION, kind }]),
+        'architecture',
+      );
+
+      expect(parsed.invalid).toHaveLength(0);
+      expect(parsed.decisions[0]?.kind).toBe(expected);
+    }
+  });
+
   it('takes the answer that comes last when an example of the format comes first', () => {
     // The example of the schema carries one entry, and the answer that follows
     // carries none: the example is not the answer, and the audit of the

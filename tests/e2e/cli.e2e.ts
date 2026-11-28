@@ -376,6 +376,12 @@ const idAt = args.indexOf('--request-id');
 const requestId = idAt >= 0 ? args[idAt + 1] : '';
 const sepAt = args.indexOf('--');
 const prompt = sepAt >= 0 ? args.slice(sepAt + 1).join(' ') : '';
+// The requests are logged when a test asks for it: the question of whether
+// the instructions of a prompt of the user reach the backend is answered by
+// the prompt the backend was asked with.
+if (process.env.FAKE_CHATGPT_USE_LOG) {
+  require('fs').appendFileSync(process.env.FAKE_CHATGPT_USE_LOG, prompt + '\\n---\\n');
+}
 let text;
 if (prompt.indexOf('# Follow-up improvements') >= 0) {
   // The advisory assessment is its own request with its own schema: an
@@ -688,6 +694,99 @@ it('runs a review with a profile of the user', async () => {
       // The profile does not verify the findings, so it cannot approve.
       expect(run.code).toBe(1);
       expect(run.output).toContain('REQUEST CHANGES');
+    } finally {
+      await rm(repo, { recursive: true, force: true });
+    }
+  });
+});
+
+it('asks the backend with the prompt of the user and keeps its snapshot', async () => {
+  await withTempHome(async (home) => {
+    const repo = await createReviewRepo();
+    const bin = path.join(home, 'bin');
+    const log = path.join(home, 'requests.log');
+    try {
+      await mkdir(bin, { recursive: true });
+      await writeFile(path.join(bin, 'chatgpt-use'), FAKE_CHATGPT_USE, 'utf-8');
+      await chmod(path.join(bin, 'chatgpt-use'), 0o755);
+      // A prompt of the user and the profile of the user that names it.
+      const prompts = path.join(home, 'review', 'prompts');
+      await mkdir(prompts, { recursive: true });
+      await writeFile(
+        path.join(prompts, 'security.yaml'),
+        [
+          'version: 1',
+          'id: security',
+          'stage: correctness',
+          'instructions: |-',
+          '  # Role: correctness',
+          '',
+          '  Look for security defects and nothing else.',
+          '',
+        ].join('\n'),
+        'utf-8',
+      );
+      const profiles = path.join(home, 'review', 'profiles');
+      await mkdir(profiles, { recursive: true });
+      await writeFile(
+        path.join(profiles, 'security.yaml'),
+        [
+          'version: 1',
+          'id: security',
+          'summary: the security pass of the user',
+          'coverage:',
+          '  roles: [correctness]',
+          '  verification: true',
+          '  assessment: false',
+          '  settleEveryFinding: false',
+          '  requiresIssue: false',
+          'prompts:',
+          '  correctness: security',
+          '',
+        ].join('\n'),
+        'utf-8',
+      );
+      const env = {
+        TEN_X_CHAT_HOME: home,
+        TEN_X_CHAT_CREDENTIAL_STORAGE: 'file',
+        PATH: `${bin}:${process.env.PATH ?? ''}`,
+        FAKE_CHATGPT_USE_LOG: log,
+      };
+
+      const run = await runCli(
+        ['review', '--base', 'main', '--head', 'feature', '--profile', 'security'],
+        { ...env, FAKE_REVIEW_FINDINGS: 'none' },
+        undefined,
+        { cwd: repo },
+      );
+
+      // The instructions of the prompt of the user reached the backend: the
+      // request it was asked with carries them.
+      const asked = await readFile(log, 'utf-8');
+      expect(asked).toContain('Look for security defects and nothing else.');
+      // The run of the profile of the user approves — it verifies the
+      // findings, so nothing holds it back.
+      expect(run.code).toBe(0);
+      expect(run.output).toContain('APPROVE');
+
+      // The snapshot of the configuration is on the disk, with the exact
+      // text of the prompt of the user and the hashes of the definitions.
+      const id = /Run:\s*([0-9a-f-]{36})/.exec(run.output)?.[1];
+      expect(id).toBeTruthy();
+      const snapshot = JSON.parse(
+        await readFile(path.join(home, 'reviews', id as string, 'definition.json'), 'utf-8'),
+      ) as {
+        profileId: string;
+        hash: string;
+        prompts: Array<{ id: string; hash: string; instructions: string }>;
+      };
+      expect(snapshot.profileId).toBe('security');
+      expect(snapshot.hash).toMatch(/^[0-9a-f]{64}$/);
+      expect(snapshot.prompts[0]?.id).toBe('security');
+      expect(snapshot.prompts[0]?.hash).toMatch(/^[0-9a-f]{64}$/);
+      expect(snapshot.prompts[0]?.instructions).toContain(
+        'Look for security defects and nothing else.',
+      );
     } finally {
       await rm(repo, { recursive: true, force: true });
     }

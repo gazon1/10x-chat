@@ -799,17 +799,42 @@ const DECISION_KIND_WORDS: Record<string, DecisionKind> = {
 };
 
 /**
+ * The family of the words of a kind.
+ *
+ * A reviewer that answers in prose writes the kind as a phrase — "an explicit
+ * behavioral change", "an intentional decision" — and the phrase is still the
+ * kind the schema names. The family is what the phrase carries: the word of
+ * the kind and its inflections.
+ */
+const DECISION_KIND_FAMILIES: ReadonlyArray<readonly [RegExp, DecisionKind]> = [
+  [/behavio/, 'behavior_change'],
+  [/intent/, 'intended'],
+  [/implicit/, 'implicit'],
+  [/assum/, 'assumption'],
+];
+
+/**
  * The kind of a decision — an unknown kind is no kind.
  *
  * The example of the format carries the union of the kinds, and it is not a
  * kind: an answer that echoes the example of the schema fails the step of the
  * role instead of reporting the example as a decision of the change.
+ *
+ * The words of the kind are read in two steps: the exact word of the map
+ * first, and then the family of the kind for the phrase a reviewer writes
+ * ("an explicit behavioral change"). The family is read only when it is the
+ * only one the phrase carries: the union of the kinds carries all of them,
+ * and it is the example of the schema, not a kind.
  */
 function decisionKindOf(value: unknown): DecisionKind | undefined {
   const text = textOf(value)
     ?.toLowerCase()
     .replace(/[^a-z0-9]/g, '');
-  return text ? DECISION_KIND_WORDS[text] : undefined;
+  if (!text) return undefined;
+  const exact = DECISION_KIND_WORDS[text];
+  if (exact) return exact;
+  const families = DECISION_KIND_FAMILIES.filter(([pattern]) => pattern.test(text));
+  return families.length === 1 ? families[0]?.[1] : undefined;
 }
 
 /**

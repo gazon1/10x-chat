@@ -449,7 +449,11 @@ failure scenario or the unresolved risk, and whether a human has to confirm it.
 All of them are required: the kind is required, like the severity of a finding,
 and a decision that carries an unknown kind is malformed and fails the step of
 its role. A reviewer that writes the kind in the words of the report still says
-a kind. The four explanatory fields are required too — a decision that leaves
+a kind: the words of the kind are read as the word of the map first and as the
+family of the kind after it ("an explicit behavioral change" is the behavior
+change the schema names), and the family is read only when it is the only one
+the phrase carries — the union of the kinds is the example of the schema and
+never a kind. The four explanatory fields are required too — a decision that leaves
 one of them out is a broken answer, and the flag of the human must be a
 boolean: a value that is not one is never replaced by a default.
 
