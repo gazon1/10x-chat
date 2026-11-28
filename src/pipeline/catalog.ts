@@ -46,7 +46,7 @@ import {
   REVIEW_STAGE_IDS,
   type ReviewStageId,
 } from './prompts.js';
-import { BUILTIN_REVIEW_PROFILE_IDS, type ReviewProfileCoverage } from './types.js';
+import { BUILTIN_REVIEW_PROFILE_IDS, REVIEW_ROLES, type ReviewProfileCoverage } from './types.js';
 
 /**
  * The parser and the schema library are loaded when a catalog is read, not
@@ -93,9 +93,6 @@ const MAX_ALIAS_COUNT = 100;
 
 /** The shape of an id — a name, never a path. */
 const ID_PATTERN = /^[a-z0-9][a-z0-9-]{0,63}$/;
-
-/** The reviewer roles — the stages a profile can run. */
-const REVIEW_ROLES = ['correctness', 'architecture', 'tests'] as const;
 
 /** A definition that cannot be read, parsed or understood. */
 export class ReviewCatalogError extends Error {

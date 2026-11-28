@@ -4,7 +4,7 @@ import path from 'node:path';
 import type { AiBackend, BackendOutcome, BackendResponse } from '../backend/contract.js';
 import { fenceFor } from '../core/bundle.js';
 import { getReviewDir } from '../paths.js';
-import { builtinReviewCatalog, stageInstructions } from './catalog.js';
+import { builtinReviewCatalog } from './catalog.js';
 import {
   collectReviewContext,
   fileAtRevision,
@@ -21,26 +21,30 @@ import {
   parseReviewerFindings,
   parseVerdicts,
 } from './findings.js';
-import {
-  coverageOf,
-  DEFAULT_REVIEW_PROFILE,
-  invalidProfileError,
-  isReviewProfile,
-} from './profiles.js';
+import { DEFAULT_REVIEW_PROFILE, invalidProfileError, isReviewProfile } from './profiles.js';
 import { composeStagePrompt, contextBlock, requirementsBlock } from './prompts.js';
 import { renderReviewReport, verdictOf } from './report.js';
 import { advanceBaseline, checkFreshness } from './requirements.js';
-import type {
-  Decision,
-  Finding,
-  IssueRequirements,
-  ReviewContext,
-  ReviewImprovements,
-  ReviewProfile,
-  ReviewRole,
-  ReviewRun,
-  ReviewTarget,
-  StepOutcome,
+import {
+  type ResolvedAssessmentStage,
+  type ResolvedLaterStage,
+  type ResolvedNormalizeStage,
+  type ResolvedReviewerStage,
+  type ResolvedReviewProfile,
+  type ResolvedVerificationStage,
+  resolveReviewProfile,
+} from './stages.js';
+import {
+  type Decision,
+  type Finding,
+  type IssueRequirements,
+  REVIEW_ROLES,
+  type ReviewContext,
+  type ReviewImprovements,
+  type ReviewProfile,
+  type ReviewRun,
+  type ReviewTarget,
+  type StepOutcome,
 } from './types.js';
 
 /** The ids of the steps of the pipeline — they never change. */
@@ -846,6 +850,404 @@ function profileOf(profile: string | undefined): ReviewProfile {
   return profile;
 }
 
+/* ── the stages of a run ───────────────────────────────────────────────── */
+
+/**
+ * The state the stages of a run share.
+ *
+ * The stages are the handlers of the application: they read the context of
+ * the run and write into it what they found — the steps they record, the
+ * findings they report and the decisions they audit.
+ */
+interface StageRun {
+  /** The options of the run. */
+  options: ReviewPipelineOptions;
+  /** The id of the run. */
+  runId: string;
+  /** The clock of the run. */
+  now: Clock;
+  /** The steps of the run, in the order of the pipeline. */
+  steps: StepOutcome[];
+  /** The context of the run — absent when the collection failed. */
+  context?: ReviewContext;
+  /** The brief of the run — empty when there is no context. */
+  brief: string;
+  /** The candidate findings the reviewer passes reported. */
+  candidates: Finding[];
+  /** The findings of the run — the candidates until the verification settles them. */
+  findings: Finding[];
+  /** The decisions the reviewer passes reported. */
+  decisions: Decision[];
+  /** The advisory assessment of the run. */
+  improvements?: ReviewImprovements;
+}
+
+/** What a reviewer pass reported — its step, its findings and its decisions. */
+interface ReviewerResult {
+  step: StepOutcome;
+  findings: Finding[];
+  decisions: Decision[];
+}
+
+/**
+ * One reviewer pass — an independent request to the backend.
+ *
+ * The pass sees the brief of the run and nothing else: no role ever sees the
+ * findings of another, and every pass is a request of its own.
+ */
+async function runReviewerStage(
+  stage: ResolvedReviewerStage,
+  run: StageRun,
+): Promise<ReviewerResult> {
+  const { options, runId, now } = run;
+  const role = stage.role;
+  const roleStart = now();
+  if (options.signal?.aborted) {
+    return {
+      step: step(
+        now,
+        stage.id,
+        'failed',
+        'the review run was cancelled before this stage started',
+        roleStart,
+        { submission: 'not_submitted', failureKind: 'cancelled' },
+      ),
+      findings: [],
+      decisions: [],
+    };
+  }
+  if (!run.context || !run.brief) {
+    return {
+      step: step(now, stage.id, 'skipped', 'no brief to review', roleStart),
+      findings: [],
+      decisions: [],
+    };
+  }
+  const request = {
+    requestId: `${runId}-${role}`,
+    prompt: composeStagePrompt(role, {
+      instructions: stage.instructions,
+      context: [run.brief],
+    }),
+    ...(options.model ? { model: options.model } : {}),
+    ...(options.timeoutMs !== undefined ? { timeoutMs: options.timeoutMs } : {}),
+    ...(options.chatgptProject ? { chatgptProject: options.chatgptProject } : {}),
+    ...(options.signal ? { signal: options.signal } : {}),
+  };
+  let outcome: BackendOutcome<BackendResponse>;
+  if (options.signal?.aborted) {
+    outcome = cancelledOutcome(request.requestId);
+  } else {
+    try {
+      outcome = await options.backend.ask(request);
+    } catch (error) {
+      return {
+        step: step(
+          now,
+          stage.id,
+          'failed',
+          error instanceof Error ? error.message : String(error),
+          roleStart,
+        ),
+        findings: [],
+        decisions: [],
+      };
+    }
+  }
+  if (!outcome.ok) {
+    return {
+      step: step(
+        now,
+        stage.id,
+        'failed',
+        `${outcome.failure.kind}: ${outcome.failure.message}`,
+        roleStart,
+        backendExtra(outcome),
+      ),
+      findings: [],
+      decisions: [],
+    };
+  }
+  const text = outcome.value.text;
+  if (text.trim() === '') {
+    return {
+      step: step(now, stage.id, 'failed', 'the reviewer answered with nothing', roleStart, {
+        ...backendExtra(outcome),
+      }),
+      findings: [],
+      decisions: [],
+    };
+  }
+  // A cut off answer is not an answer: the findings it carries may be half of
+  // the review.
+  if (outcome.value.truncated) {
+    return {
+      step: step(
+        now,
+        stage.id,
+        'failed',
+        'the answer of the reviewer was cut off',
+        roleStart,
+        backendExtra(outcome),
+      ),
+      findings: [],
+      decisions: [],
+    };
+  }
+  const parsed = parseReviewerFindings(text, role);
+  // The decisions are not optional: the answer must carry the key of the
+  // decisions, even when the list is empty. An answer without it did not do
+  // the audit, and the step of the role fails instead of passing by silence.
+  const parsedDecisions = parseReviewerDecisions(text, role);
+  const invalidEntries = [...parsed.invalid, ...parsedDecisions.invalid];
+  const invalid = invalidEntries.length > 0 ? `, ${invalidEntries.length} invalid` : '';
+  return {
+    step: step(
+      now,
+      stage.id,
+      // An entry that did not pass the schema may be the defect that
+      // matters: a reviewer that lost one is a reviewer that did not finish.
+      invalidEntries.length > 0 ? 'failed' : 'passed',
+      `${parsed.findings.length} findings, ${parsedDecisions.decisions.length} decisions${invalid}${invalidEntries.length > 0 ? ` — ${invalidEntries.join('; ')}` : ''}`,
+      roleStart,
+      backendExtra(outcome),
+    ),
+    findings: parsed.findings,
+    decisions: parsedDecisions.decisions,
+  };
+}
+
+/**
+ * The reviewer passes of a plan.
+ *
+ * The passes are independent of each other: none of them sees the findings of
+ * another. When the backend can take them at the same time they run
+ * concurrently; when it cannot the deterministic serialized order is kept. The
+ * capacity is the backend's own claim — absent means 1, and the pipeline never
+ * exceeds it.
+ */
+async function runReviewerStages(
+  stages: readonly ResolvedReviewerStage[],
+  run: StageRun,
+): Promise<ReviewerResult[]> {
+  const capacity = run.options.backend.capabilities.maxConcurrentRequests ?? 1;
+  const parallel =
+    stages.length > 1 && capacity >= stages.length && Boolean(run.context && run.brief);
+  if (!parallel) {
+    const results: ReviewerResult[] = [];
+    for (const stage of stages) {
+      results.push(await runReviewerStage(stage, run));
+    }
+    return results;
+  }
+  return Promise.all(stages.map((stage) => runReviewerStage(stage, run)));
+}
+
+/**
+ * The verification of the candidate findings.
+ *
+ * The stage is owned by the application: it judges every candidate finding on
+ * its own, and the agreement of two reviewers never replaces it.
+ */
+async function runVerificationStage(
+  stage: ResolvedVerificationStage,
+  run: StageRun,
+): Promise<void> {
+  const unique = run.findings;
+  if (unique.length === 0) {
+    // Nothing to verify is a finished verification — the status 'skipped' is
+    // for a step that could not run, and it makes the verdict incomplete.
+    run.steps.push(step(run.now, stage.id, 'passed', 'no candidate finding to verify', run.now()));
+    return;
+  }
+  const context = run.context;
+  const verification = await verifyCandidates({
+    backend: run.options.backend,
+    runId: run.runId,
+    candidates: unique,
+    repoRoot: context?.repoRoot ?? '',
+    tracked: new Set(context?.trackedFiles ?? []),
+    deleted: new Set(context?.deletedFiles ?? []),
+    secret: new Set(context?.secretFiles ?? []),
+    baseSha: context?.baseSha ?? '',
+    headSha: context?.headSha ?? '',
+    ...(context?.requirements ? { requirements: context.requirements } : {}),
+    ...(run.options.model ? { model: run.options.model } : {}),
+    ...(run.options.timeoutMs !== undefined ? { timeoutMs: run.options.timeoutMs } : {}),
+    ...(run.options.chatgptProject ? { chatgptProject: run.options.chatgptProject } : {}),
+    ...(run.options.signal ? { signal: run.options.signal } : {}),
+    now: run.now,
+  });
+  run.steps.push(verification.step);
+  run.findings = dedupeFindings(verification.findings);
+}
+
+/**
+ * The merge of the findings and of the decisions.
+ *
+ * Two roles that name the same finding name it once, and two roles that name
+ * the same decision name it once.
+ */
+async function runNormalizeStage(stage: ResolvedNormalizeStage, run: StageRun): Promise<void> {
+  const normalizeStart = run.now();
+  // The decisions of the roles are merged too: two roles that name the same
+  // decision name it once.
+  run.decisions = dedupeDecisions(run.decisions);
+  run.steps.push(
+    step(
+      run.now,
+      stage.id,
+      'passed',
+      `${run.candidates.length} reported, ${run.findings.length} after the merge, ${run.decisions.length} decisions`,
+      normalizeStart,
+    ),
+  );
+}
+
+/**
+ * The advisory assessment of the follow-up improvements.
+ *
+ * It runs after the findings are settled and it never changes the verdict: it
+ * is not a step of the run, and a failure of it leaves the verdict alone.
+ */
+async function runAssessmentStage(stage: ResolvedAssessmentStage, run: StageRun): Promise<void> {
+  const { options } = run;
+  if (options.signal?.aborted) {
+    run.improvements = {
+      status: 'unavailable',
+      recommendations: [],
+      detail: 'the review run was cancelled before the advisory assessment started',
+    };
+    return;
+  }
+  if (!run.context || !run.brief) {
+    run.improvements = {
+      status: 'unavailable',
+      recommendations: [],
+      detail: 'required review inputs are missing, so the advisory assessment was not run',
+    };
+    return;
+  }
+  run.improvements = await assessImprovements({
+    backend: options.backend,
+    runId: run.runId,
+    context: run.context,
+    brief: run.brief,
+    findings: run.findings,
+    instructions: stage.instructions,
+    ...(options.model ? { model: options.model } : {}),
+    ...(options.timeoutMs !== undefined ? { timeoutMs: options.timeoutMs } : {}),
+    ...(options.chatgptProject ? { chatgptProject: options.chatgptProject } : {}),
+    ...(options.signal ? { signal: options.signal } : {}),
+    now: run.now,
+  });
+}
+
+/**
+ * The handlers of the stages — the registry is closed.
+ *
+ * A stage of a plan is run by the handler registered for its kind, and the
+ * kinds are the ones of the application: a definition of the catalog selects
+ * among the stages, it never brings a handler of its own.
+ */
+const STAGE_HANDLERS = {
+  reviewer: runReviewerStage,
+  verification: runVerificationStage,
+  normalize: runNormalizeStage,
+  assessment: runAssessmentStage,
+} as const;
+
+/** Run one stage of the plan — its kind decides the handler that runs it. */
+async function runStage(stage: ResolvedLaterStage, run: StageRun): Promise<void> {
+  switch (stage.kind) {
+    case 'verification':
+      await STAGE_HANDLERS.verification(stage, run);
+      return;
+    case 'normalize':
+      await STAGE_HANDLERS.normalize(stage, run);
+      return;
+    case 'assessment':
+      await STAGE_HANDLERS.assessment(stage, run);
+      return;
+  }
+}
+
+/**
+ * Run the stages of a plan.
+ *
+ * The reviewer passes run first, in the order of the plan: they are
+ * independent of each other, and the record keeps that order whatever the
+ * order of the answers. The other stages run one after the other, and the
+ * stages a profile omits keep their id in the record: an omission is
+ * reported as skipped, never dropped.
+ */
+async function executeStages(plan: ResolvedReviewProfile, run: StageRun): Promise<void> {
+  const reviewerStages = plan.stages.filter(
+    (stage): stage is ResolvedReviewerStage => stage.kind === 'reviewer',
+  );
+  const results = await runReviewerStages(reviewerStages, run);
+  // The canonical order of the plan is the record order: concurrent execution
+  // must not make steps, findings or decisions depend on which model answered
+  // first.
+  for (const result of results) {
+    run.steps.push(result.step);
+    run.candidates.push(...result.findings);
+    run.decisions.push(...result.decisions);
+  }
+  // The findings of the run are the candidates of the reviewers until the
+  // verification settles them.
+  run.findings = dedupeFindings(run.candidates);
+
+  // The stages the profile omits keep their id: the omission is visible, and
+  // a run with an omitted stage never approves a change.
+  for (const role of REVIEW_ROLES) {
+    if (reviewerStages.some((stage) => stage.role === role)) continue;
+    run.steps.push(
+      step(
+        run.now,
+        `review-${role}`,
+        'skipped',
+        `the ${plan.id} profile does not run it`,
+        run.now(),
+        {
+          omittedByProfile: true,
+        },
+      ),
+    );
+  }
+  if (!plan.stages.some((stage) => stage.kind === 'verification')) {
+    // An unverified finding is a hypothesis: the profile reports it as such
+    // and its gate already refuses to approve the change.
+    run.steps.push(
+      step(
+        run.now,
+        'verify-findings',
+        'skipped',
+        `the ${plan.id} profile does not verify the findings — every finding stays unverified`,
+        run.now(),
+        { omittedByProfile: true },
+      ),
+    );
+  }
+
+  for (const stage of plan.stages) {
+    if (stage.kind === 'reviewer') continue;
+    await runStage(stage, run);
+  }
+
+  // The advisory assessment is not a stage of the plan when the profile omits
+  // it: the omission is recorded, never silent.
+  if (!run.improvements) {
+    run.improvements = {
+      status: 'unavailable',
+      recommendations: [],
+      detail: run.options.signal?.aborted
+        ? 'the review run was cancelled before the advisory assessment started'
+        : `the ${plan.id} profile does not run the advisory assessment`,
+    };
+  }
+}
+
 /**
  * Run a review pipeline.
  *
@@ -866,12 +1268,13 @@ export async function runReviewPipeline(options: ReviewPipelineOptions): Promise
   // collected context of a request that was never valid is wasted work, and
   // the caller waits for it before learning the name was wrong.
   const profile = profileOf(options.profile);
-  const coverage = coverageOf(profile);
-  // The catalog holds the configured instructions of the configurable stages
-  // — the packaged definitions of the application. The contract of the stages
-  // belongs to the application and is added to them by `composeStagePrompt`,
-  // and the verification has no configured part at all.
-  const catalog = builtinReviewCatalog();
+  // The plan of the run: the stages the profile runs, with the instructions
+  // of their prompts. It is resolved before the first request — a prompt that
+  // is missing, or that belongs to another stage, fails the run before it
+  // asks anything. The contract of the stages belongs to the application and
+  // is added to the instructions by `composeStagePrompt`, and the verification
+  // has no configured part at all.
+  const plan = resolveReviewProfile(builtinReviewCatalog(), profile);
 
   // ── collect-context ───────────────────────────────────────────
   const collectStart = now();
@@ -928,302 +1331,26 @@ export async function runReviewPipeline(options: ReviewPipelineOptions): Promise
     steps.push(step(now, 'build-bundle', 'skipped', 'no context to bundle', bundleSkippedAt));
   }
 
-  // ── the reviewer roles ────────────────────────────────────────
-  // Every role of the pipeline keeps its id, whatever the profile: a stage the
-  // profile omits is reported as skipped, never dropped from the record.
-  const roles: ReviewRole[] = ['correctness', 'architecture', 'tests'];
-  const candidates: Finding[] = [];
-  const reported: Decision[] = [];
-  type RoleResult = {
-    role: ReviewRole;
-    step: StepOutcome;
-    findings: Finding[];
-    decisions: Decision[];
+  // ── the stages of the run ──────────────────────────────────────
+  // The plan is executed, not interpreted: every stage of it is run by the
+  // handler the application registered for its kind, and the stages a profile
+  // omits keep their id in the record.
+  const state: StageRun = {
+    options,
+    runId,
+    now,
+    steps,
+    ...(context ? { context } : {}),
+    brief,
+    candidates: [],
+    findings: [],
+    decisions: [],
   };
+  await executeStages(plan, state);
 
-  // The roles are independent: none of them sees the findings of another. When
-  // the backend can take them at the same time we run them concurrently; when
-  // it cannot we keep the deterministic serialized order. The capacity is the
-  // backend's own claim — absent means 1, and the pipeline never exceeds it.
-  const runRole = async (role: ReviewRole): Promise<RoleResult> => {
-    const roleStart = now();
-    const roleId = `review-${role}` as const;
-    if (!coverage.roles.includes(role)) {
-      return {
-        role,
-        step: step(now, roleId, 'skipped', `the ${profile} profile does not run it`, roleStart, {
-          omittedByProfile: true,
-        }),
-        findings: [],
-        decisions: [],
-      };
-    }
-    if (!context || !brief) {
-      return {
-        role,
-        step: step(now, roleId, 'skipped', 'no brief to review', roleStart),
-        findings: [],
-        decisions: [],
-      };
-    }
-    const request = {
-      requestId: `${runId}-${role}`,
-      prompt: composeStagePrompt(role, {
-        instructions: stageInstructions(catalog, profile, role),
-        context: [brief],
-      }),
-      ...(options.model ? { model: options.model } : {}),
-      ...(options.timeoutMs !== undefined ? { timeoutMs: options.timeoutMs } : {}),
-      ...(options.chatgptProject ? { chatgptProject: options.chatgptProject } : {}),
-      ...(options.signal ? { signal: options.signal } : {}),
-    };
-    let outcome: BackendOutcome<BackendResponse>;
-    if (options.signal?.aborted) {
-      outcome = cancelledOutcome(request.requestId);
-    } else {
-      try {
-        outcome = await backend.ask(request);
-      } catch (error) {
-        return {
-          role,
-          step: step(
-            now,
-            roleId,
-            'failed',
-            error instanceof Error ? error.message : String(error),
-            roleStart,
-          ),
-          findings: [],
-          decisions: [],
-        };
-      }
-    }
-    if (!outcome.ok) {
-      return {
-        role,
-        step: step(
-          now,
-          roleId,
-          'failed',
-          `${outcome.failure.kind}: ${outcome.failure.message}`,
-          roleStart,
-          backendExtra(outcome),
-        ),
-        findings: [],
-        decisions: [],
-      };
-    }
-    const text = outcome.value.text;
-    if (text.trim() === '') {
-      return {
-        role,
-        step: step(now, roleId, 'failed', 'the reviewer answered with nothing', roleStart, {
-          ...backendExtra(outcome),
-        }),
-        findings: [],
-        decisions: [],
-      };
-    }
-    // A cut off answer is not an answer: the findings it carries may be half
-    // of the review.
-    if (outcome.value.truncated) {
-      return {
-        role,
-        step: step(
-          now,
-          roleId,
-          'failed',
-          'the answer of the reviewer was cut off',
-          roleStart,
-          backendExtra(outcome),
-        ),
-        findings: [],
-        decisions: [],
-      };
-    }
-    const parsed = parseReviewerFindings(text, role);
-    // The decisions are not optional: the answer must carry the key of the
-    // decisions, even when the list is empty. An answer without it did not do
-    // the audit, and the step of the role fails instead of passing by silence.
-    const parsedDecisions = parseReviewerDecisions(text, role);
-    const invalidEntries = [...parsed.invalid, ...parsedDecisions.invalid];
-    const invalid = invalidEntries.length > 0 ? `, ${invalidEntries.length} invalid` : '';
-    return {
-      role,
-      step: step(
-        now,
-        roleId,
-        // An entry that did not pass the schema may be the defect that
-        // matters: a reviewer that lost one is a reviewer that did not finish.
-        invalidEntries.length > 0 ? 'failed' : 'passed',
-        `${parsed.findings.length} findings, ${parsedDecisions.decisions.length} decisions${invalid}${invalidEntries.length > 0 ? ` — ${invalidEntries.join('; ')}` : ''}`,
-        roleStart,
-        backendExtra(outcome),
-      ),
-      findings: parsed.findings,
-      decisions: parsedDecisions.decisions,
-    };
-  };
-
-  const selectedRoles = roles.filter((role) => coverage.roles.includes(role));
-  const canRunConcurrently = Boolean(context && brief);
-  const capacity = backend.capabilities.maxConcurrentRequests ?? 1;
-  // Independent reviewer roles may run in parallel only when the backend
-  // declares enough capacity for the roles selected by the profile; otherwise
-  // keep deterministic serialized execution.
-  const parallel =
-    canRunConcurrently && selectedRoles.length > 1 && capacity >= selectedRoles.length;
-  const roleResults: RoleResult[] = parallel
-    ? await Promise.all(
-        roles.map(async (role) => {
-          if (options.signal?.aborted) {
-            const roleStart = now();
-            return {
-              role,
-              step: step(
-                now,
-                `review-${role}`,
-                'failed',
-                'the review run was cancelled before this stage started',
-                roleStart,
-                { submission: 'not_submitted', failureKind: 'cancelled' },
-              ),
-              findings: [],
-              decisions: [],
-            } satisfies RoleResult;
-          }
-          return runRole(role);
-        }),
-      )
-    : await (async () => {
-        const out: RoleResult[] = [];
-        for (const role of roles) {
-          if (options.signal?.aborted) {
-            const roleStart = now();
-            out.push({
-              role,
-              step: step(
-                now,
-                `review-${role}`,
-                'failed',
-                'the review run was cancelled before this stage started',
-                roleStart,
-                { submission: 'not_submitted', failureKind: 'cancelled' },
-              ),
-              findings: [],
-              decisions: [],
-            });
-            continue;
-          }
-          out.push(await runRole(role));
-        }
-        return out;
-      })();
-
-  // The canonical role order is the record order: concurrent execution must
-  // not make steps, findings or decisions depend on which model answered first.
-  for (const result of roleResults) {
-    steps.push(result.step);
-    candidates.push(...result.findings);
-    reported.push(...result.decisions);
-  }
-
-  // ── verify-findings ───────────────────────────────────────────
-  const unique = dedupeFindings(candidates);
-  let findings = unique;
-  const verifyEmptyStart = now();
-  if (!coverage.verification) {
-    // An unverified finding is a hypothesis: the quick profile reports it as
-    // such and its gate already refuses to approve the change.
-    steps.push(
-      step(
-        now,
-        'verify-findings',
-        'skipped',
-        `the ${profile} profile does not verify the findings — every finding stays unverified`,
-        verifyEmptyStart,
-        { omittedByProfile: true },
-      ),
-    );
-  } else if (unique.length === 0) {
-    // Nothing to verify is a finished verification — the status 'skipped' is
-    // for a step that could not run, and it makes the verdict incomplete.
-    steps.push(
-      step(now, 'verify-findings', 'passed', 'no candidate finding to verify', verifyEmptyStart),
-    );
-  } else {
-    const verification = await verifyCandidates({
-      backend,
-      runId,
-      candidates: unique,
-      repoRoot: context?.repoRoot ?? '',
-      tracked: new Set(context?.trackedFiles ?? []),
-      deleted: new Set(context?.deletedFiles ?? []),
-      secret: new Set(context?.secretFiles ?? []),
-      baseSha: context?.baseSha ?? '',
-      headSha: context?.headSha ?? '',
-      ...(context?.requirements ? { requirements: context.requirements } : {}),
-      ...(options.model ? { model: options.model } : {}),
-      ...(options.timeoutMs !== undefined ? { timeoutMs: options.timeoutMs } : {}),
-      ...(options.chatgptProject ? { chatgptProject: options.chatgptProject } : {}),
-      ...(options.signal ? { signal: options.signal } : {}),
-      now,
-    });
-    steps.push(verification.step);
-    findings = dedupeFindings(verification.findings);
-  }
-
-  // ── normalize-findings ────────────────────────────────────────
-  const normalizeStart = now();
-  // The decisions of the roles are merged too: two roles that name the same
-  // decision name it once.
-  const decisions = dedupeDecisions(reported);
-  steps.push(
-    step(
-      now,
-      'normalize-findings',
-      'passed',
-      `${candidates.length} reported, ${findings.length} after the merge, ${decisions.length} decisions`,
-      normalizeStart,
-    ),
-  );
-
-  // ── advisory follow-up improvements ───────────────────────────
-  // A separate assessment, after the findings are settled: it never changes
-  // the verdict, never becomes a required step and never shares the findings
-  // of the reviewers with each other. A profile that omits it says so — the
-  // omission is measured and disclosed, never silent.
-  const improvements = options.signal?.aborted
-    ? {
-        status: 'unavailable' as const,
-        recommendations: [],
-        detail: 'the review run was cancelled before the advisory assessment started',
-      }
-    : !coverage.assessment
-      ? {
-          status: 'unavailable' as const,
-          recommendations: [],
-          detail: `the ${profile} profile does not run the advisory assessment`,
-        }
-      : !context || !brief
-        ? {
-            status: 'unavailable' as const,
-            recommendations: [],
-            detail: 'required review inputs are missing, so the advisory assessment was not run',
-          }
-        : await assessImprovements({
-            backend,
-            runId,
-            context,
-            brief,
-            findings,
-            instructions: stageInstructions(catalog, profile, 'assessment'),
-            ...(options.model ? { model: options.model } : {}),
-            ...(options.timeoutMs !== undefined ? { timeoutMs: options.timeoutMs } : {}),
-            ...(options.chatgptProject ? { chatgptProject: options.chatgptProject } : {}),
-            ...(options.signal ? { signal: options.signal } : {}),
-            now,
-          });
+  const findings = state.findings;
+  const decisions = state.decisions;
+  const improvements = state.improvements;
 
   // ── the requirements of the change ─────────────────────────────
   // The Issue is read again after the reviewers ran: a requirement that

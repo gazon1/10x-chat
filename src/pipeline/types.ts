@@ -29,8 +29,16 @@ export type FindingCategory =
   | 'scope'
   | 'other';
 
+/**
+ * The reviewer roles of the pipeline — the perspectives of the review.
+ *
+ * The list is the canonical order of the record: a role the profile of a run
+ * omits keeps its place in the table of the report.
+ */
+export const REVIEW_ROLES = Object.freeze(['correctness', 'architecture', 'tests'] as const);
+
 /** The reviewer roles of the pipeline. */
-export type ReviewRole = 'correctness' | 'architecture' | 'tests';
+export type ReviewRole = (typeof REVIEW_ROLES)[number];
 
 /**
  * The kinds of an implicit decision.

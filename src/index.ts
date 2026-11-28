@@ -75,9 +75,11 @@ export {
 } from './pipeline/findings.js';
 export {
   DEFAULT_REVIEW_PROFILE,
+  gateOf,
   isReviewProfile,
   REVIEW_PROFILE_COVERAGE,
   REVIEW_PROFILES,
+  type ReviewGate,
 } from './pipeline/profiles.js';
 export {
   APPLICATION_CONTRACT,
@@ -97,6 +99,18 @@ export {
   REVIEW_STEP_IDS,
   runReviewPipeline,
 } from './pipeline/review.js';
+export {
+  REVIEW_STAGE_KINDS,
+  type ResolvedAssessmentStage,
+  type ResolvedLaterStage,
+  type ResolvedNormalizeStage,
+  type ResolvedReviewerStage,
+  type ResolvedReviewProfile,
+  type ResolvedStage,
+  type ResolvedVerificationStage,
+  type ReviewStageKind,
+  resolveReviewProfile,
+} from './pipeline/stages.js';
 export type {
   Decision,
   DecisionKind,
@@ -117,6 +131,7 @@ export type {
   StepOutcome,
   StepStatus,
 } from './pipeline/types.js';
+export { REVIEW_ROLES } from './pipeline/types.js';
 export { getApiTransport, listApiProviders } from './providers/api/registry.js';
 export { getProvider, isValidProvider, listProviders } from './providers/index.js';
 export {
