@@ -225,6 +225,7 @@ The rules the loader holds to:
 | A file that is larger than 256 KiB | refused |
 | A file that grows while it is read | refused — the read stops at the limit, so the loader never holds more of it than it promises |
 | A file that was replaced between the check and the read | refused — the file that is read is not the file that was checked |
+| A file that is not UTF-8 | refused — a broken byte is a broken file, not a character |
 | A document that expands too many aliases | refused |
 | Instructions that carry nothing but whitespace | refused — an empty stage is not a stage |
 | A directory that does not exist | an empty catalog: the user has no definition yet |
@@ -242,6 +243,8 @@ name.
 The read is bounded as well, chunk by chunk: the loader never asks for more
 than the limit allows and stops as soon as the limit is passed, so a file
 that grows while it is read is refused before the whole of it is in memory.
+The bytes are decoded as they come, and a byte that is not UTF-8 is refused
+by name instead of being replaced with a mark that nobody wrote.
 
 A missing directory of the user is not a mistake; a **malformed** file that
 exists is one. The pipeline reads the packaged definitions only: a broken file

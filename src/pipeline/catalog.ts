@@ -37,6 +37,7 @@ import {
 import { createRequire } from 'node:module';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { TextDecoder } from 'node:util';
 import type { z } from 'zod';
 import { getAppDir, getReviewProfilesDir, getReviewPromptsDir } from '../paths.js';
 import {
@@ -452,6 +453,25 @@ function definitionFiles(dir: string, required: boolean): DefinitionFile[] {
   return files;
 }
 
+/** The bytes of nothing — the last call of the decoder. */
+const EMPTY = Buffer.alloc(0);
+
+/**
+ * Decode a chunk of the bytes of a definition.
+ *
+ * A definition is UTF-8, and a byte that is not is a broken file, not a
+ * character: the loader refuses it by name instead of quietly replacing it
+ * with a mark that nobody wrote. The decoder is strict, and it keeps the
+ * tail of a character that a chunk split in two.
+ */
+function decode(decoder: TextDecoder, chunk: Buffer, streaming: boolean, file: string): string {
+  try {
+    return decoder.decode(chunk, { stream: streaming });
+  } catch (error) {
+    throw new ReviewCatalogError(`is not valid UTF-8 — ${message(error)}`, file);
+  }
+}
+
 /**
  * The text of a definition — bounded, because a definition is text.
  *
@@ -461,7 +481,8 @@ function definitionFiles(dir: string, required: boolean): DefinitionFile[] {
  *
  * The read is bounded too, chunk by chunk: a file that grows while it is read
  * is refused as soon as the limit is passed, so the loader never holds more
- * of it than the limit allows.
+ * of it than the limit allows. The bytes are UTF-8, and a byte that is not
+ * is refused by name instead of being replaced with a mark that nobody wrote.
  */
 function readDefinition(file: DefinitionFile, readChunk: DefinitionChunkReader): string {
   let handle: number;
@@ -484,7 +505,12 @@ function readDefinition(file: DefinitionFile, readChunk: DefinitionChunkReader):
         file.path,
       );
     }
-    const chunks: Buffer[] = [];
+    // The bytes are decoded as they come, and never collected: the loader
+    // holds one chunk of them at a time. The decoder keeps the bytes of a
+    // character that a chunk split in two, so a multibyte character is
+    // decoded whole.
+    const decoder = new TextDecoder('utf-8', { fatal: true });
+    let text = '';
     let total = 0;
     const buffer = Buffer.allocUnsafe(READ_CHUNK_BYTES);
     while (true) {
@@ -509,9 +535,9 @@ function readDefinition(file: DefinitionFile, readChunk: DefinitionChunkReader):
           file.path,
         );
       }
-      chunks.push(Buffer.from(buffer.subarray(0, read)));
+      text += decode(decoder, buffer.subarray(0, read), true, file.path);
     }
-    return Buffer.concat(chunks).toString('utf8');
+    return text + decode(decoder, EMPTY, false, file.path);
   } finally {
     closeSync(handle);
   }
