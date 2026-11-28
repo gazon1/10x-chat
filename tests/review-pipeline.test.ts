@@ -565,6 +565,10 @@ describe('the review pipeline', () => {
       ['intentional', 'intended'],
       ['an implicit decision', 'implicit'],
       ['an unverified assumption', 'assumption'],
+      // The head of the phrase is its kind: an implicit assumption is an
+      // assumption.
+      ['an implicit assumption', 'assumption'],
+      ['the intended behavior change', 'behavior_change'],
     ];
 
     for (const [kind, expected] of phrases) {
@@ -575,6 +579,24 @@ describe('the review pipeline', () => {
 
       expect(parsed.invalid).toHaveLength(0);
       expect(parsed.decisions[0]?.kind).toBe(expected);
+    }
+  });
+
+  it('does not take the union of the kinds as a kind', () => {
+    // The union is the example of the schema — with a separator and without
+    // one. Neither of them is a kind, and a decision that carries one fails
+    // the step of its role.
+    for (const kind of [
+      'behavior_change|intended|implicit|assumption',
+      'behavior_change intended implicit assumption',
+    ]) {
+      const parsed = parseReviewerDecisions(
+        answerWithDecisions([{ ...DECISION, kind }]),
+        'architecture',
+      );
+
+      expect(parsed.decisions).toHaveLength(0);
+      expect(parsed.invalid[0]).toContain('kind missing or unknown');
     }
   });
 

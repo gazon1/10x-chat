@@ -806,11 +806,11 @@ const DECISION_KIND_WORDS: Record<string, DecisionKind> = {
  * kind the schema names. The family is what the phrase carries: the word of
  * the kind and its inflections.
  */
-const DECISION_KIND_FAMILIES: ReadonlyArray<readonly [RegExp, DecisionKind]> = [
-  [/behavio/, 'behavior_change'],
-  [/intent/, 'intended'],
-  [/implicit/, 'implicit'],
-  [/assum/, 'assumption'],
+const DECISION_KIND_FAMILIES: ReadonlyArray<readonly [string, DecisionKind]> = [
+  ['behavio', 'behavior_change'],
+  ['intent', 'intended'],
+  ['implicit', 'implicit'],
+  ['assum', 'assumption'],
 ];
 
 /**
@@ -822,19 +822,31 @@ const DECISION_KIND_FAMILIES: ReadonlyArray<readonly [RegExp, DecisionKind]> = [
  *
  * The words of the kind are read in two steps: the exact word of the map
  * first, and then the family of the kind for the phrase a reviewer writes
- * ("an explicit behavioral change"). The family is read only when it is the
- * only one the phrase carries: the union of the kinds carries all of them,
+ * ("an explicit behavioral change"). A phrase that carries one family is that
+ * kind, and a phrase that carries two is the kind of its head — "an implicit
+ * assumption" is an assumption. The union of the kinds carries all of them,
  * and it is the example of the schema, not a kind.
  */
 function decisionKindOf(value: unknown): DecisionKind | undefined {
-  const text = textOf(value)
-    ?.toLowerCase()
-    .replace(/[^a-z0-9]/g, '');
-  if (!text) return undefined;
+  const raw = textOf(value)?.toLowerCase().trim();
+  if (!raw) return undefined;
+  // The union of the kinds is written with a separator: it is the example of
+  // the schema, and it is never a kind.
+  if (raw.includes('|')) return undefined;
+  const text = raw.replace(/[^a-z0-9]/g, '');
   const exact = DECISION_KIND_WORDS[text];
   if (exact) return exact;
-  const families = DECISION_KIND_FAMILIES.filter(([pattern]) => pattern.test(text));
-  return families.length === 1 ? families[0]?.[1] : undefined;
+  const families = DECISION_KIND_FAMILIES.filter(([word]) => text.includes(word));
+  if (families.length === 1) return families[0]?.[1];
+  if (families.length === 2) {
+    // The head of the phrase is its last word: "an implicit assumption" is an
+    // assumption and not an implicit kind of one.
+    const head = families.reduce((later, family) =>
+      text.lastIndexOf(family[0]) > text.lastIndexOf(later[0]) ? family : later,
+    );
+    return head[1];
+  }
+  return undefined;
 }
 
 /**
