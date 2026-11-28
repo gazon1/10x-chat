@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+
 /**
  * Copy the packaged review definitions into the published tree.
  *
@@ -9,6 +10,7 @@
  * of an installed package are the ones of its version.
  */
 
+import { realpathSync } from 'node:fs';
 import { cp, mkdir, rm } from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -19,6 +21,36 @@ const SOURCE = path.join(ROOT, 'src', 'pipeline', 'builtin');
 const DIST = process.argv[2] ? path.resolve(process.argv[2]) : path.join(ROOT, 'dist');
 const TARGET = path.join(DIST, 'pipeline', 'builtin');
 
+/**
+ * The path a path really is.
+ *
+ * The nearest existing ancestor is resolved and the rest of the path is
+ * appended: the parts that do not exist yet are created by the copy. The
+ * filesystem follows the links of the ancestors, so a destination that looks
+ * unrelated can land inside the sources of the repository.
+ */
+function resolvePath(target) {
+  const rest = [];
+  let current = path.resolve(target);
+  for (;;) {
+    try {
+      let resolved = realpathSync(current);
+      for (const part of rest) resolved = path.join(resolved, part);
+      return resolved;
+    } catch {
+      const parent = path.dirname(current);
+      if (parent === current) return path.resolve(target);
+      rest.unshift(path.basename(current));
+      current = parent;
+    }
+  }
+}
+
+/** Whether `child` is `parent` itself or lies inside it. */
+function isInside(parent, child) {
+  return child === parent || child.startsWith(parent + path.sep);
+}
+
 // The destination is generated: `fs.cp()` merges into it and never removes a
 // file that disappeared from the source, so a definition that was deleted or
 // renamed would stay in the build and the catalog would load a definition that
@@ -28,12 +60,20 @@ const TARGET = path.join(DIST, 'pipeline', 'builtin');
 // the caller, and it must not take the definitions of the repository with it.
 // A destination inside the sources of the repository is refused too: it would
 // leave a copy of the definitions in the tree of the sources.
+//
+// The comparison is made on the real paths: the cleanup follows the links of
+// the ancestors, so a destination that reaches the sources through a link is
+// the sources.
 const SOURCES = path.join(ROOT, 'src');
+const REAL_SOURCE = resolvePath(SOURCE);
+const REAL_SOURCES = resolvePath(SOURCES);
+// The destination is resolved through its parent: the last part is removed as
+// it is, and a link in that place is a link and not a directory.
+const REAL_TARGET = path.join(resolvePath(path.dirname(TARGET)), path.basename(TARGET));
 if (
-  TARGET === SOURCE ||
-  TARGET.startsWith(SOURCE + path.sep) ||
-  SOURCE.startsWith(TARGET + path.sep) ||
-  TARGET.startsWith(SOURCES + path.sep)
+  isInside(REAL_SOURCE, REAL_TARGET) ||
+  isInside(REAL_TARGET, REAL_SOURCE) ||
+  isInside(REAL_SOURCES, REAL_TARGET)
 ) {
   console.error(`refusing to clean ${TARGET}: it holds the source of the definitions`);
   process.exit(1);

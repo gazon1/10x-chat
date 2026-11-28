@@ -193,8 +193,9 @@ home of the application:
 The build copies the packaged definitions into the compiled tree, and it **cleans
 the destination first**: a copy that merges would leave a definition that was
 deleted or renamed in the build, and the catalog would load a definition that is
-not part of the version. The copy refuses a destination that overlaps the
-sources of the repository.
+not part of the version. The copy refuses a destination that reaches the
+sources of the repository — the comparison is made on the **real** paths, so a
+destination that gets there through a link is refused too.
 
 The loader (`src/pipeline/catalog.ts`) is the boundary of the trust: everything
 it reads is data. It reads a bounded file (256 KiB), parses it as **one**

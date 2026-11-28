@@ -1,5 +1,13 @@
 import { execFileSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, writeFileSync } from 'node:fs';
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  symlinkSync,
+  writeFileSync,
+} from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { describe, expect, it } from 'vitest';
@@ -10,6 +18,18 @@ const SCRIPT = path.join(REPO_ROOT, 'scripts', 'copy-assets.mjs');
 /** A build elsewhere — the script takes the root of the built tree. */
 function buildRoot(): string {
   return mkdtempSync(path.join(tmpdir(), '10x-chat-assets-'));
+}
+
+/** The packaged definitions of the repository, file by file. */
+function sourcesOfTheRepository(): Record<string, string> {
+  const root = path.join(REPO_ROOT, 'src', 'pipeline', 'builtin');
+  const files: Record<string, string> = {};
+  for (const entry of readdirSync(root, { recursive: true, withFileTypes: true })) {
+    if (!entry.isFile()) continue;
+    const file = path.join(entry.parentPath, entry.name);
+    files[path.relative(root, file)] = readFileSync(file, 'utf8');
+  }
+  return files;
 }
 
 describe('the copy of the packaged definitions', () => {
@@ -35,6 +55,25 @@ describe('the copy of the packaged definitions', () => {
     expect(existsSync(path.join(out, 'pipeline', 'builtin', 'prompts', 'correctness.yaml'))).toBe(
       true,
     );
+  });
+
+  it('refuses a destination that reaches the sources through a link', () => {
+    // The cleanup follows the links of the ancestors: a destination that
+    // looks unrelated is the sources of the repository, and the source files
+    // must survive it.
+    const base = buildRoot();
+    const link = path.join(base, 'src-link');
+    symlinkSync(path.join(REPO_ROOT, 'src'), link, 'dir');
+    const before = sourcesOfTheRepository();
+    let failure: unknown;
+    try {
+      execFileSync(process.execPath, [SCRIPT, link], { cwd: REPO_ROOT, stdio: 'pipe' });
+    } catch (caught) {
+      failure = caught;
+    }
+    expect(failure).toBeDefined();
+    expect(String((failure as { stderr?: string }).stderr ?? '')).toContain('refusing to clean');
+    expect(sourcesOfTheRepository()).toEqual(before);
   });
 
   it('refuses to clean the source of the definitions', () => {
