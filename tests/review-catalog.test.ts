@@ -1,5 +1,13 @@
 import { execFileSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, symlinkSync, writeFileSync } from 'node:fs';
+import {
+  fstatSync,
+  mkdirSync,
+  mkdtempSync,
+  readSync,
+  statSync,
+  symlinkSync,
+  writeFileSync,
+} from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
@@ -378,6 +386,24 @@ instructions: ${'a'.repeat(300 * 1024)}
 `,
     });
     expect(() => loadReviewCatalog({ home })).toThrow(/larger than the limit/);
+  });
+
+  it('refuses a definition that grows while it is read', () => {
+    // A file that grows after it was measured must not be read whole: the
+    // loader holds at most the limit it promises.
+    const home = homeWith({ 'prompts/growing.yaml': USER_PROMPT });
+    const file = path.join(home, 'review', 'prompts', 'growing.yaml');
+    const stat = statSync(file);
+    const readChunk = (handle: number, buffer: Buffer): number => {
+      const current = fstatSync(handle);
+      if (current.dev === stat.dev && current.ino === stat.ino) {
+        // The file grew behind the back of the loader: every chunk is full.
+        buffer.fill(0x61);
+        return buffer.length;
+      }
+      return readSync(handle, buffer, 0, buffer.length, null);
+    };
+    expect(() => loadReviewCatalog({ home, readChunk })).toThrow(/larger than the limit/);
   });
 
   it('keeps the built-in profiles when the definitions of the user are broken', () => {

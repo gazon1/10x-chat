@@ -29,7 +29,7 @@ import {
   lstatSync,
   openSync,
   readdirSync,
-  readFileSync,
+  readSync,
   realpathSync,
   type Stats,
   statSync,
@@ -83,6 +83,9 @@ const DEFINITION_VERSION = 1;
 
 /** The largest definition the loader reads — a prompt is text, not a payload. */
 const MAX_DEFINITION_BYTES = 256 * 1024;
+
+/** How much of a definition is read at once — the read is bounded, not the memory. */
+const READ_CHUNK_BYTES = 64 * 1024;
 
 /** The most aliases a document may expand — a billion laughs is not a config. */
 const MAX_ALIAS_COUNT = 100;
@@ -353,6 +356,19 @@ interface DefinitionFile {
 }
 
 /**
+ * How the bytes of an open definition are read — one chunk at a time.
+ *
+ * The reader fills the buffer it is given and returns how many bytes it
+ * wrote; zero means the end of the file. It is a seam: a test can hand the
+ * loader a file that grows while it is read.
+ */
+export type DefinitionChunkReader = (handle: number, buffer: Buffer) => number;
+
+/** The reader of the loader: the bytes of the file, as the file has them now. */
+const readFileChunk: DefinitionChunkReader = (handle, buffer) =>
+  readSync(handle, buffer, 0, buffer.length, null);
+
+/**
  * The definition files of a directory.
  *
  * A directory that does not exist is an empty catalog — the user has no
@@ -442,8 +458,12 @@ function definitionFiles(dir: string, required: boolean): DefinitionFile[] {
  * The file is opened once and read from that handle: a file that is replaced
  * between the check and the read is not the file that was checked, and the
  * identity of the file is compared before its content is read.
+ *
+ * The read is bounded too, chunk by chunk: a file that grows while it is read
+ * is refused as soon as the limit is passed, so the loader never holds more
+ * of it than the limit allows.
  */
-function readDefinition(file: DefinitionFile): string {
+function readDefinition(file: DefinitionFile, readChunk: DefinitionChunkReader): string {
   let handle: number;
   try {
     handle = openSync(file.path, fsConstants.O_RDONLY);
@@ -464,16 +484,34 @@ function readDefinition(file: DefinitionFile): string {
         file.path,
       );
     }
-    const text = readFileSync(handle, 'utf8');
-    // The size is checked on the text that was read too: a file that grows
-    // while it is read is still bounded.
-    if (Buffer.byteLength(text, 'utf8') > MAX_DEFINITION_BYTES) {
-      throw new ReviewCatalogError(
-        `is larger than the limit of ${MAX_DEFINITION_BYTES} bytes`,
-        file.path,
+    const chunks: Buffer[] = [];
+    let total = 0;
+    const buffer = Buffer.allocUnsafe(READ_CHUNK_BYTES);
+    while (true) {
+      // Never read past the limit: the file may have grown since it was
+      // measured, and the loader must not hold more than it promises.
+      const wanted = Math.min(buffer.length, MAX_DEFINITION_BYTES + 1 - total);
+      if (wanted <= 0) {
+        throw new ReviewCatalogError(
+          `is larger than the limit of ${MAX_DEFINITION_BYTES} bytes`,
+          file.path,
+        );
+      }
+      const read = readChunk(
+        handle,
+        wanted === buffer.length ? buffer : buffer.subarray(0, wanted),
       );
+      if (read <= 0) break;
+      total += read;
+      if (total > MAX_DEFINITION_BYTES) {
+        throw new ReviewCatalogError(
+          `is larger than the limit of ${MAX_DEFINITION_BYTES} bytes`,
+          file.path,
+        );
+      }
+      chunks.push(Buffer.from(buffer.subarray(0, read)));
     }
-    return text;
+    return Buffer.concat(chunks).toString('utf8');
   } finally {
     closeSync(handle);
   }
@@ -486,8 +524,8 @@ function readDefinition(file: DefinitionFile): string {
  * a definition is a plain mapping, and everything else is either a mistake or
  * an attempt to run something.
  */
-function parseDefinition(file: DefinitionFile): unknown {
-  const documents = yaml().parseAllDocuments(readDefinition(file), { uniqueKeys: true });
+function parseDefinition(file: DefinitionFile, readChunk: DefinitionChunkReader): unknown {
+  const documents = yaml().parseAllDocuments(readDefinition(file, readChunk), { uniqueKeys: true });
   if (documents.length !== 1) {
     throw new ReviewCatalogError(
       `holds ${documents.length} documents — a definition holds exactly one`,
@@ -545,6 +583,14 @@ export interface LoadReviewCatalogOptions {
    * review of the built-in profiles.
    */
   includeUser?: boolean;
+  /**
+   * How the bytes of a definition are read.
+   *
+   * It is the seam of the test: a reader that hands out more bytes than the
+   * file had simulates a file that grows while it is read, and the loader
+   * must refuse it before it holds more than the limit allows.
+   */
+  readChunk?: DefinitionChunkReader;
 }
 
 /** A definition that carries an id another definition already carries. */
@@ -572,8 +618,12 @@ function addDefinition<T extends { id: string; source: string }>(
  * application owns the verification, and a definition that claims it would be
  * a definition that contradicts the contract of the application.
  */
-function readPrompt(file: DefinitionFile, builtin: boolean): ReviewPromptDefinition {
-  const parsed = validate(schemas().promptSchema, parseDefinition(file), file.path);
+function readPrompt(
+  file: DefinitionFile,
+  builtin: boolean,
+  readChunk: DefinitionChunkReader,
+): ReviewPromptDefinition {
+  const parsed = validate(schemas().promptSchema, parseDefinition(file, readChunk), file.path);
   if (!isConfigurableStage(parsed.stage)) {
     throw new ReviewCatalogError(
       `names the stage "${parsed.stage}", which the application owns — that stage takes no prompt of its own`,
@@ -597,8 +647,12 @@ function readPrompt(file: DefinitionFile, builtin: boolean): ReviewPromptDefinit
 }
 
 /** A profile definition, read from a file. */
-function readProfile(file: DefinitionFile, builtin: boolean): ReviewProfileDefinition {
-  const parsed = validate(schemas().profileSchema, parseDefinition(file), file.path);
+function readProfile(
+  file: DefinitionFile,
+  builtin: boolean,
+  readChunk: DefinitionChunkReader,
+): ReviewProfileDefinition {
+  const parsed = validate(schemas().profileSchema, parseDefinition(file, readChunk), file.path);
   const profile: ReviewProfileDefinition = {
     id: parsed.id,
     summary: parsed.summary,
@@ -626,13 +680,14 @@ function readProfile(file: DefinitionFile, builtin: boolean): ReviewProfileDefin
 export function loadReviewCatalog(options: LoadReviewCatalogOptions = {}): ReviewCatalog {
   const prompts = new Map<string, ReviewPromptDefinition>();
   const profiles = new Map<string, ReviewProfileDefinition>();
+  const readChunk = options.readChunk ?? readFileChunk;
 
   for (const file of definitionFiles(path.join(builtinDir(), 'prompts'), true)) {
-    addDefinition(prompts, readPrompt(file, true));
+    addDefinition(prompts, readPrompt(file, true, readChunk));
   }
 
   for (const file of definitionFiles(path.join(builtinDir(), 'profiles'), true)) {
-    addDefinition(profiles, readProfile(file, true));
+    addDefinition(profiles, readProfile(file, true, readChunk));
   }
 
   // The built-in ids are reserved: the profiles of the application are exactly
@@ -657,13 +712,13 @@ export function loadReviewCatalog(options: LoadReviewCatalogOptions = {}): Revie
     const profilesDir = userDefinitionDir(home, getReviewProfilesDir(home));
     if (profilesDir) {
       for (const file of definitionFiles(profilesDir, false)) {
-        addDefinition(profiles, readProfile(file, false));
+        addDefinition(profiles, readProfile(file, false, readChunk));
       }
     }
     const promptsDir = userDefinitionDir(home, getReviewPromptsDir(home));
     if (promptsDir) {
       for (const file of definitionFiles(promptsDir, false)) {
-        addDefinition(prompts, readPrompt(file, false));
+        addDefinition(prompts, readPrompt(file, false, readChunk));
       }
     }
   }
