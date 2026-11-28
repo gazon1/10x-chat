@@ -5871,3 +5871,267 @@ describe('the review profiles', () => {
     });
   });
 });
+
+describe('the profiles of the user and the provenance of a run', () => {
+  /** A profile of the user and the prompt it names. */
+  const USER_PROFILE = `version: 1
+id: security-review
+summary: the security pass
+coverage:
+  roles: [correctness]
+  verification: true
+  assessment: false
+  settleEveryFinding: false
+  requiresIssue: false
+prompts:
+  correctness: security
+`;
+
+  const USER_PROMPT = `version: 1
+id: security
+stage: correctness
+instructions: |-
+  # Role: correctness
+
+  Look for security defects and nothing else.
+`;
+
+  /** A profile of the user that runs two passes, each with a prompt of its own. */
+  const TWO_ROLES_PROFILE = `version: 1
+id: two-roles
+summary: two passes of the user
+coverage:
+  roles: [correctness, architecture]
+  verification: false
+  assessment: false
+  settleEveryFinding: false
+  requiresIssue: false
+prompts:
+  correctness: security
+  architecture: security-architecture
+`;
+
+  const USER_ARCHITECTURE_PROMPT = `version: 1
+id: security-architecture
+stage: architecture
+instructions: |-
+  # Role: architecture
+
+  The original architecture instructions.
+`;
+
+  const EDITED_ARCHITECTURE_PROMPT = `version: 1
+id: security-architecture
+stage: architecture
+instructions: |-
+  # Role: architecture
+
+  The edited architecture instructions.
+`;
+
+  /** Write a definition of the user under the home of the application. */
+  async function writeDefinition(
+    kind: 'profiles' | 'prompts',
+    name: string,
+    content: string,
+  ): Promise<void> {
+    const dir = path.join(home, 'review', kind);
+    await mkdir(dir, { recursive: true });
+    await writeFile(path.join(dir, name), content, 'utf-8');
+  }
+
+  /** A backend that records every request it is asked. */
+  function recording(rules: Parameters<typeof createFakeBackend>[0]) {
+    const backend = createFakeBackend(rules);
+    const prompts: string[] = [];
+    return {
+      prompts,
+      backend: {
+        ...backend,
+        ask: (request: Parameters<typeof backend.ask>[0]) => {
+          prompts.push(request.prompt);
+          return backend.ask(request);
+        },
+      },
+    };
+  }
+
+  it('runs a profile of the user with the prompt of the user', async () => {
+    await writeDefinition('profiles', 'security-review.yaml', USER_PROFILE);
+    await writeDefinition('prompts', 'security.yaml', USER_PROMPT);
+    const { backend, prompts } = recording([
+      { prompt: '# Role: correctness', answer: answerWith([]) },
+      { prompt: '# Verification', answer: JSON.stringify({ verdicts: [] }) },
+    ]);
+
+    const run = await runReviewPipeline({
+      backend,
+      target: { cwd: repo },
+      collect: async () => contextOf(),
+      profile: 'security-review',
+    });
+
+    expect(run.profile).toBe('security-review');
+    // The pass was asked with the instructions of the user.
+    expect(prompts[0]).toContain('Look for security defects and nothing else.');
+    // The report names the profile and the provenance of the run.
+    expect(run.report).toContain('- Profile: security-review');
+    expect(run.report).toContain('## Provenance');
+    expect(run.report).toContain('Definitions: security-review (user)');
+  });
+
+  it('stores the snapshot of the configuration with the run', async () => {
+    await writeDefinition('profiles', 'security-review.yaml', USER_PROFILE);
+    await writeDefinition('prompts', 'security.yaml', USER_PROMPT);
+
+    const run = await runReviewPipeline({
+      backend: createFakeBackend([{ prompt: '# Role: correctness', answer: answerWith([]) }]),
+      target: { cwd: repo },
+      collect: async () => contextOf(),
+      profile: 'security-review',
+    });
+
+    const dir = path.join(home, 'reviews', run.id);
+    const snapshot = JSON.parse(await readFile(path.join(dir, 'definition.json'), 'utf-8')) as {
+      profileId: string;
+      hash: string;
+      prompts: Array<{ id: string; instructions: string; hash: string }>;
+    };
+    expect(snapshot.profileId).toBe('security-review');
+    expect(snapshot.hash).toMatch(/^[0-9a-f]{64}$/);
+    expect(snapshot.prompts[0]?.id).toBe('security');
+    // The snapshot holds the exact text the stage was asked with.
+    expect(snapshot.prompts[0]?.instructions).toContain(
+      'Look for security defects and nothing else.',
+    );
+
+    // The record of the run carries the provenance and not the text: the
+    // report names the ids and the hashes, and nothing else.
+    const record = JSON.parse(await readFile(path.join(dir, 'review.json'), 'utf-8')) as {
+      definition?: { profileId: string; prompts: Array<{ id: string; hash: string }> };
+    };
+    expect(record.definition?.profileId).toBe('security-review');
+    expect(record.definition?.prompts[0]?.id).toBe('security');
+    expect(JSON.stringify(record.definition)).not.toContain('Look for security defects');
+  });
+
+  it('refuses a profile of the user that cannot be read, and names the file', async () => {
+    await writeDefinition('profiles', 'broken.yaml', 'id: [unclosed\n');
+
+    await expect(
+      runReviewPipeline({
+        backend: createFakeBackend(),
+        target: { cwd: repo },
+        collect: async () => contextOf(),
+        profile: 'broken',
+      }),
+    ).rejects.toThrow(/broken\.yaml/);
+  });
+
+  it('resolves the configuration once: a prompt edited during the run does not change the run', async () => {
+    await writeDefinition('profiles', 'two-roles.yaml', TWO_ROLES_PROFILE);
+    await writeDefinition('prompts', 'security.yaml', USER_PROMPT);
+    await writeDefinition('prompts', 'security-architecture.yaml', USER_ARCHITECTURE_PROMPT);
+
+    const backend = createFakeBackend([
+      { prompt: '# Role: correctness', answer: answerWith([]) },
+      { prompt: '# Role: architecture', answer: answerWith([]) },
+    ]);
+    const prompts: string[] = [];
+    const observed = {
+      ...backend,
+      ask: async (request: Parameters<typeof backend.ask>[0]) => {
+        prompts.push(request.prompt);
+        // The file of the user changes while the review runs.
+        await writeDefinition('prompts', 'security-architecture.yaml', EDITED_ARCHITECTURE_PROMPT);
+        return backend.ask(request);
+      },
+    };
+
+    await runReviewPipeline({
+      backend: observed,
+      target: { cwd: repo },
+      collect: async () => contextOf(),
+      profile: 'two-roles',
+    });
+
+    // Both passes were asked with the instructions the run resolved, and not
+    // with the ones the file holds now.
+    expect(
+      prompts.some((prompt) => prompt.includes('The original architecture instructions.')),
+    ).toBe(true);
+    expect(prompts.some((prompt) => prompt.includes('The edited architecture instructions.'))).toBe(
+      false,
+    );
+  });
+
+  it('hashes the same definitions the same way, and a changed prompt differently', async () => {
+    await writeDefinition('profiles', 'security-review.yaml', USER_PROFILE);
+    await writeDefinition('prompts', 'security.yaml', USER_PROMPT);
+    const backend = createFakeBackend([{ prompt: '# Role: correctness', answer: answerWith([]) }]);
+    const runOf = () =>
+      runReviewPipeline({
+        backend,
+        target: { cwd: repo },
+        collect: async () => contextOf(),
+        profile: 'security-review',
+      });
+
+    const first = await runOf();
+    const second = await runOf();
+    expect(first.definition?.hash).toBe(second.definition?.hash);
+    expect(first.definition?.profileHash).toBe(second.definition?.profileHash);
+
+    // One word of the prompt is another definition.
+    await writeDefinition(
+      'prompts',
+      'security.yaml',
+      USER_PROMPT.replace('nothing else', 'something else'),
+    );
+    const third = await runOf();
+    expect(third.definition?.hash).not.toBe(first.definition?.hash);
+    expect(third.definition?.prompts[0]?.hash).not.toBe(first.definition?.prompts[0]?.hash);
+  });
+
+  it('a corrupt snapshot of the run does not break the run', async () => {
+    const runDir = path.join(home, 'reviews', 'fixed-run');
+    await mkdir(runDir, { recursive: true });
+    await writeFile(path.join(runDir, 'definition.json'), '{ this is not json', 'utf-8');
+
+    const run = await runReviewPipeline({
+      backend: createFakeBackend([{ prompt: '# Role: correctness', answer: answerWith([]) }]),
+      target: { cwd: repo },
+      collect: async () => contextOf(),
+      runDir,
+    });
+
+    // The snapshot of the run is written again, and the run says that it can
+    // be reproduced.
+    const snapshot = JSON.parse(await readFile(path.join(runDir, 'definition.json'), 'utf-8')) as {
+      profileId: string;
+    };
+    expect(snapshot.profileId).toBe('standard');
+    expect(run.definition?.persisted).toBe(true);
+  });
+
+  it('reads a record of an older version, which carries no snapshot', async () => {
+    const run = await runReviewPipeline({
+      backend: createFakeBackend([{ prompt: '# Role: correctness', answer: answerWith([]) }]),
+      target: { cwd: repo },
+      collect: async () => contextOf(),
+      profile: 'quick',
+    });
+
+    const older = { ...run } as Partial<typeof run>;
+    delete older.definition;
+    const record = older as typeof run;
+
+    const report = renderReviewReport(record);
+    expect(report).toContain('- Profile: quick');
+    // A record without a snapshot has no provenance to show.
+    expect(report).not.toContain('## Provenance');
+    // Its gate is the one of the built-in profile: the quick profile does not
+    // verify the findings, so it cannot approve.
+    expect(verdictOf(record).verdict).toBe('REQUEST CHANGES');
+  });
+});

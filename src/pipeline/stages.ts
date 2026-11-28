@@ -16,7 +16,7 @@
  */
 
 import { type ReviewCatalog, ReviewCatalogError, stageInstructions } from './catalog.js';
-import type { ReviewProfileCoverage, ReviewRole } from './types.js';
+import { REVIEW_ROLES, type ReviewProfileCoverage, type ReviewRole } from './types.js';
 
 /**
  * The kinds of stage the application owns.
@@ -164,4 +164,25 @@ export function resolveReviewProfile(
     coverage: profile.coverage,
     stages: Object.freeze(stages.map((stage) => Object.freeze(stage))),
   });
+}
+
+/**
+ * The steps of the record a profile omits.
+ *
+ * The stages of the plan are the ones that run; the record keeps the id of
+ * every stage that does not, so a reader never mistakes a cheap run for the
+ * full review. The advisory assessment is not a step of the record — it is
+ * the improvement section of the report.
+ */
+export function omittedStepIds(plan: ResolvedReviewProfile): string[] {
+  const omitted: string[] = [];
+  for (const role of REVIEW_ROLES) {
+    if (!plan.stages.some((stage) => stage.kind === 'reviewer' && stage.role === role)) {
+      omitted.push(`review-${role}`);
+    }
+  }
+  if (!plan.stages.some((stage) => stage.kind === 'verification')) {
+    omitted.push('verify-findings');
+  }
+  return omitted;
 }

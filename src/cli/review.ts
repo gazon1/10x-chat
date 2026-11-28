@@ -2,8 +2,10 @@ import chalk from 'chalk';
 import { Command } from 'commander';
 import { getBackend, listBackends, providerOfBackend } from '../backend/index.js';
 import { loadConfig } from '../config.js';
-import { DEFAULT_REVIEW_PROFILE, isReviewProfile, REVIEW_PROFILES } from '../pipeline/profiles.js';
+import { inspectReviewCatalog, ReviewCatalogError } from '../pipeline/catalog.js';
+import { DEFAULT_REVIEW_PROFILE, gateOf, resolveCatalogProfile } from '../pipeline/profiles.js';
 import { runReviewPipeline } from '../pipeline/review.js';
+import { createReviewProfilesCommand, createReviewPromptsCommand } from './review-catalog.js';
 
 /**
  * A positive integer of the command line — the whole argument, or nothing.
@@ -37,7 +39,8 @@ export function createReviewCommand(): Command {
       `The cost/coverage profile: quick (correctness pass only — no verification, ` +
         `no advisory assessment, so it can never approve), standard (the full review, default), ` +
         `deep (full review, every unverified finding asks for changes), ` +
-        `critical (deep, and --issue is required) — default: ${DEFAULT_REVIEW_PROFILE}`,
+        `critical (deep, and --issue is required) — or the id of a profile of yours ` +
+        `(~/.10x-chat/review/profiles) — default: ${DEFAULT_REVIEW_PROFILE}`,
     )
     .option('--timeout <ms>', 'The timeout of a request, in milliseconds')
     .option('--out <file>', 'Write the report to a file as well')
@@ -94,24 +97,47 @@ export function createReviewCommand(): Command {
         return value;
       })();
 
+      // The catalog is read before anything is asked: a profile that does not
+      // exist and a definition that cannot be parsed are mistakes of the
+      // caller, and a review of them would be expensive and useless. The
+      // profile the run asked for is checked strictly — every reference of
+      // it, every stage it runs and its gate — and it is refused here, before
+      // the repository is read. A definition of the user that is broken and
+      // that this run does not use does not break the run: the validator
+      // (`review profiles validate`) is where every problem is named.
+      const { catalog, errors } = inspectReviewCatalog();
+
       const profile = (() => {
-        if (options.profile === undefined) return DEFAULT_REVIEW_PROFILE;
-        const value = String(options.profile).trim().toLowerCase();
-        if (!isReviewProfile(value)) {
-          console.error(
-            chalk.red(
-              `Invalid --profile value: ${options.profile} (expected one of: ${REVIEW_PROFILES.join(', ')})`,
-            ),
-          );
-          process.exit(1);
-        }
+        const value =
+          options.profile === undefined
+            ? DEFAULT_REVIEW_PROFILE
+            : String(options.profile).trim().toLowerCase();
+        const definition = (() => {
+          try {
+            return resolveCatalogProfile(catalog, value, errors);
+          } catch (error) {
+            // The two mistakes are told apart: an id nobody defined names the
+            // profiles the catalog knows, and a definition that could not be
+            // read names the file and the problem of it.
+            const detail =
+              error instanceof ReviewCatalogError
+                ? error.message
+                : `available: ${Object.keys(catalog.profiles).join(', ')}`;
+            console.error(
+              chalk.red(`Invalid --profile value: ${options.profile ?? value} (${detail})`),
+            );
+            process.exit(1);
+          }
+        })();
         // The critical profile judges the requirements of the change: without
         // the Issue that governs it there is nothing to judge it against, and
-        // a run that would silently judge less is refused here.
-        if (value === 'critical' && issue === undefined) {
+        // a run that would silently judge less is refused here. The rule is
+        // the one of the coverage, so a profile of the user that demands the
+        // Issue is refused the same way.
+        if (gateOf(definition.coverage).requiresIssue && issue === undefined) {
           console.error(
             chalk.red(
-              'The --profile critical option needs --pr and --issue — it judges the change against its Issue.',
+              `The --profile ${value} option needs --pr and --issue — it judges the change against its Issue.`,
             ),
           );
           process.exit(1);
@@ -136,6 +162,7 @@ export function createReviewCommand(): Command {
           ...(chatgptProject ? { chatgptProject } : {}),
           ...(provider ? { provider } : {}),
           profile,
+          catalog,
           backendLabel: provider ? `${backendName} (${provider})` : backendName,
         });
 
@@ -176,6 +203,12 @@ export function createReviewCommand(): Command {
         process.exit(1);
       }
     });
+
+  // The catalog of the review definitions — the profiles and the prompts, the
+  // packaged ones and the ones of the user. They are read-only, and they
+  // never start a browser.
+  cmd.addCommand(createReviewProfilesCommand());
+  cmd.addCommand(createReviewPromptsCommand());
 
   return cmd;
 }

@@ -102,8 +102,11 @@ not verify the findings never approves a change, whatever its stages reported.
 
 ## The profiles
 
-A review runs under one of four **cost/coverage profiles**, selected with
-`--profile`. A profile decides **which stages run** and **how strict the gate
+A review runs under one of the **cost/coverage profiles** of the catalog,
+selected with `--profile`. The application packages four of them — `quick`,
+`standard`, `deep` and `critical` — and the user may define more; the guide of
+the custom ones is [docs/review-custom-pipelines.md](review-custom-pipelines.md).
+A profile decides **which stages run** and **how strict the gate
 of the verdict is** — it never changes a stage. The prompts, the finding
 schema, the verification rule and the isolation of the reviewer passes are the
 same under every profile, and no profile merges two reviewer roles into one
@@ -124,6 +127,11 @@ not skip verification because reviewer outputs agree.
 | `standard` (default) | correctness, architecture, tests | yes | yes | `BLOCKING`/`MAJOR` not rejected |
 | `deep` | correctness, architecture, tests | yes | yes | `BLOCKING`/`MAJOR` not rejected, **and** no finding left unverified |
 | `critical` | correctness, architecture, tests | yes | yes | the gate of `deep`, **and** the governing Issue is required |
+
+A profile of the user is a row of that table that the user wrote: it runs the
+stages it names, with the prompts it names, and its gate is the one its
+coverage asks for — a profile that does not verify the findings never approves
+a change, whatever the instructions of its stages say.
 
 An omitted stage keeps its id and is `skipped` with the reason in the
 *Checks* table, so a reader never sees a shorter list and wonders what
@@ -156,10 +164,14 @@ The profile is written to `review.json` as `profile` and to the report as the
 profiles existed has no field and is read as `standard` — the full review it
 was. A caller that names no profile gets `standard`.
 
-A name that is not one of the four is **refused**, and the name is validated
+A name that is not in the catalog is **refused**, and the name is validated
 twice for two different callers. The command line refuses it with the list of
-profiles; `runReviewPipeline` refuses it too, because the pipeline is exported
-and a JavaScript caller never sees the type.
+profiles of the catalog; `runReviewPipeline` refuses it too, because the
+pipeline is exported and a JavaScript caller never sees the type. A definition
+of the user that could not be read refuses the run **by file name** when the
+run asked for it, and is only a problem of the catalog otherwise: a review of a
+profile that does not use it is not broken by it, and `review profiles
+validate` is where every problem of the catalog is named.
 
 A **record** is a different case, because it is data rather than a request, and
 the three ways it can name a profile do not mean the same thing. No field at
@@ -283,8 +295,10 @@ The bytes are decoded as they come, and a byte that is not UTF-8 is refused
 by name instead of being replaced with a mark that nobody wrote.
 
 A missing directory of the user is not a mistake; a **malformed** file that
-exists is one. The pipeline reads the packaged definitions only: a broken file
-of the user must not break a review of the built-in profiles.
+exists is one. The catalog is read **tolerantly** by a run: a broken file of
+the user must not break a review of a profile that does not use it. The
+exception is the profile the run asked for — its own broken file refuses the
+run, by name.
 
 The catalog is **immutable**. Its definitions are frozen — the definition, its
 coverage and the roles inside it — and the catalog itself is a frozen record
@@ -591,6 +605,12 @@ decisions that need a human come first. When the roles reported none, the
 section says so in one line — and says that the audit is incomplete when a
 role pass did not finish.
 
+The *Provenance* section of the report names the configuration the run used:
+the profile and its schema version, the hash of the definition and the hash of
+the resolved pipeline, and the id, the stage and the hash of every prompt. The
+bodies of the prompts are **not** in the report — they are in the snapshot of
+the run, next to it.
+
 ## Running it
 
 ```bash
@@ -599,12 +619,19 @@ role pass did not finish.
 10x-chat review --base main --head feature  # a branch of the current repository
 10x-chat review --pr 49 --out review.md     # the report also as a file
 10x-chat review --pr 49 --profile quick     # the cheap profile (see below)
+10x-chat review profiles list               # the profiles of the catalog
+10x-chat review profiles show deep          # the stages and the gate of one profile
+10x-chat review profiles validate           # every problem of the catalog
+10x-chat review prompts list                # the prompts of the catalog
+10x-chat review prompts show correctness    # one prompt and its text
 ```
 
 The run is written to `~/.10x-chat/reviews/<run-id>/`: `review.json` (the
-steps, the findings and the context) and `report.md` (the report). The
-directory and the files belong to their owner alone (`0700` and `0600`): a run
-holds excerpts of the code of the repository.
+steps, the findings and the context), `report.md` (the report) and
+`definition.json` (the resolved configuration of the run — its profile, its
+stages and the exact instructions of its prompts, with the hashes of each of
+them). The directory and the files belong to their owner alone (`0700` and
+`0600`): a run holds excerpts of the code of the repository.
 
 The exit code of the command is the verdict of the review: `0` when the
 verdict is `APPROVE`, `1` when the review is incomplete or asks for changes.

@@ -1,10 +1,10 @@
 import { randomUUID } from 'node:crypto';
-import { chmod, mkdir, writeFile } from 'node:fs/promises';
+import { chmod, mkdir, rename, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import type { AiBackend, BackendOutcome, BackendResponse } from '../backend/contract.js';
 import { fenceFor } from '../core/bundle.js';
 import { getReviewDir } from '../paths.js';
-import { builtinReviewCatalog } from './catalog.js';
+import { inspectReviewCatalog, type ReviewCatalog, type ReviewCatalogError } from './catalog.js';
 import {
   collectReviewContext,
   fileAtRevision,
@@ -21,10 +21,11 @@ import {
   parseReviewerFindings,
   parseVerdicts,
 } from './findings.js';
-import { DEFAULT_REVIEW_PROFILE, invalidProfileError, isReviewProfile } from './profiles.js';
+import { DEFAULT_REVIEW_PROFILE, resolveCatalogProfile } from './profiles.js';
 import { composeStagePrompt, contextBlock, requirementsBlock } from './prompts.js';
 import { renderReviewReport, verdictOf } from './report.js';
 import { advanceBaseline, checkFreshness } from './requirements.js';
+import { buildDefinitionSnapshot, type ReviewDefinitionSnapshot } from './snapshot.js';
 import {
   type ResolvedAssessmentStage,
   type ResolvedLaterStage,
@@ -40,8 +41,8 @@ import {
   type IssueRequirements,
   REVIEW_ROLES,
   type ReviewContext,
+  type ReviewDefinitionProvenance,
   type ReviewImprovements,
-  type ReviewProfile,
   type ReviewRun,
   type ReviewTarget,
   type StepOutcome,
@@ -112,9 +113,19 @@ export interface ReviewPipelineOptions {
    * The cost/coverage profile — `standard` (the full review) when absent.
    *
    * A stage the profile omits is reported as `skipped`, with the reason, so
-   * that a reader never mistakes the run for the full review.
+   * that a reader never mistakes the run for the full review. The id is the
+   * id of a definition of the catalog: a profile of the user is named by its
+   * own id, and the built-in ids are reserved.
    */
-  profile?: ReviewProfile;
+  profile?: string;
+  /**
+   * The catalog the profile is resolved against.
+   *
+   * The default is the whole catalog — the packaged definitions and the ones
+   * of the user. A caller that already read it passes it, so that the run and
+   * the validation that preceded it see the same definitions.
+   */
+  catalog?: ReviewCatalog;
   /**
    * Abort the run. Queued backend work must not start after abort; active work
    * is cancelled when the backend supports cancellation.
@@ -836,18 +847,26 @@ function mergeEvidence(first: string, second: string): string {
 }
 
 /**
- * The profile of a run, validated.
+ * The profile of a run, validated against the catalog.
  *
  * The option is typed, but the pipeline is exported and a profile can arrive
  * from a caller the type system never saw. A typo is refused here rather than
  * read as a profile that does not exist — and rather than quietly becoming
  * the full review, which would answer a cheaper question with a costlier one
- * nobody asked for.
+ * nobody asked for. The error names the profiles the catalog knows.
+ *
+ * A definition that could not be read is refused by name: the run asked for
+ * that profile, and a review of another one is a review nobody asked for.
  */
-function profileOf(profile: string | undefined): ReviewProfile {
+function profileOf(
+  profile: string | undefined,
+  catalog: ReviewCatalog,
+  errors: readonly ReviewCatalogError[] = [],
+): string {
   if (profile === undefined) return DEFAULT_REVIEW_PROFILE;
-  if (!isReviewProfile(profile)) throw invalidProfileError(profile);
-  return profile;
+  const id = profile.trim().toLowerCase();
+  resolveCatalogProfile(catalog, id, errors);
+  return id;
 }
 
 /* ── the stages of a run ───────────────────────────────────────────────── */
@@ -1267,14 +1286,31 @@ export async function runReviewPipeline(options: ReviewPipelineOptions): Promise
   // context first would run git and `gh` against the repository — the
   // collected context of a request that was never valid is wasted work, and
   // the caller waits for it before learning the name was wrong.
-  const profile = profileOf(options.profile);
+  // The catalog is read before anything is asked, and it is read tolerantly:
+  // a definition of the user that could not be read is a mistake of the user
+  // and it does not break a review of a profile that does not use it. The
+  // profile the run asked for is the exception — it is resolved strictly, and
+  // a definition that could not be read refuses the run by name.
+  const { catalog, errors } = options.catalog
+    ? { catalog: options.catalog, errors: [] as ReviewCatalogError[] }
+    : inspectReviewCatalog();
+  const profile = profileOf(options.profile, catalog, errors);
   // The plan of the run: the stages the profile runs, with the instructions
   // of their prompts. It is resolved before the first request — a prompt that
   // is missing, or that belongs to another stage, fails the run before it
   // asks anything. The contract of the stages belongs to the application and
   // is added to the instructions by `composeStagePrompt`, and the verification
   // has no configured part at all.
-  const plan = resolveReviewProfile(builtinReviewCatalog(), profile);
+  const plan = resolveReviewProfile(catalog, profile);
+
+  // The snapshot of the configuration is resolved once, here, and it is what
+  // the run uses: a definition that changes under the run does not change the
+  // run. It is written to the directory of the run before the first request,
+  // so that a run can be accounted for later — and a run whose snapshot could
+  // not be written says so instead of claiming that it can be reproduced.
+  const runDir = options.runDir ?? getReviewDir(runId);
+  const snapshot = buildDefinitionSnapshot(catalog, profile);
+  const definition = await persistDefinition(snapshot, runDir);
 
   // ── collect-context ───────────────────────────────────────────
   const collectStart = now();
@@ -1397,6 +1433,7 @@ export async function runReviewPipeline(options: ReviewPipelineOptions): Promise
     id: runId,
     target,
     profile,
+    definition,
     ...(context ? { context } : {}),
     steps,
     findings,
@@ -1425,7 +1462,6 @@ export async function runReviewPipeline(options: ReviewPipelineOptions): Promise
 
   // The run is written before the baseline of the Issue moves: a review that
   // could not be written did not happen, and its Issue was not reviewed.
-  const runDir = options.runDir ?? getReviewDir(runId);
   await persistRun(run, runDir);
 
   if (pendingAdvance) {
@@ -1620,6 +1656,64 @@ export async function persistRun(run: ReviewRun, dir: string): Promise<void> {
     JSON.stringify({ ...run, report: undefined }, null, 2),
   );
   await writePrivate(path.join(dir, 'report.md'), run.report);
+}
+
+/**
+ * The name of the file of the snapshot of a run.
+ *
+ * It lives beside the record of the run and not in the store of the
+ * requirements: a snapshot of the configuration of a run belongs to that run.
+ */
+export const DEFINITION_SNAPSHOT_FILE = 'definition.json';
+
+/**
+ * Write the snapshot of the configuration of a run and describe it.
+ *
+ * The write is atomic: the file is written beside its final name and moved
+ * onto it, so a reader never sees a half-written snapshot. The provenance the
+ * run carries says whether the snapshot is on the disk — a run whose snapshot
+ * could not be written does not claim that it can be reproduced.
+ */
+async function persistDefinition(
+  snapshot: ReviewDefinitionSnapshot,
+  dir: string,
+): Promise<ReviewDefinitionProvenance> {
+  const provenance: ReviewDefinitionProvenance = {
+    version: snapshot.version,
+    profileId: snapshot.profileId,
+    summary: snapshot.summary,
+    builtin: snapshot.builtin,
+    source: snapshot.source,
+    profileHash: snapshot.profileHash,
+    hash: snapshot.hash,
+    coverage: snapshot.coverage,
+    persisted: true,
+    prompts: snapshot.prompts.map((prompt) => ({
+      id: prompt.id,
+      stage: prompt.stage,
+      hash: prompt.hash,
+      builtin: prompt.builtin,
+    })),
+  };
+  try {
+    await mkdir(dir, { recursive: true, mode: 0o700 });
+    if (process.platform !== 'win32') await chmod(dir, 0o700);
+    const file = path.join(dir, DEFINITION_SNAPSHOT_FILE);
+    const temporary = `${file}.${process.pid}.tmp`;
+    await writeFile(temporary, `${JSON.stringify(snapshot, null, 2)}\n`, {
+      encoding: 'utf-8',
+      mode: 0o600,
+    });
+    await rename(temporary, file);
+    if (process.platform !== 'win32') await chmod(file, 0o600);
+  } catch (error) {
+    return {
+      ...provenance,
+      persisted: false,
+      error: error instanceof Error ? error.message : String(error),
+    };
+  }
+  return provenance;
 }
 
 /** Write a file of the run, readable by its owner only. */

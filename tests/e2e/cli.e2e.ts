@@ -553,13 +553,45 @@ it('tells the caller of a review what the verdict is', async () => {
   });
 });
 
-it('refuses a review profile that is not one of the four', async () => {
+it('refuses a review profile that the catalog does not know', async () => {
   await withTempHome(async (home) => {
     const env = { TEN_X_CHAT_HOME: home, TEN_X_CHAT_CREDENTIAL_STORAGE: 'file' };
     const result = await runCli(['review', '--pr', '42', '--profile', 'thorough'], env);
     expect(result.code).toBe(1);
     expect(result.output).toContain('Invalid --profile value');
+    // The available ids are the ones of the catalog, not a closed list of four.
     expect(result.output).toContain('quick, standard, deep, critical');
+  });
+});
+
+it('names the profiles of the user when the requested id is unknown', async () => {
+  await withTempHome(async (home) => {
+    const profiles = path.join(home, 'review', 'profiles');
+    await mkdir(profiles, { recursive: true });
+    await writeFile(
+      path.join(profiles, 'security.yaml'),
+      [
+        'version: 1',
+        'id: security',
+        'summary: the security pass of the user',
+        'coverage:',
+        '  roles: [correctness]',
+        '  verification: false',
+        '  assessment: false',
+        '  settleEveryFinding: false',
+        '  requiresIssue: false',
+        'prompts:',
+        '  correctness: correctness',
+        '',
+      ].join('\n'),
+      'utf-8',
+    );
+    const env = { TEN_X_CHAT_HOME: home, TEN_X_CHAT_CREDENTIAL_STORAGE: 'file' };
+    const result = await runCli(['review', '--pr', '42', '--profile', 'thorough'], env);
+    expect(result.code).toBe(1);
+    expect(result.output).toContain('Invalid --profile value');
+    // The profile of the user is named with the profiles of the application.
+    expect(result.output).toContain('security');
   });
 });
 
@@ -600,6 +632,62 @@ it('runs a quick review as an explicitly incomplete review', async () => {
       expect(quick.output).toContain('Profile: quick');
       expect(quick.output).toContain('cannot approve a change');
       expect(quick.output).toContain('the review is incomplete');
+    } finally {
+      await rm(repo, { recursive: true, force: true });
+    }
+  });
+});
+
+it('runs a review with a profile of the user', async () => {
+  await withTempHome(async (home) => {
+    const repo = await createReviewRepo();
+    const bin = path.join(home, 'bin');
+    try {
+      await mkdir(bin, { recursive: true });
+      await writeFile(path.join(bin, 'chatgpt-use'), FAKE_CHATGPT_USE, 'utf-8');
+      await chmod(path.join(bin, 'chatgpt-use'), 0o755);
+      // A profile of the user that reuses a packaged prompt.
+      const profiles = path.join(home, 'review', 'profiles');
+      await mkdir(profiles, { recursive: true });
+      await writeFile(
+        path.join(profiles, 'security.yaml'),
+        [
+          'version: 1',
+          'id: security',
+          'summary: the security pass of the user',
+          'coverage:',
+          '  roles: [correctness]',
+          '  verification: false',
+          '  assessment: false',
+          '  settleEveryFinding: false',
+          '  requiresIssue: false',
+          'prompts:',
+          '  correctness: correctness',
+          '',
+        ].join('\n'),
+        'utf-8',
+      );
+      const env = {
+        TEN_X_CHAT_HOME: home,
+        TEN_X_CHAT_CREDENTIAL_STORAGE: 'file',
+        PATH: `${bin}:${process.env.PATH ?? ''}`,
+      };
+
+      const run = await runCli(
+        ['review', '--base', 'main', '--head', 'feature', '--profile', 'security'],
+        { ...env, FAKE_REVIEW_FINDINGS: 'none' },
+        undefined,
+        { cwd: repo },
+      );
+      // The profile of the user is the one that ran, and the report says it.
+      expect(run.output).toContain('Profile: security');
+      expect(run.output).toContain('the security pass of the user');
+      // The provenance names the definition and says that it is the user's.
+      expect(run.output).toContain('## Provenance');
+      expect(run.output).toContain('Definitions: security (user)');
+      // The profile does not verify the findings, so it cannot approve.
+      expect(run.code).toBe(1);
+      expect(run.output).toContain('REQUEST CHANGES');
     } finally {
       await rm(repo, { recursive: true, force: true });
     }

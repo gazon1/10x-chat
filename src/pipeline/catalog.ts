@@ -541,6 +541,22 @@ function readDefinition(file: DefinitionFile, readChunk: DefinitionChunkReader):
 }
 
 /**
+ * Where a problem of the parser is, and what it says.
+ *
+ * The message of the parser alone is not enough: a file with three mistakes
+ * needs the line of each of them, or the user edits the file and finds the
+ * next mistake only on the next run.
+ */
+function yamlProblem(problem: {
+  message: string;
+  linePos?: { line: number; col: number }[];
+}): string {
+  const text = problem.message.split('\n')[0];
+  const at = problem.linePos?.[0];
+  return at ? `${text} (line ${at.line}, column ${at.col})` : text;
+}
+
+/**
  * The value of a definition file.
  *
  * One document, no duplicate keys, no tags the application does not know:
@@ -559,7 +575,7 @@ function parseDefinition(file: DefinitionFile, readChunk: DefinitionChunkReader)
   const problems = [...document.errors, ...document.warnings];
   if (problems.length > 0) {
     throw new ReviewCatalogError(
-      `is not valid YAML — ${problems.map((problem) => problem.message.split('\n')[0]).join('; ')}`,
+      `is not valid YAML — ${problems.map(yamlProblem).join('; ')}`,
       file.path,
     );
   }
@@ -601,9 +617,9 @@ export interface LoadReviewCatalogOptions {
   /**
    * Whether the definitions of the user are read.
    *
-   * The pipeline reads the packaged definitions only: a profile of the user
-   * cannot be executed yet, and a broken file of the user must not break a
-   * review of the built-in profiles.
+   * The packaged catalog reads them not: a command that only needs the
+   * definitions of the application does not have to look at the files of the
+   * user, and a broken file of the user must not break it.
    */
   includeUser?: boolean;
   /**
@@ -623,6 +639,60 @@ export interface LoadReviewCatalogOptions {
    * file it looked at.
    */
   beforeRead?: () => void;
+  /**
+   * Where the problems of the catalog are collected instead of thrown.
+   *
+   * A validation run wants every problem of the catalog and not the first
+   * one: a user who fixed one file should not have to run the validator again
+   * to find the next mistake. With this array the loader collects the
+   * problems and reads the definitions it can read.
+   */
+  errors?: ReviewCatalogError[];
+}
+
+/**
+ * The catalog of a validation run and every problem of it.
+ *
+ * The catalog holds the definitions that could be read; the problems hold the
+ * ones that could not, each with the file it is about.
+ */
+export interface ReviewCatalogInspection {
+  /** The definitions that could be read. */
+  readonly catalog: ReviewCatalog;
+  /** Every problem of the catalog. */
+  readonly errors: readonly ReviewCatalogError[];
+}
+
+/**
+ * Report a problem of the catalog — or refuse the run.
+ *
+ * Without a list of problems the loader throws: a run of a review refuses a
+ * catalog it cannot understand, because a catalog that silently drops a file
+ * is a catalog that runs a review the user did not ask for. With the list the
+ * problems are collected, and the caller decides what to do with them.
+ */
+function fail(problems: ReviewCatalogError[] | undefined, error: unknown): void {
+  if (!problems) throw error;
+  if (error instanceof ReviewCatalogError) {
+    problems.push(error);
+    return;
+  }
+  problems.push(new ReviewCatalogError(message(error), 'catalog'));
+}
+
+/** The files of a directory — a broken directory is a problem, not a crash. */
+function filesOf(
+  dir: string,
+  required: boolean,
+  problems: ReviewCatalogError[] | undefined,
+): DefinitionFile[] {
+  try {
+    return definitionFiles(dir, required);
+  } catch (error) {
+    if (!problems) throw error;
+    fail(problems, error);
+    return [];
+  }
 }
 
 /** A definition that carries an id another definition already carries. */
@@ -710,16 +780,31 @@ function readProfile(
  * override — the error names both files.
  */
 export function loadReviewCatalog(options: LoadReviewCatalogOptions = {}): ReviewCatalog {
+  const problems = options.errors;
   const prompts = new Map<string, ReviewPromptDefinition>();
   const profiles = new Map<string, ReviewProfileDefinition>();
+  // The ids of the definitions that could not be read: a reference to one of
+  // them is a reference to a broken definition, and not to a missing one.
+  const invalidPrompts = new Set<string>();
+  const invalidProfiles = new Set<string>();
   const readChunk = options.readChunk ?? readFileChunk;
 
-  for (const file of definitionFiles(path.join(builtinDir(), 'prompts'), true)) {
-    addDefinition(prompts, readPrompt(file, true, readChunk));
+  for (const file of filesOf(path.join(builtinDir(), 'prompts'), true, problems)) {
+    try {
+      addDefinition(prompts, readPrompt(file, true, readChunk));
+    } catch (error) {
+      fail(problems, error);
+      invalidPrompts.add(expectedId(file.path));
+    }
   }
 
-  for (const file of definitionFiles(path.join(builtinDir(), 'profiles'), true)) {
-    addDefinition(profiles, readProfile(file, true, readChunk));
+  for (const file of filesOf(path.join(builtinDir(), 'profiles'), true, problems)) {
+    try {
+      addDefinition(profiles, readProfile(file, true, readChunk));
+    } catch (error) {
+      fail(problems, error);
+      invalidProfiles.add(expectedId(file.path));
+    }
   }
 
   // The built-in ids are reserved: the profiles of the application are exactly
@@ -730,9 +815,12 @@ export function loadReviewCatalog(options: LoadReviewCatalogOptions = {}): Revie
   const missing = reserved.filter((id) => !builtinIds.includes(id));
   const extra = builtinIds.filter((id) => !reserved.includes(id));
   if (missing.length > 0 || extra.length > 0) {
-    throw new ReviewCatalogError(
-      `the packaged profiles are not the built-in ones (missing: ${missing.join(', ') || 'none'}; unknown: ${extra.join(', ') || 'none'})`,
-      path.join(builtinDir(), 'profiles'),
+    fail(
+      problems,
+      new ReviewCatalogError(
+        `the packaged profiles are not the built-in ones (missing: ${missing.join(', ') || 'none'}; unknown: ${extra.join(', ') || 'none'})`,
+        path.join(builtinDir(), 'profiles'),
+      ),
     );
   }
 
@@ -741,23 +829,68 @@ export function loadReviewCatalog(options: LoadReviewCatalogOptions = {}): Revie
     // every directory between the two is checked: a link in the middle moves
     // them out of the home while every path of them still looks ordinary.
     const home = options.home ?? getAppDir();
-    const profilesDir = userDefinitionDir(home, getReviewProfilesDir(home));
-    const promptsDir = userDefinitionDir(home, getReviewPromptsDir(home));
-    const profileFiles = profilesDir ? definitionFiles(profilesDir, false) : [];
-    const promptFiles = promptsDir ? definitionFiles(promptsDir, false) : [];
+    const profilesDir = userDirectory(home, getReviewProfilesDir(home), problems);
+    const promptsDir = userDirectory(home, getReviewPromptsDir(home), problems);
+    const profileFiles = profilesDir ? filesOf(profilesDir, false, problems) : [];
+    const promptFiles = promptsDir ? filesOf(promptsDir, false, problems) : [];
     // The files are found first, and read afterwards: the identity of a file
     // is the identity it had when it was found.
     options.beforeRead?.();
     for (const file of profileFiles) {
-      addDefinition(profiles, readProfile(file, false, readChunk));
+      try {
+        addDefinition(profiles, readProfile(file, false, readChunk));
+      } catch (error) {
+        fail(problems, error);
+        invalidProfiles.add(expectedId(file.path));
+      }
     }
     for (const file of promptFiles) {
-      addDefinition(prompts, readPrompt(file, false, readChunk));
+      try {
+        addDefinition(prompts, readPrompt(file, false, readChunk));
+      } catch (error) {
+        fail(problems, error);
+        invalidPrompts.add(expectedId(file.path));
+      }
     }
   }
 
-  resolveProfiles(profiles, prompts);
+  resolveProfiles(profiles, prompts, problems, invalidPrompts);
   return { profiles: recordOf(orderProfiles(profiles)), prompts: recordOf(prompts) };
+}
+
+/**
+ * The directory of the definitions of the user — absent when it is broken.
+ *
+ * A directory that cannot be read is a problem of the catalog and not a
+ * crash of the loader: a validation run reports it, and the definitions it
+ * holds are still read.
+ */
+function userDirectory(
+  home: string,
+  dir: string,
+  problems: ReviewCatalogError[] | undefined,
+): string | undefined {
+  try {
+    return userDefinitionDir(home, dir);
+  } catch (error) {
+    if (!problems) throw error;
+    fail(problems, error);
+    return undefined;
+  }
+}
+
+/**
+ * Load the catalog and every problem of it.
+ *
+ * The validation of a catalog is a report, not a run: it names every mistake
+ * of every definition it found, and it never asks a model anything.
+ */
+export function inspectReviewCatalog(
+  options: LoadReviewCatalogOptions = {},
+): ReviewCatalogInspection {
+  const errors: ReviewCatalogError[] = [];
+  const catalog = loadReviewCatalog({ ...options, errors });
+  return { catalog, errors };
 }
 
 /**
@@ -791,62 +924,83 @@ function orderProfiles(
 function resolveProfiles(
   profiles: Map<string, ReviewProfileDefinition>,
   prompts: Map<string, ReviewPromptDefinition>,
+  problems?: ReviewCatalogError[],
+  invalidPrompts?: Set<string>,
 ): void {
   for (const profile of profiles.values()) {
-    // Every reference the profile declares must be sound — also the ones of a
-    // stage the profile does not run. A broken reference is a mistake nobody
-    // would see: the stage is not read, the profile passes the loader, and
-    // the reference breaks the day the profile runs that stage.
-    for (const [stage, promptId] of Object.entries(profile.prompts)) {
-      if (!promptId) continue;
-      // The application owns some stages: a profile that names a prompt for
-      // one of them asks the configuration to decide what the application
-      // owns, and that is refused before anything is read.
-      if (!isConfigurableStage(stage)) {
-        throw new ReviewCatalogError(
-          `names a prompt for the stage "${stage}", which the application owns — that stage takes no prompt of its own`,
-          profile.source,
-        );
-      }
-      const prompt = prompts.get(promptId);
-      if (!prompt) {
-        throw new ReviewCatalogError(
-          `refers to the prompt "${promptId}" of the stage "${stage}", and no such prompt is defined`,
-          profile.source,
-        );
-      }
-      if (prompt.stage !== stage) {
-        throw new ReviewCatalogError(
-          `refers to the prompt "${promptId}" for the stage "${stage}", and that prompt belongs to the stage "${prompt.stage}"`,
-          profile.source,
-        );
-      }
+    try {
+      resolveProfile(profile, prompts, invalidPrompts);
+    } catch (error) {
+      fail(problems, error);
+      // A profile whose references do not resolve is not a profile: it leaves
+      // the catalog, and the problem of it is reported. A catalog that holds
+      // it would hand a caller a definition that cannot run.
+      profiles.delete(profile.id);
     }
+  }
+}
 
-    // Every stage the profile runs must have a prompt of its own. The
-    // application-owned stages are not among them: they carry no prompt, and
-    // the application composes them.
-    const stages: ReviewStageId[] = [...profile.coverage.roles];
-    if (profile.coverage.assessment) stages.push('assessment');
-
-    for (const stage of stages) {
-      if (!profile.prompts[stage]) {
-        throw new ReviewCatalogError(
-          `runs the stage "${stage}" and names no prompt for it`,
-          profile.source,
-        );
-      }
-    }
-
-    // The gate of the verdict is owned by the application: a profile that
-    // asks for changes on every unverified finding without running the
-    // verification would judge findings that nobody checked.
-    if (profile.coverage.settleEveryFinding && !profile.coverage.verification) {
+/** The references of one profile — every one of them, or none. */
+function resolveProfile(
+  profile: ReviewProfileDefinition,
+  prompts: Map<string, ReviewPromptDefinition>,
+  invalidPrompts?: Set<string>,
+): void {
+  // Every reference the profile declares must be sound — also the ones of a
+  // stage the profile does not run. A broken reference is a mistake nobody
+  // would see: the stage is not read, the profile passes the loader, and
+  // the reference breaks the day the profile runs that stage.
+  for (const [stage, promptId] of Object.entries(profile.prompts)) {
+    if (!promptId) continue;
+    // The application owns some stages: a profile that names a prompt for
+    // one of them asks the configuration to decide what the application
+    // owns, and that is refused before anything is read.
+    if (!isConfigurableStage(stage)) {
       throw new ReviewCatalogError(
-        'asks for changes on every unverified finding but does not run the verification',
+        `names a prompt for the stage "${stage}", which the application owns — that stage takes no prompt of its own`,
         profile.source,
       );
     }
+    const prompt = prompts.get(promptId);
+    if (!prompt) {
+      throw new ReviewCatalogError(
+        invalidPrompts?.has(promptId)
+          ? `refers to the prompt "${promptId}" of the stage "${stage}", and that prompt could not be read`
+          : `refers to the prompt "${promptId}" of the stage "${stage}", and no such prompt is defined`,
+        profile.source,
+      );
+    }
+    if (prompt.stage !== stage) {
+      throw new ReviewCatalogError(
+        `refers to the prompt "${promptId}" for the stage "${stage}", and that prompt belongs to the stage "${prompt.stage}"`,
+        profile.source,
+      );
+    }
+  }
+
+  // Every stage the profile runs must have a prompt of its own. The
+  // application-owned stages are not among them: they carry no prompt, and
+  // the application composes them.
+  const stages: ReviewStageId[] = [...profile.coverage.roles];
+  if (profile.coverage.assessment) stages.push('assessment');
+
+  for (const stage of stages) {
+    if (!profile.prompts[stage]) {
+      throw new ReviewCatalogError(
+        `runs the stage "${stage}" and names no prompt for it`,
+        profile.source,
+      );
+    }
+  }
+
+  // The gate of the verdict is owned by the application: a profile that
+  // asks for changes on every unverified finding without running the
+  // verification would judge findings that nobody checked.
+  if (profile.coverage.settleEveryFinding && !profile.coverage.verification) {
+    throw new ReviewCatalogError(
+      'asks for changes on every unverified finding but does not run the verification',
+      profile.source,
+    );
   }
 }
 
