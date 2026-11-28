@@ -294,13 +294,36 @@ export interface ReviewContext {
 export type ReviewVerdict = 'APPROVE' | 'REQUEST CHANGES';
 
 /**
+ * The ids of the built-in profiles — the ones the application owns.
+ *
+ * The union of `ReviewProfile` is closed on them: the name of a profile of the
+ * user is its own, and the built-in names are reserved — a definition of the
+ * user cannot shadow one of them.
+ */
+export const BUILTIN_REVIEW_PROFILE_IDS = ['quick', 'standard', 'deep', 'critical'] as const;
+
+/**
  * The cost/coverage profile of a review.
  *
  * It selects which stages run and how strict the gate of the verdict is — it
  * never changes a stage. A run of an older version has none, and it is read as
  * `standard`: the full review it was.
  */
-export type ReviewProfile = 'quick' | 'standard' | 'deep' | 'critical';
+export type ReviewProfile = (typeof BUILTIN_REVIEW_PROFILE_IDS)[number];
+
+/** What a profile runs, and what its verdict gate asks. */
+export interface ReviewProfileCoverage {
+  /** The reviewer passes of the profile — the frozen array of the map. */
+  roles: readonly ReviewRole[];
+  /** Whether the candidate findings are verified against the source. */
+  verification: boolean;
+  /** Whether the advisory post-review assessment runs. */
+  assessment: boolean;
+  /** Whether a finding the verification left unverified asks for changes. */
+  settleEveryFinding: boolean;
+  /** Whether the change must have the Issue that governs it. */
+  requiresIssue: boolean;
+}
 
 /** The priority of a follow-up improvement recommendation. */
 export type ImprovementPriority = 'RECOMMENDED' | 'OPTIONAL';

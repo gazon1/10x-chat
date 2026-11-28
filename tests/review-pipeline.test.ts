@@ -2547,9 +2547,12 @@ describe('the review pipeline', () => {
   it('imports neither Playwright nor a provider module', async () => {
     const { readdir } = await import('node:fs/promises');
     const dir = path.join(process.cwd(), 'src', 'pipeline');
-    const files = await readdir(dir);
+    const files = await readdir(dir, { withFileTypes: true });
     for (const file of files) {
-      const content = await readFile(path.join(dir, file), 'utf-8');
+      // The packaged definitions of the review live next to the modules as
+      // YAML: they are data and they import nothing.
+      if (!file.isFile()) continue;
+      const content = await readFile(path.join(dir, file.name), 'utf-8');
       expect(content).not.toMatch(/from '.*playwright/);
       expect(content).not.toMatch(/from '.*\/providers\//);
       expect(content).not.toMatch(/from '.*\/browser\//);

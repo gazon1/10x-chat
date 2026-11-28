@@ -21,7 +21,7 @@
     "LICENSE"
   ],
   "scripts": {
-    "build": "tsc -p tsconfig.build.json",
+    "build": "tsc -p tsconfig.build.json && node scripts/copy-assets.mjs",
     "dev": "bun run src/bin/cli.ts",
     "start": "bun run build && node dist/bin/cli.js",
     "prepare": "node scripts/prepare.mjs",
@@ -74,7 +74,9 @@
     "fast-glob": "^3.3.3",
     "json5": "^2.2.3",
     "playwright": "^1.65.0",
-    "playwright-core": "^1.65.0"
+    "playwright-core": "^1.65.0",
+    "yaml": "^2.9.1",
+    "zod": "^4"
   },
   "devDependencies": {
     "@biomejs/biome": "^2.0.0",

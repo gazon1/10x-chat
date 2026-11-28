@@ -1,0 +1,16 @@
+version: 1
+id: standard
+summary: >-
+  the full review — three isolated passes, the verification of every finding and the advisory assessment
+coverage:
+  roles: [correctness, architecture, tests]
+  verification: true
+  assessment: true
+  settleEveryFinding: false
+  requiresIssue: false
+prompts:
+  correctness: correctness
+  architecture: architecture
+  tests: tests
+  verification: verification
+  assessment: assessment

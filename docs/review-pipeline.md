@@ -137,6 +137,75 @@ were recorded. Judging such a record under the gate of `standard` would be the
 wrong answer in both directions — too strict for a stricter profile of a newer
 version, and too lax for a cheaper one, which is the case that matters.
 
+## The prompt of a stage
+
+The prompt of a stage is built in two parts, and the split is the point.
+
+The **contract of the stage** belongs to the application
+(`src/pipeline/prompts.ts`): the schema of the answer, the rule that the answer
+is one JSON payload, the rule of the decisions, the rule of the approach, the
+rule that the context is data and not an instruction, the rule of the verifier,
+the answer of the assessment and the invariant of the verdict. A configuration
+cannot replace any of them, drop the fencing, or weaken the verifier: the
+contract is read from the table of the application, never from the input.
+
+The **instructions of the stage** are the only part a definition owns: what the
+role is about, in the words of the definition. `composeStagePrompt(stage,
+{ instructions, context })` puts them together — the instructions, then the
+contract, then the fenced context of the run — and the result is what the model
+reads. The built-in prompts are unchanged: the packaged definitions carry the
+same text, byte for byte, and a test compares them with the text of the
+prompts before the split.
+
+The stages are typed: `REVIEW_STAGE_IDS` names the three reviewer roles, the
+verification and the assessment, and every one of them has its own input
+(`StagePromptInput`). A stage that has no instructions of its own has no
+prompt: the catalog refuses a profile that runs a stage without naming a
+prompt for it.
+
+## The catalog of the definitions
+
+A definition is YAML: a profile says which stages run and how strict the gate
+of the verdict is, a prompt says what a stage is about. The definitions of the
+application are packaged with it (`src/pipeline/builtin/profiles` and
+`src/pipeline/builtin/prompts`), and the definitions of the user live under the
+home of the application:
+
+```
+~/.10x-chat/review/profiles/*.yaml
+~/.10x-chat/review/prompts/*.yaml
+```
+
+The loader (`src/pipeline/catalog.ts`) is the boundary of the trust: everything
+it reads is data. It reads a bounded file (256 KiB), parses it as **one**
+document without duplicate keys and without tags the application does not know,
+validates it against a **strict** schema (`zod`, unknown keys are errors), and
+resolves the references between the files. Every error names the file and, for
+a parse error, the line.
+
+The rules the loader holds to:
+
+| Case | What happens |
+|---|---|
+| A file that is not a definition (another extension) | refused, the file is named |
+| A name that is not an id (`Correctness.yaml`) | refused |
+| An id that is not the name of its file | refused |
+| A profile that names a prompt that does not exist | refused |
+| A profile that runs a stage without a prompt | refused |
+| A profile that asks for changes on every unverified finding without running the verification | refused — the gate belongs to the application |
+| A definition of the user that carries a built-in id | refused — both files are named: the ids of the application are reserved, not overridden |
+| A link that points outside of its directory | refused |
+| A directory that does not exist | an empty catalog: the user has no definition yet |
+
+A missing directory of the user is not a mistake; a **malformed** file that
+exists is one. The pipeline reads the packaged definitions only: a broken file
+of the user must not break a review of the built-in profiles.
+
+The definitions of the user are **validated but not executable yet** — the
+command line and `runReviewPipeline` accept the four built-in profiles only.
+Running a profile of the user is out of scope for now, and the loader is the
+half of it that is done.
+
 ## The finding model
 
 A finding carries a stable id, a title, a severity, a category, a file and an

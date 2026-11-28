@@ -6,13 +6,22 @@
  * verification are the same under every profile, and no profile merges two
  * reviewer roles into one prompt.
  *
+ * The definitions themselves live in the catalog — the packaged YAML of the
+ * application (`src/pipeline/builtin/profiles`) — and this module publishes
+ * them as the frozen values the package promises.
+ *
  * The model-backed stages dominate the latency of a review
  * (`docs/review-pipeline.md`), and the context collection is negligible: a
  * cheaper profile omits model work, and says so — it never shortcuts a stage
  * it still runs.
  */
 
-import type { ReviewProfile, ReviewRole } from './types.js';
+import { builtinReviewCatalog } from './catalog.js';
+import {
+  BUILTIN_REVIEW_PROFILE_IDS,
+  type ReviewProfile,
+  type ReviewProfileCoverage,
+} from './types.js';
 
 /**
  * The profiles, from the cheapest to the most demanding.
@@ -21,29 +30,30 @@ import type { ReviewProfile, ReviewRole } from './types.js';
  * what `isReviewProfile` validates against. A consumer that pushed a name into
  * it would make the validation accept a profile the coverage map does not
  * have, and the first review of that name would crash on the missing coverage.
+ *
+ * The names are the ones the application reserves: a definition of the user
+ * adds a name of its own and never shadows one of them.
  */
 export const REVIEW_PROFILES: readonly ReviewProfile[] = Object.freeze([
-  'quick',
-  'standard',
-  'deep',
-  'critical',
-] as const);
+  ...BUILTIN_REVIEW_PROFILE_IDS,
+]);
 
 /** The profile of a review that names none — today's full review. */
 export const DEFAULT_REVIEW_PROFILE: ReviewProfile = 'standard';
 
-/** What a profile runs, and what its verdict gate asks. */
-export interface ReviewProfileCoverage {
-  /** The reviewer passes of the profile — the frozen array of the map. */
-  roles: readonly ReviewRole[];
-  /** Whether the candidate findings are verified against the source. */
-  verification: boolean;
-  /** Whether the advisory post-review assessment runs. */
-  assessment: boolean;
-  /** Whether a finding the verification left unverified asks for changes. */
-  settleEveryFinding: boolean;
-  /** Whether the change must have the Issue that governs it. */
-  requiresIssue: boolean;
+/**
+ * The coverage of one of the built-in profiles — read from the catalog.
+ *
+ * The catalog is read on the first access, not when this module is imported:
+ * a command that never runs a review must not pay for reading the packaged
+ * definitions.
+ */
+function coverageOfBuiltin(id: ReviewProfile): Readonly<ReviewProfileCoverage> {
+  const profile = builtinReviewCatalog().profiles.get(id);
+  if (!profile) {
+    throw new Error(`The built-in review profile "${id}" is missing from the catalog`);
+  }
+  return deepFreeze(profile.coverage);
 }
 
 /**
@@ -59,39 +69,25 @@ export interface ReviewProfileCoverage {
  * promises, and a caller of the package that could rewrite one would be able
  * to weaken the gate of every later run in the process while the report still
  * claims the profile it was told. Read it; do not edit what you are given.
+ *
+ * Every value is frozen in the same way, and every value is read on its first
+ * access — the getter is what reads the catalog, and what it returns is the
+ * frozen coverage of the profile.
  */
 export const REVIEW_PROFILE_COVERAGE: Readonly<
   Record<ReviewProfile, Readonly<ReviewProfileCoverage>>
-> = deepFreeze({
-  quick: {
-    roles: ['correctness'],
-    verification: false,
-    assessment: false,
-    settleEveryFinding: false,
-    requiresIssue: false,
-  },
-  standard: {
-    roles: ['correctness', 'architecture', 'tests'],
-    verification: true,
-    assessment: true,
-    settleEveryFinding: false,
-    requiresIssue: false,
-  },
-  deep: {
-    roles: ['correctness', 'architecture', 'tests'],
-    verification: true,
-    assessment: true,
-    settleEveryFinding: true,
-    requiresIssue: false,
-  },
-  critical: {
-    roles: ['correctness', 'architecture', 'tests'],
-    verification: true,
-    assessment: true,
-    settleEveryFinding: true,
-    requiresIssue: true,
-  },
-});
+> = Object.freeze(
+  BUILTIN_REVIEW_PROFILE_IDS.reduce(
+    (map, id) => {
+      Object.defineProperty(map, id, {
+        enumerable: true,
+        get: () => coverageOfBuiltin(id),
+      });
+      return map;
+    },
+    {} as Record<ReviewProfile, Readonly<ReviewProfileCoverage>>,
+  ),
+);
 
 /** Freeze a value and everything it holds, so a reader can only read. */
 function deepFreeze<T>(value: T): T {
@@ -151,14 +147,10 @@ export function invalidProfileError(value: unknown): Error {
  * that found nothing has not approved the change, and the line says why.
  */
 export function profileCoverage(profile: ReviewProfile): string {
-  switch (profile) {
-    case 'quick':
-      return 'the correctness pass only — the architecture and tests passes, the verification of the findings and the advisory assessment are not run, so this review cannot approve a change';
-    case 'deep':
-      return 'the full review, with a stricter gate — a finding the verification leaves unverified asks for changes, whatever its severity';
-    case 'critical':
-      return 'the full review against the Issue that governs the change, with a stricter gate — a finding the verification leaves unverified asks for changes, whatever its severity';
-    default:
-      return 'the full review — three isolated passes, the verification of every finding and the advisory assessment';
-  }
+  const catalog = builtinReviewCatalog();
+  return (
+    catalog.profiles.get(profile)?.summary ??
+    catalog.profiles.get(DEFAULT_REVIEW_PROFILE)?.summary ??
+    ''
+  );
 }
