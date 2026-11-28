@@ -190,6 +190,12 @@ home of the application:
 ~/.10x-chat/review/prompts/*.yaml
 ```
 
+The build copies the packaged definitions into the compiled tree, and it **cleans
+the destination first**: a copy that merges would leave a definition that was
+deleted or renamed in the build, and the catalog would load a definition that is
+not part of the version. The copy refuses a destination that overlaps the
+sources of the repository.
+
 The loader (`src/pipeline/catalog.ts`) is the boundary of the trust: everything
 it reads is data. It reads a bounded file (256 KiB), parses it as **one**
 document without duplicate keys and without tags the application does not know,
@@ -217,6 +223,7 @@ The rules the loader holds to:
 | A home that is reached through a link | followed — the home is the boundary of the trust and the user says where it is; the directories **below** it may not be links |
 | A file that is larger than 256 KiB | refused |
 | A file that grows while it is read | refused — the read stops at the limit, so the loader never holds more of it than it promises |
+| A file that was replaced between the check and the read | refused — the file that is read is not the file that was checked |
 | A document that expands too many aliases | refused |
 | Instructions that carry nothing but whitespace | refused — an empty stage is not a stage |
 | A directory that does not exist | an empty catalog: the user has no definition yet |

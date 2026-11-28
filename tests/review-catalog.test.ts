@@ -4,6 +4,7 @@ import {
   mkdirSync,
   mkdtempSync,
   readSync,
+  rmSync,
   statSync,
   symlinkSync,
   writeFileSync,
@@ -404,6 +405,18 @@ instructions: ${'a'.repeat(300 * 1024)}
       return readSync(handle, buffer, 0, buffer.length, null);
     };
     expect(() => loadReviewCatalog({ home, readChunk })).toThrow(/larger than the limit/);
+  });
+
+  it('refuses a definition that was replaced while it was being read', () => {
+    // The file is found first and read afterwards: the file that is read is
+    // not the file that was looked at, and it is refused by name.
+    const home = homeWith({ 'prompts/replaced.yaml': USER_PROMPT });
+    const file = path.join(home, 'review', 'prompts', 'replaced.yaml');
+    const beforeRead = (): void => {
+      rmSync(file);
+      writeFileSync(file, USER_PROMPT);
+    };
+    expect(() => loadReviewCatalog({ home, beforeRead })).toThrow(/was replaced/);
   });
 
   it('keeps the built-in profiles when the definitions of the user are broken', () => {

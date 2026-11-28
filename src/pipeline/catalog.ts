@@ -591,6 +591,15 @@ export interface LoadReviewCatalogOptions {
    * must refuse it before it holds more than the limit allows.
    */
   readChunk?: DefinitionChunkReader;
+  /**
+   * Called after the definitions of the user were discovered and before they
+   * are read.
+   *
+   * It is the second seam of the test: a caller that replaces a file in
+   * between sees the loader refuse it, because the file it reads is not the
+   * file it looked at.
+   */
+  beforeRead?: () => void;
 }
 
 /** A definition that carries an id another definition already carries. */
@@ -710,16 +719,17 @@ export function loadReviewCatalog(options: LoadReviewCatalogOptions = {}): Revie
     // them out of the home while every path of them still looks ordinary.
     const home = options.home ?? getAppDir();
     const profilesDir = userDefinitionDir(home, getReviewProfilesDir(home));
-    if (profilesDir) {
-      for (const file of definitionFiles(profilesDir, false)) {
-        addDefinition(profiles, readProfile(file, false, readChunk));
-      }
-    }
     const promptsDir = userDefinitionDir(home, getReviewPromptsDir(home));
-    if (promptsDir) {
-      for (const file of definitionFiles(promptsDir, false)) {
-        addDefinition(prompts, readPrompt(file, false, readChunk));
-      }
+    const profileFiles = profilesDir ? definitionFiles(profilesDir, false) : [];
+    const promptFiles = promptsDir ? definitionFiles(promptsDir, false) : [];
+    // The files are found first, and read afterwards: the identity of a file
+    // is the identity it had when it was found.
+    options.beforeRead?.();
+    for (const file of profileFiles) {
+      addDefinition(profiles, readProfile(file, false, readChunk));
+    }
+    for (const file of promptFiles) {
+      addDefinition(prompts, readPrompt(file, false, readChunk));
     }
   }
 
