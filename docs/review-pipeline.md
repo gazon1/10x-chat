@@ -64,6 +64,42 @@ malformed entries are reported instead of letting an earlier payload answer in
 its place. The pipeline never creates GitHub issues, never modifies source
 code, never installs dependencies and never executes refactoring.
 
+## The stages of a run
+
+The stages of a review are **declared, not improvised**: the profile of the
+catalog says which stages run, and the pipeline resolves them into a **plan**
+before it asks anything. The plan is frozen — it is the snapshot of the run, and
+a consumer of the package cannot rewrite it while the report still claims the
+profile it was told.
+
+The kinds of a stage are closed, and the application owns them:
+
+| Kind | What it does |
+|---|---|
+| `reviewer` | One perspective of the review — one role, one request, nothing of the other roles. |
+| `verification` | The independent check of the candidate findings. |
+| `normalize` | The merge of the duplicates and of the decisions. |
+| `assessment` | The advisory pass of the follow-up improvements. |
+
+A definition of the catalog **selects among** these stages — it never supplies
+one, never names a stage of its own and never changes their order. The id of a
+step is the id of the application, never something derived from a file.
+
+The plan is resolved in a fixed order: the reviewer passes of the coverage — in
+the order the coverage declares, which is the order of the independent calls —
+then the verification, then the merge of the findings, and last the advisory
+assessment. The resolution reads the prompts of the stages from the validated
+catalog, so a profile that names no prompt for a stage it runs, or a profile
+that does not exist, fails **before the first request of the backend**: nothing
+is asked of a run that cannot be planned.
+
+The **gate** of the verdict is not a stage and never was: what a profile may
+approve is the semantics of the application, mapped from the coverage of the
+profile (`gateOf` in `src/pipeline/profiles.ts`). The instructions of a stage
+say what a stage looks for; the gate says what a verdict means. A definition of
+the catalog therefore cannot widen the gate by itself — and a profile that does
+not verify the findings never approves a change, whatever its stages reported.
+
 ## The profiles
 
 A review runs under one of four **cost/coverage profiles**, selected with

@@ -1,4 +1,10 @@
-import { coverageOf, DEFAULT_REVIEW_PROFILE, knownProfile, profileCoverage } from './profiles.js';
+import {
+  coverageOf,
+  DEFAULT_REVIEW_PROFILE,
+  gateOf,
+  knownProfile,
+  profileCoverage,
+} from './profiles.js';
 import type {
   DecisionKind,
   Finding,
@@ -370,10 +376,14 @@ export function verdictOf(run: ReviewRun): { verdict: ReviewVerdict; reason: str
   }
   const profile = known;
   const coverage = coverageOf(profile);
+  // The gate of the verdict is the semantics of the application, mapped from
+  // the coverage of the profile: what a profile may approve and what it
+  // refuses is decided here, never by the instructions of a stage.
+  const gate = gateOf(coverage);
   // A profile that demands the requirements cannot judge a change without
   // them: the gate itself is the refusal, so a caller of the library cannot
   // get an approval out of a critical run that never read an Issue.
-  if (coverage.requiresIssue && !run.context?.requirements) {
+  if (gate.requiresIssue && !run.context?.requirements) {
     return {
       verdict: 'REQUEST CHANGES',
       reason: `the ${profile} profile judges the change against the Issue that governs it — this run has no Issue.`,
@@ -383,19 +393,19 @@ export function verdictOf(run: ReviewRun): { verdict: ReviewVerdict; reason: str
   // The gate of `standard` is the severity; a stricter profile also refuses a
   // finding that nobody settled, whatever its severity. A confirmed MINOR is
   // settled, and `deep` does not turn it into a blocking defect.
-  const gate = run.findings.filter(
+  const blocking = run.findings.filter(
     (finding) =>
       finding.verification !== 'rejected' &&
       (finding.severity === 'BLOCKING' ||
         finding.severity === 'MAJOR' ||
-        (coverage.settleEveryFinding && finding.verification === 'unverified')),
+        (gate.settleEveryFinding && finding.verification === 'unverified')),
   );
-  if (gate.length > 0) {
-    const grave = gate.filter((finding) => finding.verification !== 'confirmed').length;
+  if (blocking.length > 0) {
+    const grave = blocking.filter((finding) => finding.verification !== 'confirmed').length;
     return {
       verdict: 'REQUEST CHANGES',
       reason:
-        `${gate.length} finding(s) at or above the gate of the ${profile} profile` +
+        `${blocking.length} finding(s) at or above the gate of the ${profile} profile` +
         (grave > 0 ? `, ${grave} of them not settled` : '') +
         '.',
     };
@@ -408,6 +418,16 @@ export function verdictOf(run: ReviewRun): { verdict: ReviewVerdict; reason: str
     return {
       verdict: 'REQUEST CHANGES',
       reason: `the review is incomplete: ${incomplete.map((step) => step.id).join(', ')} did not pass.`,
+    };
+  }
+  // A profile that does not verify the findings may not approve a change, even
+  // when every step that ran passed: its findings are hypotheses that nobody
+  // settled. The rule belongs to the application, so a definition of the
+  // catalog cannot widen it.
+  if (!gate.mayApprove) {
+    return {
+      verdict: 'REQUEST CHANGES',
+      reason: `the ${profile} profile does not verify the findings, so it cannot approve a change.`,
     };
   }
   const confirmed = run.findings.filter((finding) => finding.verification === 'confirmed').length;

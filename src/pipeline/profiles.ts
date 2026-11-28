@@ -122,6 +122,39 @@ export function coverageOf(profile: ReviewProfile): Readonly<ReviewProfileCovera
 }
 
 /**
+ * The gate of a verdict — the semantics of the application.
+ *
+ * The coverage of a profile says what runs and how strict the gate is; the
+ * gate itself belongs to the application: what a confirmed, a rejected and an
+ * unverified finding mean is never a decision of a definition.
+ */
+export interface ReviewGate {
+  /** Whether a run of the profile may approve a change at all. */
+  mayApprove: boolean;
+  /** Whether a finding nobody settled asks for changes, whatever its severity. */
+  settleEveryFinding: boolean;
+  /** Whether the change must have the Issue that governs it. */
+  requiresIssue: boolean;
+}
+
+/**
+ * The gate of a coverage — the fields of a profile mapped onto the semantics
+ * of the application.
+ *
+ * A profile that does not verify the findings may not approve a change: the
+ * findings it holds are hypotheses, and nothing settled them. The mapping is
+ * here, and not in the definition, so that no configuration can widen the
+ * gate of a verdict.
+ */
+export function gateOf(coverage: Readonly<ReviewProfileCoverage>): ReviewGate {
+  return {
+    mayApprove: coverage.verification,
+    settleEveryFinding: coverage.settleEveryFinding,
+    requiresIssue: coverage.requiresIssue,
+  };
+}
+
+/**
  * The profile a run of an unknown name is refused with.
  *
  * A typo must not quietly become the full review any more than it may become
