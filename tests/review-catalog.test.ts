@@ -57,6 +57,24 @@ stage: correctness
 instructions: Look for security defects.
 `;
 
+/** The limit of the loader — the biggest definition it reads. */
+const LIMIT = 256 * 1024;
+
+/** A definition of the user whose file is exactly `size` bytes long. */
+function promptOfSize(id: string, size: number): string {
+  const head = `version: 1\nid: ${id}\nstage: correctness\ninstructions: `;
+  return `${head}${'a'.repeat(size - Buffer.byteLength(head) - 1)}\n`;
+}
+
+/** Write a definition of the user that is not text, and return its home. */
+function homeWithBytes(name: string, content: Buffer): string {
+  const home = scratchHome();
+  const file = path.join(home, 'review', name);
+  mkdirSync(path.dirname(file), { recursive: true });
+  writeFileSync(file, content);
+  return home;
+}
+
 const previousHome = process.env.TEN_X_CHAT_HOME;
 
 afterEach(() => {
@@ -405,6 +423,44 @@ instructions: ${'a'.repeat(300 * 1024)}
       return readSync(handle, buffer, 0, buffer.length, null);
     };
     expect(() => loadReviewCatalog({ home, readChunk })).toThrow(/larger than the limit/);
+  });
+
+  it('accepts a definition at the limit and refuses one byte over it', () => {
+    const atLimit = homeWith({ 'prompts/atlimit.yaml': promptOfSize('atlimit', LIMIT) });
+    expect(loadReviewCatalog({ home: atLimit }).prompts.atlimit).toBeDefined();
+
+    const over = homeWith({ 'prompts/over.yaml': promptOfSize('over', LIMIT + 1) });
+    expect(() => loadReviewCatalog({ home: over })).toThrow(/larger than the limit/);
+  });
+
+  it('decodes a definition whose characters the chunks split in two', () => {
+    // The chunk is 64 KiB: a character that lies on the border of two chunks
+    // must be decoded whole.
+    const head = `version: 1\nid: split\nstage: correctness\ninstructions: `;
+    const border = 64 * 1024;
+    const content = `${head}${'a'.repeat(border - Buffer.byteLength(head) - 1)}é${'a'.repeat(100)}\n`;
+    const home = homeWith({ 'prompts/split.yaml': content });
+    const instructions = loadReviewCatalog({ home }).prompts.split?.instructions;
+    expect(instructions).toContain('é');
+    expect(instructions).not.toContain('�');
+  });
+
+  it('refuses a definition that is not UTF-8', () => {
+    // A broken byte is a broken file, not a character: the loader refuses it
+    // by name instead of replacing it with a mark that nobody wrote.
+    const head = Buffer.from('version: 1\nid: broken\nstage: correctness\ninstructions: ', 'utf8');
+    const invalid = homeWithBytes(
+      'prompts/invalid.yaml',
+      Buffer.concat([head, Buffer.from([0xc3, 0x28])]),
+    );
+    expect(() => loadReviewCatalog({ home: invalid })).toThrow(/not valid UTF-8/);
+
+    // A character the file ends in the middle of is broken too.
+    const truncated = homeWithBytes(
+      'prompts/truncated.yaml',
+      Buffer.concat([head, Buffer.from([0xc3])]),
+    );
+    expect(() => loadReviewCatalog({ home: truncated })).toThrow(/not valid UTF-8/);
   });
 
   it('refuses a definition that was replaced while it was being read', () => {
