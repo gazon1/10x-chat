@@ -16,7 +16,7 @@
  * it still runs.
  */
 
-import { builtinReviewCatalog } from './catalog.js';
+import { builtinReviewCatalog, deepFreeze } from './catalog.js';
 import {
   BUILTIN_REVIEW_PROFILE_IDS,
   type ReviewProfile,
@@ -88,15 +88,6 @@ export const REVIEW_PROFILE_COVERAGE: Readonly<
     {} as Record<ReviewProfile, Readonly<ReviewProfileCoverage>>,
   ),
 );
-
-/** Freeze a value and everything it holds, so a reader can only read. */
-function deepFreeze<T>(value: T): T {
-  if (value !== null && typeof value === 'object') {
-    for (const held of Object.values(value)) deepFreeze(held);
-    Object.freeze(value);
-  }
-  return value;
-}
 
 /** Whether a value names a profile. */
 export function isReviewProfile(value: string): value is ReviewProfile {

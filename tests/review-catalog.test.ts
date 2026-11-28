@@ -140,6 +140,67 @@ describe('the catalog of the review definitions', () => {
     expect(() => loadReviewCatalog({ home })).toThrow(/no such prompt is defined/);
   });
 
+  it('refuses a broken reference of a stage the profile does not run', () => {
+    // The stage is not read, so a broken reference would survive the loader
+    // and break the day the profile runs that stage.
+    const home = homeWith({
+      'profiles/security-review.yaml': `version: 1
+id: security-review
+summary: the security pass
+coverage:
+  roles: [correctness]
+  verification: false
+  assessment: false
+  settleEveryFinding: false
+  requiresIssue: false
+prompts:
+  correctness: security
+  architecture: does-not-exist
+`,
+      'prompts/security.yaml': USER_PROMPT,
+    });
+    expect(() => loadReviewCatalog({ home })).toThrow(/no such prompt is defined/);
+  });
+
+  it('refuses a reference of a stage the profile does not run that names another stage', () => {
+    const home = homeWith({
+      'profiles/security-review.yaml': `version: 1
+id: security-review
+summary: the security pass
+coverage:
+  roles: [correctness]
+  verification: false
+  assessment: false
+  settleEveryFinding: false
+  requiresIssue: false
+prompts:
+  correctness: security
+  architecture: security
+`,
+      'prompts/security.yaml': USER_PROMPT,
+    });
+    expect(() => loadReviewCatalog({ home })).toThrow(/belongs to the stage "correctness"/);
+  });
+
+  it('refuses a profile that runs the same role twice', () => {
+    const home = homeWith({
+      'profiles/security-review.yaml': `version: 1
+id: security-review
+summary: the security pass
+coverage:
+  roles: [correctness, correctness]
+  verification: false
+  assessment: false
+  settleEveryFinding: false
+  requiresIssue: false
+prompts:
+  correctness: security
+`,
+      'prompts/security.yaml': USER_PROMPT,
+    });
+    expect(() => loadReviewCatalog({ home })).toThrow(/a role runs once per profile/);
+  });
+
   it('refuses a profile that runs a stage without a prompt', () => {
     const home = homeWith({
       'profiles/security-review.yaml': `version: 1
@@ -214,6 +275,66 @@ prompts:
     expect(() => loadReviewCatalog({ home })).toThrow(/points outside of its directory/);
   });
 
+  it('refuses a definition directory that is itself a link', () => {
+    // The boundary is the home of the application: a link would make the
+    // trusted root a directory elsewhere, and the files of the user would live
+    // wherever the link points.
+    const home = scratchHome();
+    const outside = path.join(scratchHome(), 'prompts');
+    mkdirSync(outside, { recursive: true });
+    writeFileSync(path.join(outside, 'security.yaml'), USER_PROMPT);
+    const dir = path.join(home, 'review', 'prompts');
+    mkdirSync(path.dirname(dir), { recursive: true });
+    symlinkSync(outside, dir);
+    expect(() => loadReviewCatalog({ home })).toThrow(/is a symbolic link/);
+  });
+
+  it('refuses a definition that expands too many aliases', () => {
+    // A billion laughs is not a configuration: the loader bounds the aliases
+    // a document may expand.
+    const aliases = Array.from({ length: 150 }, () => '*a').join(', ');
+    const home = homeWith({
+      'prompts/bomb.yaml': `version: 1
+id: bomb
+stage: correctness
+instructions: &a [a]
+payload: [${aliases}]
+`,
+    });
+    expect(() => loadReviewCatalog({ home })).toThrow(ReviewCatalogError);
+    expect(() => loadReviewCatalog({ home })).toThrow(/alias/i);
+  });
+
+  it('refuses a definition that is too large', () => {
+    const home = homeWith({
+      'prompts/large.yaml': `version: 1
+id: large
+stage: correctness
+instructions: ${'a'.repeat(300 * 1024)}
+`,
+    });
+    expect(() => loadReviewCatalog({ home })).toThrow(/larger than the limit/);
+  });
+
+  it('keeps the built-in profiles when the definitions of the user are broken', () => {
+    // The review of a built-in profile must not depend on the files of the
+    // user: a broken file of the user is a mistake of the user, not of the
+    // review.
+    const home = homeWith({ 'prompts/broken.yaml': 'id: [unclosed\n' });
+    expect(() => loadReviewCatalog({ home })).toThrow(ReviewCatalogError);
+    expect(builtinReviewCatalog().profiles.size).toBe(4);
+    expect(loadReviewCatalog({ includeUser: false }).profiles.size).toBe(4);
+  });
+
+  it('freezes the definitions of the catalog', () => {
+    const catalog = builtinReviewCatalog();
+    const standard = catalog.profiles.get('standard');
+    expect(Object.isFrozen(standard)).toBe(true);
+    expect(Object.isFrozen(standard?.coverage)).toBe(true);
+    expect(Object.isFrozen(standard?.coverage.roles)).toBe(true);
+    expect(Object.isFrozen(catalog.prompts.get('correctness'))).toBe(true);
+  });
+
   it('loads the packaged definitions from a built package', () => {
     // The definitions of a package are YAML files next to the compiled
     // module: the build copies them, and the package reads them from there.
@@ -252,6 +373,47 @@ prompts:
       profiles: ['quick', 'standard', 'deep', 'critical'],
       prompts: 5,
     });
+    // The test builds the whole package: it needs more than the usual budget.
+  }, 180_000);
+
+  it('refuses a package whose definitions are missing', () => {
+    // A package without its definitions is a broken installation, and the
+    // loader says so instead of running a review with no profile.
+    const base = path.join(REPO_ROOT, 'build', 'tmp');
+    mkdirSync(base, { recursive: true });
+    const out = path.join(mkdtempSync(path.join(base, 'pkg-')), 'dist');
+    execFileSync(
+      process.execPath,
+      [
+        path.join(REPO_ROOT, 'node_modules', 'typescript', 'bin', 'tsc'),
+        '-p',
+        path.join(REPO_ROOT, 'tsconfig.build.json'),
+        '--outDir',
+        out,
+      ],
+      { cwd: REPO_ROOT, stdio: 'ignore' },
+    );
+    const module = pathToFileURL(path.join(out, 'pipeline', 'catalog.js')).href;
+    // The definitions are not copied: the package cannot read its own
+    // profiles, and the loader must name the failure.
+    let failure: unknown;
+    try {
+      execFileSync(
+        process.execPath,
+        [
+          '--input-type=module',
+          '-e',
+          `import { builtinReviewCatalog } from '${module}'; builtinReviewCatalog();`,
+        ],
+        { cwd: REPO_ROOT, encoding: 'utf8' },
+      );
+    } catch (caught) {
+      failure = caught;
+    }
+    expect(failure).toBeDefined();
+    expect(String((failure as { stderr?: string }).stderr ?? '')).toContain(
+      'the packaged definitions are missing',
+    );
     // The test builds the whole package: it needs more than the usual budget.
   }, 180_000);
 });

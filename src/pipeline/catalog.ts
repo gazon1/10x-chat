@@ -20,7 +20,7 @@
  * verification belong to the application and live in `prompts.ts`.
  */
 
-import { readdirSync, readFileSync, realpathSync, statSync } from 'node:fs';
+import { lstatSync, readdirSync, readFileSync, realpathSync, statSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -125,6 +125,22 @@ export interface ReviewCatalog {
   readonly prompts: ReadonlyMap<string, ReviewPromptDefinition>;
 }
 
+/**
+ * Freeze a value and everything it holds, so a reader can only read.
+ *
+ * The catalog is shared: the same definitions are read by the report, by the
+ * gate of the verdict and by the caller of the package. A definition that
+ * could be rewritten in place would let a consumer weaken the gate of a later
+ * run in the process while the report still claims the profile it was told.
+ */
+export function deepFreeze<T>(value: T): T {
+  if (value !== null && typeof value === 'object') {
+    for (const held of Object.values(value)) deepFreeze(held);
+    Object.freeze(value);
+  }
+  return value;
+}
+
 /* ── the schemas ─────────────────────────────────────────────────────── */
 
 /**
@@ -148,7 +164,10 @@ function definitionSchemas() {
   });
 
   const coverageSchema = z.strictObject({
-    roles: z.array(z.enum(REVIEW_ROLES)).min(1),
+    roles: z
+      .array(z.enum(REVIEW_ROLES))
+      .min(1)
+      .refine((roles) => new Set(roles).size === roles.length, 'a role runs once per profile'),
     verification: z.boolean(),
     assessment: z.boolean(),
     settleEveryFinding: z.boolean(),
@@ -205,9 +224,14 @@ function isMissing(error: unknown): boolean {
  * points outside of the directory.
  */
 function definitionFiles(dir: string, required: boolean): string[] {
-  let entries: string[];
+  // The directory itself may not be a link. A link would make the trusted
+  // root a directory outside of the home of the application, and the boundary
+  // the loader holds would be a fiction: the files of the user would live
+  // wherever the link points. The definitions of the user live in the home of
+  // the application or nowhere.
+  let linked: boolean;
   try {
-    entries = readdirSync(dir);
+    linked = lstatSync(dir).isSymbolicLink();
   } catch (error) {
     if (isMissing(error)) {
       if (required) {
@@ -215,6 +239,19 @@ function definitionFiles(dir: string, required: boolean): string[] {
       }
       return [];
     }
+    throw new ReviewCatalogError(`cannot be read — ${message(error)}`, dir);
+  }
+  if (linked) {
+    throw new ReviewCatalogError(
+      'is a symbolic link — a definition directory may not point outside of the home of the application',
+      dir,
+    );
+  }
+
+  let entries: string[];
+  try {
+    entries = readdirSync(dir);
+  } catch (error) {
     throw new ReviewCatalogError(`cannot be read — ${message(error)}`, dir);
   }
 
@@ -287,7 +324,13 @@ function parseDefinition(file: string): unknown {
       file,
     );
   }
-  return document.toJS({ maxAliasCount: MAX_ALIAS_COUNT });
+  try {
+    return document.toJS({ maxAliasCount: MAX_ALIAS_COUNT });
+  } catch (error) {
+    // The aliases of a document are a resource, not a convenience: a document
+    // that expands too many of them is refused, and it is refused by name.
+    throw new ReviewCatalogError(`cannot be read — ${message(error)}`, file);
+  }
 }
 
 /** The value of a definition file, checked against its schema. */
@@ -338,7 +381,10 @@ function addDefinition<T extends { id: string; source: string }>(
       definition.source,
     );
   }
-  map.set(definition.id, definition);
+  // The definition is frozen as it enters the catalog: the catalog is shared,
+  // and a definition that could be rewritten in place would let a consumer
+  // weaken the coverage of a later run in the process.
+  map.set(definition.id, deepFreeze(definition));
 }
 
 /**
@@ -479,18 +525,12 @@ function resolveProfiles(
   prompts: Map<string, ReviewPromptDefinition>,
 ): void {
   for (const profile of profiles.values()) {
-    const stages: ReviewStageId[] = [...profile.coverage.roles];
-    if (profile.coverage.verification) stages.push('verification');
-    if (profile.coverage.assessment) stages.push('assessment');
-
-    for (const stage of stages) {
-      const promptId = profile.prompts[stage];
-      if (!promptId) {
-        throw new ReviewCatalogError(
-          `runs the stage "${stage}" and names no prompt for it`,
-          profile.source,
-        );
-      }
+    // Every reference the profile declares must be sound — also the ones of a
+    // stage the profile does not run. A broken reference is a mistake nobody
+    // would see: the stage is not read, the profile passes the loader, and
+    // the reference breaks the day the profile runs that stage.
+    for (const [stage, promptId] of Object.entries(profile.prompts)) {
+      if (!promptId) continue;
       const prompt = prompts.get(promptId);
       if (!prompt) {
         throw new ReviewCatalogError(
@@ -501,6 +541,20 @@ function resolveProfiles(
       if (prompt.stage !== stage) {
         throw new ReviewCatalogError(
           `refers to the prompt "${promptId}" for the stage "${stage}", and that prompt belongs to the stage "${prompt.stage}"`,
+          profile.source,
+        );
+      }
+    }
+
+    // Every stage the profile runs must have a prompt of its own.
+    const stages: ReviewStageId[] = [...profile.coverage.roles];
+    if (profile.coverage.verification) stages.push('verification');
+    if (profile.coverage.assessment) stages.push('assessment');
+
+    for (const stage of stages) {
+      if (!profile.prompts[stage]) {
+        throw new ReviewCatalogError(
+          `runs the stage "${stage}" and names no prompt for it`,
           profile.source,
         );
       }

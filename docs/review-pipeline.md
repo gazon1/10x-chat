@@ -190,16 +190,30 @@ The rules the loader holds to:
 | A file that is not a definition (another extension) | refused, the file is named |
 | A name that is not an id (`Correctness.yaml`) | refused |
 | An id that is not the name of its file | refused |
-| A profile that names a prompt that does not exist | refused |
+| A profile that names a prompt that does not exist | refused — also for a stage the profile does not run |
+| A profile that names a prompt of another stage | refused — also for a stage the profile does not run |
 | A profile that runs a stage without a prompt | refused |
+| A profile that runs the same role twice | refused |
 | A profile that asks for changes on every unverified finding without running the verification | refused — the gate belongs to the application |
 | A definition of the user that carries a built-in id | refused — both files are named: the ids of the application are reserved, not overridden |
 | A link that points outside of its directory | refused |
+| A definition directory that is itself a link | refused — the definitions live in the home of the application or nowhere |
+| A file that is larger than 256 KiB | refused |
+| A document that expands too many aliases | refused |
 | A directory that does not exist | an empty catalog: the user has no definition yet |
 
 A missing directory of the user is not a mistake; a **malformed** file that
 exists is one. The pipeline reads the packaged definitions only: a broken file
 of the user must not break a review of the built-in profiles.
+
+The definitions of the catalog are **frozen** — the definition, its coverage
+and the roles inside it. The catalog is shared, and a definition that could be
+rewritten in place would let a consumer weaken the gate of a later run in the
+process while the report still claims the profile it was told.
+
+The coverage of the built-in profiles lives in the packaged YAML and nowhere
+else: the TypeScript holds the *shape* of a coverage, never its values, so
+the two cannot drift apart.
 
 The definitions of the user are **validated but not executable yet** — the
 command line and `runReviewPipeline` accept the four built-in profiles only.
