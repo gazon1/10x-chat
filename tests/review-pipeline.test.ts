@@ -222,6 +222,79 @@ describe('the review pipeline', () => {
     expect(run.findings[0].evidence).toContain('exec(input) is called with the raw input');
   });
 
+  it('runs two reviews in a row without a leak between them', async () => {
+    // The catalog is shared between the runs: a definition that one run could
+    // change would change the next run of the process too.
+    const asked: string[][] = [];
+    const backend = createFakeBackend([
+      { prompt: '# Role: correctness', answer: answerWith([FINDING]) },
+      { prompt: '# Role: architecture', answer: answerWith([]) },
+      { prompt: '# Role: tests', answer: answerWith([]) },
+      {
+        prompt: '# Verification',
+        answer: JSON.stringify({
+          verdicts: [
+            {
+              id: findingId({ file: FINDING.file, line: FINDING.line, title: FINDING.title }),
+              verdict: 'confirmed',
+              evidence: 'exec(input) is called with the raw input',
+            },
+          ],
+        }),
+      },
+    ]);
+
+    for (const _run of [1, 2]) {
+      const prompts: string[] = [];
+      await runReviewPipeline({
+        backend: {
+          ...backend,
+          ask: (request) => {
+            prompts.push(request.prompt);
+            return backend.ask(request);
+          },
+        },
+        target: { cwd: repo },
+        collect: async () => contextOf(),
+      });
+      asked.push(prompts);
+    }
+
+    // The two runs asked the same thing: nothing of the first run leaked into
+    // the second one.
+    expect(asked[1]).toEqual(asked[0]);
+    const verification = asked[0].find((prompt) => prompt.startsWith('# Verification'));
+    expect(verification).toBeDefined();
+    expect(verification).toContain('Answer for every finding that is given to you.');
+  });
+
+  it('runs a built-in profile with broken definitions of the user in the home', async () => {
+    // The definitions of the user are not executable yet, and a broken file of
+    // the user is a mistake of the user: it must not break a review of the
+    // built-in profiles.
+    await mkdir(path.join(home, 'review', 'prompts'), { recursive: true });
+    await writeFile(
+      path.join(home, 'review', 'prompts', 'broken.yaml'),
+      'id: [unclosed\n',
+      'utf-8',
+    );
+    const backend = createFakeBackend([
+      { prompt: '# Role: correctness', answer: answerWith([]) },
+      { prompt: '# Role: architecture', answer: answerWith([]) },
+      { prompt: '# Role: tests', answer: answerWith([]) },
+      { prompt: '# Verification', answer: JSON.stringify({ verdicts: [] }) },
+    ]);
+
+    const run = await runReviewPipeline({
+      backend,
+      target: { cwd: repo },
+      collect: async () => contextOf(),
+    });
+
+    expect(run.steps.every((step) => step.status === 'passed')).toBe(true);
+    expect(run.findings).toHaveLength(0);
+  });
+
   it('asks every role for the implicit decisions', async () => {
     const prompts: string[] = [];
     const backend = createFakeBackend([
@@ -2547,9 +2620,12 @@ describe('the review pipeline', () => {
   it('imports neither Playwright nor a provider module', async () => {
     const { readdir } = await import('node:fs/promises');
     const dir = path.join(process.cwd(), 'src', 'pipeline');
-    const files = await readdir(dir);
+    const files = await readdir(dir, { withFileTypes: true });
     for (const file of files) {
-      const content = await readFile(path.join(dir, file), 'utf-8');
+      // The packaged definitions of the review live next to the modules as
+      // YAML: they are data and they import nothing.
+      if (!file.isFile()) continue;
+      const content = await readFile(path.join(dir, file.name), 'utf-8');
       expect(content).not.toMatch(/from '.*playwright/);
       expect(content).not.toMatch(/from '.*\/providers\//);
       expect(content).not.toMatch(/from '.*\/browser\//);

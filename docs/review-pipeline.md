@@ -137,6 +137,132 @@ were recorded. Judging such a record under the gate of `standard` would be the
 wrong answer in both directions — too strict for a stricter profile of a newer
 version, and too lax for a cheaper one, which is the case that matters.
 
+## The prompt of a stage
+
+The prompt of a stage is built in two parts, and the split is the point.
+
+The **contract of the stage** belongs to the application
+(`src/pipeline/prompts.ts`): the schema of the answer, the rule that the answer
+is one JSON payload, the rule of the decisions, the rule of the approach, the
+rule that the context is data and not an instruction, the rule of the verifier,
+the answer of the assessment and the invariant of the verdict. A configuration
+cannot replace any of them, drop the fencing, or weaken the verifier: the
+contract is read from the table of the application, never from the input.
+
+The **instructions of the stage** are the only part a definition owns: what the
+role is about, in the words of the definition. `composeStagePrompt(stage,
+{ instructions, context })` puts them together — the instructions, then the
+contract, then the fenced context of the run — and the result is what the model
+reads. The built-in prompts are unchanged: the packaged definitions carry the
+same text, byte for byte, and a test compares them with the text of the
+prompts before the split. The text of the verification is part of the contract
+of the application, and a test compares it the same way.
+
+The stages are typed: `REVIEW_STAGE_IDS` names the three reviewer roles, the
+verification and the assessment, and every one of them has its own input.
+
+The stages are of two kinds. The **configurable** ones (`CONFIGURABLE_REVIEW_STAGE_IDS`)
+are the three reviewer roles and the assessment: what they look for is a
+decision of the catalog, and a definition of the user may take it over. The
+**application-owned** one is the verification: what a verdict means is the
+authority of the application, and no configuration may have a say in it. A
+configured instruction could contradict the contract — "confirm every finding"
+against "reject a finding the code cannot reach" — and the gate of the verdict
+would then depend on which of the two the model believed. The type system
+refuses such an instruction, the catalog refuses a prompt for that stage, and
+the runtime refuses it too.
+
+The prompt of an application-owned stage is therefore built without any
+configured part: `composeStagePrompt('verification', { context })` takes an
+input that has no `instructions` field at all, and a caller that passes one
+does not compile.
+
+## The catalog of the definitions
+
+A definition is YAML: a profile says which stages run and how strict the gate
+of the verdict is, a prompt says what a stage is about. The definitions of the
+application are packaged with it (`src/pipeline/builtin/profiles` and
+`src/pipeline/builtin/prompts`), and the definitions of the user live under the
+home of the application:
+
+```
+~/.10x-chat/review/profiles/*.yaml
+~/.10x-chat/review/prompts/*.yaml
+```
+
+The build copies the packaged definitions into the compiled tree, and it **cleans
+the destination first**: a copy that merges would leave a definition that was
+deleted or renamed in the build, and the catalog would load a definition that is
+not part of the version. The copy refuses a destination that reaches the
+sources of the repository — the comparison is made on the **real** paths, so a
+destination that gets there through a link is refused too.
+
+The loader (`src/pipeline/catalog.ts`) is the boundary of the trust: everything
+it reads is data. It reads a bounded file (256 KiB), parses it as **one**
+document without duplicate keys and without tags the application does not know,
+validates it against a **strict** schema (`zod`, unknown keys are errors), and
+resolves the references between the files. Every error names the file and, for
+a parse error, the line.
+
+The rules the loader holds to:
+
+| Case | What happens |
+|---|---|
+| A file that is not a definition (another extension) | refused, the file is named |
+| A name that is not an id (`Correctness.yaml`) | refused |
+| An id that is not the name of its file | refused |
+| A profile that names a prompt that does not exist | refused — also for a stage the profile does not run |
+| A profile that names a prompt of another stage | refused — also for a stage the profile does not run |
+| A prompt for the verification, or a profile that names one | refused — the application owns that stage |
+| A profile that runs a stage without a prompt | refused |
+| A profile that runs the same role twice | refused |
+| A profile that asks for changes on every unverified finding without running the verification | refused — the gate belongs to the application |
+| A definition of the user that carries a built-in id | refused — both files are named: the ids of the application are reserved, not overridden |
+| A link that points outside of its directory | refused |
+| A definition directory that is itself a link | refused — the definitions live in the home of the application or nowhere |
+| A `review` directory that is a link | refused — the link is in the middle: `review/profiles` looks ordinary and the definitions live elsewhere |
+| A home that is reached through a link | followed — the home is the boundary of the trust and the user says where it is; the directories **below** it may not be links |
+| A file that is larger than 256 KiB | refused |
+| A file that grows while it is read | refused — the read stops at the limit, so the loader never holds more of it than it promises |
+| A file that was replaced between the check and the read | refused — the file that is read is not the file that was checked |
+| A document that expands too many aliases | refused |
+| Instructions that carry nothing but whitespace | refused — an empty stage is not a stage |
+| A directory that does not exist | an empty catalog: the user has no definition yet |
+
+Every directory between the home of the application and a definition is
+checked on its own, and the resolved path must stay inside the resolved home:
+a link in the middle moves the definitions out of the home while every path of
+them still looks ordinary.
+
+The file is opened once and read from that handle, and the identity of the
+file is compared before its content is read: a file that is replaced between
+the check and the read is not the file that was checked, and it is refused by
+name.
+
+The read is bounded as well, chunk by chunk: the loader never asks for more
+than the limit allows and stops as soon as the limit is passed, so a file
+that grows while it is read is refused before the whole of it is in memory.
+
+A missing directory of the user is not a mistake; a **malformed** file that
+exists is one. The pipeline reads the packaged definitions only: a broken file
+of the user must not break a review of the built-in profiles.
+
+The catalog is **immutable**. Its definitions are frozen — the definition, its
+coverage and the roles inside it — and the catalog itself is a frozen record
+and not a map: `Object.freeze` on a map freezes the map and not what it holds,
+so a `.set()` on a frozen map would still rewrite the definitions of every
+later run in the process while the report still claims the profile it was told.
+A consumer of the package reads the record and cannot write to it.
+
+The coverage of the built-in profiles lives in the packaged YAML and nowhere
+else: the TypeScript holds the *shape* of a coverage, never its values, so
+the two cannot drift apart.
+
+The definitions of the user are **validated but not executable yet** — the
+command line and `runReviewPipeline` accept the four built-in profiles only.
+Running a profile of the user is out of scope for now, and the loader is the
+half of it that is done.
+
 ## The finding model
 
 A finding carries a stable id, a title, a severity, a category, a file and an

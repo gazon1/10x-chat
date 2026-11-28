@@ -52,6 +52,17 @@ export {
   type NotebookLmOptions,
   registerKnowledgeProvider,
 } from './knowledge/index.js';
+export {
+  builtinReviewCatalog,
+  type LoadReviewCatalogOptions,
+  loadReviewCatalog,
+  type ReviewCatalog,
+  ReviewCatalogError,
+  type ReviewCatalogRecord,
+  type ReviewProfileDefinition,
+  type ReviewPromptDefinition,
+  stageInstructions,
+} from './pipeline/catalog.js';
 export { collectReviewContext, MAX_DIFF_CHARS } from './pipeline/context.js';
 export {
   decisionId,
@@ -68,6 +79,18 @@ export {
   REVIEW_PROFILE_COVERAGE,
   REVIEW_PROFILES,
 } from './pipeline/profiles.js';
+export {
+  APPLICATION_CONTRACT,
+  APPLICATION_OWNED_REVIEW_STAGE_IDS,
+  CONFIGURABLE_REVIEW_STAGE_IDS,
+  type ConfigurableReviewStageId,
+  type ConfigurableStagePromptInput,
+  composeStagePrompt,
+  isConfigurableStage,
+  REVIEW_STAGE_IDS,
+  type ReviewStageId,
+  type StagePromptInput,
+} from './pipeline/prompts.js';
 export { renderReviewReport } from './pipeline/report.js';
 export {
   persistRun,
@@ -87,6 +110,7 @@ export type {
   ReviewImprovement,
   ReviewImprovements,
   ReviewProfile,
+  ReviewProfileCoverage,
   ReviewRole,
   ReviewRun,
   ReviewTarget,

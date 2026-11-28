@@ -1,0 +1,15 @@
+version: 1
+id: critical
+summary: >-
+  the full review against the Issue that governs the change, with a stricter gate — a finding the verification leaves unverified asks for changes, whatever its severity
+coverage:
+  roles: [correctness, architecture, tests]
+  verification: true
+  assessment: true
+  settleEveryFinding: true
+  requiresIssue: true
+prompts:
+  correctness: correctness
+  architecture: architecture
+  tests: tests
+  assessment: assessment

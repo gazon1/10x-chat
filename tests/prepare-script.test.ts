@@ -55,7 +55,9 @@ describe('the packaging of a git install', () => {
   it('builds the distribution in prepare, so the binary exists after the install', () => {
     const scripts = packageJson().scripts as Record<string, string>;
     expect(scripts.prepare).toBe('node scripts/prepare.mjs');
-    expect(scripts.build).toBe('tsc -p tsconfig.build.json');
+    // The build compiles the code and copies the packaged review definitions
+    // next to it: a package without them cannot read its own profiles.
+    expect(scripts.build).toBe('tsc -p tsconfig.build.json && node scripts/copy-assets.mjs');
     // A git install has no dist/ in the repository: without prepare the binary
     // target does not exist and npm links no command.
     const ignored = readFileSync(path.join(REPO_ROOT, '.gitignore'), 'utf8').split('\n');

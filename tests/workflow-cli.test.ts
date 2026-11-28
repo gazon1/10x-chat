@@ -131,7 +131,9 @@ describe('the command of the workflow (CLI)', () => {
       expect(wait.code).toBe(1);
       expect(wait.output).toContain('Invalid --wait value');
     }
-  });
+    // The test starts the command line six times: it needs more than the
+    // usual budget of a test that runs one process.
+  }, 30_000);
 
   it('stops a workflow that waits for its agent', async () => {
     const home = await mkdtemp(path.join(os.tmpdir(), '10x-chat-workflow-cli-'));

@@ -1,0 +1,12 @@
+version: 1
+id: quick
+summary: >-
+  the correctness pass only — the architecture and tests passes, the verification of the findings and the advisory assessment are not run, so this review cannot approve a change
+coverage:
+  roles: [correctness]
+  verification: false
+  assessment: false
+  settleEveryFinding: false
+  requiresIssue: false
+prompts:
+  correctness: correctness

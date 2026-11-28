@@ -47,6 +47,21 @@ export function getWorkflowsDir(): string {
   return path.join(getAppDir(), 'workflows');
 }
 
+/**
+ * The review definitions of the user: ~/.10x-chat/review/profiles
+ *
+ * They are not the browser profiles of `~/.10x-chat/profiles` — those hold the
+ * cookies of a browser, and these hold the definitions of a review.
+ */
+export function getReviewProfilesDir(appDir: string = getAppDir()): string {
+  return path.join(appDir, 'review', 'profiles');
+}
+
+/** The review prompts of the user: ~/.10x-chat/review/prompts */
+export function getReviewPromptsDir(appDir: string = getAppDir()): string {
+  return path.join(appDir, 'review', 'prompts');
+}
+
 /** Workflow directory of a run: ~/.10x-chat/workflows/<id> */
 export function getWorkflowDir(workflowId: string): string {
   assertStoreId(workflowId, 'Workflow id');
