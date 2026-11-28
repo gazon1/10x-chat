@@ -130,6 +130,8 @@ A decision is not a defect. A defect you can prove is a finding; a trade-off the
 
 Every decision carries all of its fields: the previous behavior or the alternative, the evidence and the rationale, the consequence, the failure scenario or the unresolved risk, and the flag of the human. A decision that leaves one of them out is a broken answer, and the step of the role fails.
 
+The kind of a decision is one of four words: behavior_change, intended, implicit or assumption — a change of behavior that is observed, a decision that is stated, a decision that nobody asked for, or an assumption that nobody checked. The category of a finding (correctness, security, architecture, maintainability, tests, compatibility, scope, other) is not a kind of a decision: a decision about compatibility is still one of the four.
+
 Answer with an empty "decisions" array when the change decides nothing of consequence — a trivial change may skip the audit.`;
 
 /**

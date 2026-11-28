@@ -13,7 +13,9 @@ import {
  * The prompts of the built-in stages, as they were before the refactor.
  *
  * The fixture is the proof that the refactor changed nothing a model reads:
- * the same bytes, in the same order, with the same rules.
+ * the same bytes, in the same order, with the same rules. It is the baseline
+ * of the built-in prompts since then: a change to them is a change to what a
+ * model reads, and it shows here as a diff of the fixture.
  */
 const LEGACY = JSON.parse(
   readFileSync(path.join(import.meta.dirname, 'fixtures', 'legacy-review-prompts.json'), 'utf8'),

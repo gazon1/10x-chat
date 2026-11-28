@@ -683,7 +683,10 @@ export function parseReviewerFindings(text: string, role: ReviewRole): ParsedFin
   if (!answer) {
     return {
       findings: [],
-      invalid: ['the answer contains no JSON payload of findings', ...notes],
+      invalid: [
+        `the answer contains no JSON payload of findings${shapeOfTheAnswer(text)}`,
+        ...notes,
+      ],
     };
   }
   // A bare list is the answer of a reviewer that answered without the key.
@@ -697,7 +700,10 @@ export function parseReviewerFindings(text: string, role: ReviewRole): ParsedFin
     // findings is missing, and a missing key is not an empty list of findings.
     return {
       findings: [],
-      invalid: ['the answer contains no JSON payload of findings', ...notes],
+      invalid: [
+        `the answer contains no JSON payload of findings${shapeOfTheAnswer(text)}`,
+        ...notes,
+      ],
     };
   }
   // A findings field that is there and is not a list of findings is a
@@ -865,6 +871,20 @@ function kindNoteOf(value: unknown): string {
 }
 
 /**
+ * The shape of an answer that carries no payload.
+ *
+ * The note says what the answer looks like: how long it is and how it begins.
+ * A reviewer that answers in prose is a model that did not follow the format,
+ * and the report has to say that — the length and the first words are enough
+ * to tell it apart from an answer that was cut off.
+ */
+function shapeOfTheAnswer(text: string): string {
+  const flat = text.replace(/\s+/g, ' ').trim();
+  const head = flat.slice(0, 120);
+  return ` (${text.length} characters, the answer starts with "${head}${flat.length > 120 ? '…' : ''}")`;
+}
+
+/**
  * The comparable form of a decision — the words of it, in their order.
  *
  * The order matters: "A sends messages to B" and "B sends messages to A"
@@ -922,7 +942,10 @@ export function parseReviewerDecisions(text: string, role: ReviewRole): ParsedDe
   if (!answer) {
     return {
       decisions: [],
-      invalid: [...broken, 'the answer carries no decisions — the key is missing'],
+      invalid: [
+        ...broken,
+        `the answer carries no decisions — the key is missing${shapeOfTheAnswer(text)}`,
+      ],
     };
   }
   const entries = (answer.value as Record<string, unknown>).decisions as unknown[];
