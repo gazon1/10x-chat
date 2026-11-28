@@ -850,6 +850,21 @@ function decisionKindOf(value: unknown): DecisionKind | undefined {
 }
 
 /**
+ * The note of a kind that is not a kind.
+ *
+ * The note names the word the reviewer wrote: the kind of a decision is the
+ * one field of the audit that the model answers in prose, and a report that
+ * says only "unknown" does not say what the reviewer wrote. The word is the
+ * answer of the reviewer and carries nothing the report does not already
+ * carry.
+ */
+function kindNoteOf(value: unknown): string {
+  const text = textOf(value);
+  if (!text) return ' (the answer carries no kind)';
+  return `: "${text.length > 60 ? `${text.slice(0, 60)}…` : text}"`;
+}
+
+/**
  * The comparable form of a decision — the words of it, in their order.
  *
  * The order matters: "A sends messages to B" and "B sends messages to A"
@@ -932,7 +947,7 @@ function parseDecisionEntries(entries: unknown[], role: ReviewRole): ParsedDecis
     }
     const kind = decisionKindOf(value.kind);
     if (!kind) {
-      invalid.push(`decisions[${index}]: kind missing or unknown`);
+      invalid.push(`decisions[${index}]: kind missing or unknown${kindNoteOf(value.kind)}`);
       return;
     }
     const previous = textOf(value.previous);

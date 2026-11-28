@@ -6088,6 +6088,49 @@ instructions: |-
     expect(record.definition?.profileId).toBe('security-review');
     expect(record.definition?.prompts[0]?.id).toBe('security');
     expect(JSON.stringify(record.definition)).not.toContain('Look for security defects');
+
+    // The snapshot is private: the directory and the file belong to their
+    // owner alone. The write promises it, and only the mode of the file on
+    // the disk proves it.
+    expect((await stat(dir)).mode & 0o777).toBe(0o700);
+    expect((await stat(path.join(dir, 'definition.json'))).mode & 0o777).toBe(0o600);
+  });
+
+  it('does not replace the snapshot of another run in the same directory', async () => {
+    // Two runs that share a run directory would otherwise write two
+    // snapshots over each other, and the record of the run would describe a
+    // configuration that the snapshot does not hold.
+    await writeDefinition('profiles', 'security-review.yaml', USER_PROFILE);
+    await writeDefinition('prompts', 'security.yaml', USER_PROMPT);
+
+    const first = await runReviewPipeline({
+      backend: createFakeBackend([{ prompt: '# Role: correctness', answer: answerWith([]) }]),
+      target: { cwd: repo },
+      collect: async () => contextOf(),
+      profile: 'security-review',
+    });
+    const dir = path.join(home, 'reviews', first.id);
+    const before = await readFile(path.join(dir, 'definition.json'), 'utf-8');
+
+    // The same directory and another configuration: the snapshot of the first
+    // run stays, and the second run says that its snapshot is not stored.
+    await writeDefinition('profiles', 'two-roles.yaml', TWO_ROLES_PROFILE);
+    await writeDefinition('prompts', 'security-architecture.yaml', USER_ARCHITECTURE_PROMPT);
+    const second = await runReviewPipeline({
+      backend: createFakeBackend([
+        { prompt: '# Role: correctness', answer: answerWith([]) },
+        { prompt: '# Role: architecture', answer: answerWith([]) },
+      ]),
+      target: { cwd: repo },
+      collect: async () => contextOf(),
+      profile: 'two-roles',
+      runId: first.id,
+      runDir: dir,
+    });
+
+    expect(await readFile(path.join(dir, 'definition.json'), 'utf-8')).toBe(before);
+    expect(second.definition?.persisted).toBe(false);
+    expect(second.definition?.error).toContain('another run already stored a snapshot');
   });
 
   it('refuses a profile of the user that cannot be read, and names the file', async () => {

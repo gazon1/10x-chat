@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { chmod, mkdir, rename, rm, writeFile } from 'node:fs/promises';
+import { chmod, link, mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import type { AiBackend, BackendOutcome, BackendResponse } from '../backend/contract.js';
 import { fenceFor } from '../core/bundle.js';
@@ -1705,14 +1705,39 @@ async function persistDefinition(
   // directory never write the same file, and neither of them can move the
   // half-written file of the other onto the snapshot.
   const temporary = `${file}.${randomUUID()}.tmp`;
+  const content = `${JSON.stringify(snapshot, null, 2)}\n`;
   try {
     await mkdir(dir, { recursive: true, mode: 0o700 });
     if (process.platform !== 'win32') await chmod(dir, 0o700);
-    await writeFile(temporary, `${JSON.stringify(snapshot, null, 2)}\n`, {
+    await writeFile(temporary, content, {
       encoding: 'utf-8',
       mode: 0o600,
     });
-    await rename(temporary, file);
+    // The snapshot of a run directory belongs to that run: a second run with
+    // the same directory must not replace it. The link is the check and the
+    // write in one: it fails when the snapshot is already there, and the file
+    // that appears is the whole one.
+    try {
+      await link(temporary, file);
+    } catch (error) {
+      if (!isAlreadyThere(error)) throw error;
+      // The snapshot is already there. The run keeps it when it is the same
+      // configuration, it repairs it when it is broken, and it refuses to
+      // claim a snapshot of another run.
+      const existing = await readFile(file, 'utf-8').catch(() => undefined);
+      if (existing === content) {
+        // The same configuration: the snapshot of the other run is this one.
+      } else if (existing === undefined || !isSnapshotOfARun(existing)) {
+        // A broken snapshot: the run repairs it.
+        await rename(temporary, file);
+      } else {
+        return {
+          ...provenance,
+          persisted: false,
+          error: 'another run already stored a snapshot in this directory',
+        };
+      }
+    }
     if (process.platform !== 'win32') await chmod(file, 0o600);
   } catch (error) {
     // The temporary file is removed: a snapshot that could not be written must
@@ -1723,8 +1748,29 @@ async function persistDefinition(
       persisted: false,
       error: error instanceof Error ? error.message : String(error),
     };
+  } finally {
+    await rm(temporary, { force: true }).catch(() => undefined);
   }
   return provenance;
+}
+
+/** Whether an error says that the file is already there. */
+function isAlreadyThere(error: unknown): boolean {
+  return (
+    typeof error === 'object' &&
+    error !== null &&
+    (error as NodeJS.ErrnoException).code === 'EEXIST'
+  );
+}
+
+/** Whether a text is the snapshot of a run. */
+function isSnapshotOfARun(text: string): boolean {
+  try {
+    const value = JSON.parse(text) as { profileId?: unknown; hash?: unknown };
+    return typeof value?.profileId === 'string' && typeof value?.hash === 'string';
+  } catch {
+    return false;
+  }
 }
 
 /** Write a file of the run, readable by its owner only. */
