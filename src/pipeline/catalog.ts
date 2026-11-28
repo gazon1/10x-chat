@@ -22,12 +22,23 @@
  * belong to the application and live in `prompts.ts`.
  */
 
-import { lstatSync, readdirSync, readFileSync, realpathSync, statSync } from 'node:fs';
+import {
+  closeSync,
+  constants as fsConstants,
+  fstatSync,
+  lstatSync,
+  openSync,
+  readdirSync,
+  readFileSync,
+  realpathSync,
+  type Stats,
+  statSync,
+} from 'node:fs';
 import { createRequire } from 'node:module';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import type { z } from 'zod';
-import { getReviewProfilesDir, getReviewPromptsDir } from '../paths.js';
+import { getAppDir, getReviewProfilesDir, getReviewPromptsDir } from '../paths.js';
 import {
   type ConfigurableReviewStageId,
   isConfigurableStage,
@@ -186,11 +197,20 @@ function definitionSchemas() {
     .string()
     .regex(ID_PATTERN, 'an id is a name in lowercase letters, digits and dashes');
 
+  // A text that is only whitespace carries no instruction: it would be read
+  // as an empty stage. The text itself is never trimmed — the instructions of
+  // the application are byte for byte the ones that were packaged.
+  const textSchema = (what: string) =>
+    z
+      .string()
+      .min(1)
+      .refine((text) => text.trim().length > 0, `${what} carry nothing but whitespace`);
+
   const promptSchema = z.strictObject({
     version: z.literal(DEFINITION_VERSION),
     id: idSchema,
     stage: z.enum(REVIEW_STAGE_IDS),
-    instructions: z.string().min(1),
+    instructions: textSchema('the instructions'),
   });
 
   const coverageSchema = z.strictObject({
@@ -207,7 +227,7 @@ function definitionSchemas() {
   const profileSchema = z.strictObject({
     version: z.literal(DEFINITION_VERSION),
     id: idSchema,
-    summary: z.string().min(1),
+    summary: textSchema('the summary'),
     coverage: coverageSchema,
     prompts: z.strictObject({
       correctness: idSchema.optional(),
@@ -246,6 +266,93 @@ function isMissing(error: unknown): boolean {
 }
 
 /**
+ * The home of the application, resolved — the root of the definitions of the
+ * user.
+ *
+ * The home itself may be reached through a link: a user may keep the data of
+ * the application anywhere, and the link is the way they say so. The home is
+ * therefore resolved, and the resolved home is the root the definitions are
+ * compared with. A home that does not exist has no definitions.
+ */
+function resolvedHome(home: string): string | undefined {
+  try {
+    return realpathSync(home);
+  } catch (error) {
+    if (isMissing(error)) return undefined;
+    throw new ReviewCatalogError(`cannot be read — ${message(error)}`, home);
+  }
+}
+
+/**
+ * The directory of the definitions of the user, checked against the home.
+ *
+ * The home of the application is the boundary of the trust: the definitions
+ * of the user live in it or nowhere. The check is done on every directory
+ * between the two — the `review` directory and the `profiles` or `prompts`
+ * directory — because a link in the middle moves the definitions out of the
+ * home while every path of them still looks ordinary. A `review` that points
+ * elsewhere is refused the way a `profiles` that points elsewhere is
+ * refused.
+ *
+ * A directory that does not exist is not a mistake: the user has no
+ * definition yet.
+ */
+function userDefinitionDir(home: string, dir: string): string | undefined {
+  const root = resolvedHome(home);
+  if (root === undefined) return undefined;
+
+  const relative = path.relative(home, dir);
+  if (!relative || relative.startsWith('..')) {
+    throw new ReviewCatalogError('is not inside of the home of the application', dir);
+  }
+
+  let current = home;
+  for (const part of relative.split(path.sep)) {
+    current = path.join(current, part);
+    let stat: Stats;
+    try {
+      stat = lstatSync(current);
+    } catch (error) {
+      if (isMissing(error)) return undefined;
+      throw new ReviewCatalogError(`cannot be read — ${message(error)}`, current);
+    }
+    if (stat.isSymbolicLink()) {
+      throw new ReviewCatalogError(
+        'is a symbolic link — a definition directory may not point outside of the home of the application',
+        current,
+      );
+    }
+    if (!stat.isDirectory()) {
+      throw new ReviewCatalogError('is not a directory', current);
+    }
+  }
+
+  // The check above is on the path; this one is on the target of the path.
+  // A directory that was replaced by a link between the two checks resolves
+  // outside of the home, and it is refused here.
+  let resolved: string;
+  try {
+    resolved = realpathSync(current);
+  } catch (error) {
+    throw new ReviewCatalogError(`cannot be read — ${message(error)}`, current);
+  }
+  if (!resolved.startsWith(root + path.sep)) {
+    throw new ReviewCatalogError('points outside of the home of the application', current);
+  }
+  return current;
+}
+
+/** A definition file and the identity it had when the loader found it. */
+interface DefinitionFile {
+  /** The path of the file. */
+  path: string;
+  /** The device the file was on. */
+  dev: number;
+  /** The inode of the file. */
+  ino: number;
+}
+
+/**
  * The definition files of a directory.
  *
  * A directory that does not exist is an empty catalog — the user has no
@@ -253,7 +360,7 @@ function isMissing(error: unknown): boolean {
  * a file that is not a definition, a name that is not an id, a link that
  * points outside of the directory.
  */
-function definitionFiles(dir: string, required: boolean): string[] {
+function definitionFiles(dir: string, required: boolean): DefinitionFile[] {
   // The directory itself may not be a link. A link would make the trusted
   // root a directory outside of the home of the application, and the boundary
   // the loader holds would be a fiction: the files of the user would live
@@ -292,7 +399,7 @@ function definitionFiles(dir: string, required: boolean): string[] {
     throw new ReviewCatalogError(`cannot be read — ${message(error)}`, dir);
   }
 
-  const files: string[] = [];
+  const files: DefinitionFile[] = [];
   for (const entry of entries.sort()) {
     // A dotfile is not a definition: the editor of the user and the tools of
     // the repository leave them behind.
@@ -315,20 +422,61 @@ function definitionFiles(dir: string, required: boolean): string[] {
     if (!resolved.startsWith(root + path.sep)) {
       throw new ReviewCatalogError('points outside of its directory', file);
     }
-    if (!statSync(resolved).isFile()) {
+    let stat: Stats;
+    try {
+      stat = statSync(resolved);
+    } catch (error) {
+      throw new ReviewCatalogError(`cannot be read — ${message(error)}`, file);
+    }
+    if (!stat.isFile()) {
       throw new ReviewCatalogError('is not a regular file', file);
     }
-    files.push(file);
+    files.push({ path: file, dev: stat.dev, ino: stat.ino });
   }
   return files;
 }
 
-/** The text of a definition — bounded, because a definition is text. */
-function readDefinition(file: string): string {
-  if (statSync(file).size > MAX_DEFINITION_BYTES) {
-    throw new ReviewCatalogError(`is larger than the limit of ${MAX_DEFINITION_BYTES} bytes`, file);
+/**
+ * The text of a definition — bounded, because a definition is text.
+ *
+ * The file is opened once and read from that handle: a file that is replaced
+ * between the check and the read is not the file that was checked, and the
+ * identity of the file is compared before its content is read.
+ */
+function readDefinition(file: DefinitionFile): string {
+  let handle: number;
+  try {
+    handle = openSync(file.path, fsConstants.O_RDONLY);
+  } catch (error) {
+    throw new ReviewCatalogError(`cannot be read — ${message(error)}`, file.path);
   }
-  return readFileSync(file, 'utf8');
+  try {
+    const stat = fstatSync(handle);
+    if (!stat.isFile()) {
+      throw new ReviewCatalogError('is not a regular file', file.path);
+    }
+    if (stat.dev !== file.dev || stat.ino !== file.ino) {
+      throw new ReviewCatalogError('was replaced while it was being read', file.path);
+    }
+    if (stat.size > MAX_DEFINITION_BYTES) {
+      throw new ReviewCatalogError(
+        `is larger than the limit of ${MAX_DEFINITION_BYTES} bytes`,
+        file.path,
+      );
+    }
+    const text = readFileSync(handle, 'utf8');
+    // The size is checked on the text that was read too: a file that grows
+    // while it is read is still bounded.
+    if (Buffer.byteLength(text, 'utf8') > MAX_DEFINITION_BYTES) {
+      throw new ReviewCatalogError(
+        `is larger than the limit of ${MAX_DEFINITION_BYTES} bytes`,
+        file.path,
+      );
+    }
+    return text;
+  } finally {
+    closeSync(handle);
+  }
 }
 
 /**
@@ -338,12 +486,12 @@ function readDefinition(file: string): string {
  * a definition is a plain mapping, and everything else is either a mistake or
  * an attempt to run something.
  */
-function parseDefinition(file: string): unknown {
+function parseDefinition(file: DefinitionFile): unknown {
   const documents = yaml().parseAllDocuments(readDefinition(file), { uniqueKeys: true });
   if (documents.length !== 1) {
     throw new ReviewCatalogError(
       `holds ${documents.length} documents — a definition holds exactly one`,
-      file,
+      file.path,
     );
   }
   const document = documents[0];
@@ -351,7 +499,7 @@ function parseDefinition(file: string): unknown {
   if (problems.length > 0) {
     throw new ReviewCatalogError(
       `is not valid YAML — ${problems.map((problem) => problem.message.split('\n')[0]).join('; ')}`,
-      file,
+      file.path,
     );
   }
   try {
@@ -359,7 +507,7 @@ function parseDefinition(file: string): unknown {
   } catch (error) {
     // The aliases of a document are a resource, not a convenience: a document
     // that expands too many of them is refused, and it is refused by name.
-    throw new ReviewCatalogError(`cannot be read — ${message(error)}`, file);
+    throw new ReviewCatalogError(`cannot be read — ${message(error)}`, file.path);
   }
 }
 
@@ -424,45 +572,45 @@ function addDefinition<T extends { id: string; source: string }>(
  * application owns the verification, and a definition that claims it would be
  * a definition that contradicts the contract of the application.
  */
-function readPrompt(file: string, builtin: boolean): ReviewPromptDefinition {
-  const parsed = validate(schemas().promptSchema, parseDefinition(file), file);
+function readPrompt(file: DefinitionFile, builtin: boolean): ReviewPromptDefinition {
+  const parsed = validate(schemas().promptSchema, parseDefinition(file), file.path);
   if (!isConfigurableStage(parsed.stage)) {
     throw new ReviewCatalogError(
       `names the stage "${parsed.stage}", which the application owns — that stage takes no prompt of its own`,
-      file,
+      file.path,
     );
   }
   const prompt: ReviewPromptDefinition = {
     id: parsed.id,
     stage: parsed.stage,
     instructions: parsed.instructions,
-    source: file,
+    source: file.path,
     builtin,
   };
-  if (prompt.id !== expectedId(file)) {
+  if (prompt.id !== expectedId(file.path)) {
     throw new ReviewCatalogError(
-      `has the id "${prompt.id}", but the file is named "${expectedId(file)}"`,
-      file,
+      `has the id "${prompt.id}", but the file is named "${expectedId(file.path)}"`,
+      file.path,
     );
   }
   return prompt;
 }
 
 /** A profile definition, read from a file. */
-function readProfile(file: string, builtin: boolean): ReviewProfileDefinition {
-  const parsed = validate(schemas().profileSchema, parseDefinition(file), file);
+function readProfile(file: DefinitionFile, builtin: boolean): ReviewProfileDefinition {
+  const parsed = validate(schemas().profileSchema, parseDefinition(file), file.path);
   const profile: ReviewProfileDefinition = {
     id: parsed.id,
     summary: parsed.summary,
     coverage: parsed.coverage as ReviewProfileCoverage,
     prompts: parsed.prompts as Partial<Record<ReviewStageId, string>>,
-    source: file,
+    source: file.path,
     builtin,
   };
-  if (profile.id !== expectedId(file)) {
+  if (profile.id !== expectedId(file.path)) {
     throw new ReviewCatalogError(
-      `has the id "${profile.id}", but the file is named "${expectedId(file)}"`,
-      file,
+      `has the id "${profile.id}", but the file is named "${expectedId(file.path)}"`,
+      file.path,
     );
   }
   return profile;
@@ -502,12 +650,21 @@ export function loadReviewCatalog(options: LoadReviewCatalogOptions = {}): Revie
   }
 
   if (options.includeUser !== false) {
-    const home = options.home;
-    for (const file of definitionFiles(getReviewProfilesDir(home), false)) {
-      addDefinition(profiles, readProfile(file, false));
+    // The definitions of the user live under the home of the application, and
+    // every directory between the two is checked: a link in the middle moves
+    // them out of the home while every path of them still looks ordinary.
+    const home = options.home ?? getAppDir();
+    const profilesDir = userDefinitionDir(home, getReviewProfilesDir(home));
+    if (profilesDir) {
+      for (const file of definitionFiles(profilesDir, false)) {
+        addDefinition(profiles, readProfile(file, false));
+      }
     }
-    for (const file of definitionFiles(getReviewPromptsDir(home), false)) {
-      addDefinition(prompts, readPrompt(file, false));
+    const promptsDir = userDefinitionDir(home, getReviewPromptsDir(home));
+    if (promptsDir) {
+      for (const file of definitionFiles(promptsDir, false)) {
+        addDefinition(prompts, readPrompt(file, false));
+      }
     }
   }
 

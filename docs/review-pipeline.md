@@ -213,9 +213,22 @@ The rules the loader holds to:
 | A definition of the user that carries a built-in id | refused — both files are named: the ids of the application are reserved, not overridden |
 | A link that points outside of its directory | refused |
 | A definition directory that is itself a link | refused — the definitions live in the home of the application or nowhere |
+| A `review` directory that is a link | refused — the link is in the middle: `review/profiles` looks ordinary and the definitions live elsewhere |
+| A home that is reached through a link | followed — the home is the boundary of the trust and the user says where it is; the directories **below** it may not be links |
 | A file that is larger than 256 KiB | refused |
 | A document that expands too many aliases | refused |
+| Instructions that carry nothing but whitespace | refused — an empty stage is not a stage |
 | A directory that does not exist | an empty catalog: the user has no definition yet |
+
+Every directory between the home of the application and a definition is
+checked on its own, and the resolved path must stay inside the resolved home:
+a link in the middle moves the definitions out of the home while every path of
+them still looks ordinary.
+
+The file is opened once and read from that handle, and the identity of the
+file is compared before its content is read: a file that is replaced between
+the check and the read is not the file that was checked, and it is refused by
+name.
 
 A missing directory of the user is not a mistake; a **malformed** file that
 exists is one. The pipeline reads the packaged definitions only: a broken file

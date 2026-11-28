@@ -298,6 +298,61 @@ prompts:
     expect(() => loadReviewCatalog({ home })).toThrow(/is a symbolic link/);
   });
 
+  it('refuses a review directory that is a link', () => {
+    // The link is in the middle: `review/profiles` looks like an ordinary
+    // directory, and the definitions of the user would live outside of the
+    // home of the application.
+    const home = scratchHome();
+    const outside = path.join(scratchHome(), 'review');
+    mkdirSync(path.join(outside, 'prompts'), { recursive: true });
+    writeFileSync(path.join(outside, 'prompts', 'security.yaml'), USER_PROMPT);
+    symlinkSync(outside, path.join(home, 'review'));
+    expect(() => loadReviewCatalog({ home })).toThrow(/is a symbolic link/);
+  });
+
+  it('refuses a profiles directory that is a link', () => {
+    const home = scratchHome();
+    const outside = path.join(scratchHome(), 'profiles');
+    mkdirSync(outside, { recursive: true });
+    writeFileSync(path.join(outside, 'security.yaml'), USER_PROMPT);
+    mkdirSync(path.join(home, 'review'), { recursive: true });
+    symlinkSync(outside, path.join(home, 'review', 'profiles'));
+    expect(() => loadReviewCatalog({ home })).toThrow(/is a symbolic link/);
+  });
+
+  it('refuses a prompts directory that is a link', () => {
+    const home = scratchHome();
+    const outside = path.join(scratchHome(), 'prompts');
+    mkdirSync(outside, { recursive: true });
+    writeFileSync(path.join(outside, 'security.yaml'), USER_PROMPT);
+    mkdirSync(path.join(home, 'review'), { recursive: true });
+    symlinkSync(outside, path.join(home, 'review', 'prompts'));
+    expect(() => loadReviewCatalog({ home })).toThrow(/is a symbolic link/);
+  });
+
+  it('follows a home that is reached through a link', () => {
+    // The home is the boundary of the trust, and the user says where it is:
+    // a link to a home elsewhere is followed, and the definitions are read
+    // from the home it points to. The directories below the home may not be
+    // links — that is the other rule.
+    const real = homeWith({ 'prompts/security.yaml': USER_PROMPT });
+    const link = path.join(scratchHome(), 'linked-home');
+    symlinkSync(real, link);
+    const catalog = loadReviewCatalog({ home: link });
+    expect(catalog.prompts.security?.stage).toBe('correctness');
+  });
+
+  it('refuses instructions that carry nothing but whitespace', () => {
+    const home = homeWith({
+      'prompts/blank.yaml': `version: 1
+id: blank
+stage: correctness
+instructions: "   "
+`,
+    });
+    expect(() => loadReviewCatalog({ home })).toThrow(/whitespace/);
+  });
+
   it('refuses a definition that expands too many aliases', () => {
     // A billion laughs is not a configuration: the loader bounds the aliases
     // a document may expand.
