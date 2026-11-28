@@ -4,6 +4,7 @@ import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { createFakeBackend } from '../src/backend/index.js';
 import {
+  builtinReviewCatalog,
   type ReviewCatalog,
   ReviewCatalogError,
   type ReviewCatalogRecord,
@@ -231,6 +232,34 @@ describe('the plan of a run', () => {
 
     expect(Object.isFrozen(plan)).toBe(true);
     expect(Object.isFrozen(plan.stages)).toBe(true);
+    // The coverage of the packaged catalog is frozen by the loader, so the
+    // plan of a real run is immutable in every field it carries.
+    expect(Object.isFrozen(resolveReviewProfile(builtinReviewCatalog(), 'standard').coverage)).toBe(
+      true,
+    );
+  });
+
+  it('freezes every stage of the plan — the array alone does not freeze its elements', () => {
+    const plan = resolveReviewProfile(
+      catalogOf({
+        roles: ['correctness'],
+        verification: false,
+        assessment: false,
+        settleEveryFinding: false,
+        requiresIssue: false,
+      }),
+      'test',
+    );
+
+    const stage = plan.stages[0] as { instructions: string; kind: string };
+    expect(Object.isFrozen(stage)).toBe(true);
+    expect(() => {
+      stage.instructions = 'Modified instructions';
+    }).toThrow(TypeError);
+    expect(() => {
+      stage.kind = 'assessment';
+    }).toThrow(TypeError);
+    expect(stage.instructions).toContain('# Role: correctness');
   });
 
   it('refuses an unknown profile', () => {

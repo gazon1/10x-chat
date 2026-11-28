@@ -68,9 +68,9 @@ code, never installs dependencies and never executes refactoring.
 
 The stages of a review are **declared, not improvised**: the profile of the
 catalog says which stages run, and the pipeline resolves them into a **plan**
-before it asks anything. The plan is frozen — it is the snapshot of the run, and
-a consumer of the package cannot rewrite it while the report still claims the
-profile it was told.
+before it asks anything. The plan is frozen — the plan itself and every stage
+in it — it is the snapshot of the run, and a consumer of the package cannot
+rewrite it while the report still claims the profile it was told.
 
 The kinds of a stage are closed, and the application owns them:
 

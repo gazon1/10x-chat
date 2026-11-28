@@ -155,10 +155,13 @@ export function resolveReviewProfile(
     });
   }
 
+  // Every stage is frozen on its own: freezing the array alone leaves its
+  // elements writable, and a stage whose instructions a consumer rewrote
+  // would no longer be the stage the run was planned with.
   return Object.freeze({
     id: profile.id,
     summary: profile.summary,
     coverage: profile.coverage,
-    stages: Object.freeze(stages),
+    stages: Object.freeze(stages.map((stage) => Object.freeze(stage))),
   });
 }
