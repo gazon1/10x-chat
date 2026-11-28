@@ -284,6 +284,23 @@ The precedence is unambiguous:
 The built-in profiles keep their behaviour, their aliases and their default:
 `10x-chat review` without `--profile` still runs `standard`.
 
+## One id, one file
+
+The id of a definition is the name of its file, and **one id belongs to one
+file**. Two files that declare one id make that id **ambiguous**: the catalog
+cannot say which of them you meant, so the definition of that id leaves the
+catalog — a profile that names the prompt is refused, and a run that asks for
+the profile is refused with the reason.
+
+The rule is about the id and not about the order of the files: two files that
+claim one id are refused whichever of them is read first. The ids of the
+application are the exception — they are reserved, and a file of yours that
+carries one of them is a collision with a definition that exists and not an
+ambiguity: the built-in keeps the id and stays usable.
+
+`10x-chat review profiles validate` names every file that claims an id that
+another file claims too.
+
 ## What a definition may and may not do
 
 A YAML file configures **the instructions of the reviewer passes** and
@@ -354,6 +371,7 @@ installed package are the ones of its version.
 | `refers to the prompt "architecture" for the stage "correctness", and that prompt belongs to the stage "architecture"` | The prompt is used for the wrong stage. |
 | `runs the stage "tests" and names no prompt for it` | Every stage the profile runs needs a prompt. |
 | `has the id "standard", which is already defined by …` | The id belongs to the application. The built-in namespace is reserved. |
+| `has the id "security", which is declared by more than one file: …` | Two files declare one id. The id is ambiguous — the definition leaves the catalog, and the profile that names it is refused. |
 | `Invalid --profile value: security-review (… is not valid YAML …)` | The profile you asked for could not be read — the file and the problem are named. |
 | `Invalid --profile value: security-review (available: quick, standard, deep, critical, security-review)` | The id is not in the catalog. The available ids are listed. |
 

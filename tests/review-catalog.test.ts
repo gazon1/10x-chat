@@ -15,10 +15,12 @@ import { pathToFileURL } from 'node:url';
 import { afterEach, describe, expect, it } from 'vitest';
 import {
   builtinReviewCatalog,
+  inspectReviewCatalog,
   loadReviewCatalog,
   ReviewCatalogError,
   stageInstructions,
 } from '../src/pipeline/catalog.js';
+import { resolveCatalogProfile } from '../src/pipeline/profiles.js';
 
 const REPO_ROOT = path.join(import.meta.dirname, '..');
 
@@ -299,6 +301,89 @@ prompts:
     // that tries to take it.
     expect((error as Error).message).toContain('already defined by');
     expect((error as Error).message).toContain('standard.yaml');
+  });
+
+  it('refuses a prompt that two files declare', () => {
+    // The id of a definition is the name of its file, and a file that declares
+    // the id of another one still declares it: the catalog cannot say which of
+    // them the user meant, and a review that runs one of them runs a
+    // configuration nobody wrote.
+    const home = homeWith({
+      'profiles/security-review.yaml': USER_PROFILE,
+      'prompts/security.yaml': USER_PROMPT,
+      'prompts/security-custom.yaml': USER_PROMPT,
+    });
+    const { catalog, errors } = inspectReviewCatalog({ home });
+    expect(catalog.prompts.security).toBeUndefined();
+    // The profile that names it is refused as well, and the run that asks for
+    // that profile is told why it cannot have it.
+    expect(catalog.profiles['security-review']).toBeUndefined();
+    expect(() => resolveCatalogProfile(catalog, 'security-review', errors)).toThrow(
+      /declared by more than one file/,
+    );
+  });
+
+  it('refuses a profile that two files declare', () => {
+    const home = homeWith({
+      'profiles/aaa-other.yaml': USER_PROFILE,
+      'profiles/security-review.yaml': USER_PROFILE,
+      'prompts/security.yaml': USER_PROMPT,
+    });
+    const { catalog, errors } = inspectReviewCatalog({ home });
+    expect(catalog.profiles['security-review']).toBeUndefined();
+    expect(() => resolveCatalogProfile(catalog, 'security-review', errors)).toThrow(
+      /declared by more than one file/,
+    );
+  });
+
+  it('refuses an ambiguous id whichever file is read first', () => {
+    // The files are read in the order of their names, and the answer must not
+    // depend on it: the file that does not carry the id still declares it.
+    const first = homeWith({
+      'profiles/aaa.yaml': USER_PROFILE,
+      'profiles/security-review.yaml': USER_PROFILE,
+      'prompts/security.yaml': USER_PROMPT,
+    });
+    const last = homeWith({
+      'profiles/security-review.yaml': USER_PROFILE,
+      'profiles/zzz.yaml': USER_PROFILE,
+      'prompts/security.yaml': USER_PROMPT,
+    });
+    for (const home of [first, last]) {
+      const { catalog, errors } = inspectReviewCatalog({ home });
+      expect(catalog.profiles['security-review']).toBeUndefined();
+      expect(() => resolveCatalogProfile(catalog, 'security-review', errors)).toThrow(
+        /declared by more than one file/,
+      );
+    }
+  });
+
+  it('keeps the definitions of the user that are not ambiguous', () => {
+    // The tolerance is the point: a file of the user that is broken and that
+    // this run does not use does not break the run.
+    const home = homeWith({
+      'profiles/security-review.yaml': USER_PROFILE,
+      'prompts/security.yaml': USER_PROMPT,
+      'prompts/broken.yaml': 'id: [unclosed\n',
+    });
+    const { catalog, errors } = inspectReviewCatalog({ home });
+    expect(catalog.profiles['security-review']).toBeDefined();
+    expect(catalog.prompts.security).toBeDefined();
+    expect(errors).toHaveLength(1);
+  });
+
+  it('keeps the definition of the application when a file of the user claims its id', () => {
+    // The ids of the application are reserved: a file of the user that carries
+    // one of them is a collision with a definition that exists and not an
+    // ambiguity — the definition of the application keeps the id.
+    const home = homeWith({
+      'profiles/standard.yaml': USER_PROFILE.replace('security-review', 'standard'),
+      'prompts/correctness.yaml': USER_PROMPT.replace('id: security', 'id: correctness'),
+    });
+    const { catalog, errors } = inspectReviewCatalog({ home });
+    expect(catalog.profiles.standard?.builtin).toBe(true);
+    expect(catalog.prompts.correctness?.builtin).toBe(true);
+    expect(errors.filter((error) => /already defined by/.test(error.message))).toHaveLength(2);
   });
 
   it('refuses a link that points outside of its directory', () => {

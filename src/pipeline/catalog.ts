@@ -605,6 +605,73 @@ function expectedId(file: string): string {
 
 /* ── the catalog ─────────────────────────────────────────────────────── */
 
+/**
+ * The ids a set of files claims — an id and the files that declare it.
+ *
+ * The claims are counted and not the definitions: a file that is refused
+ * after it was read still declares the id it carries, and two files that
+ * declare one id make that id ambiguous even when one of them is the one
+ * that was kept.
+ */
+type Claims = Map<string, string[]>;
+
+/** The claims of one namespace — a file declares the id it carries. */
+function claimer(claims: Claims): (id: string, source: string) => void {
+  return (id, source) => {
+    const sources = claims.get(id);
+    if (sources) sources.push(source);
+    else claims.set(id, [source]);
+  };
+}
+
+/**
+ * The ids that more than one file declares.
+ *
+ * An id that two files claim is ambiguous: the catalog cannot say which of
+ * them the user meant, and a definition that runs one of them runs a
+ * configuration nobody wrote. The ids of the application are reserved: a file
+ * of the user that carries one of them is a collision with a definition that
+ * exists and not an ambiguity — the definition of the application keeps the
+ * id, and the file of the user is refused.
+ */
+function ambiguousIds(claims: Claims, builtin: ReadonlySet<string>): Set<string> {
+  const ambiguous = new Set<string>();
+  for (const [id, sources] of claims) {
+    if (sources.length > 1 && !builtin.has(id)) ambiguous.add(id);
+  }
+  return ambiguous;
+}
+
+/**
+ * Drop the definitions of the ambiguous ids and report them.
+ *
+ * The definition of an ambiguous id leaves the catalog: a profile that refers
+ * to it is refused, and a run that asks for it is refused. The error is about
+ * the file that carries the id — the one the catalog kept — so a caller that
+ * asks for that id is told why it cannot have it.
+ */
+function dropAmbiguous<T extends { id: string; source: string }>(
+  definitions: Map<string, T>,
+  claims: Claims,
+  ambiguous: ReadonlySet<string>,
+  problems: ReviewCatalogError[] | undefined,
+): void {
+  for (const id of ambiguous) {
+    const sources = claims.get(id) ?? [];
+    const definition = definitions.get(id);
+    const source = definition?.source ?? sources[0] ?? 'catalog';
+    const others = sources.filter((file) => file !== source);
+    fail(
+      problems,
+      new ReviewCatalogError(
+        `has the id "${id}", which is declared by more than one file: ${others.join(', ')}`,
+        source,
+      ),
+    );
+    definitions.delete(id);
+  }
+}
+
 /** What a catalog is loaded with. */
 export interface LoadReviewCatalogOptions {
   /**
@@ -724,8 +791,13 @@ function readPrompt(
   file: DefinitionFile,
   builtin: boolean,
   readChunk: DefinitionChunkReader,
+  claim?: (id: string, source: string) => void,
 ): ReviewPromptDefinition {
   const parsed = validate(schemas().promptSchema, parseDefinition(file, readChunk), file.path);
+  // The id is claimed as soon as the document is understood: a file that is
+  // refused after this — a name that does not match the id, a stage the
+  // application owns — still declares the id it carries.
+  claim?.(parsed.id, file.path);
   if (!isConfigurableStage(parsed.stage)) {
     throw new ReviewCatalogError(
       `names the stage "${parsed.stage}", which the application owns — that stage takes no prompt of its own`,
@@ -753,8 +825,10 @@ function readProfile(
   file: DefinitionFile,
   builtin: boolean,
   readChunk: DefinitionChunkReader,
+  claim?: (id: string, source: string) => void,
 ): ReviewProfileDefinition {
   const parsed = validate(schemas().profileSchema, parseDefinition(file, readChunk), file.path);
+  claim?.(parsed.id, file.path);
   const profile: ReviewProfileDefinition = {
     id: parsed.id,
     summary: parsed.summary,
@@ -787,25 +861,33 @@ export function loadReviewCatalog(options: LoadReviewCatalogOptions = {}): Revie
   // them is a reference to a broken definition, and not to a missing one.
   const invalidPrompts = new Set<string>();
   const invalidProfiles = new Set<string>();
+  // The ids every file claims: a file that is refused still claims the id it
+  // declares, and an id that two files claim is ambiguous.
+  const profileClaims: Claims = new Map();
+  const promptClaims: Claims = new Map();
+  const claimProfile = claimer(profileClaims);
+  const claimPrompt = claimer(promptClaims);
   const readChunk = options.readChunk ?? readFileChunk;
 
   for (const file of filesOf(path.join(builtinDir(), 'prompts'), true, problems)) {
     try {
-      addDefinition(prompts, readPrompt(file, true, readChunk));
+      addDefinition(prompts, readPrompt(file, true, readChunk, claimPrompt));
     } catch (error) {
       fail(problems, error);
       invalidPrompts.add(expectedId(file.path));
     }
   }
+  const builtinPromptIds = new Set(prompts.keys());
 
   for (const file of filesOf(path.join(builtinDir(), 'profiles'), true, problems)) {
     try {
-      addDefinition(profiles, readProfile(file, true, readChunk));
+      addDefinition(profiles, readProfile(file, true, readChunk, claimProfile));
     } catch (error) {
       fail(problems, error);
       invalidProfiles.add(expectedId(file.path));
     }
   }
+  const builtinProfileIds = new Set(profiles.keys());
 
   // The built-in ids are reserved: the profiles of the application are exactly
   // the ones the type of a profile names, and a missing one is a broken
@@ -838,7 +920,7 @@ export function loadReviewCatalog(options: LoadReviewCatalogOptions = {}): Revie
     options.beforeRead?.();
     for (const file of profileFiles) {
       try {
-        addDefinition(profiles, readProfile(file, false, readChunk));
+        addDefinition(profiles, readProfile(file, false, readChunk, claimProfile));
       } catch (error) {
         fail(problems, error);
         invalidProfiles.add(expectedId(file.path));
@@ -846,7 +928,7 @@ export function loadReviewCatalog(options: LoadReviewCatalogOptions = {}): Revie
     }
     for (const file of promptFiles) {
       try {
-        addDefinition(prompts, readPrompt(file, false, readChunk));
+        addDefinition(prompts, readPrompt(file, false, readChunk, claimPrompt));
       } catch (error) {
         fail(problems, error);
         invalidPrompts.add(expectedId(file.path));
@@ -854,7 +936,17 @@ export function loadReviewCatalog(options: LoadReviewCatalogOptions = {}): Revie
     }
   }
 
-  resolveProfiles(profiles, prompts, problems, invalidPrompts);
+  // An id that more than one file declares is ambiguous: the catalog cannot
+  // say which of them the user meant. The definition of such an id leaves the
+  // catalog — a profile that refers to it is refused, and a run that asks for
+  // it is refused — while a definition that is broken and that nobody uses
+  // stays tolerated.
+  const ambiguousProfiles = ambiguousIds(profileClaims, builtinProfileIds);
+  const ambiguousPrompts = ambiguousIds(promptClaims, builtinPromptIds);
+  dropAmbiguous(profiles, profileClaims, ambiguousProfiles, problems);
+  dropAmbiguous(prompts, promptClaims, ambiguousPrompts, problems);
+
+  resolveProfiles(profiles, prompts, problems, invalidPrompts, ambiguousPrompts);
   return { profiles: recordOf(orderProfiles(profiles)), prompts: recordOf(prompts) };
 }
 
@@ -926,10 +1018,11 @@ function resolveProfiles(
   prompts: Map<string, ReviewPromptDefinition>,
   problems?: ReviewCatalogError[],
   invalidPrompts?: Set<string>,
+  ambiguousPrompts?: Set<string>,
 ): void {
   for (const profile of profiles.values()) {
     try {
-      resolveProfile(profile, prompts, invalidPrompts);
+      resolveProfile(profile, prompts, invalidPrompts, ambiguousPrompts);
     } catch (error) {
       fail(problems, error);
       // A profile whose references do not resolve is not a profile: it leaves
@@ -945,6 +1038,7 @@ function resolveProfile(
   profile: ReviewProfileDefinition,
   prompts: Map<string, ReviewPromptDefinition>,
   invalidPrompts?: Set<string>,
+  ambiguousPrompts?: Set<string>,
 ): void {
   // Every reference the profile declares must be sound — also the ones of a
   // stage the profile does not run. A broken reference is a mistake nobody
@@ -964,9 +1058,11 @@ function resolveProfile(
     const prompt = prompts.get(promptId);
     if (!prompt) {
       throw new ReviewCatalogError(
-        invalidPrompts?.has(promptId)
-          ? `refers to the prompt "${promptId}" of the stage "${stage}", and that prompt could not be read`
-          : `refers to the prompt "${promptId}" of the stage "${stage}", and no such prompt is defined`,
+        ambiguousPrompts?.has(promptId)
+          ? `refers to the prompt "${promptId}" of the stage "${stage}", and that prompt is declared by more than one file`
+          : invalidPrompts?.has(promptId)
+            ? `refers to the prompt "${promptId}" of the stage "${stage}", and that prompt could not be read`
+            : `refers to the prompt "${promptId}" of the stage "${stage}", and no such prompt is defined`,
         profile.source,
       );
     }

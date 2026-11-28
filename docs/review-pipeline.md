@@ -259,6 +259,7 @@ The rules the loader holds to:
 | A file that is not a definition (another extension) | refused, the file is named |
 | A name that is not an id (`Correctness.yaml`) | refused |
 | An id that is not the name of its file | refused |
+| An id that two files declare | refused — the id is ambiguous: the definition leaves the catalog, the profile that names it is refused and the run that asks for it is refused |
 | A profile that names a prompt that does not exist | refused — also for a stage the profile does not run |
 | A profile that names a prompt of another stage | refused — also for a stage the profile does not run |
 | A prompt for the verification, or a profile that names one | refused — the application owns that stage |

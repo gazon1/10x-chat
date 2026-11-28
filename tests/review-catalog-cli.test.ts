@@ -133,6 +133,26 @@ describe('the catalog commands of the review', () => {
     expect(broken.output).toContain('wrong.yaml');
   });
 
+  it('refuses an id that two files declare and names it', async () => {
+    // The id of a definition is the name of its file, and two files that
+    // declare one id make it ambiguous: the definition leaves the catalog, and
+    // the validator names the files that claim it.
+    await writeDefinition('profiles', 'security-review.yaml', USER_PROFILE);
+    await writeDefinition('prompts', 'security.yaml', USER_PROMPT);
+    await writeDefinition('prompts', 'security-custom.yaml', USER_PROMPT);
+
+    const { output, code } = await run(['profiles', 'validate']);
+    expect(code).toBe(1);
+    expect(output).toContain('declared by more than one file');
+    expect(output).toContain('security-custom.yaml');
+
+    // The ambiguous prompt is not in the catalog any more: only the prompts
+    // that can be used are listed.
+    const prompts = await run(['prompts', 'list']);
+    expect(prompts.code).toBe(0);
+    expect(prompts.output).not.toContain('security');
+  });
+
   it('lists the prompts and shows the instructions of one of them', async () => {
     await writeDefinition('prompts', 'security.yaml', USER_PROMPT);
 
