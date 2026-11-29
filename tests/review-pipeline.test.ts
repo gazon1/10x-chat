@@ -2,6 +2,7 @@ import {
   chmod,
   mkdir,
   mkdtemp,
+  readdir,
   readFile,
   rm,
   stat,
@@ -551,6 +552,52 @@ describe('the review pipeline', () => {
     expect(run.steps.find((step) => step.id === 'review-architecture')?.status).toBe('passed');
     expect(run.decisions).toHaveLength(1);
     expect(run.decisions[0].kind).toBe('behavior_change');
+  });
+
+  it('takes the kind of a phrase that carries one family of a kind', () => {
+    // Observed against the real backend: a reviewer answers "an explicit
+    // behavioral change" and "an intentional decision" — the kind of the
+    // schema, written as a phrase. The family of the kind is read when it is
+    // the only one the phrase carries; the union of the kinds carries all of
+    // them and stays the example of the schema.
+    const phrases: Array<[string, string]> = [
+      ['an explicit behavioral change', 'behavior_change'],
+      ['intentional', 'intended'],
+      ['an implicit decision', 'implicit'],
+      ['an unverified assumption', 'assumption'],
+      // The head of the phrase is its kind: an implicit assumption is an
+      // assumption.
+      ['an implicit assumption', 'assumption'],
+      ['the intended behavior change', 'behavior_change'],
+    ];
+
+    for (const [kind, expected] of phrases) {
+      const parsed = parseReviewerDecisions(
+        answerWithDecisions([{ ...DECISION, kind }]),
+        'architecture',
+      );
+
+      expect(parsed.invalid).toHaveLength(0);
+      expect(parsed.decisions[0]?.kind).toBe(expected);
+    }
+  });
+
+  it('does not take the union of the kinds as a kind', () => {
+    // The union is the example of the schema — with a separator and without
+    // one. Neither of them is a kind, and a decision that carries one fails
+    // the step of its role.
+    for (const kind of [
+      'behavior_change|intended|implicit|assumption',
+      'behavior_change intended implicit assumption',
+    ]) {
+      const parsed = parseReviewerDecisions(
+        answerWithDecisions([{ ...DECISION, kind }]),
+        'architecture',
+      );
+
+      expect(parsed.decisions).toHaveLength(0);
+      expect(parsed.invalid[0]).toContain('kind missing or unknown');
+    }
   });
 
   it('takes the answer that comes last when an example of the format comes first', () => {
@@ -5052,7 +5099,8 @@ describe('the review profiles', () => {
 
   it('cannot pass a quick review off as an approval', async () => {
     // The correctness pass found nothing, and the change still is not
-    // approved: the missing stages are the reason, and the report says so.
+    // approved: the coverage of the profile is the reason — it verifies
+    // nothing — and the report names the stages it does not run.
     const run = await runReviewPipeline({
       backend: createFakeBackend(CLEAN),
       target: { cwd: repo },
@@ -5061,7 +5109,7 @@ describe('the review profiles', () => {
     });
 
     expect(run.verdict).toBe('REQUEST CHANGES');
-    expect(run.verdictReason).toContain('review-architecture');
+    expect(run.verdictReason).toContain('does not verify the findings');
     expect(run.report).toContain('cannot approve a change');
     expect(run.report).toContain('| review-architecture | `backend.ask(architecture)` | SKIPPED |');
   });
@@ -5176,6 +5224,35 @@ describe('the review profiles', () => {
     expect(run.verdict).toBe('REQUEST CHANGES');
     expect(run.verdictReason).toContain('critical');
     expect(run.verdictReason).toContain('no Issue');
+  });
+
+  it('asks nothing when a profile that demands the Issue has none', async () => {
+    // The command line refuses such a run before it starts, and the pipeline
+    // refuses it too: the reviewers would judge the change against nothing,
+    // and the model is not asked at all.
+    const asked: string[] = [];
+    const backend = createFakeBackend(CLEAN);
+    const counting = {
+      ...backend,
+      ask: (request: Parameters<typeof backend.ask>[0]) => {
+        asked.push(request.prompt);
+        return backend.ask(request);
+      },
+    };
+
+    const run = await runReviewPipeline({
+      backend: counting,
+      target: { cwd: repo },
+      collect: async () => contextOf(),
+      profile: 'critical',
+    });
+
+    expect(asked).toEqual([]);
+    const byId = new Map(run.steps.map((step) => [step.id, step]));
+    expect(byId.get('review-correctness')?.status).toBe('skipped');
+    expect(byId.get('review-correctness')?.detail).toContain('no Issue');
+    expect(byId.get('verify-findings')?.status).toBe('skipped');
+    expect(run.verdict).toBe('REQUEST CHANGES');
   });
 
   it('refuses a profile that is not one of the four at the pipeline boundary', async () => {
@@ -5869,5 +5946,618 @@ describe('the review profiles', () => {
       expect(run.report).toContain('| review-correctness | ');
       expect(run.report).toContain('| 2 |');
     });
+  });
+});
+
+describe('the profiles of the user and the provenance of a run', () => {
+  /** A profile of the user and the prompt it names. */
+  const USER_PROFILE = `version: 1
+id: security-review
+summary: the security pass
+coverage:
+  roles: [correctness]
+  verification: true
+  assessment: false
+  settleEveryFinding: false
+  requiresIssue: false
+prompts:
+  correctness: security
+`;
+
+  const USER_PROMPT = `version: 1
+id: security
+stage: correctness
+instructions: |-
+  # Role: correctness
+
+  Look for security defects and nothing else.
+`;
+
+  /** A profile of the user that runs two passes, each with a prompt of its own. */
+  const TWO_ROLES_PROFILE = `version: 1
+id: two-roles
+summary: two passes of the user
+coverage:
+  roles: [correctness, architecture]
+  verification: false
+  assessment: false
+  settleEveryFinding: false
+  requiresIssue: false
+prompts:
+  correctness: security
+  architecture: security-architecture
+`;
+
+  const USER_ARCHITECTURE_PROMPT = `version: 1
+id: security-architecture
+stage: architecture
+instructions: |-
+  # Role: architecture
+
+  The original architecture instructions.
+`;
+
+  const EDITED_ARCHITECTURE_PROMPT = `version: 1
+id: security-architecture
+stage: architecture
+instructions: |-
+  # Role: architecture
+
+  The edited architecture instructions.
+`;
+
+  /** Write a definition of the user under the home of the application. */
+  async function writeDefinition(
+    kind: 'profiles' | 'prompts',
+    name: string,
+    content: string,
+  ): Promise<void> {
+    const dir = path.join(home, 'review', kind);
+    await mkdir(dir, { recursive: true });
+    await writeFile(path.join(dir, name), content, 'utf-8');
+  }
+
+  /** A backend that records every request it is asked. */
+  function recording(rules: Parameters<typeof createFakeBackend>[0]) {
+    const backend = createFakeBackend(rules);
+    const prompts: string[] = [];
+    return {
+      prompts,
+      backend: {
+        ...backend,
+        ask: (request: Parameters<typeof backend.ask>[0]) => {
+          prompts.push(request.prompt);
+          return backend.ask(request);
+        },
+      },
+    };
+  }
+
+  it('runs a profile of the user with the prompt of the user', async () => {
+    await writeDefinition('profiles', 'security-review.yaml', USER_PROFILE);
+    await writeDefinition('prompts', 'security.yaml', USER_PROMPT);
+    const { backend, prompts } = recording([
+      { prompt: '# Role: correctness', answer: answerWith([]) },
+      { prompt: '# Verification', answer: JSON.stringify({ verdicts: [] }) },
+    ]);
+
+    const run = await runReviewPipeline({
+      backend,
+      target: { cwd: repo },
+      collect: async () => contextOf(),
+      profile: 'security-review',
+    });
+
+    expect(run.profile).toBe('security-review');
+    // The pass was asked with the instructions of the user.
+    expect(prompts[0]).toContain('Look for security defects and nothing else.');
+    // The report names the profile and the provenance of the run.
+    expect(run.report).toContain('- Profile: security-review');
+    expect(run.report).toContain('## Provenance');
+    expect(run.report).toContain('Definitions: security-review (user)');
+  });
+
+  it('approves a change with a profile that runs one pass and verifies the findings', async () => {
+    // The coverage of the profile decides what the run may approve: the
+    // stages it omits are its coverage and not unfinished work.
+    await writeDefinition('profiles', 'security-review.yaml', USER_PROFILE);
+    await writeDefinition('prompts', 'security.yaml', USER_PROMPT);
+
+    const run = await runReviewPipeline({
+      backend: createFakeBackend([
+        { prompt: '# Role: correctness', answer: answerWith([]) },
+        { prompt: '# Verification', answer: JSON.stringify({ verdicts: [] }) },
+      ]),
+      target: { cwd: repo },
+      collect: async () => contextOf(),
+      profile: 'security-review',
+    });
+
+    expect(run.verdict).toBe('APPROVE');
+    // The stages the profile omits are in the record — and they are not
+    // unfinished work: the review is not incomplete.
+    const byId = new Map(run.steps.map((step) => [step.id, step]));
+    expect(byId.get('review-architecture')?.status).toBe('skipped');
+    expect(byId.get('review-architecture')?.omittedByProfile).toBe(true);
+    expect(byId.get('review-tests')?.omittedByProfile).toBe(true);
+    expect(run.report).not.toContain('the review is incomplete');
+    expect(run.report).not.toContain('The audit is incomplete');
+  });
+
+  it('stores the snapshot of the configuration with the run', async () => {
+    await writeDefinition('profiles', 'security-review.yaml', USER_PROFILE);
+    await writeDefinition('prompts', 'security.yaml', USER_PROMPT);
+
+    const run = await runReviewPipeline({
+      backend: createFakeBackend([{ prompt: '# Role: correctness', answer: answerWith([]) }]),
+      target: { cwd: repo },
+      collect: async () => contextOf(),
+      profile: 'security-review',
+    });
+
+    const dir = path.join(home, 'reviews', run.id);
+    const snapshot = JSON.parse(await readFile(path.join(dir, 'definition.json'), 'utf-8')) as {
+      profileId: string;
+      hash: string;
+      prompts: Array<{ id: string; instructions: string; hash: string }>;
+    };
+    expect(snapshot.profileId).toBe('security-review');
+    expect(snapshot.hash).toMatch(/^[0-9a-f]{64}$/);
+    expect(snapshot.prompts[0]?.id).toBe('security');
+    // The snapshot holds the exact text the stage was asked with.
+    expect(snapshot.prompts[0]?.instructions).toContain(
+      'Look for security defects and nothing else.',
+    );
+
+    // The record of the run carries the provenance and not the text: the
+    // report names the ids and the hashes, and nothing else.
+    const record = JSON.parse(await readFile(path.join(dir, 'review.json'), 'utf-8')) as {
+      definition?: { profileId: string; prompts: Array<{ id: string; hash: string }> };
+    };
+    expect(record.definition?.profileId).toBe('security-review');
+    expect(record.definition?.prompts[0]?.id).toBe('security');
+    expect(JSON.stringify(record.definition)).not.toContain('Look for security defects');
+
+    // The snapshot is private: the directory and the file belong to their
+    // owner alone. The write promises it, and only the mode of the file on
+    // the disk proves it.
+    expect((await stat(dir)).mode & 0o777).toBe(0o700);
+    expect((await stat(path.join(dir, 'definition.json'))).mode & 0o777).toBe(0o600);
+  });
+
+  it('does not replace the snapshot of another run in the same directory', async () => {
+    // Two runs that share a run directory would otherwise write two
+    // snapshots over each other, and the record of the run would describe a
+    // configuration that the snapshot does not hold.
+    await writeDefinition('profiles', 'security-review.yaml', USER_PROFILE);
+    await writeDefinition('prompts', 'security.yaml', USER_PROMPT);
+
+    const first = await runReviewPipeline({
+      backend: createFakeBackend([{ prompt: '# Role: correctness', answer: answerWith([]) }]),
+      target: { cwd: repo },
+      collect: async () => contextOf(),
+      profile: 'security-review',
+    });
+    const dir = path.join(home, 'reviews', first.id);
+    const before = await readFile(path.join(dir, 'definition.json'), 'utf-8');
+
+    // The same directory and another configuration: the snapshot of the first
+    // run stays, and the second run says that its snapshot is not stored.
+    await writeDefinition('profiles', 'two-roles.yaml', TWO_ROLES_PROFILE);
+    await writeDefinition('prompts', 'security-architecture.yaml', USER_ARCHITECTURE_PROMPT);
+    const second = await runReviewPipeline({
+      backend: createFakeBackend([
+        { prompt: '# Role: correctness', answer: answerWith([]) },
+        { prompt: '# Role: architecture', answer: answerWith([]) },
+      ]),
+      target: { cwd: repo },
+      collect: async () => contextOf(),
+      profile: 'two-roles',
+      runId: first.id,
+      runDir: dir,
+    });
+
+    expect(await readFile(path.join(dir, 'definition.json'), 'utf-8')).toBe(before);
+    expect(second.definition?.persisted).toBe(false);
+    expect(second.definition?.error).toContain('another run already stored a snapshot');
+  });
+
+  it('writes nothing into the directory of another run', async () => {
+    // The directory of a run belongs to the run that published its snapshot.
+    // A second run with another configuration asks nothing and writes
+    // nothing into it: the record of the first run is evidence too.
+    await writeDefinition('profiles', 'security-review.yaml', USER_PROFILE);
+    await writeDefinition('prompts', 'security.yaml', USER_PROMPT);
+    await writeDefinition('profiles', 'two-roles.yaml', TWO_ROLES_PROFILE);
+    await writeDefinition('prompts', 'security-architecture.yaml', USER_ARCHITECTURE_PROMPT);
+
+    const first = await runReviewPipeline({
+      backend: createFakeBackend([{ prompt: '# Role: correctness', answer: answerWith([]) }]),
+      target: { cwd: repo },
+      collect: async () => contextOf(),
+      profile: 'security-review',
+    });
+    const dir = path.join(home, 'reviews', first.id);
+    const record = await readFile(path.join(dir, 'review.json'), 'utf-8');
+    const report = await readFile(path.join(dir, 'report.md'), 'utf-8');
+
+    const { backend, prompts } = recording([
+      { prompt: '# Role: correctness', answer: answerWith([]) },
+      { prompt: '# Role: architecture', answer: answerWith([]) },
+    ]);
+    const second = await runReviewPipeline({
+      backend,
+      target: { cwd: repo },
+      collect: async () => contextOf(),
+      profile: 'two-roles',
+      runId: first.id,
+      runDir: dir,
+    });
+
+    // The model is asked nothing: a run that judged nothing asks nothing.
+    expect(prompts).toEqual([]);
+    // The record of the other run is untouched.
+    expect(await readFile(path.join(dir, 'review.json'), 'utf-8')).toBe(record);
+    expect(await readFile(path.join(dir, 'report.md'), 'utf-8')).toBe(report);
+    // The run says why it refused the directory, and it does not approve.
+    expect(second.definition?.persisted).toBe(false);
+    expect(second.verdict).toBe('REQUEST CHANGES');
+    expect(second.report).toContain('the snapshot of another run');
+  });
+
+  it('repairs a snapshot that parses but does not hold a configuration', async () => {
+    // A file that is not JSON is a broken snapshot, and so is a file that is
+    // JSON and that carries nothing of a configuration: the stages and the
+    // prompts of the run are missing from it, and it cannot reproduce what it
+    // claims. Such a file is repaired, not taken for the snapshot of another
+    // run.
+    const runDir = path.join(home, 'reviews', 'partial-run');
+    await mkdir(runDir, { recursive: true });
+    await writeFile(
+      path.join(runDir, 'definition.json'),
+      JSON.stringify({ profileId: 'old', hash: 'abc' }),
+      'utf-8',
+    );
+
+    const run = await runReviewPipeline({
+      backend: createFakeBackend([{ prompt: '# Role: correctness', answer: answerWith([]) }]),
+      target: { cwd: repo },
+      collect: async () => contextOf(),
+      runDir,
+    });
+
+    expect(run.definition?.persisted).toBe(true);
+    const snapshot = JSON.parse(await readFile(path.join(runDir, 'definition.json'), 'utf-8')) as {
+      profileId: string;
+      stages: unknown[];
+      prompts: unknown[];
+    };
+    expect(snapshot.profileId).toBe('standard');
+    expect(snapshot.stages.length).toBeGreaterThan(0);
+    expect(snapshot.prompts.length).toBeGreaterThan(0);
+  });
+
+  it('repairs a broken snapshot once when two runs repair it at the same time', async () => {
+    // Two runs that repair the same broken snapshot at the same time must
+    // not write over each other: the repair is published the way a first
+    // publication is — exclusively — so the first one wins and the other one
+    // says that its snapshot is not stored. A run never claims a snapshot
+    // that the disk does not hold.
+    await writeDefinition('profiles', 'security-review.yaml', USER_PROFILE);
+    await writeDefinition('prompts', 'security.yaml', USER_PROMPT);
+    await writeDefinition('profiles', 'two-roles.yaml', TWO_ROLES_PROFILE);
+    await writeDefinition('prompts', 'security-architecture.yaml', USER_ARCHITECTURE_PROMPT);
+    const dir = path.join(home, 'reviews', 'repairing-run');
+    await mkdir(dir, { recursive: true });
+    await writeFile(path.join(dir, 'definition.json'), '{ this is not json', 'utf-8');
+
+    const [one, other] = await Promise.all([
+      runReviewPipeline({
+        backend: createFakeBackend([{ prompt: '# Role: correctness', answer: answerWith([]) }]),
+        target: { cwd: repo },
+        collect: async () => contextOf(),
+        profile: 'security-review',
+        runId: 'repairing-run',
+        runDir: dir,
+      }),
+      runReviewPipeline({
+        backend: createFakeBackend([
+          { prompt: '# Role: correctness', answer: answerWith([]) },
+          { prompt: '# Role: architecture', answer: answerWith([]) },
+        ]),
+        target: { cwd: repo },
+        collect: async () => contextOf(),
+        profile: 'two-roles',
+        runId: 'repairing-run',
+        runDir: dir,
+      }),
+    ]);
+
+    const persisted = [one.definition?.persisted, other.definition?.persisted];
+    expect(persisted.filter((value) => value === true)).toHaveLength(1);
+    expect(persisted.filter((value) => value === false)).toHaveLength(1);
+    // The snapshot on the disk is a whole one: it holds the configuration of
+    // the run that wrote it, and not a mixture of two.
+    const snapshot = JSON.parse(await readFile(path.join(dir, 'definition.json'), 'utf-8')) as {
+      profileId: string;
+      stages: unknown[];
+      prompts: unknown[];
+    };
+    expect(['security-review', 'two-roles']).toContain(snapshot.profileId);
+    expect(snapshot.stages.length).toBeGreaterThan(0);
+    expect(snapshot.prompts.length).toBeGreaterThan(0);
+    // Nothing is left behind: neither a temporary file nor a broken file.
+    const left = await readdir(dir);
+    expect(left.filter((name) => name.startsWith('definition.json.'))).toEqual([]);
+  });
+
+  it('writes the snapshot of two runs that write it at the same time', async () => {
+    // The name of the temporary file is unique and the snapshot is published
+    // with a link, so two runs that write at the same time never write a
+    // half-written file and never take the snapshot of the other for their
+    // own.
+    await writeDefinition('profiles', 'security-review.yaml', USER_PROFILE);
+    await writeDefinition('prompts', 'security.yaml', USER_PROMPT);
+    const dir = path.join(home, 'reviews', 'concurrent-run');
+    await mkdir(dir, { recursive: true });
+
+    const runOf = () =>
+      runReviewPipeline({
+        backend: createFakeBackend([{ prompt: '# Role: correctness', answer: answerWith([]) }]),
+        target: { cwd: repo },
+        collect: async () => contextOf(),
+        profile: 'security-review',
+        runId: 'concurrent-run',
+        runDir: dir,
+      });
+
+    const [first, second] = await Promise.all([runOf(), runOf()]);
+
+    // The same configuration: both runs find the snapshot of the run, and
+    // the file holds it whole.
+    expect(first.definition?.persisted).toBe(true);
+    expect(second.definition?.persisted).toBe(true);
+    const snapshot = JSON.parse(await readFile(path.join(dir, 'definition.json'), 'utf-8')) as {
+      profileId: string;
+      prompts: Array<{ id: string; instructions: string }>;
+    };
+    expect(snapshot.profileId).toBe('security-review');
+    expect(snapshot.prompts[0]?.instructions).toContain('Look for security defects');
+    // Nothing is left behind: the temporary file of a snapshot is removed.
+    const left = await readdir(dir);
+    expect(left.filter((name) => name.endsWith('.tmp'))).toEqual([]);
+  });
+
+  it('gives the snapshot of a run to the run that wrote it first', async () => {
+    // Two runs that write at the same time and that ask for different
+    // configurations: the snapshot of the run directory belongs to one of
+    // them, and the other one says that its snapshot is not stored.
+    await writeDefinition('profiles', 'security-review.yaml', USER_PROFILE);
+    await writeDefinition('prompts', 'security.yaml', USER_PROMPT);
+    await writeDefinition('profiles', 'two-roles.yaml', TWO_ROLES_PROFILE);
+    await writeDefinition('prompts', 'security-architecture.yaml', USER_ARCHITECTURE_PROMPT);
+    const dir = path.join(home, 'reviews', 'racing-run');
+    await mkdir(dir, { recursive: true });
+
+    const [one, other] = await Promise.all([
+      runReviewPipeline({
+        backend: createFakeBackend([{ prompt: '# Role: correctness', answer: answerWith([]) }]),
+        target: { cwd: repo },
+        collect: async () => contextOf(),
+        profile: 'security-review',
+        runId: 'racing-run',
+        runDir: dir,
+      }),
+      runReviewPipeline({
+        backend: createFakeBackend([
+          { prompt: '# Role: correctness', answer: answerWith([]) },
+          { prompt: '# Role: architecture', answer: answerWith([]) },
+        ]),
+        target: { cwd: repo },
+        collect: async () => contextOf(),
+        profile: 'two-roles',
+        runId: 'racing-run',
+        runDir: dir,
+      }),
+    ]);
+
+    const persisted = [one.definition?.persisted, other.definition?.persisted];
+    expect(persisted.filter((value) => value === true)).toHaveLength(1);
+    expect(persisted.filter((value) => value === false)).toHaveLength(1);
+    const refused = one.definition?.persisted === false ? one : other;
+    expect(refused.definition?.error).toContain('another run already stored a snapshot');
+    // The snapshot on the disk is a whole one: it holds the configuration of
+    // the run that wrote it.
+    const snapshot = JSON.parse(await readFile(path.join(dir, 'definition.json'), 'utf-8')) as {
+      profileId: string;
+      stages: unknown[];
+      prompts: unknown[];
+    };
+    expect(['security-review', 'two-roles']).toContain(snapshot.profileId);
+    expect(snapshot.stages.length).toBeGreaterThan(0);
+    expect(snapshot.prompts.length).toBeGreaterThan(0);
+  });
+
+  it('refuses a profile of the user that cannot be read, and names the file', async () => {
+    await writeDefinition('profiles', 'broken.yaml', 'id: [unclosed\n');
+
+    await expect(
+      runReviewPipeline({
+        backend: createFakeBackend(),
+        target: { cwd: repo },
+        collect: async () => contextOf(),
+        profile: 'broken',
+      }),
+    ).rejects.toThrow(/broken\.yaml/);
+  });
+
+  it('resolves the configuration once: a prompt edited during the run does not change the run', async () => {
+    await writeDefinition('profiles', 'two-roles.yaml', TWO_ROLES_PROFILE);
+    await writeDefinition('prompts', 'security.yaml', USER_PROMPT);
+    await writeDefinition('prompts', 'security-architecture.yaml', USER_ARCHITECTURE_PROMPT);
+
+    const backend = createFakeBackend([
+      { prompt: '# Role: correctness', answer: answerWith([]) },
+      { prompt: '# Role: architecture', answer: answerWith([]) },
+    ]);
+    const prompts: string[] = [];
+    const observed = {
+      ...backend,
+      ask: async (request: Parameters<typeof backend.ask>[0]) => {
+        prompts.push(request.prompt);
+        // The file of the user changes while the review runs.
+        await writeDefinition('prompts', 'security-architecture.yaml', EDITED_ARCHITECTURE_PROMPT);
+        return backend.ask(request);
+      },
+    };
+
+    await runReviewPipeline({
+      backend: observed,
+      target: { cwd: repo },
+      collect: async () => contextOf(),
+      profile: 'two-roles',
+    });
+
+    // Both passes were asked with the instructions the run resolved, and not
+    // with the ones the file holds now.
+    expect(
+      prompts.some((prompt) => prompt.includes('The original architecture instructions.')),
+    ).toBe(true);
+    expect(prompts.some((prompt) => prompt.includes('The edited architecture instructions.'))).toBe(
+      false,
+    );
+  });
+
+  it('hashes the same definitions the same way, and a changed prompt differently', async () => {
+    await writeDefinition('profiles', 'security-review.yaml', USER_PROFILE);
+    await writeDefinition('prompts', 'security.yaml', USER_PROMPT);
+    const backend = createFakeBackend([{ prompt: '# Role: correctness', answer: answerWith([]) }]);
+    const runOf = () =>
+      runReviewPipeline({
+        backend,
+        target: { cwd: repo },
+        collect: async () => contextOf(),
+        profile: 'security-review',
+      });
+
+    const first = await runOf();
+    const second = await runOf();
+    expect(first.definition?.hash).toBe(second.definition?.hash);
+    expect(first.definition?.profileHash).toBe(second.definition?.profileHash);
+
+    // One word of the prompt is another definition.
+    await writeDefinition(
+      'prompts',
+      'security.yaml',
+      USER_PROMPT.replace('nothing else', 'something else'),
+    );
+    const third = await runOf();
+    expect(third.definition?.hash).not.toBe(first.definition?.hash);
+    expect(third.definition?.prompts[0]?.hash).not.toBe(first.definition?.prompts[0]?.hash);
+  });
+
+  it('hashes the coverage of a profile into the pipeline, and not its summary', async () => {
+    // The hash of the pipeline is the identity of what the run asks for: the
+    // coverage of the profile is part of it, and the summary is not — a
+    // profile that is described differently runs exactly the same stages.
+    await writeDefinition('profiles', 'security-review.yaml', USER_PROFILE);
+    await writeDefinition('prompts', 'security.yaml', USER_PROMPT);
+    const backend = createFakeBackend([
+      { prompt: '# Role: correctness', answer: answerWith([]) },
+      { prompt: '# Verification', answer: JSON.stringify({ verdicts: [] }) },
+    ]);
+    const runOf = () =>
+      runReviewPipeline({
+        backend,
+        target: { cwd: repo },
+        collect: async () => contextOf(),
+        profile: 'security-review',
+      });
+
+    const first = await runOf();
+
+    // The same stages, described differently: the summary moves, the hash of
+    // the pipeline stays, and the hash of the profile moves with it.
+    await writeDefinition(
+      'profiles',
+      'security-review.yaml',
+      USER_PROFILE.replace('the security pass', 'the security pass of the user'),
+    );
+    const second = await runOf();
+    expect(second.definition?.hash).toBe(first.definition?.hash);
+    expect(second.definition?.profileHash).not.toBe(first.definition?.profileHash);
+
+    // Another coverage: the stages are the same, but the gate of the profile
+    // is not — the hash of the pipeline says so.
+    await writeDefinition(
+      'profiles',
+      'security-review.yaml',
+      USER_PROFILE.replace('settleEveryFinding: false', 'settleEveryFinding: true'),
+    );
+    const third = await runOf();
+    expect(third.definition?.hash).not.toBe(first.definition?.hash);
+  });
+
+  it('a corrupt snapshot of the run does not break the run', async () => {
+    const runDir = path.join(home, 'reviews', 'fixed-run');
+    await mkdir(runDir, { recursive: true });
+    await writeFile(path.join(runDir, 'definition.json'), '{ this is not json', 'utf-8');
+
+    const run = await runReviewPipeline({
+      backend: createFakeBackend([{ prompt: '# Role: correctness', answer: answerWith([]) }]),
+      target: { cwd: repo },
+      collect: async () => contextOf(),
+      runDir,
+    });
+
+    // The snapshot of the run is written again, and the run says that it can
+    // be reproduced.
+    const snapshot = JSON.parse(await readFile(path.join(runDir, 'definition.json'), 'utf-8')) as {
+      profileId: string;
+    };
+    expect(snapshot.profileId).toBe('standard');
+    expect(run.definition?.persisted).toBe(true);
+  });
+
+  it('leaves nothing behind when the snapshot of the run cannot be written', async () => {
+    // The snapshot is written beside its final name and moved onto it. When
+    // the move fails, the temporary file is removed: a run whose snapshot
+    // could not be written leaves nothing behind, and it says so.
+    const runDir = path.join(home, 'reviews', 'blocked-run');
+    await mkdir(path.join(runDir, 'definition.json'), { recursive: true });
+
+    const run = await runReviewPipeline({
+      backend: createFakeBackend([{ prompt: '# Role: correctness', answer: answerWith([]) }]),
+      target: { cwd: repo },
+      collect: async () => contextOf(),
+      runDir,
+    });
+
+    expect(run.definition?.persisted).toBe(false);
+    expect(run.definition?.error).toBeDefined();
+    // The temporary file of the snapshot is gone.
+    const left = await readdir(runDir);
+    expect(left.filter((name) => name.endsWith('.tmp'))).toEqual([]);
+  });
+
+  it('reads a record of an older version, which carries no snapshot', async () => {
+    const run = await runReviewPipeline({
+      backend: createFakeBackend([{ prompt: '# Role: correctness', answer: answerWith([]) }]),
+      target: { cwd: repo },
+      collect: async () => contextOf(),
+      profile: 'quick',
+    });
+
+    const older = { ...run } as Partial<typeof run>;
+    delete older.definition;
+    const record = older as typeof run;
+
+    const report = renderReviewReport(record);
+    expect(report).toContain('- Profile: quick');
+    // A record without a snapshot has no provenance to show.
+    expect(report).not.toContain('## Provenance');
+    // Its gate is the one of the built-in profile: the quick profile does not
+    // verify the findings, so it cannot approve.
+    expect(verdictOf(record).verdict).toBe('REQUEST CHANGES');
   });
 });

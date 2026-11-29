@@ -683,7 +683,10 @@ export function parseReviewerFindings(text: string, role: ReviewRole): ParsedFin
   if (!answer) {
     return {
       findings: [],
-      invalid: ['the answer contains no JSON payload of findings', ...notes],
+      invalid: [
+        `the answer contains no JSON payload of findings${shapeOfTheAnswer(text)}`,
+        ...notes,
+      ],
     };
   }
   // A bare list is the answer of a reviewer that answered without the key.
@@ -697,7 +700,10 @@ export function parseReviewerFindings(text: string, role: ReviewRole): ParsedFin
     // findings is missing, and a missing key is not an empty list of findings.
     return {
       findings: [],
-      invalid: ['the answer contains no JSON payload of findings', ...notes],
+      invalid: [
+        `the answer contains no JSON payload of findings${shapeOfTheAnswer(text)}`,
+        ...notes,
+      ],
     };
   }
   // A findings field that is there and is not a list of findings is a
@@ -799,17 +805,83 @@ const DECISION_KIND_WORDS: Record<string, DecisionKind> = {
 };
 
 /**
+ * The family of the words of a kind.
+ *
+ * A reviewer that answers in prose writes the kind as a phrase — "an explicit
+ * behavioral change", "an intentional decision" — and the phrase is still the
+ * kind the schema names. The family is what the phrase carries: the word of
+ * the kind and its inflections.
+ */
+const DECISION_KIND_FAMILIES: ReadonlyArray<readonly [string, DecisionKind]> = [
+  ['behavio', 'behavior_change'],
+  ['intent', 'intended'],
+  ['implicit', 'implicit'],
+  ['assum', 'assumption'],
+];
+
+/**
  * The kind of a decision — an unknown kind is no kind.
  *
  * The example of the format carries the union of the kinds, and it is not a
  * kind: an answer that echoes the example of the schema fails the step of the
  * role instead of reporting the example as a decision of the change.
+ *
+ * The words of the kind are read in two steps: the exact word of the map
+ * first, and then the family of the kind for the phrase a reviewer writes
+ * ("an explicit behavioral change"). A phrase that carries one family is that
+ * kind, and a phrase that carries two is the kind of its head — "an implicit
+ * assumption" is an assumption. The union of the kinds carries all of them,
+ * and it is the example of the schema, not a kind.
  */
 function decisionKindOf(value: unknown): DecisionKind | undefined {
-  const text = textOf(value)
-    ?.toLowerCase()
-    .replace(/[^a-z0-9]/g, '');
-  return text ? DECISION_KIND_WORDS[text] : undefined;
+  const raw = textOf(value)?.toLowerCase().trim();
+  if (!raw) return undefined;
+  // The union of the kinds is written with a separator: it is the example of
+  // the schema, and it is never a kind.
+  if (raw.includes('|')) return undefined;
+  const text = raw.replace(/[^a-z0-9]/g, '');
+  const exact = DECISION_KIND_WORDS[text];
+  if (exact) return exact;
+  const families = DECISION_KIND_FAMILIES.filter(([word]) => text.includes(word));
+  if (families.length === 1) return families[0]?.[1];
+  if (families.length === 2) {
+    // The head of the phrase is its last word: "an implicit assumption" is an
+    // assumption and not an implicit kind of one.
+    const head = families.reduce((later, family) =>
+      text.lastIndexOf(family[0]) > text.lastIndexOf(later[0]) ? family : later,
+    );
+    return head[1];
+  }
+  return undefined;
+}
+
+/**
+ * The note of a kind that is not a kind.
+ *
+ * The note names the word the reviewer wrote: the kind of a decision is the
+ * one field of the audit that the model answers in prose, and a report that
+ * says only "unknown" does not say what the reviewer wrote. The word is the
+ * answer of the reviewer and carries nothing the report does not already
+ * carry.
+ */
+function kindNoteOf(value: unknown): string {
+  const text = textOf(value);
+  if (!text) return ' (the answer carries no kind)';
+  return `: "${text.length > 60 ? `${text.slice(0, 60)}…` : text}"`;
+}
+
+/**
+ * The shape of an answer that carries no payload.
+ *
+ * The note says what the answer looks like: how long it is and how it begins.
+ * A reviewer that answers in prose is a model that did not follow the format,
+ * and the report has to say that — the length and the first words are enough
+ * to tell it apart from an answer that was cut off.
+ */
+function shapeOfTheAnswer(text: string): string {
+  const flat = text.replace(/\s+/g, ' ').trim();
+  const head = flat.slice(0, 120);
+  return ` (${text.length} characters, the answer starts with "${head}${flat.length > 120 ? '…' : ''}")`;
 }
 
 /**
@@ -870,7 +942,10 @@ export function parseReviewerDecisions(text: string, role: ReviewRole): ParsedDe
   if (!answer) {
     return {
       decisions: [],
-      invalid: [...broken, 'the answer carries no decisions — the key is missing'],
+      invalid: [
+        ...broken,
+        `the answer carries no decisions — the key is missing${shapeOfTheAnswer(text)}`,
+      ],
     };
   }
   const entries = (answer.value as Record<string, unknown>).decisions as unknown[];
@@ -895,7 +970,7 @@ function parseDecisionEntries(entries: unknown[], role: ReviewRole): ParsedDecis
     }
     const kind = decisionKindOf(value.kind);
     if (!kind) {
-      invalid.push(`decisions[${index}]: kind missing or unknown`);
+      invalid.push(`decisions[${index}]: kind missing or unknown${kindNoteOf(value.kind)}`);
       return;
     }
     const previous = textOf(value.previous);

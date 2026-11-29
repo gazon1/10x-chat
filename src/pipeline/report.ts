@@ -1,19 +1,69 @@
-import {
-  coverageOf,
-  DEFAULT_REVIEW_PROFILE,
-  gateOf,
-  knownProfile,
-  profileCoverage,
-} from './profiles.js';
+import { coverageOf, gateOf, knownProfile, profileCoverage } from './profiles.js';
+import { unfinishedSteps } from './stages.js';
 import type {
   DecisionKind,
   Finding,
   ReviewContext,
   ReviewImprovements,
+  ReviewProfileCoverage,
   ReviewRun,
   ReviewVerdict,
   StepOutcome,
 } from './types.js';
+
+/**
+ * The coverage of a profile nobody can account for.
+ *
+ * Nothing is known about it: it verifies nothing, it settles nothing and it
+ * demands nothing. The wording of the report says so in words — this value
+ * only keeps the report from reading a field that is not there.
+ */
+const UNKNOWN_COVERAGE: ReviewProfileCoverage = {
+  roles: [],
+  verification: false,
+  assessment: false,
+  settleEveryFinding: false,
+  requiresIssue: false,
+};
+
+/**
+ * The profile of a run, as its record knows it.
+ *
+ * A run carries the definitions it used — its coverage, its summary and its
+ * hashes — so a profile of the user is read like a built-in one. The name in
+ * the record is what counts: the definitions are read only when they are the
+ * ones of the named profile. A record of an older version carries neither, and
+ * it is read from the built-in map; a name this version does not know is not
+ * judged at all.
+ */
+function profileOfRun(run: ReviewRun): {
+  id: string;
+  summary: string;
+  coverage: Readonly<ReviewProfileCoverage>;
+  known: boolean;
+} {
+  const definition = run.definition;
+  // The record names a profile the snapshot does not describe: the two were
+  // not written by the same run, and the name is the one that is read.
+  if (definition && definition.profileId === run.profile) {
+    return {
+      id: definition.profileId,
+      summary: definition.summary,
+      coverage: definition.coverage,
+      known: true,
+    };
+  }
+  const known = knownProfile(run.profile);
+  if (known === undefined) {
+    return { id: run.profile ?? '', summary: '', coverage: UNKNOWN_COVERAGE, known: false };
+  }
+  return {
+    id: known,
+    summary: profileCoverage(known),
+    coverage: coverageOf(known),
+    known: true,
+  };
+}
 
 /** What the report needs beyond the run itself. */
 export interface ReportOptions {
@@ -300,9 +350,13 @@ function decisionsSection(run: ReviewRun): string[] {
     (a, b) => Number(b.needsHuman) - Number(a.needsHuman),
   );
   // The audit belongs to every role: a role that did not finish leaves the
-  // audit unfinished, whatever the other roles reported.
+  // audit unfinished, whatever the other roles reported. A role the profile
+  // does not run is its coverage and not an unfinished audit.
   const unfinished = run.steps.filter(
-    (candidate) => candidate.id.startsWith('review-') && candidate.status !== 'passed',
+    (candidate) =>
+      candidate.id.startsWith('review-') &&
+      candidate.status !== 'passed' &&
+      candidate.omittedByProfile !== true,
   );
   if (decisions.length === 0) {
     lines.push(
@@ -357,8 +411,10 @@ function findingsOfRole(run: ReviewRun, role: string): Finding[] {
  * nothing is not an approval.
  *
  * The profile raises the gate: `deep` and `critical` refuse an unverified
- * finding of any severity, and every profile but `standard` refuses a change
- * that omitted a stage — a review that skipped work is not an approval.
+ * finding of any severity, and a profile that does not verify the findings
+ * cannot approve a change at all. The stages a profile omits are its coverage
+ * and not unfinished work: the coverage decides what the run may approve, and
+ * a stage the profile skipped on purpose does not block the verdict.
  */
 export function verdictOf(run: ReviewRun): { verdict: ReviewVerdict; reason: string } {
   // A record whose profile this version cannot read is not judged at all. The
@@ -367,15 +423,14 @@ export function verdictOf(run: ReviewRun): { verdict: ReviewVerdict; reason: str
   // was never applied would return an approval nobody can establish. An
   // absent profile is not this case — it is a record of the full review,
   // written before the profiles existed, and it is read as `standard`.
-  const known = knownProfile(run.profile);
-  if (known === undefined) {
+  const profile = profileOfRun(run);
+  if (!profile.known) {
     return {
       verdict: 'REQUEST CHANGES',
       reason: `the run names the profile "${run.profile}", which this version does not know — its coverage and its gate cannot be established, so it is not approved.`,
     };
   }
-  const profile = known;
-  const coverage = coverageOf(profile);
+  const coverage = profile.coverage;
   // The gate of the verdict is the semantics of the application, mapped from
   // the coverage of the profile: what a profile may approve and what it
   // refuses is decided here, never by the instructions of a stage.
@@ -386,7 +441,7 @@ export function verdictOf(run: ReviewRun): { verdict: ReviewVerdict; reason: str
   if (gate.requiresIssue && !run.context?.requirements) {
     return {
       verdict: 'REQUEST CHANGES',
-      reason: `the ${profile} profile judges the change against the Issue that governs it — this run has no Issue.`,
+      reason: `the ${profile.id} profile judges the change against the Issue that governs it — this run has no Issue.`,
     };
   }
   const unsettled = run.findings.filter((finding) => finding.verification === 'unverified');
@@ -405,15 +460,12 @@ export function verdictOf(run: ReviewRun): { verdict: ReviewVerdict; reason: str
     return {
       verdict: 'REQUEST CHANGES',
       reason:
-        `${blocking.length} finding(s) at or above the gate of the ${profile} profile` +
+        `${blocking.length} finding(s) at or above the gate of the ${profile.id} profile` +
         (grave > 0 ? `, ${grave} of them not settled` : '') +
         '.',
     };
   }
-  const incomplete = run.steps.filter(
-    (step) =>
-      step.status === 'failed' || step.status === 'skipped' || step.status === 'unavailable',
-  );
+  const incomplete = unfinishedSteps(run.steps);
   if (incomplete.length > 0) {
     return {
       verdict: 'REQUEST CHANGES',
@@ -427,7 +479,7 @@ export function verdictOf(run: ReviewRun): { verdict: ReviewVerdict; reason: str
   if (!gate.mayApprove) {
     return {
       verdict: 'REQUEST CHANGES',
-      reason: `the ${profile} profile does not verify the findings, so it cannot approve a change.`,
+      reason: `the ${profile.id} profile does not verify the findings, so it cannot approve a change.`,
     };
   }
   const confirmed = run.findings.filter((finding) => finding.verification === 'confirmed').length;
@@ -439,6 +491,40 @@ export function verdictOf(run: ReviewRun): { verdict: ReviewVerdict; reason: str
       (unsettled.length > 0 ? `, ${unsettled.length} unverified finding(s) below` : '') +
       '.',
   };
+}
+
+/**
+ * The provenance of a run — the definitions it used.
+ *
+ * The report names the profile, the prompts and their hashes, and not their
+ * text: a reader has to know which definitions produced the findings, and the
+ * text of every prompt is in the snapshot of the run.
+ */
+function provenanceSection(run: ReviewRun): string[] {
+  const definition = run.definition;
+  if (!definition) return [];
+  const lines: string[] = ['## Provenance'];
+  lines.push(
+    `- Definitions: ${definition.profileId} (${definition.builtin ? 'built-in' : 'user'}) — schema version ${definition.version} — sha256 ${definition.profileHash.slice(0, 12)}`,
+  );
+  lines.push(`- Pipeline: sha256 ${definition.hash.slice(0, 12)}`);
+  if (definition.prompts.length === 0) {
+    lines.push('- Prompts: none');
+  } else {
+    lines.push('- Prompts:');
+    for (const prompt of definition.prompts) {
+      lines.push(
+        `  - ${prompt.id} (${prompt.stage}, ${prompt.builtin ? 'built-in' : 'user'}) — sha256 ${prompt.hash.slice(0, 12)}`,
+      );
+    }
+  }
+  lines.push(
+    definition.persisted
+      ? '- The snapshot of the configuration is stored with the run — the exact prompts and stages of this review.'
+      : `- The snapshot of the configuration could not be stored: ${literal(definition.error ?? 'unknown reason')} — this review cannot be reproduced from its record.`,
+  );
+  lines.push('');
+  return lines;
 }
 
 /**
@@ -461,7 +547,8 @@ export function renderReviewReport(run: ReviewRun, options: ReportOptions = {}):
   // whose profile this version cannot read is the one case where it cannot be
   // trusted: the report shows that it is not approved, and it must not then
   // print the APPROVE that the run recorded for itself.
-  const recomputed = knownProfile(run.profile) === undefined ? verdictOf(run) : undefined;
+  const profile = profileOfRun(run);
+  const recomputed = profile.known ? undefined : verdictOf(run);
   const verdict = recomputed?.verdict ?? run.verdict;
   const reason = recomputed?.reason ?? run.verdictReason;
 
@@ -478,16 +565,15 @@ export function renderReviewReport(run: ReviewRun, options: ReportOptions = {}):
   lines.push(`- Reviewed at: ${run.finishedAt}`);
   // The profile is a fact of the report, not a footnote: a reader has to know
   // what the verdict is worth, and an omitted stage is named with it.
-  const known = knownProfile(run.profile);
-  const profile = known ?? DEFAULT_REVIEW_PROFILE;
-  const coverage = coverageOf(profile);
+  const known = profile.known;
+  const coverage = profile.coverage;
   // A run of another version may name a profile this one cannot read. It is
   // not dressed up as `standard` — nor as any profile of this version — so a
   // reader is never told the coverage of a review nobody can account for.
   lines.push(
-    known === undefined
-      ? `- Profile: ${literal(run.profile ?? '(none)')} — unknown to this version: its coverage and its gate cannot be established, so the run is not approved. The steps, the findings and the timings below are reported as they were recorded.`
-      : `- Profile: ${profile} — ${profileCoverage(profile)}`,
+    known
+      ? `- Profile: ${profile.id} — ${profile.summary}`
+      : `- Profile: ${literal(run.profile ?? '(none)')} — unknown to this version: its coverage and its gate cannot be established, so the run is not approved. The steps, the findings and the timings below are reported as they were recorded.`,
   );
   // The version of the requirements: the Issue the reviewers judged, and the
   // version of it they judged.
@@ -508,6 +594,8 @@ export function renderReviewReport(run: ReviewRun, options: ReportOptions = {}):
   lines.push('## Verdict');
   lines.push(`${verdict} — ${reason}`);
   lines.push('');
+
+  lines.push(...provenanceSection(run));
 
   lines.push('## Checks');
   lines.push('| Check | Command | Result | Notes |');
@@ -532,11 +620,11 @@ export function renderReviewReport(run: ReviewRun, options: ReportOptions = {}):
     // record whose profile this version cannot read establishes nothing at
     // all, so it does not borrow the wording either.
     lines.push(
-      known === undefined
+      !known
         ? '| — | — | — | No finding was recorded, and this version cannot establish whether the run verified any. | — | — | — |'
         : coverage.verification
           ? '| — | — | — | No finding survived the verification. | — | — | — |'
-          : `| — | — | — | No finding was reported, and the ${profile} profile does not verify findings. | — | — | — |`,
+          : `| — | — | — | No finding was reported, and the ${profile.id} profile does not verify findings. | — | — | — |`,
     );
   } else {
     run.findings.forEach((finding, index) => {
@@ -611,8 +699,8 @@ export function renderReviewReport(run: ReviewRun, options: ReportOptions = {}):
     // "Settled" is a claim about work that ran: a profile that omits the
     // verification did not settle anything, and the section says what it did.
     lines.push(
-      known === undefined || !coverage.verification
-        ? `- Unknown — ${known === undefined ? 'this version cannot establish whether the run verified its findings' : 'this profile does not verify findings, so nothing was settled'}. Unjudged: ${run.steps
+      !known || !coverage.verification
+        ? `- Unknown — ${!known ? 'this version cannot establish whether the run verified its findings' : 'this profile does not verify findings, so nothing was settled'}. Unjudged: ${run.steps
             .filter((step) => step.status === 'skipped')
             .map((step) => step.id)
             .join(', ')}.`

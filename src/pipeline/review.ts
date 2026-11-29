@@ -1,10 +1,12 @@
 import { randomUUID } from 'node:crypto';
-import { chmod, mkdir, writeFile } from 'node:fs/promises';
+import { constants } from 'node:fs';
+import type { FileHandle } from 'node:fs/promises';
+import { chmod, link, lstat, mkdir, open, rename, rm, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import type { AiBackend, BackendOutcome, BackendResponse } from '../backend/contract.js';
 import { fenceFor } from '../core/bundle.js';
 import { getReviewDir } from '../paths.js';
-import { builtinReviewCatalog } from './catalog.js';
+import { inspectReviewCatalog, type ReviewCatalog, type ReviewCatalogError } from './catalog.js';
 import {
   collectReviewContext,
   fileAtRevision,
@@ -21,10 +23,11 @@ import {
   parseReviewerFindings,
   parseVerdicts,
 } from './findings.js';
-import { DEFAULT_REVIEW_PROFILE, invalidProfileError, isReviewProfile } from './profiles.js';
+import { DEFAULT_REVIEW_PROFILE, gateOf, resolveCatalogProfile } from './profiles.js';
 import { composeStagePrompt, contextBlock, requirementsBlock } from './prompts.js';
 import { renderReviewReport, verdictOf } from './report.js';
 import { advanceBaseline, checkFreshness } from './requirements.js';
+import { buildDefinitionSnapshot, type ReviewDefinitionSnapshot } from './snapshot.js';
 import {
   type ResolvedAssessmentStage,
   type ResolvedLaterStage,
@@ -33,6 +36,7 @@ import {
   type ResolvedReviewProfile,
   type ResolvedVerificationStage,
   resolveReviewProfile,
+  unfinishedSteps,
 } from './stages.js';
 import {
   type Decision,
@@ -40,8 +44,8 @@ import {
   type IssueRequirements,
   REVIEW_ROLES,
   type ReviewContext,
+  type ReviewDefinitionProvenance,
   type ReviewImprovements,
-  type ReviewProfile,
   type ReviewRun,
   type ReviewTarget,
   type StepOutcome,
@@ -67,6 +71,10 @@ export const REVIEW_STEP_IDS = [
  */
 const CHECK_REQUIREMENTS_STEP = 'check-requirements';
 const UPDATE_REQUIREMENTS_STEP = 'update-requirements';
+
+// A link is never followed when a file of the run is read: the file it names
+// is outside the run, and the run neither reads nor touches it.
+const NO_FOLLOW = process.platform === 'win32' ? 0 : constants.O_NOFOLLOW;
 
 export const REQUIREMENTS_STEP_IDS = [CHECK_REQUIREMENTS_STEP, UPDATE_REQUIREMENTS_STEP] as const;
 
@@ -112,9 +120,19 @@ export interface ReviewPipelineOptions {
    * The cost/coverage profile — `standard` (the full review) when absent.
    *
    * A stage the profile omits is reported as `skipped`, with the reason, so
-   * that a reader never mistakes the run for the full review.
+   * that a reader never mistakes the run for the full review. The id is the
+   * id of a definition of the catalog: a profile of the user is named by its
+   * own id, and the built-in ids are reserved.
    */
-  profile?: ReviewProfile;
+  profile?: string;
+  /**
+   * The catalog the profile is resolved against.
+   *
+   * The default is the whole catalog — the packaged definitions and the ones
+   * of the user. A caller that already read it passes it, so that the run and
+   * the validation that preceded it see the same definitions.
+   */
+  catalog?: ReviewCatalog;
   /**
    * Abort the run. Queued backend work must not start after abort; active work
    * is cancelled when the backend supports cancellation.
@@ -836,18 +854,26 @@ function mergeEvidence(first: string, second: string): string {
 }
 
 /**
- * The profile of a run, validated.
+ * The profile of a run, validated against the catalog.
  *
  * The option is typed, but the pipeline is exported and a profile can arrive
  * from a caller the type system never saw. A typo is refused here rather than
  * read as a profile that does not exist — and rather than quietly becoming
  * the full review, which would answer a cheaper question with a costlier one
- * nobody asked for.
+ * nobody asked for. The error names the profiles the catalog knows.
+ *
+ * A definition that could not be read is refused by name: the run asked for
+ * that profile, and a review of another one is a review nobody asked for.
  */
-function profileOf(profile: string | undefined): ReviewProfile {
+function profileOf(
+  profile: string | undefined,
+  catalog: ReviewCatalog,
+  errors: readonly ReviewCatalogError[] = [],
+): string {
   if (profile === undefined) return DEFAULT_REVIEW_PROFILE;
-  if (!isReviewProfile(profile)) throw invalidProfileError(profile);
-  return profile;
+  const id = profile.trim().toLowerCase();
+  resolveCatalogProfile(catalog, id, errors);
+  return id;
 }
 
 /* ── the stages of a run ───────────────────────────────────────────────── */
@@ -1181,10 +1207,50 @@ async function runStage(stage: ResolvedLaterStage, run: StageRun): Promise<void>
  * stages a profile omits keep their id in the record: an omission is
  * reported as skipped, never dropped.
  */
-async function executeStages(plan: ResolvedReviewProfile, run: StageRun): Promise<void> {
+async function executeStages(
+  plan: ResolvedReviewProfile,
+  run: StageRun,
+  refusal?: string,
+): Promise<void> {
   const reviewerStages = plan.stages.filter(
     (stage): stage is ResolvedReviewerStage => stage.kind === 'reviewer',
   );
+  if (refusal !== undefined) {
+    // The run is refused: it asks the model nothing, and every stage of the
+    // plan is recorded as skipped, with the reason. The stages the profile
+    // omits keep their own reason — the omission is the coverage of the
+    // profile, and the refusal is something else.
+    for (const stage of plan.stages) {
+      if (stage.kind === 'assessment') continue;
+      run.steps.push(step(run.now, stage.id, 'skipped', refusal, run.now()));
+    }
+    for (const role of REVIEW_ROLES) {
+      if (reviewerStages.some((stage) => stage.role === role)) continue;
+      run.steps.push(
+        step(
+          run.now,
+          `review-${role}`,
+          'skipped',
+          `the ${plan.id} profile does not run it`,
+          run.now(),
+          { omittedByProfile: true },
+        ),
+      );
+    }
+    if (!plan.stages.some((stage) => stage.kind === 'verification')) {
+      run.steps.push(
+        step(
+          run.now,
+          'verify-findings',
+          'skipped',
+          `the ${plan.id} profile does not verify the findings — every finding stays unverified`,
+          run.now(),
+          { omittedByProfile: true },
+        ),
+      );
+    }
+    return;
+  }
   const results = await runReviewerStages(reviewerStages, run);
   // The canonical order of the plan is the record order: concurrent execution
   // must not make steps, findings or decisions depend on which model answered
@@ -1267,14 +1333,45 @@ export async function runReviewPipeline(options: ReviewPipelineOptions): Promise
   // context first would run git and `gh` against the repository — the
   // collected context of a request that was never valid is wasted work, and
   // the caller waits for it before learning the name was wrong.
-  const profile = profileOf(options.profile);
+  // The catalog is read before anything is asked, and it is read tolerantly:
+  // a definition of the user that could not be read is a mistake of the user
+  // and it does not break a review of a profile that does not use it. The
+  // profile the run asked for is the exception — it is resolved strictly, and
+  // a definition that could not be read refuses the run by name.
+  const { catalog, errors } = options.catalog
+    ? { catalog: options.catalog, errors: [] as ReviewCatalogError[] }
+    : inspectReviewCatalog();
+  const profile = profileOf(options.profile, catalog, errors);
   // The plan of the run: the stages the profile runs, with the instructions
   // of their prompts. It is resolved before the first request — a prompt that
   // is missing, or that belongs to another stage, fails the run before it
   // asks anything. The contract of the stages belongs to the application and
   // is added to the instructions by `composeStagePrompt`, and the verification
   // has no configured part at all.
-  const plan = resolveReviewProfile(builtinReviewCatalog(), profile);
+  const plan = resolveReviewProfile(catalog, profile);
+
+  // A profile that demands the requirements judges the change against the
+  // Issue that governs it. The command line refuses such a run before it
+  // starts, and the pipeline refuses it too: a review that judged nothing
+  // is not a review, and the model is asked nothing. The gate of the verdict
+  // refuses the approval of such a run as well — this is the second line of
+  // the same rule, and it is the one a caller of the library meets.
+  const coverageOfProfile = catalog.profiles[profile]?.coverage;
+  const requiresIssue = coverageOfProfile !== undefined && gateOf(coverageOfProfile).requiresIssue;
+
+  // The snapshot of the configuration is resolved once, here, and it is what
+  // the run uses: a definition that changes under the run does not change the
+  // run. It is written to the directory of the run before the first request,
+  // so that a run can be accounted for later — and a run whose snapshot could
+  // not be written says so instead of claiming that it can be reproduced.
+  const runDir = options.runDir ?? getReviewDir(runId);
+  const snapshot = buildDefinitionSnapshot(catalog, profile);
+  const definition = await persistDefinition(snapshot, runDir);
+  // A directory that holds the snapshot of another run belongs to that run.
+  // This run asks nothing and writes nothing into it: the record of the other
+  // run is evidence too, and a record that overwrites it is not a record of
+  // anybody.
+  const foreign = definition.error === FOREIGN_DIRECTORY;
 
   // ── collect-context ───────────────────────────────────────────
   const collectStart = now();
@@ -1306,6 +1403,17 @@ export async function runReviewPipeline(options: ReviewPipelineOptions): Promise
       ),
     );
   }
+
+  // The context of a run that judges the change against its Issue must hold
+  // that Issue: a caller that collects the context itself decides what it
+  // holds, and a context without the requirements is refused here, before
+  // the reviewers are asked. A run whose directory belongs to another run is
+  // refused as well: it judged nothing, so it asks nothing.
+  const refusal = foreign
+    ? 'the directory of the run holds the snapshot of another run — this run wrote nothing into it'
+    : requiresIssue && !context?.requirements
+      ? `the ${profile} profile judges the change against the Issue that governs it — this run has no Issue`
+      : undefined;
 
   // ── build-bundle ──────────────────────────────────────────────
   // The brief carries the page of the change, not the change itself: a
@@ -1346,7 +1454,7 @@ export async function runReviewPipeline(options: ReviewPipelineOptions): Promise
     findings: [],
     decisions: [],
   };
-  await executeStages(plan, state);
+  await executeStages(plan, state, refusal);
 
   const findings = state.findings;
   const decisions = state.decisions;
@@ -1373,9 +1481,10 @@ export async function runReviewPipeline(options: ReviewPipelineOptions): Promise
     );
 
     const updateStart = now();
-    // Every step of the review must have passed: an incomplete run has not
-    // judged the requirements, and it must not advance their baseline.
-    const complete = steps.every((candidate) => candidate.status === 'passed');
+    // Every step the profile runs must have passed: an incomplete run has not
+    // judged the requirements, and it must not advance their baseline. A
+    // stage the profile omits is its coverage, not unfinished work.
+    const complete = unfinishedSteps(steps).length === 0;
     if (!complete) {
       steps.push(
         step(
@@ -1397,6 +1506,7 @@ export async function runReviewPipeline(options: ReviewPipelineOptions): Promise
     id: runId,
     target,
     profile,
+    definition,
     ...(context ? { context } : {}),
     steps,
     findings,
@@ -1425,8 +1535,11 @@ export async function runReviewPipeline(options: ReviewPipelineOptions): Promise
 
   // The run is written before the baseline of the Issue moves: a review that
   // could not be written did not happen, and its Issue was not reviewed.
-  const runDir = options.runDir ?? getReviewDir(runId);
-  await persistRun(run, runDir);
+  // The directory of another run is not written into: the record of that run
+  // is evidence, and this run refused the directory.
+  if (!foreign) {
+    await persistRun(run, runDir);
+  }
 
   if (pendingAdvance) {
     try {
@@ -1620,6 +1733,385 @@ export async function persistRun(run: ReviewRun, dir: string): Promise<void> {
     JSON.stringify({ ...run, report: undefined }, null, 2),
   );
   await writePrivate(path.join(dir, 'report.md'), run.report);
+}
+
+/**
+ * The name of the file of the snapshot of a run.
+ *
+ * It lives beside the record of the run and not in the store of the
+ * requirements: a snapshot of the configuration of a run belongs to that run.
+ */
+export const DEFINITION_SNAPSHOT_FILE = 'definition.json';
+
+/**
+ * Write the snapshot of the configuration of a run and describe it.
+ *
+ * The write is atomic: the file is written beside its final name and moved
+ * onto it, so a reader never sees a half-written snapshot. The name of the
+ * temporary file is unique — two writers of the same run directory never share
+ * one — and it is removed when the write fails, so a snapshot that could not
+ * be written leaves nothing behind. The provenance the run carries says
+ * whether the snapshot is on the disk — a run whose snapshot could not be
+ * written does not claim that it can be reproduced.
+ */
+async function persistDefinition(
+  snapshot: ReviewDefinitionSnapshot,
+  dir: string,
+): Promise<ReviewDefinitionProvenance> {
+  const provenance: ReviewDefinitionProvenance = {
+    version: snapshot.version,
+    profileId: snapshot.profileId,
+    summary: snapshot.summary,
+    builtin: snapshot.builtin,
+    source: snapshot.source,
+    profileHash: snapshot.profileHash,
+    hash: snapshot.hash,
+    coverage: snapshot.coverage,
+    persisted: true,
+    prompts: snapshot.prompts.map((prompt) => ({
+      id: prompt.id,
+      stage: prompt.stage,
+      hash: prompt.hash,
+      builtin: prompt.builtin,
+    })),
+  };
+  const file = path.join(dir, DEFINITION_SNAPSHOT_FILE);
+  // The name of the temporary file is unique: two writers of the same run
+  // directory never write the same file, and neither of them can move the
+  // half-written file of the other onto the snapshot.
+  const temporary = `${file}.${randomUUID()}.tmp`;
+  const content = `${JSON.stringify(snapshot, null, 2)}\n`;
+  try {
+    await mkdir(dir, { recursive: true, mode: 0o700 });
+    if (process.platform !== 'win32') await chmod(dir, 0o700);
+    // The temporary file is private before it is published: the link shares
+    // the file, so the mode of the snapshot on the disk is the mode of the
+    // file that was written.
+    await writePrivate(temporary, content);
+    const outcome = await publishSnapshot(temporary, file, content);
+    if (!outcome.ok) {
+      return { ...provenance, persisted: false, error: outcome.error };
+    }
+  } catch (error) {
+    return {
+      ...provenance,
+      persisted: false,
+      error: error instanceof Error ? error.message : String(error),
+    };
+  } finally {
+    // The temporary file is removed: a snapshot that could not be written must
+    // not leave a half-written file behind.
+    await rm(temporary, { force: true }).catch(() => undefined);
+  }
+  return provenance;
+}
+
+/**
+ * The error of a run whose directory holds the snapshot of another run.
+ *
+ * The directory of a run belongs to the run that published its snapshot: a
+ * second run with another configuration writes nothing into it — neither its
+ * snapshot nor its record. The record of the other run is evidence too.
+ */
+const FOREIGN_DIRECTORY = 'another run already stored a snapshot in this directory';
+
+/** The outcome of the publication of the snapshot of a run. */
+type PublishOutcome = { ok: true } | { ok: false; error: string };
+
+/**
+ * Publish the snapshot of a run.
+ *
+ * The snapshot of a run directory belongs to that run: a second run with the
+ * same directory must not replace it. The link is the check and the write in
+ * one: it fails when the snapshot is already there, and the file that appears
+ * is the whole one.
+ *
+ * The path is inspected before it is read, and never through a link: a file
+ * outside the run directory is neither read nor touched.
+ *
+ * A broken snapshot is repaired: the file is taken out of the way — the
+ * rename is atomic — and the file that was taken is judged again, because
+ * another writer can publish a snapshot in between the reading and the
+ * taking. A snapshot of another run that this run took away is put back, and
+ * this run refuses to claim the directory.
+ */
+async function publishSnapshot(
+  temporary: string,
+  file: string,
+  content: string,
+): Promise<PublishOutcome> {
+  try {
+    await link(temporary, file);
+    return { ok: true };
+  } catch (error) {
+    if (!isAlreadyThere(error)) throw error;
+  }
+
+  // The snapshot is already there. The run keeps it when it is the same
+  // configuration, it repairs it when it is broken, and it refuses to claim
+  // a snapshot of another run.
+  const stat = await lstat(file).catch(() => undefined);
+  if (stat !== undefined && !stat.isFile()) {
+    // A directory, a link, a pipe: the path belongs to something else, and
+    // this run does not touch it.
+    return {
+      ok: false,
+      error: 'the snapshot of the run cannot be written — the path is not a file',
+    };
+  }
+  const existing = await readRegularFile(file);
+  if (existing.kind === 'not-a-file') {
+    return {
+      ok: false,
+      error: 'the snapshot of the run cannot be written — the path is not a file',
+    };
+  }
+  if (existing.kind === 'gone') {
+    // The file is gone: another writer took it away. This run publishes its
+    // own snapshot.
+    return linkOwn(temporary, file, content);
+  }
+  if (existing.text === content) {
+    // The same configuration: the snapshot of the other run is this one.
+    return { ok: true };
+  }
+  if (isSnapshotOfARun(existing.text)) {
+    // The snapshot of another run: this run does not claim it.
+    return {
+      ok: false,
+      error: FOREIGN_DIRECTORY,
+    };
+  }
+
+  // The path holds a broken snapshot, and this run repairs it. The broken
+  // file is taken out of the way first — the rename is atomic — and the file
+  // that was taken is judged again: another writer can publish a snapshot in
+  // between the reading and the taking, and the file that this run takes
+  // away must not be that one. The file is absent for the moment the repair
+  // takes, and a reader of the snapshot of a run that is being repaired waits
+  // for the next one.
+  const broken = `${file}.${randomUUID()}.broken`;
+  try {
+    await rename(file, broken);
+  } catch (renameError) {
+    // Another writer took the broken file away: it repairs it.
+    if (!isMissing(renameError)) throw renameError;
+    return linkOwn(temporary, file, content);
+  }
+  const taken = await readRegularFile(broken, 0o600);
+  if (taken.kind !== 'read') {
+    // The file that was taken is not a regular file: a link took its place in
+    // the moment of the rename. It is put back, and this run refuses.
+    await link(broken, file).catch(() => undefined);
+    return {
+      ok: false,
+      error: 'the snapshot of the run cannot be written — the path is not a file',
+    };
+  }
+  if (taken.text === content) {
+    // The file that was taken holds the snapshot of this run: it is published
+    // again, and this run keeps it.
+    return publishTaken(broken, file, content, true);
+  }
+  if (isSnapshotOfARun(taken.text)) {
+    // Another writer published its snapshot in between the reading and the
+    // taking: the file that was taken belongs to it, and it is put back.
+    return publishTaken(broken, file, content, false);
+  }
+  // The file that was taken is broken as well: this run publishes its own
+  // snapshot, and the broken file is removed.
+  const outcome = await linkOwn(temporary, file, content);
+  await rm(broken, { force: true }).catch(() => undefined);
+  return outcome;
+}
+
+/**
+ * Publish the snapshot of a run when the path holds another one.
+ *
+ * The link is exclusive: two runs that write the same directory do not write
+ * over each other, the first one wins and the other one says that its
+ * snapshot is not stored.
+ */
+async function linkOwn(temporary: string, file: string, content: string): Promise<PublishOutcome> {
+  try {
+    await link(temporary, file);
+    return { ok: true };
+  } catch (linkError) {
+    if (!isAlreadyThere(linkError)) throw linkError;
+    // Another writer published its snapshot first: the file belongs to it,
+    // and this run does not claim it.
+    const published = await readRegularFile(file);
+    if (published.kind === 'read' && published.text === content) {
+      // The same configuration: the snapshot of the other run is this one.
+      return { ok: true };
+    }
+    return {
+      ok: false,
+      error: FOREIGN_DIRECTORY,
+    };
+  }
+}
+
+/**
+ * Put a snapshot that was taken out of the way back, or publish it.
+ *
+ * The file is put back with an exclusive link: the path is free — this run
+ * took the file away and nobody else took it — and the snapshot that the
+ * other run published is there again. When the path is not free, the file
+ * that was taken stays where it is: it is the evidence of a snapshot that
+ * another run published, and a snapshot is never thrown away.
+ */
+async function publishTaken(
+  broken: string,
+  file: string,
+  content: string,
+  ours: boolean,
+): Promise<PublishOutcome> {
+  try {
+    await link(broken, file);
+    await rm(broken, { force: true }).catch(() => undefined);
+    return ours ? { ok: true } : { ok: false, error: FOREIGN_DIRECTORY };
+  } catch (linkError) {
+    if (!isAlreadyThere(linkError)) throw linkError;
+    const published = await readRegularFile(file);
+    if (published.kind === 'read' && published.text === content) {
+      await rm(broken, { force: true }).catch(() => undefined);
+      return { ok: true };
+    }
+    // The path holds another snapshot and the file that was taken cannot be
+    // put back: it stays beside it, and this run does not claim the
+    // directory.
+    return {
+      ok: false,
+      error: FOREIGN_DIRECTORY,
+    };
+  }
+}
+
+/** The content of a file of the run, read without following a link. */
+type FileRead = { kind: 'read'; text: string } | { kind: 'gone' } | { kind: 'not-a-file' };
+
+/**
+ * Read a file of the run without following a link.
+ *
+ * The file is opened with `O_NOFOLLOW`: a link that took the place of the
+ * file is not read, and the file outside the run directory that it names is
+ * never opened. The mode is set on the file that was opened — never on its
+ * name — so the permissions of a file outside the run directory are never
+ * changed.
+ */
+async function readRegularFile(file: string, mode?: number): Promise<FileRead> {
+  let handle: FileHandle;
+  try {
+    handle = await open(file, constants.O_RDONLY | NO_FOLLOW);
+  } catch (error) {
+    if (isMissing(error)) return { kind: 'gone' };
+    // A link (the kernel refuses to open it) and every other refusal: the
+    // path is not the file of a run.
+    return { kind: 'not-a-file' };
+  }
+  try {
+    if (mode !== undefined && process.platform !== 'win32') await handle.chmod(mode);
+    return { kind: 'read', text: await handle.readFile('utf-8') };
+  } catch {
+    // A directory, a device: not the file of a run.
+    return { kind: 'not-a-file' };
+  } finally {
+    await handle.close().catch(() => undefined);
+  }
+}
+
+/** Whether an error says that the file is already there. */
+function isAlreadyThere(error: unknown): boolean {
+  return (
+    typeof error === 'object' &&
+    error !== null &&
+    (error as NodeJS.ErrnoException).code === 'EEXIST'
+  );
+}
+
+/** Whether an error says that the file is not there. */
+function isMissing(error: unknown): boolean {
+  return (
+    typeof error === 'object' &&
+    error !== null &&
+    (error as NodeJS.ErrnoException).code === 'ENOENT'
+  );
+}
+
+/**
+ * Whether a text is the snapshot of a run.
+ *
+ * The whole shape of the snapshot is checked, not two of its fields: a file
+ * that parses and that carries a profile and a hash is not a snapshot when
+ * the stages or the prompts of the run are missing from it — such a file
+ * cannot reproduce the configuration it claims, so a run repairs it instead
+ * of taking it for the snapshot of another run.
+ */
+function isSnapshotOfARun(text: string): boolean {
+  let value: unknown;
+  try {
+    value = JSON.parse(text);
+  } catch {
+    return false;
+  }
+  if (!isRecord(value)) return false;
+  return (
+    typeof value.version === 'number' &&
+    typeof value.profileId === 'string' &&
+    typeof value.summary === 'string' &&
+    typeof value.builtin === 'boolean' &&
+    typeof value.source === 'string' &&
+    typeof value.profileHash === 'string' &&
+    typeof value.hash === 'string' &&
+    isCoverage(value.coverage) &&
+    Array.isArray(value.stages) &&
+    value.stages.every(isSnapshotStage) &&
+    Array.isArray(value.prompts) &&
+    value.prompts.every(isSnapshotPrompt)
+  );
+}
+
+/** Whether a value is an object of its own. */
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+/** Whether a value is the coverage of a profile. */
+function isCoverage(value: unknown): boolean {
+  if (!isRecord(value)) return false;
+  return (
+    Array.isArray(value.roles) &&
+    value.roles.every((role) => typeof role === 'string') &&
+    typeof value.verification === 'boolean' &&
+    typeof value.assessment === 'boolean' &&
+    typeof value.settleEveryFinding === 'boolean' &&
+    typeof value.requiresIssue === 'boolean'
+  );
+}
+
+/** Whether a value is a stage of the snapshot. */
+function isSnapshotStage(value: unknown): boolean {
+  if (!isRecord(value)) return false;
+  return (
+    typeof value.id === 'string' &&
+    typeof value.kind === 'string' &&
+    (value.role === undefined || typeof value.role === 'string') &&
+    (value.promptId === undefined || typeof value.promptId === 'string')
+  );
+}
+
+/** Whether a value is a prompt of the snapshot. */
+function isSnapshotPrompt(value: unknown): boolean {
+  if (!isRecord(value)) return false;
+  return (
+    typeof value.id === 'string' &&
+    typeof value.stage === 'string' &&
+    typeof value.instructions === 'string' &&
+    typeof value.hash === 'string' &&
+    typeof value.builtin === 'boolean' &&
+    typeof value.source === 'string'
+  );
 }
 
 /** Write a file of the run, readable by its owner only. */

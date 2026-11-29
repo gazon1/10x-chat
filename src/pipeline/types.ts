@@ -377,6 +377,47 @@ export interface ReviewImprovements {
   activeSlots?: number;
 }
 
+/**
+ * The configuration a review run used — the provenance of the run.
+ *
+ * A profile is a name, and a name does not identify the definitions it was
+ * built from: the YAML of the user changes, and a run of last week used
+ * instructions that no longer exist. The provenance of a run says what it
+ * asked for, and the hashes say whether two runs asked for the same thing.
+ *
+ * Additive: a run of an older version has none, and it is read as the
+ * definitions of the built-in profile it names.
+ */
+export interface ReviewDefinitionProvenance {
+  /** The version of the schema of the definitions. */
+  version: number;
+  /** The id of the profile the run used. */
+  profileId: string;
+  /** The one line that tells the reader what the profile is worth. */
+  summary: string;
+  /** Whether the profile is a packaged one. */
+  builtin: boolean;
+  /** The file the profile was read from. */
+  source: string;
+  /** The SHA-256 of the definition of the profile. */
+  profileHash: string;
+  /** The SHA-256 of the canonical resolved pipeline. */
+  hash: string;
+  /** What the profile ran and what its gate asked. */
+  coverage: ReviewProfileCoverage;
+  /**
+   * Whether the snapshot is on the disk.
+   *
+   * A run whose snapshot could not be written does not claim that it can be
+   * reproduced: the reason is named, and the report says so.
+   */
+  persisted: boolean;
+  /** Why the snapshot is not on the disk, when it is not. */
+  error?: string;
+  /** The prompts the run used — their ids and their hashes, never their text. */
+  prompts: { id: string; stage: string; hash: string; builtin: boolean }[];
+}
+
 /** The result of a review run. */
 export interface ReviewRun {
   /** The id of the run — the name of its directory. */
@@ -399,9 +440,17 @@ export interface ReviewRun {
    * The profile the run selected.
    *
    * Additive: a run of an older version has none, and it is read as
-   * `standard` — the full review, which is what it was.
+   * `standard` — the full review, which is what it was. A run of a profile of
+   * the user names it, and the definitions it used are in `definition`.
    */
-  profile?: ReviewProfile;
+  profile?: string;
+  /**
+   * The configuration the run used — its profile, its stages and its prompts.
+   *
+   * Additive: a run of an older version has none, and its profile is read as
+   * the built-in one it names.
+   */
+  definition?: ReviewDefinitionProvenance;
   /** The reason of the verdict, in one sentence. */
   verdictReason: string;
   /** The report of the run, in the format of the repository. */

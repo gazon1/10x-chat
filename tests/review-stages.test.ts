@@ -412,7 +412,9 @@ describe('the executor of the stages', () => {
     });
 
     expect(run.verdict).not.toBe('APPROVE');
-    expect(run.verdictReason).toContain('the review is incomplete');
+    // The stages the profile omits are its coverage and not unfinished work:
+    // the reason is the coverage of the profile, which verifies nothing.
+    expect(run.verdictReason).toContain('does not verify the findings');
   });
 
   it('refuses to approve a record of a profile that does not verify the findings', () => {

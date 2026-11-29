@@ -16,7 +16,12 @@
  */
 
 import { type ReviewCatalog, ReviewCatalogError, stageInstructions } from './catalog.js';
-import type { ReviewProfileCoverage, ReviewRole } from './types.js';
+import {
+  REVIEW_ROLES,
+  type ReviewProfileCoverage,
+  type ReviewRole,
+  type StepOutcome,
+} from './types.js';
 
 /**
  * The kinds of stage the application owns.
@@ -164,4 +169,41 @@ export function resolveReviewProfile(
     coverage: profile.coverage,
     stages: Object.freeze(stages.map((stage) => Object.freeze(stage))),
   });
+}
+
+/**
+ * The steps of a record that did not do their work.
+ *
+ * A step that the profile of the run omitted on purpose is not unfinished
+ * work: it is the coverage the caller asked for. Every other step that did
+ * not pass — a failure, a stage that could not run, a backend that was not
+ * there — is unfinished, and a run with one of them is incomplete.
+ *
+ * The gate of the verdict is a rule of its own and stays where it is: a
+ * profile that does not verify the findings cannot approve a change, whatever
+ * its stages did.
+ */
+export function unfinishedSteps(steps: readonly StepOutcome[]): StepOutcome[] {
+  return steps.filter((step) => step.status !== 'passed' && step.omittedByProfile !== true);
+}
+
+/**
+ * The steps of the record a profile omits.
+ *
+ * The stages of the plan are the ones that run; the record keeps the id of
+ * every stage that does not, so a reader never mistakes a cheap run for the
+ * full review. The advisory assessment is not a step of the record — it is
+ * the improvement section of the report.
+ */
+export function omittedStepIds(plan: ResolvedReviewProfile): string[] {
+  const omitted: string[] = [];
+  for (const role of REVIEW_ROLES) {
+    if (!plan.stages.some((stage) => stage.kind === 'reviewer' && stage.role === role)) {
+      omitted.push(`review-${role}`);
+    }
+  }
+  if (!plan.stages.some((stage) => stage.kind === 'verification')) {
+    omitted.push('verify-findings');
+  }
+  return omitted;
 }

@@ -16,7 +16,13 @@
  * it still runs.
  */
 
-import { builtinReviewCatalog } from './catalog.js';
+import path from 'node:path';
+import {
+  builtinReviewCatalog,
+  type ReviewCatalog,
+  type ReviewCatalogError,
+  type ReviewProfileDefinition,
+} from './catalog.js';
 import {
   BUILTIN_REVIEW_PROFILE_IDS,
   type ReviewProfile,
@@ -158,12 +164,55 @@ export function gateOf(coverage: Readonly<ReviewProfileCoverage>): ReviewGate {
  * The profile a run of an unknown name is refused with.
  *
  * A typo must not quietly become the full review any more than it may become
- * a cheap one: the pipeline names the value and the four profiles it accepts.
+ * a cheap one: the pipeline names the value and the profiles it accepts. The
+ * list is the one of the catalog, so a profile of the user is named with the
+ * profiles of the application.
  */
-export function invalidProfileError(value: unknown): Error {
+export function invalidProfileError(
+  value: unknown,
+  available: readonly string[] = REVIEW_PROFILES,
+): Error {
   return new Error(
-    `Unknown review profile: ${JSON.stringify(value)} (expected one of: ${REVIEW_PROFILES.join(', ')})`,
+    `Unknown review profile: ${JSON.stringify(value)} (expected one of: ${available.join(', ')})`,
   );
+}
+
+/**
+ * The profile a run names — resolved against the catalog.
+ *
+ * A profile that is not in the catalog is one of two mistakes, and they are
+ * not the same mistake: an id nobody defined, or a definition that could not
+ * be read. The first one names the profiles the catalog knows; the second one
+ * names the file and the problem of it — a user who fixed that file gets a
+ * review, and a user who misspelled an id gets the list of the ids.
+ *
+ * The problems of the catalog are the ones of the files that could not be
+ * read: the id of a definition is the name of its file, and a problem that is
+ * about a file of that name is the problem of that profile.
+ */
+export function resolveCatalogProfile(
+  catalog: ReviewCatalog,
+  profileId: string,
+  errors: readonly ReviewCatalogError[] = [],
+): ReviewProfileDefinition {
+  const definition = catalog.profiles[profileId];
+  if (definition) return definition;
+  const broken = errors.find((error) => definitionIdOf(error.source) === profileId);
+  if (broken) throw broken;
+  throw invalidProfileError(profileId, Object.keys(catalog.profiles));
+}
+
+/**
+ * The id a definition file carries — the name of the file without its
+ * extension.
+ *
+ * A source that is not a file (`catalog`) carries no id.
+ */
+function definitionIdOf(source: string): string | undefined {
+  const name = path.basename(source);
+  if (name === source) return undefined;
+  const extension = path.extname(name);
+  return extension ? name.slice(0, name.length - extension.length) : name;
 }
 
 /**

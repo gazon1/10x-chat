@@ -102,8 +102,11 @@ not verify the findings never approves a change, whatever its stages reported.
 
 ## The profiles
 
-A review runs under one of four **cost/coverage profiles**, selected with
-`--profile`. A profile decides **which stages run** and **how strict the gate
+A review runs under one of the **cost/coverage profiles** of the catalog,
+selected with `--profile`. The application packages four of them — `quick`,
+`standard`, `deep` and `critical` — and the user may define more; the guide of
+the custom ones is [docs/review-custom-pipelines.md](review-custom-pipelines.md).
+A profile decides **which stages run** and **how strict the gate
 of the verdict is** — it never changes a stage. The prompts, the finding
 schema, the verification rule and the isolation of the reviewer passes are the
 same under every profile, and no profile merges two reviewer roles into one
@@ -120,22 +123,34 @@ not skip verification because reviewer outputs agree.
 
 | Profile | Reviewer passes | Verification | Advisory assessment | Verdict gate |
 |---|---|---|---|---|
-| `quick` | correctness only | **skipped** | **skipped** | every stage must pass — and the skipped ones never do |
+| `quick` | correctness only | **skipped** | **skipped** | every stage it runs must pass — and it verifies nothing, so it never approves |
 | `standard` (default) | correctness, architecture, tests | yes | yes | `BLOCKING`/`MAJOR` not rejected |
 | `deep` | correctness, architecture, tests | yes | yes | `BLOCKING`/`MAJOR` not rejected, **and** no finding left unverified |
 | `critical` | correctness, architecture, tests | yes | yes | the gate of `deep`, **and** the governing Issue is required |
 
+A profile of the user is a row of that table that the user wrote: it runs the
+stages it names, with the prompts it names, and its gate is the one its
+coverage asks for — a profile that does not verify the findings never approves
+a change, whatever the instructions of its stages say.
+
 An omitted stage keeps its id and is `skipped` with the reason in the
 *Checks* table, so a reader never sees a shorter list and wonders what
-happened. Because `verdictOf` refuses a review that has any step not passed, a
-`quick` run **cannot** return `APPROVE`: the omitted stages are the stated
-reason. That is the property the profile exists for — a cheap run is a
-loudly incomplete review, not a quiet approval.
+happened. An omitted stage is the coverage of the profile and not unfinished
+work: `verdictOf` refuses a review that did not pass every step it ran, and a
+step the profile skipped on purpose does not count as one of them. A partial
+profile that verifies its findings may therefore return `APPROVE`.
 
-`quick` is the only profile that runs fewer stages. `standard`, `deep` and
-`critical` run all of them; `deep` and `critical` differ from `standard` only
+A `quick` run **cannot** return `APPROVE`, but not because of its omitted
+stages — it has no verification, and the gate of a profile without a
+verification never approves. That is the property the profile exists for — a
+cheap run is a loudly incomplete review, not a quiet approval.
+
+`quick` is the only packaged profile that runs fewer stages. `standard`,
+`deep` and `critical` run all of them; `deep` and `critical` differ from
+`standard` only
 in how strict the gate is, so any of the three can still return `APPROVE` when
-nothing is left above its gate. Its advisory assessment
+nothing is left above its gate. A profile of the user may name fewer stages —
+that is its coverage, not unfinished work. Its advisory assessment
 records `unavailable` with the reason, and the report's *Follow-up
 improvements* section says the assessment did not run.
 
@@ -148,18 +163,23 @@ an unsettled finding of any severity asks for changes. A *confirmed* `MINOR`
 or `INFO` is settled, and it stays below the gate of every profile. `critical` adds the one
 requirement the pipeline can actually enforce: a change is judged against the
 Issue that governs it, and a run without that Issue is refused — at the
-command line and again in `verdictOf`, so a caller of the library cannot get
-an approval out of it either.
+command line, in the pipeline (which asks the model nothing: every stage of
+the plan is recorded as `skipped`, with the reason) and again in `verdictOf`,
+so a caller of the library cannot get an approval out of it either.
 
 The profile is written to `review.json` as `profile` and to the report as the
 `Profile:` line, with the coverage in words. A run recorded before the
 profiles existed has no field and is read as `standard` — the full review it
 was. A caller that names no profile gets `standard`.
 
-A name that is not one of the four is **refused**, and the name is validated
+A name that is not in the catalog is **refused**, and the name is validated
 twice for two different callers. The command line refuses it with the list of
-profiles; `runReviewPipeline` refuses it too, because the pipeline is exported
-and a JavaScript caller never sees the type.
+profiles of the catalog; `runReviewPipeline` refuses it too, because the
+pipeline is exported and a JavaScript caller never sees the type. A definition
+of the user that could not be read refuses the run **by file name** when the
+run asked for it, and is only a problem of the catalog otherwise: a review of a
+profile that does not use it is not broken by it, and `review profiles
+validate` is where every problem of the catalog is named.
 
 A **record** is a different case, because it is data rather than a request, and
 the three ways it can name a profile do not mean the same thing. No field at
@@ -247,6 +267,7 @@ The rules the loader holds to:
 | A file that is not a definition (another extension) | refused, the file is named |
 | A name that is not an id (`Correctness.yaml`) | refused |
 | An id that is not the name of its file | refused |
+| An id that two files declare | refused — the id is ambiguous: the definition leaves the catalog, the profile that names it is refused and the run that asks for it is refused |
 | A profile that names a prompt that does not exist | refused — also for a stage the profile does not run |
 | A profile that names a prompt of another stage | refused — also for a stage the profile does not run |
 | A prompt for the verification, or a profile that names one | refused — the application owns that stage |
@@ -283,8 +304,10 @@ The bytes are decoded as they come, and a byte that is not UTF-8 is refused
 by name instead of being replaced with a mark that nobody wrote.
 
 A missing directory of the user is not a mistake; a **malformed** file that
-exists is one. The pipeline reads the packaged definitions only: a broken file
-of the user must not break a review of the built-in profiles.
+exists is one. The catalog is read **tolerantly** by a run: a broken file of
+the user must not break a review of a profile that does not use it. The
+exception is the profile the run asked for — its own broken file refuses the
+run, by name.
 
 The catalog is **immutable**. Its definitions are frozen — the definition, its
 coverage and the roles inside it — and the catalog itself is a frozen record
@@ -427,7 +450,11 @@ failure scenario or the unresolved risk, and whether a human has to confirm it.
 All of them are required: the kind is required, like the severity of a finding,
 and a decision that carries an unknown kind is malformed and fails the step of
 its role. A reviewer that writes the kind in the words of the report still says
-a kind. The four explanatory fields are required too — a decision that leaves
+a kind: the words of the kind are read as the word of the map first and as the
+family of the kind after it ("an explicit behavioral change" is the behavior
+change the schema names), and the family is read only when it is the only one
+the phrase carries — the union of the kinds is the example of the schema and
+never a kind. The four explanatory fields are required too — a decision that leaves
 one of them out is a broken answer, and the flag of the human must be a
 boolean: a value that is not one is never replaced by a default.
 
@@ -591,6 +618,52 @@ decisions that need a human come first. When the roles reported none, the
 section says so in one line — and says that the audit is incomplete when a
 role pass did not finish.
 
+The *Provenance* section of the report names the configuration the run used:
+the profile and its schema version, the hash of the definition and the hash of
+the resolved pipeline, and the id, the stage and the hash of every prompt. The
+bodies of the prompts are **not** in the report — they are in the snapshot of
+the run, next to it.
+
+## The ownership of the snapshot
+
+The snapshot of a run (`definition.json`) belongs to the run that wrote it. A
+second run in the same directory finds it there: the same configuration keeps
+it, another configuration refuses it (`persisted: false`), and a file that is
+not a snapshot of a run at all (broken JSON, or JSON without the stages and the
+prompts of a run) is repaired.
+
+Two rules keep the repair honest:
+
+- **A link is never followed.** The path of the snapshot is inspected before it
+  is read, and it is opened with `O_NOFOLLOW`: a link in that place names a
+  file outside the run directory, and the run neither reads that file nor
+  changes its permissions. The permissions of the snapshot are set on the file
+  that was written — never on a name.
+- **The repair judges the file it took away.** The broken file is taken out of
+  the way atomically, and the file that was taken is read again: another writer
+  can publish a snapshot in between the reading and the taking. A snapshot of
+  another run that this run took away is put back, and this run refuses to
+  claim the directory. A snapshot is never thrown away to make room for
+  another one.
+
+## The directory of a run
+
+A directory that holds the snapshot of a run belongs to that run. A second run
+that finds a snapshot of another configuration there asks nothing and writes
+nothing: not its own snapshot, and not its record. The record of the other run
+is evidence too, and a record that overwrites it is the record of nobody.
+
+Such a run is refused before the first request: every stage of its plan is
+recorded as `skipped` with the reason, the verdict is `REQUEST CHANGES`, and
+the directory of the other run is left exactly as it was.
+
+The loader of the catalog holds the same boundary. The directory of the
+definitions is inspected before it is read, and the identity of the directory
+that was inspected is compared with the identity of the directory that was
+resolved: a directory that is replaced by a link in between the two checks
+resolves outside of the home, and the containment test of the loader would hold
+nothing. Such a directory is refused.
+
 ## Running it
 
 ```bash
@@ -599,12 +672,19 @@ role pass did not finish.
 10x-chat review --base main --head feature  # a branch of the current repository
 10x-chat review --pr 49 --out review.md     # the report also as a file
 10x-chat review --pr 49 --profile quick     # the cheap profile (see below)
+10x-chat review profiles list               # the profiles of the catalog
+10x-chat review profiles show deep          # the stages and the gate of one profile
+10x-chat review profiles validate           # every problem of the catalog
+10x-chat review prompts list                # the prompts of the catalog
+10x-chat review prompts show correctness    # one prompt and its text
 ```
 
 The run is written to `~/.10x-chat/reviews/<run-id>/`: `review.json` (the
-steps, the findings and the context) and `report.md` (the report). The
-directory and the files belong to their owner alone (`0700` and `0600`): a run
-holds excerpts of the code of the repository.
+steps, the findings and the context), `report.md` (the report) and
+`definition.json` (the resolved configuration of the run — its profile, its
+stages and the exact instructions of its prompts, with the hashes of each of
+them). The directory and the files belong to their owner alone (`0700` and
+`0600`): a run holds excerpts of the code of the repository.
 
 The exit code of the command is the verdict of the review: `0` when the
 verdict is `APPROVE`, `1` when the review is incomplete or asks for changes.
