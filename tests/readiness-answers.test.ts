@@ -8,8 +8,8 @@ import {
 
 describe('topLevelAnswers', () => {
   it('counts a nested element as the same answer', () => {
-    // The Gemini DOM of one answer: the container `model-response` with the
-    // answer text and the `message-content` inside it.
+    // The ChatGPT DOM of one answer: the assistant turn that carries the
+    // answer text.
     const entries = [
       { path: '1.8.0.0.1', text: 'PROBE1' },
       { path: '1.8.0.0.1.0', text: 'PROBE1' },
@@ -54,8 +54,10 @@ describe('the answer selector of a provider', () => {
     }
   });
 
-  it('addresses Gemini on a single DOM level', () => {
-    const gemini = PROVIDERS.find((provider) => provider.name === 'gemini');
-    expect(gemini?.response).toBe('model-response .model-response-text');
+  it('addresses ChatGPT on a single DOM level', () => {
+    const chatgpt = PROVIDERS.find((provider) => provider.name === 'chatgpt');
+    expect(chatgpt?.response).toBe(
+      '[data-conversation-role="assistant"], [data-message-author-role="assistant"], .agent-turn',
+    );
   });
 });

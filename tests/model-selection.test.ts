@@ -1,7 +1,5 @@
 import { describe, expect, it, vi } from 'vitest';
 import { CHATGPT_CONFIG, chatgptActions } from '../src/providers/chatgpt.js';
-import { claudeActions } from '../src/providers/claude.js';
-import { grokActions } from '../src/providers/grok.js';
 
 function createModelPage(evaluateResults: unknown[]) {
   const queue = [...evaluateResults];
@@ -90,36 +88,5 @@ describe('Model selection uses Playwright locator clicks to open the menu', () =
     expect(familyMenu.hover).toHaveBeenCalledTimes(1);
     expect(familyOption.click).toHaveBeenCalledTimes(1);
     expect(levelOption.click).toHaveBeenCalledTimes(1);
-  });
-
-  it('warns and escapes when the Claude model option is missing', async () => {
-    const page = createModelPage([{ found: true, text: 'Sonnet 4.6' }, false]);
-    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
-
-    await claudeActions.selectModel(page as never, 'Opus 4.6');
-
-    const modelPicker = page.__locatorState.get('button[data-testid="model-selector-dropdown"]');
-    expect(page.locator).toHaveBeenCalledWith('button[data-testid="model-selector-dropdown"]');
-    expect(modelPicker?.click).toHaveBeenCalledTimes(1);
-    expect(page.evaluate).toHaveBeenCalledTimes(2);
-    expect(page.keyboard.press).toHaveBeenCalledWith('Escape');
-    expect(warn).toHaveBeenCalledWith(
-      'Model "Opus 4.6" not found in Claude picker — using current model',
-    );
-
-    warn.mockRestore();
-  });
-
-  it('selects a Grok model through the dropdown menu', async () => {
-    const page = createModelPage([{ found: true, text: 'Auto' }, true]);
-
-    await grokActions.selectModel(page as never, 'Expert');
-
-    const modelPicker = page.__locatorState.get('button[aria-label="Model select"]');
-    expect(page.locator).toHaveBeenCalledWith('button[aria-label="Model select"]');
-    expect(modelPicker?.click).toHaveBeenCalledTimes(1);
-    expect(page.evaluate).toHaveBeenCalledTimes(2);
-    expect(page.waitForTimeout).toHaveBeenCalledWith(750);
-    expect(page.waitForTimeout).toHaveBeenCalledWith(500);
   });
 });

@@ -253,9 +253,9 @@ describe('the command of the workflow (CLI)', () => {
       model: 'gpt-5',
     });
     // The command line wins: the user may change the model on purpose.
-    expect(
-      resumeBackendOf({ backendName: 'chatgpt-use' }, { backend: 'chrome-use-perplexity' }),
-    ).toEqual({ backend: 'chrome-use-perplexity' });
+    expect(resumeBackendOf({ backendName: 'chatgpt-use' }, { backend: 'chatgpt-use' })).toEqual({
+      backend: 'chatgpt-use',
+    });
     expect(resumeBackendOf({ backendName: 'chatgpt-use' }, { model: 'gpt-4' })).toEqual({
       backend: 'chatgpt-use',
       model: 'gpt-4',

@@ -1,10 +1,9 @@
 import { spawn } from 'node:child_process';
-import { access, chmod, mkdtemp, readdir, rm, stat, writeFile } from 'node:fs/promises';
+import { access, chmod, mkdtemp, readdir, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { loadConfig, resolveEffectiveProxy } from '../src/config.js';
-import { getProviderApiKey } from '../src/core/credentials.js';
 import {
   CREDENTIAL_STORAGE_ENV,
   getSecretStore,
@@ -159,9 +158,9 @@ describe('secrets store', () => {
 
   it('keeps both secrets when two writes run at the same time', async () => {
     const store = getSecretStore();
-    await Promise.all([store.set('openai-key', SECRET), store.set('deepseek-key', 'sk-second')]);
+    await Promise.all([store.set('openai-key', SECRET), store.set('proxy.username', 'proxy-pass')]);
 
-    expect(await store.list()).toEqual(['deepseek-key', 'openai-key']);
+    expect(await store.list()).toEqual(['openai-key', 'proxy.username']);
   });
 
   it('writes atomically and leaves no temp file behind', async () => {
@@ -237,7 +236,7 @@ describe('secrets store', () => {
   });
 });
 
-describe('secret references in the config file', () => {
+describe('the provider-key references of a config of a previous version', () => {
   const originalEnv = process.env;
   let tempHome = '';
 
@@ -254,42 +253,20 @@ describe('secret references in the config file', () => {
   const writeConfig = (content: string) =>
     writeFile(path.join(tempHome, 'config.json'), content, 'utf8');
 
-  it('names the provider of a missing key', async () => {
-    await writeConfig(JSON.stringify({ providerKeys: { chatgpt: 'openai-key' } }));
-
-    await expect(loadConfig()).rejects.toThrow(/No secret named "openai-key"/);
-    await expect(loadConfig()).rejects.toThrow(/providerKeys\.chatgpt/);
-  });
-
-  it('never puts the value of a secret into the error', async () => {
-    await getSecretStore().set('openai-key', SECRET);
-    await writeConfig(JSON.stringify({ providerKeys: { chatgpt: 'other-key' } }));
-
-    const error = await loadConfig().catch((err: unknown) => err as Error);
-    expect(error.message).toContain('No secret named "other-key"');
-    expect(error.message).not.toContain(SECRET);
-  });
-
-  it('accepts a config file whose secrets are stored', async () => {
-    await getSecretStore().set('openai-key', SECRET);
-    await writeConfig(JSON.stringify({ providerKeys: { chatgpt: 'openai-key' } }));
+  it('drops the provider-key references of a config of a previous version', async () => {
+    // The API-key surface is gone from the supported providers: a config that
+    // still holds provider-key references is a config of a previous version,
+    // and the migration drops them instead of refusing the file.
+    await writeConfig(
+      JSON.stringify({ defaultProvider: 'chatgpt', providerKeys: { chatgpt: 'openai-key' } }),
+    );
 
     const config = await loadConfig();
-    expect(config.providerKeys?.chatgpt).toBe('openai-key');
-  });
+    expect(config.defaultProvider).toBe('chatgpt');
+    expect(config.providerKeys).toBeUndefined();
 
-  it('reports an unknown provider of a key', async () => {
-    await writeConfig(JSON.stringify({ providerKeys: { nope: 'openai-key' } }));
-
-    await expect(loadConfig()).rejects.toThrow(/unknown provider "nope"/);
-  });
-
-  it('reads the API key of a provider', async () => {
-    await getSecretStore().set('openai-key', SECRET);
-    await writeConfig(JSON.stringify({ providerKeys: { chatgpt: 'openai-key' } }));
-
-    expect(await getProviderApiKey('chatgpt')).toBe(SECRET);
-    expect(await getProviderApiKey('gemini')).toBeUndefined();
+    const persisted = await readFile(path.join(tempHome, 'config.json'), 'utf8');
+    expect(persisted).not.toContain('providerKeys');
   });
 });
 
@@ -483,7 +460,7 @@ describe('two processes writing at the same time', () => {
       'utf8',
     );
 
-    const writers = ['openai-key', 'deepseek-key'].map(
+    const writers = ['openai-key', 'proxy.username'].map(
       (name) =>
         new Promise<void>((resolve, reject) => {
           const child = spawn(process.execPath, ['--import', 'tsx', script, name], {
@@ -499,6 +476,6 @@ describe('two processes writing at the same time', () => {
     );
     await Promise.all(writers);
 
-    expect(await getSecretStore().list()).toEqual(['deepseek-key', 'openai-key']);
+    expect(await getSecretStore().list()).toEqual(['openai-key', 'proxy.username']);
   }, 30_000);
 });

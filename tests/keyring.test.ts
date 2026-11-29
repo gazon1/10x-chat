@@ -209,7 +209,7 @@ describe('the keyring store', () => {
   it('finds every conflict before it writes the first secret', async () => {
     await writeFile(
       getSecretsPath(),
-      JSON.stringify({ 'openai-key': 'old-key', 'deepseek-key': 'file-value' }),
+      JSON.stringify({ 'openai-key': 'old-key', 'backup-key': 'file-value' }),
       { encoding: 'utf8', mode: 0o600 },
     );
     backend.entries.set('openai-key', 'new-key');
@@ -217,7 +217,7 @@ describe('the keyring store', () => {
     await expect(keyringStore().list()).rejects.toThrow(/already holds a different value/);
 
     // The secret without a conflict was not written — the keyring is untouched.
-    expect(backend.entries.has('deepseek-key')).toBe(false);
+    expect(backend.entries.has('backup-key')).toBe(false);
     expect(await exists(getSecretsPath())).toBe(true);
   });
 

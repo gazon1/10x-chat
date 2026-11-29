@@ -61,45 +61,6 @@ describe('runBackendChat chatgptProject', () => {
     process.env = originalEnv;
   });
 
-  it('ignores chatgptProject for non-ChatGPT providers', async () => {
-    loadConfigMock.mockResolvedValue({ chatgptProject: 'chatgpt-use' });
-    fakeBackendAsk.mockResolvedValue({
-      ok: true,
-      value: {
-        requestId: 'session-1',
-        text: 'ok',
-        markdown: 'ok',
-        truncated: false,
-        submission: 'submitted',
-      },
-    });
-
-    const result = await runBackendChat(
-      { prompt: 'hello', provider: 'gemini' },
-      {
-        name: 'fake',
-        capabilities: {
-          attachments: false,
-          streaming: false,
-          cancellation: false,
-          conversationReuse: false,
-          modelSelection: false,
-          imageOutput: false,
-        },
-        ask: fakeBackendAsk,
-        status: async () => ({ requestId: 'session-1', submission: 'unknown' }),
-        resume: async () => ({
-          ok: false,
-          failure: { kind: 'unavailable', message: 'no', submission: 'not_submitted' },
-        }),
-        cancel: async () => ({ ok: true, value: { cancelled: false } }),
-      },
-    );
-
-    expect(result.response).toBe('ok');
-    expect(fakeBackendAsk.mock.calls[0]?.[0]?.chatgptProject).toBeUndefined();
-  });
-
   it('rejects a configured chatgptProject for a backend that cannot file into projects', async () => {
     loadConfigMock.mockResolvedValue({ chatgptProject: 'chatgpt-use' });
 

@@ -5,15 +5,13 @@ import { runResearch } from '../core/research-orchestrator.js';
 import { isValidProvider } from '../providers/index.js';
 import type { ProviderName, ResearchResult } from '../types.js';
 
-const RESEARCH_PROVIDERS: ProviderName[] = ['chatgpt', 'gemini', 'perplexity'];
+const RESEARCH_PROVIDERS: ProviderName[] = ['chatgpt'];
 
 export function createResearchCommand(): Command {
   const cmd = new Command('research')
-    .description(
-      'Deep research via ChatGPT, Gemini, or Perplexity — non-blocking with progress polling',
-    )
+    .description('Deep research via ChatGPT — non-blocking with progress polling')
     .requiredOption('-p, --prompt <text>', 'The research query')
-    .option('--provider <name>', `Provider (${RESEARCH_PROVIDERS.join(', ')})`, 'gemini')
+    .option('--provider <name>', `Provider (${RESEARCH_PROVIDERS.join(', ')})`, 'chatgpt')
     .option('--model <name>', 'Model/mode to select before starting research')
     .option('--headed', 'Show browser window')
     .option(
@@ -26,16 +24,10 @@ export function createResearchCommand(): Command {
     .option('--profile <name>', 'Use named browser profile')
     .option('--isolated-profile', 'Use per-provider browser profiles')
     .action(async (options) => {
-      const provider = (options.provider as string) ?? 'gemini';
-      if (!isValidProvider(provider)) {
-        console.error(chalk.red(`Unknown provider: ${provider}`));
-        process.exit(1);
-      }
-      if (!RESEARCH_PROVIDERS.includes(provider as ProviderName)) {
+      const provider = (options.provider as string) ?? 'chatgpt';
+      if (!isValidProvider(provider) || !RESEARCH_PROVIDERS.includes(provider as ProviderName)) {
         console.error(
-          chalk.red(
-            `Provider "${provider}" does not support deep research. Use: ${RESEARCH_PROVIDERS.join(', ')}`,
-          ),
+          chalk.red(`Unknown provider: ${provider}. Available: ${RESEARCH_PROVIDERS.join(', ')}`),
         );
         process.exit(1);
       }

@@ -12,18 +12,10 @@ truth.
 
 | Provider   | Backend of today                      | Decision | Reason |
 | ---------- | ------------------------------------- | -------- | ------ |
-| chatgpt    | `chatgpt-use` ([docs/chatgpt-use-backend.md](chatgpt-use-backend.md)) | **the backend serves the plain chat; the browser is retained for the rest** | `chat --provider chatgpt` runs through the backend (`plainChatBackend` in `src/backend/registry.ts`). The browser provider is still the only path for `image`, `research`, `login`, `history`, `chat --all` and a `chat` run that asks for the browser (`--headed`, `--headless`, `--profile`, `--isolated-profile`, `--save-images`, `--transport browser`). The cost is the conversation reuse of the plain chat: the CLI cannot continue one, so [docs/capability-matrix.md](capability-matrix.md) records `conversationReuse: no` and the run says so. Retiring the browser provider needs the migration of the remaining workflows ([#51](https://github.com/gazon1/10x-chat/issues/51)) |
-| perplexity | `chrome-use-perplexity` (POC) ([docs/chrome-use-perplexity-poc.md](chrome-use-perplexity-poc.md)) | **retain the browser path** | The decision record of the POC: "retain existing Playwright path; do not migrate further providers to chrome-use yet" |
-| gemini     | none                                   | **retain** | No backend, no parity test, no approved migration ([#51](https://github.com/gazon1/10x-chat/issues/51)) |
-| claude     | none                                   | **retain** | same |
-| grok       | none                                   | **retain** | same |
-| deepseek   | `deepseek` API transport ([docs/transports.md](transports.md)) | **retain the browser path** | The API transport is a transport, not a backend: the browser path stays the default |
+| chatgpt    | `chatgpt-use` ([docs/chatgpt-use-backend.md](chatgpt-use-backend.md)) | **the backend serves the plain chat; the browser is retained for the rest** | `chat --provider chatgpt` runs through the backend (`plainChatBackend` in `src/backend/registry.ts`). The browser provider is still the only path for `image`, `research`, `login`, `history`, and a `chat` run that asks for the browser (`--headed`, `--headless`, `--profile`, `--isolated-profile`, `--save-images`). The cost is the conversation reuse of the plain chat: the CLI cannot continue one, so [docs/capability-matrix.md](capability-matrix.md) records `conversationReuse: no` and the run says so.
 
-No provider of the browser path is dead: every one of them is reachable
-through a command of the CLI. The Playwright code can only go away per
-provider, after the parity of its own workflows is proven — that is the work
-of issue [#51](https://github.com/gazon1/10x-chat/issues/51), which is still
-open.
+The other chat providers were removed from the supported set: there is no
+backend for them and no browser consumer left to keep.
 
 ## The consumers of the browser runtime
 
@@ -34,7 +26,7 @@ Every module of `src/browser/` has a consumer that a supported feature needs.
 | Module                  | Consumers                                                                 | Decision |
 | ----------------------- | ------------------------------------------------------------------------- | -------- |
 | `engine.ts`             | `manager.ts`, `rpc-service.ts`, `server.ts`                               | keep |
-| `manager.ts`            | `browser/index.ts` → `chat`, `delegate`, `history`, `login`, `image`, `research` | keep |
+| `manager.ts`            | `browser/index.ts` → `delegate`, `history`, `login`, `image`, `research`, and `chat` with a browser flag (`--headed`/`--headless`/`--profile`/`--isolated-profile`/`--save-images`) | keep |
 | `daemon.ts`             | `manager.ts`, `cli/daemon.ts`, `bin/cli.ts` (stop on exit)                | keep |
 | `server.ts`             | spawned by `daemon.ts` (HTTP RPC: `/rpc`, `/health`, `/switch`, `/stop`)  | keep |
 | `rpc-service.ts`        | `server.ts`                                                               | keep |
@@ -46,19 +38,19 @@ Every module of `src/browser/` has a consumer that a supported feature needs.
 | `stealth.ts`            | `manager.ts`, `rpc-service.ts`, `server.ts`                                | keep |
 | `mode.ts`               | the orchestrators, `login`, `history`, `delegate`                         | keep |
 | `diagnostics.ts`        | the orchestrators, `manager.ts`, `rpc-service.ts`                          | keep |
-| `page-utils.ts`         | `providers/grok.ts`, `providers/perplexity.ts`, `core/research-orchestrator.ts` | keep |
-| `proxy.ts`              | the browser, the config, the API transport, `transport/http.ts`            | keep |
+| `page-utils.ts`         | `providers/chatgpt.ts`, `core/research-orchestrator.ts`                    | keep |
+| `proxy.ts`              | the browser, the config file, the daemon                                 | keep |
 
 ## The commands that need the browser
 
 | Command             | Browser | Providers |
 | ------------------- | ------- | --------- |
-| `chat`              | for every provider but chatgpt; chatgpt uses it with `--headed/--headless/--profile/--isolated-profile/--save-images` or `--all` | chatgpt, gemini, claude, grok, perplexity, deepseek |
-| `delegate`          | yes     | every provider |
-| `history`           | yes     | chatgpt, gemini, claude, grok, perplexity |
-| `login`             | yes (persistent context) | every provider |
-| `image`             | yes     | chatgpt, gemini, grok |
-| `research`          | yes     | chatgpt, gemini, perplexity |
+| `chat`              | only with a browser flag (`--headed`/`--headless`/`--profile`/`--isolated-profile`/`--save-images`); the default run of `chatgpt` uses the backend | chatgpt |
+| `delegate`          | yes     | chatgpt |
+| `history`           | yes     | chatgpt |
+| `login`             | yes (persistent context) | chatgpt |
+| `image`             | yes     | chatgpt |
+| `research`          | yes     | chatgpt |
 | `daemon status/stop`| yes (the daemon of the browser) | — |
 | `review`            | **no**  | — (a backend of the contract answers) |
 | `status`, `session` | no      | — (the session files) |
@@ -84,23 +76,16 @@ Only code with no caller at all — no capability of the CLI changed.
 Playwright (`Page`, `BrowserContext`), so the published `.d.ts` files need it.
 `playwright-core` stays as the peer of CloakBrowser.
 
-## One fix outside the cleanup
-
-The `chrome-use-perplexity` backend ran its cleanup command (`chrome-use … done`)
-for a session it had never opened: a request whose deadline expired before the
-first command still started a process. The cleanup of the POC now only runs
-when the open command was issued. The test of the POC already encoded this
-behavior and failed before the fix.
-
 ## What is not removed, and why
 
-- **The providers of the browser path** (`src/providers/*.ts`) — the workflows
-  that use them are not migrated yet ([#51](https://github.com/gazon1/10x-chat/issues/51)).
+- **The providers of the browser path** (`src/providers/*.ts`) — today only
+  `chatgpt`, which the commands that need a page (`image`, `research`,
+  `login`, `history`) and a `chat` run with a browser flag use.
 - **The browser runtime** (`src/browser/`) — every module has a consumer
   (the table above).
 - **The shared helpers** `src/providers/submit.ts` (`clickSendButton`,
   `submitPromptToComposer`) and `src/core/polling.ts` (`pollUntilStable`) —
-  all five browser providers use them.
+  the browser providers of the remaining workflows use them.
 - **The user data** — `~/.10x-chat/profiles/` and `~/.10x-chat/sessions/` are
   never migrated or deleted by this cleanup.
 

@@ -71,150 +71,8 @@ const chatgptImageGen: ImageGenProviderConfig = {
   },
 };
 
-const geminiImageGen: ImageGenProviderConfig = {
-  async isGenerating(page: Page) {
-    // Check for Gemini image generation indicators
-    const indicators = [
-      'button[aria-label="Stop generating"]',
-      'button[aria-label="Cancel"]',
-      '.image-generation-loading',
-      '.loading-indicator',
-      'model-response [class*="loading"]',
-      'model-response [class*="progress"]',
-    ];
-    for (const sel of indicators) {
-      const visible = await page
-        .locator(sel)
-        .first()
-        .isVisible()
-        .catch(() => false);
-      if (visible) return true;
-    }
-
-    // Check for "Loading Nano Banana" or "Generating image" text
-    const lastTurn = page
-      .locator('model-response .model-response-text, model-response message-content')
-      .last();
-    const text = (await lastTurn.textContent().catch(() => ''))?.toLowerCase() ?? '';
-    return (
-      text.includes('loading nano banana') ||
-      text.includes('generating image') ||
-      text.includes('creating image') ||
-      text.includes('loading imagen')
-    );
-  },
-
-  async extractImages(page: Page) {
-    return page.evaluate(() => {
-      const seen = new Set<string>();
-      const results: { url: string; alt: string; width: number; height: number }[] = [];
-      const selectors = [
-        'img.image.loaded',
-        'img[alt*="AI generated"]',
-        'img[alt*="Generated"]',
-        'model-response img[src*="lh3.googleusercontent.com"]',
-        'model-response img[src*="encrypted"]',
-      ];
-      const imgs = Array.from(document.querySelectorAll(selectors.join(', ')));
-      for (const img of imgs) {
-        const src = img.getAttribute('src') ?? '';
-        if (!src || seen.has(src)) continue;
-        const w = (img as HTMLImageElement).naturalWidth;
-        const h = (img as HTMLImageElement).naturalHeight;
-        if (w > 0 && w < 64 && h > 0 && h < 64) continue;
-        seen.add(src);
-        const fullSizeUrl = src.startsWith('blob:') || src.includes('=s') ? src : `${src}=s1024-rj`;
-        results.push({
-          url: fullSizeUrl,
-          alt: img.getAttribute('alt') ?? '',
-          width: w,
-          height: h,
-        });
-      }
-      return results;
-    });
-  },
-
-  async extractText(page: Page) {
-    const lastTurn = page
-      .locator('model-response .model-response-text, model-response message-content')
-      .last();
-    return (await lastTurn.textContent().catch(() => ''))?.trim() ?? '';
-  },
-};
-
-const grokImageGen: ImageGenProviderConfig = {
-  async isGenerating(page: Page) {
-    const indicators = [
-      'button[aria-label="Stop"]',
-      'button[aria-label="Stop generating"]',
-      'button[aria-label="Cancel"]',
-      'button:has-text("Stop")',
-      '.generating',
-      '.loading',
-      '.spinner',
-      '[class*="generating"]',
-      '[class*="loading"]',
-      '[class*="spinner"]',
-    ];
-    for (const sel of indicators) {
-      const visible = await page
-        .locator(sel)
-        .first()
-        .isVisible()
-        .catch(() => false);
-      if (visible) return true;
-    }
-
-    const lastTurn = page.locator('.message-bubble, .response-content-markdown').last();
-    const text = (await lastTurn.textContent().catch(() => ''))?.toLowerCase() ?? '';
-    return (
-      text.includes('generating image') ||
-      text.includes('creating image') ||
-      text.includes('drawing') ||
-      text.includes('rendering')
-    );
-  },
-
-  async extractImages(page: Page) {
-    return page.evaluate(() => {
-      const seen = new Set<string>();
-      const results: { url: string; alt: string; width: number; height: number }[] = [];
-      const selectors = [
-        'img[src*="assets.grok.com"][src*="/generated/"]',
-        'img[src*="assets.grok.com"]',
-        'img[alt*="Generated" i]',
-        'img[alt*="Grok" i]',
-      ];
-      const imgs = Array.from(document.querySelectorAll(selectors.join(', ')));
-      for (const img of imgs) {
-        const src = img.getAttribute('src') ?? '';
-        if (!src || seen.has(src)) continue;
-        const w = (img as HTMLImageElement).naturalWidth;
-        const h = (img as HTMLImageElement).naturalHeight;
-        if (w > 0 && w < 128 && h > 0 && h < 128) continue;
-        seen.add(src);
-        results.push({
-          url: src,
-          alt: img.getAttribute('alt') ?? '',
-          width: w,
-          height: h,
-        });
-      }
-      return results;
-    });
-  },
-
-  async extractText(page: Page) {
-    const lastTurn = page.locator('.message-bubble, .response-content-markdown').last();
-    return (await lastTurn.textContent().catch(() => ''))?.trim() ?? '';
-  },
-};
-
 const IMAGE_GEN_CONFIGS: Partial<Record<ProviderName, ImageGenProviderConfig>> = {
   chatgpt: chatgptImageGen,
-  gemini: geminiImageGen,
-  grok: grokImageGen,
 };
 
 function getImageKey(image: GeneratedImage): string {
@@ -237,9 +95,7 @@ export async function runImageGen(options: ImageGenOptions): Promise<ImageGenRes
   const imageGenConfig = IMAGE_GEN_CONFIGS[providerName];
 
   if (!imageGenConfig) {
-    throw new Error(
-      `Provider "${providerName}" does not support image generation. Use: chatgpt, gemini, grok`,
-    );
+    throw new Error(`Provider "${providerName}" does not support image generation. Use: chatgpt`);
   }
 
   const timeoutMs = commandTimeoutMs(options.timeoutMs, IMAGE_TIMEOUT_MS);
@@ -295,17 +151,6 @@ export async function runImageGen(options: ImageGenOptions): Promise<ImageGenRes
     );
     const filterNewImages = (candidates: GeneratedImage[]) =>
       candidates.filter((image) => !existingImageKeys.has(getImageKey(image)));
-
-    if (providerName === 'gemini') {
-      stage = 'activate-tool';
-      const { activateGeminiTool } = await import('../providers/gemini.js');
-      const imageToolActivated = await activateGeminiTool(browser.page, 'Create image');
-      if (!imageToolActivated) {
-        console.warn(
-          chalk.yellow('Gemini Create image tool was not available — submitting prompt directly'),
-        );
-      }
-    }
 
     stage = 'submit-prompt';
     console.log(chalk.dim('Submitting image prompt...'));

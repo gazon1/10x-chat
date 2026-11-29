@@ -39,7 +39,7 @@ describe('roundTripState', () => {
   });
 
   it('counts a combination without credentials as skipped, not as a failure', () => {
-    const state = roundTripState({ 'camoufox/gemini': { ok: false, skipped: true } }, 10);
+    const state = roundTripState({ 'camoufox/chatgpt': { ok: false, skipped: true } }, 10);
     expect(state.skipped).toBe(1);
     expect(state.attempted).toBe(0);
     expect(state.failed).toBe(0);
@@ -49,7 +49,6 @@ describe('roundTripState', () => {
   it('is not done while some mandatory combination could not be measured', () => {
     const combos: Record<string, { ok: boolean; skipped?: boolean }> = {
       'camoufox/chatgpt': ok,
-      'camoufox/gemini': { ok: false, skipped: true },
     };
     const state = roundTripState(combos, 10);
     expect(state.status).toBe('partial');

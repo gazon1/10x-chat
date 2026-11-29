@@ -6,8 +6,7 @@
  * auth wall / Cloudflare interstitial / reachable), and — when credentials
  * exist — run the authorized prompt/response round-trip.
  *
- * Run counts follow the issue: 10 runs per provider, 30 for the
- * Cloudflare-dependent ones (ChatGPT, Perplexity).
+ * Run counts follow the issue: 30 for the Cloudflare-dependent ones (ChatGPT).
  *
  * Two properties of the round-trip matter and are measured explicitly:
  *
@@ -62,7 +61,7 @@ const PROVIDERS = PROVIDER_TABLE;
 const CF_SELECTORS =
   '#challenge-running, #challenge-form, .cf-browser-verification, #cf-challenge-running';
 
-// Smoke mode: SPIKE_PROVIDERS=gemini,claude and SPIKE_MAX_RUNS=1 shrink the
+// Smoke mode: SPIKE_PROVIDERS=chatgpt and SPIKE_MAX_RUNS=1 shrink the
 // matrix so the harness itself can be checked in minutes. A reduced run is
 // marked in the report (`reduced: true`) and is never reused as a full result.
 const PROVIDER_FILTER = (process.env.SPIKE_PROVIDERS ?? '')
@@ -518,10 +517,11 @@ async function exchangeInProfile(engine, provider, { userDataDir, seedCookies, m
       }
       throw err;
     }
-    // The answer itself can be the paywall text: Perplexity answers a guest
-    // with "Sign up and repeat your request." — a non-empty answer that is
-    // not an answer at all. The check looks at the answer first, so a banner
-    // of an authorized session cannot turn a real answer into a skip.
+    // The answer itself can be the paywall text: a guest session of a chat
+    // surface answers with "Sign up and repeat your request." — a non-empty
+    // answer that is not an answer at all. The check looks at the answer
+    // first, so a banner of an authorized session cannot turn a real answer
+    // into a skip.
     const answerWall = answer.text.match(SIGNUP_WALL);
     if (answerWall) {
       throw new NotMeasuredError(
@@ -590,7 +590,7 @@ async function roundTrip(engine, provider, storageState, engineName) {
 async function main() {
   const checker = createChecker();
   // One storage state per provider: a ChatGPT session says nothing about
-  // Claude, Gemini or Grok.
+  // another chat surface.
   const sessions = {};
   for (const provider of PROVIDERS) {
     const found = await storageStateFor(provider.name);

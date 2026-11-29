@@ -42,9 +42,7 @@ const program = new Command();
 
 program
   .name('10x-chat')
-  .description(
-    'Chat with web AI agents (ChatGPT, Gemini, Claude, Grok, Perplexity, DeepSeek) via browser automation',
-  )
+  .description('Chat with web AI agents (ChatGPT) via browser automation')
   .version(version);
 
 program.addCommand(createLoginCommand());

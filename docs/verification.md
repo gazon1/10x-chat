@@ -64,8 +64,7 @@ would have to authenticate through the URL in its command line.
 | Item | State | Why |
 |---|---|---|
 | Live provider round trips | **skipped** | they need a browser and an authorized session; the CI job must not need secrets, so the scenarios are opt-in (`TEN_X_CHAT_E2E_PROVIDERS=1`, workflow `.github/workflows/e2e.yml`) |
-| Grok, Perplexity in the readiness matrix | **unverified** | they are not part of the matrix of PR #14 (no authorized Grok session; Perplexity does not submit through its web UI in that environment) — no claim is made about them |
-| DeepSeek | **new, unmeasured** | DeepSeek was added in [#7](https://github.com/gazon1/10x-chat/issues/7) and has an end-to-end scenario, but no authorized session was available for the run |
+| Grok, Perplexity, DeepSeek and the rest of the removed chat surfaces | **n/a** | they left the supported surface in [#126](https://github.com/gazon1/10x-chat/issues/126) — the product now supports the ChatGPT backend only, and the readiness matrix measures that backend |
 | Windows / macOS hosts | **not supported** | the checks ran on Linux, and the lock of the browser profiles and of the secrets store is an abstract unix socket — Linux only. The browser build supports those hosts; the project does not |
 | npm registry name | **`@gazon1/10x-chat`** | **chosen** — the scoped name is free on the registry; the fork is published under it because the unscoped `10x-chat` belongs to the upstream project. The `npm publish` step of `.github/workflows/release.yml` is enabled and runs after the build of the package |
 | `SPEC.md` | **historical** | it is the original design document and still describes the removed NotebookLM/Flow/Dreamina integrations and the per-provider profiles of the first version; the current contract lives in `README.md` and `docs/config-contract.md` |
@@ -129,9 +128,9 @@ The review of the change added three more things:
 |---|---|---|
 | One session check for every command | **verified (unit)** | `checkProviderSession()` — chat, research, image, delegate and history use it; `delegate` keeps `--no-login-check` as an opt-out, `history` reports the classified error per provider |
 | The hint of a failure | **verified (unit)** | `printFailureHint()` — chat, research, delegate and history print the same hint for the same kind of failure |
-| The temp file of a save | **verified (unit)** | every save gets its own temp file (`tempStatePath`), so parallel saves of one process (`chat --all`) cannot delete each other's file |
+| The temp file of a save | **verified (unit)** | every save gets its own temp file (`tempStatePath`), so parallel saves of one process cannot delete each other's file |
 | The boundary of the profiles | **verified (unit)** | `BrowserSession.sharedState` — only a shared run writes `storage-state.json`; an isolated or named profile keeps its cookies in its own directory |
-| The hint of every command | **verified (unit)** | `chat`, `research`, `image`, `delegate` and `history` print it; a parallel run keeps the kind of the failure in its result (`failedChatAllResult`) |
+| The hint of every command | **verified (unit)** | `chat`, `research`, `image`, `delegate` and `history` print it; a run keeps the kind of the failure in its result |
 
 ## 8. The live run of 2026-11-17 — the challenge and the boundary of the profiles
 
@@ -174,10 +173,9 @@ three phases:
 
 The review of issue #16 found a hole in the session check: the challenge was looked for **before**
 the provider's own check and in the exception it throws, but not after it. The provider checks wait
-up to 8 s, and a Cloudflare interstitial that appears during that wait is answered by most
-providers (Claude, Gemini, Grok, DeepSeek, Perplexity) with "not logged in" — the run was then
-classified as `unauthorized` and the user was told to log in instead of being asked to solve the
-challenge in the window that was already open.
+up to 8 s, and a Cloudflare interstitial that appears during that wait is answered by most chat
+surfaces with "not logged in" — the run was then classified as `unauthorized` and the user was told
+to log in instead of being asked to solve the challenge in the window that was already open.
 
 The fix is one extra question to the page in `checkSession()`: after `isLoggedIn()` answered
 `false`, ask the page again whether a challenge is up. If it is, use the existing `recover()` —
@@ -273,6 +271,13 @@ The check set of that change: typecheck, lint, test (39 files / **431 tests**), 
 scenarios, the 7 live provider scenarios skipped) and build — all pass.
 
 ## 11. Issue #25 — the API transport
+
+> **Removed by issue #126.** The API transport was a provider-oriented path: with the
+> provider surface narrowed to the ChatGPT backend (`chatgpt-use`) no supported run used
+> it any more, and the whole path — the `--transport` flag, the transport types, the API
+> client and the orchestrator branch — was removed. The sections below describe the state
+> of the feature before its removal; the current chat surface is the browser and the
+> `chatgpt-use` backend only.
 
 The transport is chosen explicitly: `--transport browser|api`. The browser stays the
 default, so an existing run is not changed by the flag. The API path

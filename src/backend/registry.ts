@@ -1,6 +1,5 @@
 import type { ProviderName } from '../types.js';
 import { createChatgptUseBackend } from './chatgpt-use.js';
-import { createChromeUsePerplexityBackend } from './chrome-use-perplexity.js';
 import type { AiBackend } from './contract.js';
 import { createFakeBackend } from './fake.js';
 
@@ -44,10 +43,7 @@ export function providerOfBackend(name: string): ProviderName | undefined {
  * One implementation, not two: `chat --provider <name>` reaches this provider
  * through the backend of the registry, and the browser provider serves only
  * the commands that still need a page (`image`, `research`, `login`,
- * `history`) and `chat --all`. See `docs/capability-matrix.md`.
- *
- * Every other backend stays opt-in through `--backend`: the perplexity one is
- * a POC that the inventory records as not migrated.
+ * `history`). See `docs/capability-matrix.md`.
  */
 const PLAIN_CHAT_BACKENDS: Partial<Record<ProviderName, string>> = {
   chatgpt: 'chatgpt-use',
@@ -91,7 +87,6 @@ export function resetBackends(): void {
   providers.clear();
   registerBackend(createFakeBackend());
   registerBackend(createChatgptUseBackend(), 'chatgpt');
-  registerBackend(createChromeUsePerplexityBackend(), 'perplexity');
 }
 
 /**
@@ -104,4 +99,3 @@ export function resetBackends(): void {
  */
 registerBackend(createFakeBackend());
 registerBackend(createChatgptUseBackend(), 'chatgpt');
-registerBackend(createChromeUsePerplexityBackend(), 'perplexity');

@@ -14,8 +14,8 @@ export function getStorageStatePath(): string {
 /**
  * The temp file of one save.
  *
- * Every save gets its own name: parallel saves of the same process (chat --all)
- * must not write, rename or delete each other's temp file.
+ * Every save gets its own name: parallel saves of the same process (backgrounded
+ * runs of the same chat) must not write, rename or delete each other's temp file.
  */
 export function tempStatePath(statePath: string): string {
   return `${statePath}.${process.pid}.${randomUUID()}.tmp`;

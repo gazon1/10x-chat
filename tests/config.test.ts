@@ -1,4 +1,4 @@
-import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
@@ -77,6 +77,56 @@ describe('Config Loading', () => {
     await expect(loadConfig()).rejects.toThrow(/"defaultProvider" must be one of/);
   });
 
+  it('migrates a defaultProvider of a removed provider to the supported one', async () => {
+    // A config of a previous version may still name a provider that this
+    // build removed: the default becomes the supported provider instead of
+    // making the whole config file unusable.
+    await writeConfig(
+      JSON.stringify({ defaultProvider: 'gemini', defaultModel: 'pro', headless: false }),
+    );
+
+    const { loadConfig } = await import('../src/config.js');
+    const config = await loadConfig();
+
+    expect(config.defaultProvider).toBe('chatgpt');
+    expect(config.headless).toBe(false);
+  });
+
+  it('migrates a defaultModel of a removed provider away with it', async () => {
+    // The model of a removed provider may belong to a model the supported
+    // provider does not serve — the migration drops it with the provider, so
+    // the chat of the supported provider falls back to its own default model.
+    await writeConfig(
+      JSON.stringify({ defaultProvider: 'gemini', defaultModel: 'Gemini 2.5 Pro' }),
+    );
+
+    const { loadConfig } = await import('../src/config.js');
+    const config = await loadConfig();
+
+    expect(config.defaultProvider).toBe('chatgpt');
+    expect(config.defaultModel).toBeUndefined();
+
+    // The migrated values are persisted — the next loads read them back.
+    const persisted = await readFile(path.join(tempHome, 'config.json'), 'utf8');
+    expect(persisted).toContain('"defaultProvider": "chatgpt"');
+    expect(persisted).not.toContain('Gemini 2.5 Pro');
+  });
+
+  it('migrates a config that names a removed provider and persists it', async () => {
+    await writeConfig(
+      JSON.stringify({ defaultProvider: 'deepseek', providerKeys: { deepseek: 'deepseek-key' } }),
+    );
+
+    const { loadConfig } = await import('../src/config.js');
+    const config = await loadConfig();
+    expect(config.defaultProvider).toBe('chatgpt');
+
+    // The migrated values are persisted — the next loads read them back.
+    const persisted = await readFile(path.join(tempHome, 'config.json'), 'utf8');
+    expect(persisted).toContain('"defaultProvider": "chatgpt"');
+    expect(persisted).not.toContain('deepseek');
+  });
+
   it('reports an invalid profile mode', async () => {
     await writeConfig(JSON.stringify({ profileMode: 'per-provider' }));
 
@@ -102,7 +152,7 @@ describe('Config Loading', () => {
     const { loadConfig, saveConfig } = await import('../src/config.js');
 
     await saveConfig({
-      defaultProvider: 'gemini',
+      defaultProvider: 'chatgpt',
       defaultModel: 'pro',
       defaultTimeoutMs: 60_000,
       headless: false,
@@ -110,7 +160,7 @@ describe('Config Loading', () => {
     });
 
     const config = await loadConfig();
-    expect(config.defaultProvider).toBe('gemini');
+    expect(config.defaultProvider).toBe('chatgpt');
     expect(config.defaultModel).toBe('pro');
     expect(config.defaultTimeoutMs).toBe(60_000);
     expect(config.profileMode).toBe('isolated');

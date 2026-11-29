@@ -14,21 +14,14 @@ import type { ProfileMode, ProviderName } from '../types.js';
 export function createLoginCommand(): Command {
   const cmd = new Command('login')
     .description('Login to an AI provider (opens browser for authentication)')
-    .argument(
-      '[provider]',
-      'Provider to login to (chatgpt, gemini, claude, grok, perplexity, deepseek)',
-    )
-    .option('--all', 'Login to all providers')
-    .option('--tabs', 'Open all providers as tabs in one browser window (use with --all)')
-    .option('--status', 'Check login status for all providers')
+    .argument('[provider]', 'Provider to login to (chatgpt)')
+    .option('--status', 'Check login status for the provider')
     .option('--profile <name>', 'Use named browser profile')
     .option('--isolated-profile', 'Use per-provider browser profiles (backward compat)')
     .action(
       async (
         providerArg?: string,
         options?: {
-          all?: boolean;
-          tabs?: boolean;
           status?: boolean;
           profile?: string;
           isolatedProfile?: boolean;
@@ -52,18 +45,6 @@ export function createLoginCommand(): Command {
               'Using shared profile (all providers share one browser profile). Use --isolated-profile for per-provider.',
             ),
           );
-        }
-
-        if (options?.all) {
-          if (options?.tabs) {
-            // Tabs share one browser context/profile; named profile stays isolated, otherwise use shared.
-            await loginAllWithTabs(listProviders(), profile ? 'isolated' : 'shared', profile);
-          } else {
-            for (const name of listProviders()) {
-              await loginToProvider(name, profileMode, profile);
-            }
-          }
-          return;
         }
 
         if (!providerArg) {
@@ -159,86 +140,6 @@ async function loginToProvider(
     }
 
     console.log(chalk.yellow('Login timed out. You can try again.'));
-  } finally {
-    await browser.close();
-  }
-}
-
-/**
- * Open all providers as tabs in a single browser window.
- * Uses a persistent browser session (same lifecycle as login) and opens
- * additional tabs in that context.
- */
-async function loginAllWithTabs(
-  providers: ProviderName[],
-  profileMode: ProfileMode = 'shared',
-  profile?: string,
-): Promise<void> {
-  if (providers.length === 0) return;
-  console.log(chalk.blue(`Opening ${providers.length} providers as tabs in one browser window...`));
-  console.log(chalk.dim('Login to each tab. Window will close automatically when all are done.\n'));
-
-  const [firstProvider, ...restProviders] = providers;
-  const first = getProvider(firstProvider);
-  const browser = await launchBrowser({
-    provider: firstProvider,
-    headless: false,
-    url: first.config.loginUrl,
-    profileMode,
-    profile,
-    persistent: true,
-    operation: 'login',
-  });
-
-  const pages: Array<{
-    name: ProviderName;
-    page: Awaited<ReturnType<typeof browser.context.newPage>>;
-  }> = [{ name: firstProvider, page: browser.page }];
-
-  try {
-    for (const name of restProviders) {
-      const provider = getProvider(name);
-      const tab = await browser.context.newPage();
-      await tab.goto(provider.config.loginUrl, { waitUntil: 'domcontentloaded' });
-      pages.push({ name, page: tab });
-    }
-
-    console.log(
-      chalk.dim(`Tabs open: ${providers.map((p) => getProvider(p).config.displayName).join(', ')}`),
-    );
-    console.log(chalk.dim('Waiting for all logins... (5 min timeout)\n'));
-
-    const timeoutMs = 5 * 60 * 1000;
-    const startTime = Date.now();
-    const done = new Set<ProviderName>();
-
-    while (Date.now() - startTime < timeoutMs && done.size < pages.length) {
-      for (const { name, page } of pages) {
-        if (done.has(name)) continue;
-        try {
-          const provider = getProvider(name);
-          const loggedIn = await provider.actions.isLoggedIn(page);
-          if (loggedIn) {
-            done.add(name);
-            console.log(chalk.green(`✓ Logged in to ${provider.config.displayName}`));
-          }
-        } catch {
-          // page may have navigated; skip this tick
-        }
-      }
-      if (done.size < pages.length) {
-        await new Promise((r) => setTimeout(r, 2000));
-      }
-    }
-
-    if (done.size < pages.length) {
-      const pending = pages
-        .filter((p) => !done.has(p.name))
-        .map((p) => getProvider(p.name).config.displayName);
-      console.log(chalk.yellow(`\nTimeout — still not logged in: ${pending.join(', ')}`));
-    } else {
-      console.log(chalk.green('\n✓ All providers logged in! Saving session...'));
-    }
   } finally {
     await browser.close();
   }

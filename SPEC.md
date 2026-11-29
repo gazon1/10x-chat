@@ -1,6 +1,6 @@
 # 10x-chat — Project Specification
 
-> A TypeScript CLI that uses Playwright to open a browser, lets the user login with a **persisted Chrome profile**, then programmatically chats with web-based AI agents (ChatGPT, Gemini, Claude, etc.).
+> A TypeScript CLI that uses Playwright to open a browser, lets the user login with a **persisted Chrome profile**, then programmatically chats with web-based AI agents (ChatGPT).
 
 > **Historical document.** This is the original design; it describes the integrations (NotebookLM,
 > Flow, Dreamina) and the per-provider profiles that were removed or replaced later. The current
@@ -27,7 +27,7 @@ Today an AI-coding agent (Codex, Claude Code, Cursor) is locked into a single mo
 |---|-----------|-----|
 | 1 | **Persisted profiles** | One Chrome user-data-dir per provider; login once, reuse forever. |
 | 2 | **Playwright over CDP** | Playwright is higher-level, cross-browser, and has first-class persistence support via `browserContext.storageState()`. Oracle's CDP approach requires manual cookie sync; Playwright handles this natively. |
-| 3 | **Provider as plugin** | Each AI web UI (ChatGPT, Gemini, Claude) is a self-contained provider module with its own selectors, login check, and response capture logic. |
+| 3 | **Provider as plugin** | The supported chat surface is one provider — ChatGPT — as a self-contained provider module with its own selectors, login check, and response capture logic. |
 | 4 | **CLI-first** | TypeScript CLI using Commander (like Oracle). MCP server comes later. |
 | 5 | **Testable** | Every module is unit-testable. Playwright interactions are integration-tested. |
 
@@ -69,10 +69,6 @@ Today an AI-coding agent (Codex, Claude Code, Cursor) is locked into a single mo
 | Provider | Web URL | Login method | Notes |
 |----------|---------|--------------|-------|
 | **ChatGPT** | `https://chatgpt.com` | Email/Google/Apple | Most complex DOM, model picker, thinking modes |
-| **Gemini** | `https://gemini.google.com` | Google account | Simpler DOM |
-| **Claude** | `https://claude.ai` | Email/Google | Artifact support |
-
-> Future: Grok, Perplexity, DeepSeek, etc. — added as provider plugins.
 
 ---
 
@@ -87,11 +83,11 @@ Today an AI-coding agent (Codex, Claude Code, Cursor) is locked into a single mo
 │            Core / Orchestrator      │  Bundles context,
 │                                     │  dispatches to providers
 ├──────────┬──────────┬───────────────┤
-│ ChatGPT  │  Gemini  │   Claude      │  Provider plugins
-│ Provider │ Provider │  Provider     │  (page actions,
-│          │          │               │   selectors, response
-│          │          │               │   capture)
-├──────────┴──────────┴───────────────┤
+│ ChatGPT  │  Provider     │  Provider plugins
+│ Provider │              │  (page actions,
+│          │              │   selectors, response
+│          │              │   capture)
+├──────────┴───────────────┤
 │          Browser Manager            │  Playwright lifecycle,
 │  (launch / persist / lock / close)  │  profile management
 ├─────────────────────────────────────┤
@@ -137,8 +133,6 @@ interface Provider {
 | File | Provider |
 |------|----------|
 | `chatgpt.ts` | ChatGPT — model selection, prompt composer, response polling |
-| `gemini.ts` | Gemini — Google auth check, prompt, response |
-| `claude.ts` | Claude — prompt, response, artifact handling |
 | `registry.ts` | Maps provider names to implementations |
 
 ### 6.3 `src/cli/`
@@ -177,9 +171,6 @@ interface Provider {
 # Opens browser for ChatGPT login. Profile persisted for future runs.
 10x-chat login chatgpt
 
-# Login to all providers
-10x-chat login --all
-
 # Check login status
 10x-chat login --status
 ```
@@ -203,9 +194,6 @@ interface Provider {
 
 # Specific provider and model
 10x-chat chat -p "Fix this error" --provider chatgpt --model "GPT-4o" --file src/index.ts
-
-# Multi-provider (fan-out to all, show all responses)
-10x-chat chat -p "Review this PR" --providers chatgpt,gemini,claude --file "src/**"
 
 # Copy bundle to clipboard instead (manual paste fallback)
 10x-chat chat -p "Debug this" --copy --file src/
@@ -265,8 +253,6 @@ interface Provider {
 │   ├── chatgpt/                   # Playwright persistent context
 │   │   ├── Default/
 │   │   └── ...
-│   ├── gemini/
-│   └── claude/
 └── sessions/
     └── <uuid>/
         ├── meta.json              # { provider, model, prompt_preview, created_at, status }
@@ -380,7 +366,7 @@ The installed SKILL.md will instruct agent tools (Codex, Claude Code) how to use
 ```markdown
 ---
 name: 10x-chat
-description: Chat with web AI agents (ChatGPT, Gemini, Claude) via browser automation.
+description: Chat with web AI agents (ChatGPT) via browser automation.
              Use when stuck, need cross-validation, or want a second-model review.
 ---
 
@@ -388,12 +374,11 @@ description: Chat with web AI agents (ChatGPT, Gemini, Claude) via browser autom
 
 ## When to use
 - Stuck on a bug: ask another model for a fresh perspective.
-- Code review: send PR diff to GPT-5 Pro / Claude / Gemini for review.
+- Code review: send PR diff to GPT-5 Pro for review.
 - Cross-validation: compare answers from multiple models.
 
 ## Commands
 - `npx 10x-chat chat -p "<prompt>" --file "src/**" --provider chatgpt`
-- `npx 10x-chat chat -p "<prompt>" --providers chatgpt,gemini --file "src/**"`
 - `npx 10x-chat status` — check recent sessions.
 
 ## Tips
@@ -420,8 +405,11 @@ description: Chat with web AI agents (ChatGPT, Gemini, Claude) via browser autom
 
 ### v0.2 — Multi-Provider
 
-- [ ] Gemini provider
-- [ ] Claude provider
+The supported chat surface is the single provider ChatGPT (issue
+[#126](https://github.com/gazon1/10x-chat/issues/126) removed the other web AI
+surfaces); the provider registry and the multi-provider fan-out below describe
+the design that was replaced by the single-provider surface of v0.1.
+
 - [ ] Provider registry
 - [ ] `--providers` multi-provider fan-out
 - [ ] `config` command
@@ -449,6 +437,6 @@ description: Chat with web AI agents (ChatGPT, Gemini, Claude) via browser autom
 
 1. **Package name**: `10x-chat`, `tenchat`, `@10xwise/chat`? Namespace?
 2. **Playwright Chromium vs system Chrome**: Playwright downloads its own Chromium. Should we support the user's existing Chrome? (Playwright can attach via CDP, but persistent context is Playwright-only.)
-3. **File attachments**: Some providers (ChatGPT, Gemini) support file upload via the web UI. Do we support drag-and-drop file upload in v1, or only inline markdown bundles?
+3. **File attachments**: Does ChatGPT support file upload via the web UI? Do we support drag-and-drop file upload in v1, or only inline markdown bundles?
 4. **Rate limiting**: Web UIs have implicit rate limits. How aggressive should retry be?
 5. **Cloudflare/bot detection**: ChatGPT uses Cloudflare. Will Playwright be blocked? Oracle solves this with real Chrome cookies + `--browser-manual-login`. We may need similar escape hatches.

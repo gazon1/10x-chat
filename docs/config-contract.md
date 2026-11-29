@@ -22,11 +22,9 @@ the environment.
 | Provider | `--provider` | `defaultProvider` | `chatgpt` |
 | Model | `--model` | `defaultModel` (chat commands) | the default of the provider |
 | Timeout | `--timeout` | `defaultTimeoutMs` (chat only) | the default of the command/provider |
-| Headless | `--headed` / `--headless` | `headless` | `true` (a provider that needs a visible browser always runs headed) |
+| Headless | `--headed` / `--headless` | `headless` | `true` (the browser path of ChatGPT runs headless by default; `--headed` forces a visible window) |
 | Profile mode | `--profile` / `--isolated-profile` | `profileMode` | `shared` |
 | Proxy | — | `proxy` (§5) | the environment (§5) |
-| API key of a provider | — | `providerKeys.<provider>` (a name, §6) | none |
-| Transport | `--transport browser\|api` | — | `browser` |
 | ChatGPT Project | — | `chatgptProject` | none (unchanged behaviour) |
 | Review profile | `review --profile` | — | `standard` (the full review) |
 
@@ -46,11 +44,11 @@ The timeout of a **chat** (`chat`, `delegate`) is `--timeout` →
 `defaultTimeoutMs` → the default of the provider.
 
 The headless mode is decided per provider: a provider whose config sets
-`requiresHeaded` (Claude, Perplexity) runs in a visible browser,
-every other provider follows the `headless` key of the config file. There is no
-list of provider names in the code — the decision belongs to the provider
-config. `--headless` forces the headless mode for such a provider as well
-(needed on a host without a display), `--headed` forces the visible browser.
+`requiresHeaded` runs in a visible browser, every other provider follows the
+`headless` key of the config file. There is no list of provider names in the
+code — the decision belongs to the provider config. `--headless` forces the
+headless mode for such a provider as well (needed on a host without a display),
+`--headed` forces the visible browser.
 
 The commands `image` and `research` have their own defaults (120 s and 600 s)
 and are only changed by their own `--timeout` flag: `defaultTimeoutMs` is the
@@ -70,12 +68,11 @@ change the other commands.
 
 ```json5
 {
-  defaultProvider: 'chatgpt',   // chatgpt | gemini | claude | grok | perplexity | deepseek
+  defaultProvider: 'chatgpt',   // chatgpt
   defaultModel: 'pro',          // optional
   defaultTimeoutMs: 300000,     // optional, positive number
   headless: true,               // boolean
   profileMode: 'shared',        // shared | isolated
-  providerKeys: { deepseek: 'deepseek-key' },  // optional, names of secrets (§6)
   credentialStorage: 'auto',    // optional, auto | keyring | file (§6)
   chatgptProject: 'chatgpt-use', // optional, ChatGPT-only: project name in ~/.chatgpt-use/projects.json
   proxy: {                      // optional, see §5
@@ -86,15 +83,14 @@ change the other commands.
 }
 ```
 
-`10x-chat config show` prints the stored configuration (references only, never
-secret values) and the **effective non-secret** state: where the proxy comes
-from (config, environment, or none) and whether proxy credentials and provider
-key secrets are configured or missing.
+`10x-chat config show` prints the stored configuration (never a credential) and
+the **effective non-secret** state: where the proxy comes from (config,
+environment, or none) and whether the proxy credentials are configured or not.
 
 `10x-chat config set <key> <value>` writes the keys:
-`provider`, `model`, `timeout`, `headless`, `profile-mode`, `provider-key`,
+`provider`, `model`, `timeout`, `headless`, `profile-mode`,
 `credential-storage`, `chatgpt-project`. `10x-chat config unset <key>` removes
-`provider-key`, `credential-storage`, `proxy` and `chatgpt-project`.
+`credential-storage`, `proxy` and `chatgpt-project`.
 
 `chatgptProject` is the **ChatGPT Project name** as it appears in
 `~/.chatgpt-use/projects.json` — the lookup key `chatgpt-use --project`
@@ -122,20 +118,9 @@ commands remain backward compatible: a config file with no `proxy` section
 still uses the proxy of the environment, and a config file that already
 contains a `proxy` section keeps working.
 
-`providerKeys` holds **names**, never values: the values live in the secrets
-store ([docs/secrets.md](secrets.md)). A provider key is configured once and
-reused in later invocations:
-
-```bash
-10x-chat secrets set deepseek-key
-10x-chat config set provider-key deepseek deepseek-key
-10x-chat chat -p "Explain this" --provider deepseek --transport api
-```
-
-Currently DeepSeek has a native API transport (OpenAI-compatible chat
-completions). As other native or OpenAI-compatible providers gain API
-transports, configure their key the same way and use `--transport api
---provider <provider>`.
+There is no credential to configure for the supported provider: the ChatGPT
+backend is driven by the logged-in ChatGPT session of the `chatgpt-use` CLI, so
+no API key is read or stored.
 
 ### What is an error
 
@@ -149,7 +134,6 @@ loudly, with the path of the file and the problem in it:
 | Broken JSON/JSON5 | `Invalid config file <path>: cannot be parsed — …` |
 | Unknown key | `Invalid config file <path>: unknown key "…" (known keys: …)` |
 | Invalid value | `Invalid config file <path>: "headless" must be true or false (got "yes")` |
-| Reference to a secret that is not stored | `Invalid config file <path>: No secret named "…" (config key "providerKeys.chatgpt"). Create it with: 10x-chat secrets set …` |
 
 An unknown key is an error on purpose: `profile_mod` would otherwise be
 silently ignored and the profile mode would stay what it was.
@@ -161,7 +145,7 @@ leave a half-written file behind.
 
 | Mode | Directory | Cookies | Parallel runs |
 |---|---|---|---|
-| `shared` (default) | `~/.10x-chat/profiles/default` | one `storage-state.json` for all providers | yes, with the same headless mode and proxy |
+| `shared` (default) | `~/.10x-chat/profiles/default` | one `storage-state.json` for the providers that run | yes, with the same headless mode and proxy |
 | `isolated` | `~/.10x-chat/profiles/<provider>` | one persistent profile per provider | one run per profile (lock) |
 | `--profile <name>` | `~/.10x-chat/profiles/<name>` | one persistent profile per name | one run per profile (lock) |
 
@@ -390,19 +374,13 @@ its own browser and always uses the current proxy.
 
 ## 6. Secrets
 
-The config file refers to secrets by **name**; the values live in the secrets
-store — the system keyring (the Secret Service of the desktop session) or the
-file `~/.10x-chat/secrets.json` (`0600` on Unix). The setting
-`credentialStorage` chooses the backend (`auto` — the keyring when it is
-reachable, the file otherwise; `keyring` — the keyring only; `file` — the file
-only); the environment variable `TEN_X_CHAT_CREDENTIAL_STORAGE` overrides it.
+The credentials of the proxy live in the secrets store — the system keyring (the Secret Service of the desktop session) or the file `~/.10x-chat/secrets.json` (`0600` on Unix). The setting `credentialStorage` chooses the backend (`auto` — the keyring when it is reachable, the file otherwise; `keyring` — the keyring only; `file` — the file only); the environment variable `TEN_X_CHAT_CREDENTIAL_STORAGE` overrides it. There is no secret the config file refers to: the credentials of the proxy are read by the process that launches the browser.
+
 The store, the CLI (`10x-chat secrets …`), the permissions, the platform limits
 and the rotation are documented in [docs/secrets.md](secrets.md).
 
 | Situation | Result |
 |---|---|
-| The secret is stored | the run uses the value |
-| The secret is not stored | `Invalid config file <path>: No secret named "…" (config key "…")` |
 | The store is broken | `Secrets file <path> is corrupt — …` — never an empty value |
 | The keyring is required but not reachable | `The system keyring (Secret Service) is not available: …` |
 | The config file is broken and a secret is stored or read | `Invalid config file <path>: cannot be parsed — …` (or `Cannot read config file <path>: …`, or an unknown key / an invalid setting of the file) — the store of the secrets is **not** chosen behind the back of the user |

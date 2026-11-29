@@ -15,8 +15,8 @@ import {
   readChatgptUseProjects,
   resolveChatgptProject,
 } from '../src/backend/chatgpt-use.js';
-import { providerOfBackend } from '../src/backend/registry.js';
 import { createRequestQueue, resetSharedRequestQueues } from '../src/backend/queue.js';
+import { providerOfBackend } from '../src/backend/registry.js';
 
 interface Call {
   command: string;

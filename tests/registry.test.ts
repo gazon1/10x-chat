@@ -1,16 +1,15 @@
 import { describe, expect, it } from 'vitest';
-import { getProvider, isValidProvider, listProviders } from '../src/providers/registry.js';
+import {
+  getProvider,
+  isLegacyProviderName,
+  isValidProvider,
+  listProviders,
+} from '../src/providers/index.js';
 
 describe('Provider Registry', () => {
   it('should list all providers', () => {
     const providers = listProviders();
-    expect(providers).toContain('chatgpt');
-    expect(providers).toContain('gemini');
-    expect(providers).toContain('claude');
-    expect(providers).toContain('grok');
-    expect(providers).toContain('perplexity');
-    expect(providers).toContain('deepseek');
-    expect(providers).toHaveLength(6);
+    expect(providers).toEqual(['chatgpt']);
   });
 
   it('should get a provider by name', () => {
@@ -28,29 +27,19 @@ describe('Provider Registry', () => {
     expect(() => getProvider('__proto__' as never)).toThrow('Unknown provider');
   });
 
-  it('should get grok provider by name', () => {
-    const provider = getProvider('grok');
-    expect(provider.config.name).toBe('grok');
-    expect(provider.config.displayName).toBe('Grok');
-    expect(provider.config.url).toBe('https://grok.com');
-    expect(provider.actions).toBeDefined();
-  });
-
-  it('should get deepseek provider by name', () => {
-    const provider = getProvider('deepseek');
-    expect(provider.config.name).toBe('deepseek');
-    expect(provider.config.displayName).toBe('DeepSeek');
-    expect(provider.config.url).toBe('https://chat.deepseek.com');
-    expect(provider.actions).toBeDefined();
+  it('should not validate a provider that was removed from the supported set', () => {
+    expect(isValidProvider('chatgpt')).toBe(true);
+    expect(isLegacyProviderName('gemini')).toBe(true);
+    expect(isLegacyProviderName('claude')).toBe(true);
+    expect(isLegacyProviderName('grok')).toBe(true);
+    expect(isLegacyProviderName('perplexity')).toBe(true);
+    expect(isLegacyProviderName('deepseek')).toBe(true);
+    expect(isLegacyProviderName('notebooklm')).toBe(false);
+    expect(isLegacyProviderName('unknown')).toBe(false);
   });
 
   it('should validate provider names', () => {
     expect(isValidProvider('chatgpt')).toBe(true);
-    expect(isValidProvider('gemini')).toBe(true);
-    expect(isValidProvider('claude')).toBe(true);
-    expect(isValidProvider('grok')).toBe(true);
-    expect(isValidProvider('perplexity')).toBe(true);
-    expect(isValidProvider('deepseek')).toBe(true);
     expect(isValidProvider('notebooklm')).toBe(false);
     expect(isValidProvider('flow')).toBe(false);
     expect(isValidProvider('dreamina')).toBe(false);
