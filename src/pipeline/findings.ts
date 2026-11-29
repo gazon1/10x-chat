@@ -11,6 +11,18 @@ import type {
   ReviewRole,
 } from './types.js';
 
+/**
+ * The parsers of the answers of the reviewers.
+ *
+ * Every answer has two parsers: one that reads a **structured value** — the
+ * validated envelope of a schema-driven request — and one that reads a
+ * **free-form text**. The review pipeline uses the first one only: a stage
+ * that asks for a schema never scans the text of the answer for JSON (see
+ * Issue #125). The text parsers are the public helper of the package: they
+ * read an answer that was written by hand or by another tool, and they are
+ * covered by their own tests.
+ */
+
 /** The severities of the report format, from the most to the least grave. */
 export const SEVERITIES: readonly FindingSeverity[] = ['BLOCKING', 'MAJOR', 'MINOR', 'INFO'];
 

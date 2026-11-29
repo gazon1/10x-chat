@@ -369,9 +369,26 @@ it('refuses an issue without a pull request and an issue that is not a number', 
 /**
  * A `chatgpt-use` that answers with the envelope of the CLI: one finding for
  * the reviewers, a verdict for every candidate of the verification.
+ *
+ * The double answers the probes of the adapter too — the help of the
+ * subcommand and the version — because the adapter refuses a request whose
+ * CLI it could not inspect.
  */
 const FAKE_CHATGPT_USE = `#!/usr/bin/env node
 const args = process.argv.slice(2);
+const subcommand = args[0] || '';
+if (args.indexOf('--version') >= 0) {
+  process.stdout.write('chatgpt-use 0.1.0\\n');
+  process.exit(0);
+}
+if (args.indexOf('--help') >= 0) {
+  process.stdout.write(
+    'Usage: chatgpt-use ' + subcommand + ' [OPTIONS]\\n\\nOptions:\\n' +
+      '  --json <BOOL>\\n  --request-id <ID>\\n  --session <ID>\\n' +
+      '  --output-schema <PATH>\\n  --busy <MODE>\\n  --no-stdin\\n',
+  );
+  process.exit(0);
+}
 const idAt = args.indexOf('--request-id');
 const requestId = idAt >= 0 ? args[idAt + 1] : '';
 const sepAt = args.indexOf('--');
@@ -856,14 +873,15 @@ it('explains the cost and coverage of every profile in the help', async () => {
     for (const profile of ['quick', 'standard', 'deep', 'critical']) {
       expect(help.output).toContain(profile);
     }
-    // The help wraps to the width of the terminal, so the phrases are checked
-    // in the words that survive a line break rather than as whole sentences.
-    expect(help.output).toContain('cost/coverage profile');
-    expect(help.output).toContain('verification, no advisory assessment');
-    expect(help.output).toContain('never');
-    expect(help.output).toContain('every unverified finding asks for changes');
-    expect(help.output).toContain('--issue is required');
-    expect(help.output).toContain('default: standard');
+    // The help wraps to the width of the terminal: a phrase that is broken by
+    // a line break is still the phrase, so the text is read as one line.
+    const flat = help.output.replace(/\s+/g, ' ');
+    expect(flat).toContain('cost/coverage profile');
+    expect(flat).toContain('verification, no advisory assessment');
+    expect(flat).toContain('never');
+    expect(flat).toContain('every unverified finding asks for changes');
+    expect(flat).toContain('--issue is required');
+    expect(flat).toContain('default: standard');
   });
 });
 
