@@ -598,6 +598,100 @@ describe('the ChatGPT backend of chatgpt-use', () => {
     expect(outcome.value.structured).toEqual(['one', 'two']);
   });
 
+  it('keeps an inline value whose only property is a wrapper name', async () => {
+    // The schema asks for a property called `text` — the value is the record
+    // itself, not the text under the wrapper key.
+    const schemaPath = await writeTempSchema({
+      required: ['text'],
+      properties: { text: { type: 'string' } },
+    });
+    const { runner } = fakeRunner([
+      {
+        code: 0,
+        stdout: helpFor('ask', ['--session', '--output-schema', '--json']),
+        stderr: '',
+        timedOut: false,
+      },
+      { code: 0, stdout: 'chatgpt-use 0.1.0\n', stderr: '', timedOut: false },
+      {
+        code: 0,
+        stdout: JSON.stringify({
+          status: 'completed',
+          request_id: 'req-1',
+          conversation_id: 'conv-1',
+          result: { text: 'validated answer' },
+        }),
+        stderr: '',
+        timedOut: false,
+      },
+    ]);
+    const backend = createChatgptUseBackend({ runner });
+
+    const outcome = await backend.ask({ ...request, outputSchema: schemaPath });
+
+    expect(outcome.ok).toBe(true);
+    if (!outcome.ok) return;
+    expect(outcome.value.structured).toEqual({ text: 'validated answer' });
+  });
+
+  it('reads the wrapper of the same schema when it holds a JSON document', async () => {
+    const schemaPath = await writeTempSchema({
+      required: ['text'],
+      properties: { text: { type: 'string' } },
+    });
+    const { runner } = fakeRunner([
+      {
+        code: 0,
+        stdout: helpFor('ask', ['--session', '--output-schema', '--json']),
+        stderr: '',
+        timedOut: false,
+      },
+      { code: 0, stdout: 'chatgpt-use 0.1.0\n', stderr: '', timedOut: false },
+      {
+        code: 0,
+        stdout: JSON.stringify({
+          status: 'completed',
+          request_id: 'req-1',
+          conversation_id: 'conv-1',
+          result: { text: '{"text":"validated answer"}' },
+        }),
+        stderr: '',
+        timedOut: false,
+      },
+    ]);
+    const backend = createChatgptUseBackend({ runner });
+
+    const outcome = await backend.ask({ ...request, outputSchema: schemaPath });
+
+    expect(outcome.ok).toBe(true);
+    if (!outcome.ok) return;
+    expect(outcome.value.structured).toEqual({ text: 'validated answer' });
+  });
+
+  it('keeps the reported state of a cancellation that never reached the model', async () => {
+    const { runner } = fakeRunner([
+      {
+        code: 0,
+        stdout: JSON.stringify({
+          status: 'cancelled',
+          request_id: 'req-1',
+          error: { kind: 'cancelled', message: 'cancelled before submission', submitted: 'no' },
+        }),
+        stderr: '',
+        timedOut: false,
+      },
+    ]);
+    const backend = createChatgptUseBackend({ runner });
+
+    const outcome = await backend.ask(request);
+
+    expect(outcome.ok).toBe(false);
+    if (outcome.ok) return;
+    expect(outcome.failure.kind).toBe('cancelled');
+    // The request never reached ChatGPT: it may be sent again.
+    expect(outcome.failure.submission).toBe('not_submitted');
+  });
+
   it('rejects invalid session values before spawning ask', async () => {
     const { runner, calls } = fakeRunner([]);
     const backend = createChatgptUseBackend({ runner });

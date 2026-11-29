@@ -474,11 +474,14 @@ export function createChatgptUseBackend(options: ChatgptUseBackendOptions = {}):
       };
     }
     // The state of a failure follows its kind: a busy backend is the only one
-    // that may still be busy with the request.
+    // that may still be busy with the request. A cancellation and an invalid
+    // output keep the state the CLI reported: a request that was cancelled
+    // before it was submitted must not be treated as one that reached the
+    // model.
     const submission =
       mapped === 'unknown_submission'
         ? 'unknown'
-        : mapped === 'busy' || mapped === 'invalid_output'
+        : mapped === 'busy' || mapped === 'invalid_output' || mapped === 'cancelled'
           ? reported
           : SUBMISSION_OF_KIND[mapped];
     return {
@@ -1351,6 +1354,15 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
+/** A JSON value of a string — anything but a JSON document is no value. */
+function parseJsonValue(text: string): unknown {
+  try {
+    return JSON.parse(text) as unknown;
+  } catch {
+    return undefined;
+  }
+}
+
 /**
  * The `required` keys of the JSON Schema of a request.
  *
@@ -1380,9 +1392,16 @@ async function requiredKeysOfSchema(schemaPath: string): Promise<string[] | unde
  * (`structured`/`value`/`text`) are accepted as well, because the plain
  * `--json` mode of the CLI answers with `result.text`.
  *
- * The schema decides which of the two shapes it is: a record that carries
- * every required key of the schema is the value itself. A record that holds
- * only wrapper keys is the wrapper — the value is read out of it.
+ * The two shapes are told apart without guessing:
+ *
+ * - a record that carries every required key of the schema is the value
+ *   itself — the wrapper of a value never carries the keys of that value;
+ * - when one of those required keys is itself a wrapper key, the value under
+ *   it decides: a JSON document is the wrapper (the value it holds), anything
+ *   else is the property of the value itself;
+ * - a record that carries none of the required keys is the wrapper, and the
+ *   value is read out of it;
+ * - a record without any wrapper key is the value.
  */
 function validatedValueOf(value: unknown, required: string[] | undefined): unknown {
   // A schema may describe an array — the value is then the array itself.
@@ -1391,13 +1410,20 @@ function validatedValueOf(value: unknown, required: string[] | undefined): unkno
   const result = value;
   const keys = Object.keys(result);
   if (keys.length === 0) return undefined;
-  const holdsValue =
-    required?.every((key) => key in result) === true &&
-    !keys.every((key) => (VALUE_KEYS as readonly string[]).includes(key));
-  if (holdsValue) return result;
-  for (const key of VALUE_KEYS) {
-    if (key in result) return result[key];
+  const wrapperKey = keys.find((key) => (VALUE_KEYS as readonly string[]).includes(key));
+  if (required !== undefined && required.every((key) => key in result)) {
+    // The record carries the keys of the value: it is the value — unless the
+    // only wrapper key it holds carries a JSON document, which is the wrapper
+    // of a value.
+    if (wrapperKey === undefined) return result;
+    const candidate = result[wrapperKey];
+    if (typeof candidate === 'string') {
+      const parsed = parseJsonValue(candidate);
+      if (parsed !== undefined && (isRecord(parsed) || Array.isArray(parsed))) return parsed;
+    }
+    return result;
   }
+  if (wrapperKey !== undefined) return result[wrapperKey];
   // No wrapper key at all: the record is the value.
   return result;
 }
