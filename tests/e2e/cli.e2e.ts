@@ -441,7 +441,14 @@ if (prompt.indexOf('# Follow-up improvements') >= 0) {
   text = JSON.stringify({ findings: findings, decisions: [] });
 }
 process.stdout.write(
-  JSON.stringify({ status: 'completed', request_id: requestId, result: { text: text } }),
+  JSON.stringify({
+    status: 'completed',
+    request_id: requestId,
+    // The CLI names the conversation of every answer: the check of the
+    // isolation of the stages of a run reads it.
+    conversation_id: 'conv-' + requestId,
+    result: { text: text },
+  }),
 );
 `;
 

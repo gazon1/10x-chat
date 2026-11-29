@@ -90,6 +90,9 @@ function recordingBackend(): { backend: AiBackend; prompts: string[] } {
         ok: true,
         value: {
           requestId: request.requestId,
+          // Every request of a real backend answers in its own conversation:
+          // the check of the isolation of the stages reads these ids.
+          conversationId: `fake-conversation-${request.requestId}`,
           text: answer,
           markdown: answer,
           structured,

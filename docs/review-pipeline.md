@@ -618,13 +618,31 @@ still answer in two conversations.
 
 That is the reason the roles of a review stay independent even though they
 share one session per Issue, and it is checked rather than promised: every
-step that reached a backend that reports a conversation records it as
+stage that got an answer records the conversation it answered in as
 `conversationId`, and the step `check-isolation` fails the run when two stages
 of it answered in one conversation. A stage that answers in the conversation
 of another stage inherits its prompts and answers, and their agreement is no
 longer independent evidence — a run that cannot show the isolation does not
-approve itself. A backend that reports no conversation cannot be checked, and
-the step says so instead of claiming an isolation it did not see.
+approve itself.
+
+The check has three answers, and they are kept apart:
+
+| The check | The state of the step | The verdict of the run |
+| --- | --- | --- |
+| Every stage that got an answer named its conversation, and no two share one | `passed` | the run may approve |
+| Two stages answered in one conversation | `failed` | `REQUEST CHANGES` |
+| The backend reported no conversation, or reported one for only some of the stages that answered | `unavailable` | `REQUEST CHANGES` — the run is incomplete |
+
+The last row is the policy of the application: **a check that could not be
+carried out is not a check that passed.** A run whose backend does not report
+the conversation of its answers cannot show the isolation of its stages, and it
+never claims an isolation it did not see — the step says that it could not
+check it, and the verdict asks for changes.
+
+The audit covers every request of the run, not only the reviewer passes: the
+**verification** and the **advisory assessment** answer in a conversation like
+the reviewers do, and the assessment — which is not a step of the record — is
+audited under the id `assessment`.
 
 ## The structured answers of the stages
 

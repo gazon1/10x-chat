@@ -113,9 +113,10 @@ Two request fields of the contract reach the CLI as flags of the request:
   failure with `not_submitted` — the CLI is never started.
 - **The session is a context boundary, not a concurrency pool.** Two requests
   with distinct sessions still run one turn at a time on one account: the
-  in-process queue is keyed by the CLI command and the CLI itself refuses a
-  second turn (`--busy fail`). A distinct session buys a distinct tab (a
-  separate context of the conversation), never a second simultaneous turn.
+  in-process queue is keyed by the **ChatGPT account** and the CLI itself
+  refuses a second turn (`--busy fail`). A distinct session buys a distinct
+  tab (a separate context of the conversation), never a second simultaneous
+  turn.
 - **The session is a tab, the conversation is the history.** `--session` names
   the chrome-use session — the tab of the browser of the CLI — and every `ask`
   opens a new chat in it. The adapter declares `conversationReuse: false` and
@@ -136,10 +137,13 @@ Two request fields of the contract reach the CLI as flags of the request:
   (`{"result":{"ok":true}}`). The wrapper keys `result.structured`,
   `result.value` and `result.text` are accepted as well — the plain `--json`
   mode of the CLI answers with `result.text`. The two shapes are told apart by
-  the schema of the request: a record that carries every `required` key of the
-  schema, with the type the schema declares for it, **is** the value — the
+  the schema of the request: a record that carries the value of the schema,
+  with the type the schema declares for it, **is** the value — the
   validated answer is never rewritten, not even when one of its properties
-  holds a JSON document. A record that does not carry the value of the schema
+  holds a JSON document. The schema decides what the value carries: the
+  `required` keys of the schema, the `properties` of a schema that requires
+  nothing, or any of the alternatives of a schema that offers them (`oneOf`,
+  `anyOf`). A record that does not carry the value of the schema
   is the wrapper of it: the value is read out of the wrapper key, and a JSON
   document under that key is the value it holds. A schema that cannot be read
   leaves the question open — the wrapper keys alone decide. 10x-chat never
@@ -234,9 +238,12 @@ One ChatGPT window serves one request.
 
 - **Inside one process** the asks are serialized: the second one waits for the
   first one. The backend reports `maxConcurrentRequests: 1` and enforces it at
-  the backend boundary (not only in the review pipeline). Two backend instances
-  created in the same process for the same configured `chatgpt-use` command
-  share that in-process queue by default; pass an explicit `queue` option only
+  the backend boundary (not only in the review pipeline). The queue is keyed by
+  the **ChatGPT account**, not by the command: two backend instances that
+  drive one account share that in-process queue by default, whatever the CLI
+  is called and whatever runner drives it. Two spellings of one command are
+  one account, and one account runs one turn at a time. The key of the account
+  can be set with the `accountKey` option; pass an explicit `queue` option only
   when you intentionally model a separate session boundary (tests do this).
 - **Across processes** the CLI itself refuses the second one
   (`--busy fail`), and the refusal becomes a `busy` failure of the contract

@@ -4,6 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
+  CHATGPT_USE_ACCOUNT_KEY,
   CHATGPT_USE_BACKEND_NAME,
   conversationHrefMatches,
   createChatgptUseBackend,
@@ -16,7 +17,11 @@ import {
   resolveChatgptProject,
 } from '../src/backend/chatgpt-use.js';
 import type { BackendFailureKind, BackendSubmission } from '../src/backend/contract.js';
-import { createRequestQueue, resetSharedRequestQueues } from '../src/backend/queue.js';
+import {
+  createRequestQueue,
+  getSharedRequestQueue,
+  resetSharedRequestQueues,
+} from '../src/backend/queue.js';
 import { providerOfBackend } from '../src/backend/registry.js';
 
 interface Call {
@@ -672,6 +677,81 @@ describe('the ChatGPT backend of chatgpt-use', () => {
     expect(outcome.ok).toBe(true);
     if (!outcome.ok) return;
     expect(outcome.value.structured).toEqual({ text: '{"text":"validated answer"}' });
+  });
+
+  it('reads the value of a schema that requires nothing', async () => {
+    // The schema requires nothing and declares its properties: the properties
+    // are the keys the value carries, and a record that carries them is the
+    // value — even when one of them is called `text`.
+    const schemaPath = await writeTempSchema({
+      type: 'object',
+      properties: { text: { type: 'string' }, ok: { type: 'boolean' } },
+    });
+    const { runner } = fakeRunner([
+      {
+        code: 0,
+        stdout: helpFor('ask', ['--session', '--output-schema', '--json']),
+        stderr: '',
+        timedOut: false,
+      },
+      { code: 0, stdout: 'chatgpt-use 0.1.0\n', stderr: '', timedOut: false },
+      {
+        code: 0,
+        stdout: JSON.stringify({
+          status: 'completed',
+          request_id: 'req-1',
+          conversation_id: 'conv-1',
+          result: { text: 'a value', ok: true },
+        }),
+        stderr: '',
+        timedOut: false,
+      },
+    ]);
+    const backend = createChatgptUseBackend({ runner });
+
+    const outcome = await backend.ask({ ...request, outputSchema: schemaPath });
+
+    expect(outcome.ok).toBe(true);
+    if (!outcome.ok) return;
+    expect(outcome.value.structured).toEqual({ text: 'a value', ok: true });
+  });
+
+  it('reads the value of a schema that offers alternatives', async () => {
+    // The schema describes the value with any of its alternatives: a record
+    // that carries one of them is the value.
+    const schemaPath = await writeTempSchema({
+      oneOf: [
+        { type: 'object', required: ['text'], properties: { text: { type: 'string' } } },
+        { type: 'object', required: ['ok'], properties: { ok: { type: 'boolean' } } },
+      ],
+    });
+    const { runner } = fakeRunner([
+      {
+        code: 0,
+        stdout: helpFor('ask', ['--session', '--output-schema', '--json']),
+        stderr: '',
+        timedOut: false,
+      },
+      { code: 0, stdout: 'chatgpt-use 0.1.0\n', stderr: '', timedOut: false },
+      {
+        code: 0,
+        stdout: JSON.stringify({
+          status: 'completed',
+          request_id: 'req-1',
+          conversation_id: 'conv-1',
+          result: { ok: true },
+        }),
+        stderr: '',
+        timedOut: false,
+      },
+    ]);
+    const backend = createChatgptUseBackend({ runner });
+
+    const outcome = await backend.ask({ ...request, outputSchema: schemaPath });
+
+    expect(outcome.ok).toBe(true);
+    if (!outcome.ok) return;
+    expect(outcome.value.structured).toEqual({ ok: true });
   });
 
   it('reads the wrapper of a key whose type the schema contradicts', async () => {
@@ -2139,6 +2219,62 @@ describe('the ChatGPT backend of chatgpt-use', () => {
       .map((args) => args[args.indexOf('--session') + 1]);
     expect(sessions).toContain('session-a');
     expect(sessions).toContain('session-b');
+  });
+
+  it('keeps the concurrency of one account at one, whatever the command is called', async () => {
+    // The account is the boundary of the concurrency, not the spelling of the
+    // command: two backends that drive one account run one turn at a time, even
+    // when the CLI is called by two different names — and even when they do
+    // not share an explicit queue.
+    let active = 0;
+    let maxActive = 0;
+    let release: (() => void) | undefined;
+    let started: (() => void) | undefined;
+    const held = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const firstStarted = new Promise<void>((resolve) => {
+      started = resolve;
+    });
+    const runner: ProcessRunner = {
+      run: async (_command, args) => {
+        if (args.includes('--help')) {
+          return {
+            code: 0,
+            stdout: helpFor('ask', ['--session', '--output-schema', '--json']),
+            stderr: '',
+            timedOut: false,
+          };
+        }
+        if (args[0] === '--version') {
+          return { code: 0, stdout: 'chatgpt-use 0.1.0\n', stderr: '', timedOut: false };
+        }
+        const id = args[args.indexOf('--request-id') + 1] ?? 'req-1';
+        active += 1;
+        maxActive = Math.max(maxActive, active);
+        if (id === 'req-1') {
+          started?.();
+          await held;
+        }
+        active -= 1;
+        return { code: 0, stdout: completed('ok', id), stderr: '', timedOut: false };
+      },
+    };
+    const a = createChatgptUseBackend({ runner, command: 'chatgpt-use' });
+    const b = createChatgptUseBackend({ runner, command: '/usr/local/bin/chatgpt-use' });
+    const account = getSharedRequestQueue(CHATGPT_USE_ACCOUNT_KEY);
+
+    const first = a.ask(request);
+    const second = b.ask({ ...request, requestId: 'req-2' });
+    await firstStarted;
+    // The second turn waits for the slot of the account.
+    await until(() => account.waiting === 1);
+    release?.();
+    const [one, two] = await Promise.all([first, second]);
+
+    expect(one.ok).toBe(true);
+    expect(two.ok).toBe(true);
+    expect(maxActive).toBe(1);
   });
 
   it('cancels a queued request before it starts without submitting it', async () => {

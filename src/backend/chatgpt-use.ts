@@ -14,7 +14,7 @@ import type {
   BackendSubmission,
 } from './contract.js';
 import { nodeProcessRunner, type ProcessResult, type ProcessRunner } from './process-runner.js';
-import { createRequestQueue, getSharedRequestQueue, type RequestQueue } from './queue.js';
+import { getSharedRequestQueue, type RequestQueue } from './queue.js';
 
 export type { ProcessResult, ProcessRunner };
 export { nodeProcessRunner };
@@ -101,16 +101,34 @@ export interface ChatgptUseBackendOptions {
   /**
    * Serialization boundary for this backend.
    *
-   * By default, backends created in the same process with the same `command`
-   * share a queue. That models one configured local `chatgpt-use` session per
-   * CLI command. Pass an explicit queue to isolate tests or to model a separate
+   * By default, backends created in the same process with the same `accountKey`
+   * share a queue. That models one ChatGPT account: the account runs one turn
+   * at a time, whatever command the CLI is called by and whatever runner
+   * drives it. Pass an explicit queue to isolate tests or to model a separate
    * session boundary intentionally.
    */
   queue?: RequestQueue;
+  /**
+   * The identity of the ChatGPT account the requests of this backend use.
+   *
+   * The account is the boundary of the concurrency, not the spelling of the
+   * command: two spellings of one CLI (`chatgpt-use`, an absolute path, an
+   * alias) drive one account, and two backends of one account must never open
+   * a second slot. Two accounts are two keys.
+   */
+  accountKey?: string;
 }
 
 /** The name of the backend in the registry. */
 export const CHATGPT_USE_BACKEND_NAME = 'chatgpt-use';
+
+/**
+ * The account of the default `chatgpt-use` installation.
+ *
+ * The CLI drives the ChatGPT account of its own browser; there is no second
+ * account to configure, so every backend of the CLI shares one queue.
+ */
+export const CHATGPT_USE_ACCOUNT_KEY = 'chatgpt-use:account';
 
 /** The CLI is not installed or cannot be started. */
 const UNAVAILABLE: BackendFailure = {
@@ -222,16 +240,12 @@ export function createChatgptUseBackend(options: ChatgptUseBackendOptions = {}):
   const projectsPath = options.projectsPath ?? chatgptUseProjectsPath();
   const verifyMembership = options.verifyProjectMembership ?? verifyChatgptProjectMembership;
   const capacity = CHATGPT_USE_CAPABILITIES.maxConcurrentRequests ?? 1;
-  // Session boundary: same configured CLI command/session => same queue by
-  // default. Two independent backend instances in one process targeting the
-  // same configured chatgpt-use session must not open parallel slots. A custom
-  // runner means a test/injected process boundary; it gets an isolated queue
-  // unless an explicit queue is passed.
+  // Session boundary: the ChatGPT account, not the command. The account runs
+  // one turn at a time, so two backend instances in one process that drive one
+  // account must not open parallel slots — whatever the command is called and
+  // whatever runner drives it. An explicit queue models a separate boundary.
   const queue =
-    options.queue ??
-    (options.runner && options.runner !== nodeProcessRunner
-      ? createRequestQueue(capacity)
-      : getSharedRequestQueue(`chatgpt-use:${command}`, capacity));
+    options.queue ?? getSharedRequestQueue(options.accountKey ?? CHATGPT_USE_ACCOUNT_KEY, capacity);
 
   const queued = (
     request: BackendRequest,
@@ -1372,32 +1386,71 @@ function parseJsonValue(text: string): unknown {
  * itself, and a record that wraps it. An unreadable schema leaves the
  * question open; the shape is then decided by the wrapper keys alone.
  */
-interface SchemaContract {
+interface SchemaVariant {
   /** The keys the value must carry. */
   required: string[];
   /** The declared type of every required key — a list, because a schema may allow several. */
   types: Record<string, string[]>;
 }
 
+/**
+ * The schema of the request, as the shapes a value may have.
+ *
+ * A schema may describe the value with one shape or with several — `oneOf`
+ * and `anyOf` offer alternatives — so the contract holds the alternatives and
+ * a value carries the schema when it carries one of them.
+ */
+interface SchemaContract {
+  /** The alternatives of the schema. */
+  variants: SchemaVariant[];
+}
+
+/**
+ * The shape of one alternative of a schema.
+ *
+ * The keys of the shape are the required keys of the schema, and the
+ * properties of the schema when it requires nothing: a schema that requires
+ * nothing still describes the value, and its properties are the keys the value
+ * carries. A schema that names neither describes nothing — it has no shape.
+ */
+function schemaVariantOf(schema: Record<string, unknown>): SchemaVariant | undefined {
+  const required = Array.isArray(schema.required)
+    ? schema.required.filter((key): key is string => typeof key === 'string')
+    : [];
+  const properties = isRecord(schema.properties) ? schema.properties : {};
+  const keys = required.length > 0 ? required : Object.keys(properties);
+  if (keys.length === 0) return undefined;
+  const types: Record<string, string[]> = {};
+  for (const key of keys) {
+    const property = isRecord(properties[key]) ? properties[key] : undefined;
+    const type = property?.type;
+    if (typeof type === 'string') types[key] = [type];
+    else if (Array.isArray(type)) {
+      types[key] = type.filter((entry): entry is string => typeof entry === 'string');
+    }
+  }
+  return { required: keys, types };
+}
+
 async function schemaContractOf(schemaPath: string): Promise<SchemaContract | undefined> {
   try {
     const parsed: unknown = JSON.parse(await readFile(schemaPath, 'utf8'));
     if (!isRecord(parsed)) return undefined;
-    const required = parsed.required;
-    if (!Array.isArray(required)) return undefined;
-    const keys = required.filter((key): key is string => typeof key === 'string');
-    if (keys.length === 0) return undefined;
-    const properties = isRecord(parsed.properties) ? parsed.properties : {};
-    const types: Record<string, string[]> = {};
-    for (const key of keys) {
-      const property = isRecord(properties[key]) ? properties[key] : undefined;
-      const type = property?.type;
-      if (typeof type === 'string') types[key] = [type];
-      else if (Array.isArray(type)) {
-        types[key] = type.filter((entry): entry is string => typeof entry === 'string');
+    const variants: SchemaVariant[] = [];
+    const shape = schemaVariantOf(parsed);
+    if (shape) variants.push(shape);
+    // A schema that offers alternatives describes the value with any of them.
+    for (const key of ['oneOf', 'anyOf'] as const) {
+      const branches = parsed[key];
+      if (!Array.isArray(branches)) continue;
+      for (const branch of branches) {
+        if (!isRecord(branch)) continue;
+        const variant = schemaVariantOf(branch);
+        if (variant) variants.push(variant);
       }
     }
-    return { required: keys, types };
+    if (variants.length === 0) return undefined;
+    return { variants };
   } catch {
     return undefined;
   }
@@ -1429,6 +1482,18 @@ function fitsType(value: unknown, types: string[] | undefined): boolean {
 }
 
 /**
+ * Whether a record carries the value of a schema.
+ *
+ * A record carries it when it carries one of the alternatives of the schema:
+ * every key of the alternative is there, with the type the schema declares.
+ */
+function carriesSchema(record: Record<string, unknown>, contract: SchemaContract): boolean {
+  return contract.variants.some((variant) =>
+    variant.required.every((key) => key in record && fitsType(record[key], variant.types[key])),
+  );
+}
+
+/**
  * The validated value of an envelope of a request with a schema.
  *
  * The CLI of 0.1.0 inlines the validated value into `result`: the record of
@@ -1438,12 +1503,16 @@ function fitsType(value: unknown, types: string[] | undefined): boolean {
  *
  * The two shapes are told apart by the schema of the request:
  *
- * - a record that carries every required key of the schema, with the type the
- *   schema declares for it, *is* the value — the validated answer is never
- *   rewritten, not even when one of its properties holds a JSON document;
+ * - a record that carries the value of the schema, with the type the schema
+ *   declares for it, *is* the value — the validated answer is never
+ *   rewritten, not even when one of its properties holds a JSON document. The
+ *   schema decides this: a schema that requires nothing describes the value
+ *   with its properties, and a schema that offers alternatives describes it
+ *   with any of them;
  * - a record that does not carry the value of the schema is the wrapper of it:
  *   the value is read out of the wrapper key, and a JSON document under that
- *   key is the value it holds;
+ *   key is the value it holds. A key the schema declares as a property of the
+ *   value is not a wrapper key — the schema said what the value holds;
  * - a record without any wrapper key is the value.
  *
  * A schema that cannot be read leaves the question open: the wrapper keys
@@ -1456,9 +1525,7 @@ function validatedValueOf(value: unknown, contract: SchemaContract | undefined):
   const result = value;
   const keys = Object.keys(result);
   if (keys.length === 0) return undefined;
-  const carriesValue =
-    contract !== undefined &&
-    contract.required.every((key) => key in result && fitsType(result[key], contract.types[key]));
+  const carriesValue = contract !== undefined && carriesSchema(result, contract);
   if (carriesValue) return result;
   // The record does not carry the value of the schema: it is the wrapper.
   const wrapperKey = keys.find((key) => (VALUE_KEYS as readonly string[]).includes(key));

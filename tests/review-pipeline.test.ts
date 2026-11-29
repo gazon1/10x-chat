@@ -5852,6 +5852,125 @@ describe('the review profiles', () => {
       expect(run.verdict).toBe('REQUEST CHANGES');
     });
 
+    it('audits the verification with the reviewer passes', async () => {
+      // The verification reads the findings of the reviewers, but it answers in
+      // a conversation of its own: a verification that answers in the
+      // conversation of a reviewer inherits its history, and the audit has to
+      // see that.
+      const backend = createFakeBackend([
+        { prompt: '# Role: correctness', answer: answerWith([{ ...FINDING, title: 'C' }]) },
+        { prompt: '# Role: architecture', answer: answerWith([]) },
+        { prompt: '# Role: tests', answer: answerWith([]) },
+      ]);
+      const shared: typeof backend = {
+        ...backend,
+        ask: async (request) => {
+          const outcome = await backend.ask(request);
+          if (!outcome.ok) return outcome;
+          const conversationId =
+            request.requestId.endsWith('-verify') || request.requestId.endsWith('-correctness')
+              ? 'reviewer-conversation'
+              : outcome.value.conversationId;
+          return { ...outcome, value: { ...outcome.value, conversationId } };
+        },
+      };
+
+      const run = await runReviewPipeline({
+        backend: shared,
+        target: { cwd: repo },
+        collect: async () => contextOf(),
+      });
+
+      const isolation = run.steps.find((step) => step.id === 'check-isolation');
+      expect(isolation?.status).toBe('failed');
+      expect(isolation?.detail).toContain('verify-findings');
+      expect(isolation?.detail).toContain('review-correctness');
+      expect(run.verdict).toBe('REQUEST CHANGES');
+    });
+
+    it('audits the advisory assessment with the stages of the run', async () => {
+      // The assessment is not a step of the record, but it is a request of the
+      // run: it answers in a conversation, and that conversation belongs to the
+      // audit.
+      const backend = createFakeBackend(CLEAN);
+      const shared: typeof backend = {
+        ...backend,
+        ask: async (request) => {
+          const outcome = await backend.ask(request);
+          if (!outcome.ok) return outcome;
+          const conversationId =
+            request.requestId.endsWith('-improvements') ||
+            request.requestId.endsWith('-correctness')
+              ? 'reviewer-conversation'
+              : outcome.value.conversationId;
+          return { ...outcome, value: { ...outcome.value, conversationId } };
+        },
+      };
+
+      const run = await runReviewPipeline({
+        backend: shared,
+        target: { cwd: repo },
+        collect: async () => contextOf(),
+      });
+
+      const isolation = run.steps.find((step) => step.id === 'check-isolation');
+      expect(isolation?.status).toBe('failed');
+      expect(isolation?.detail).toContain('assessment');
+      expect(isolation?.detail).toContain('review-correctness');
+      expect(run.verdict).toBe('REQUEST CHANGES');
+    });
+
+    it('does not pass a check of the isolation it could not carry out', async () => {
+      // A backend that answers without naming the conversation leaves the
+      // history of the stages unknown. A check that saw nothing is not a check
+      // that passed: the run stays incomplete and never approves itself.
+      const backend = createFakeBackend(CLEAN);
+      const silent: typeof backend = {
+        ...backend,
+        ask: async (request) => {
+          const outcome = await backend.ask(request);
+          if (!outcome.ok) return outcome;
+          const { conversationId: _ignored, ...rest } = outcome.value;
+          return { ...outcome, value: rest };
+        },
+      };
+
+      const run = await runReviewPipeline({
+        backend: silent,
+        target: { cwd: repo },
+        collect: async () => contextOf(),
+      });
+
+      const isolation = run.steps.find((step) => step.id === 'check-isolation');
+      expect(isolation?.status).toBe('unavailable');
+      expect(isolation?.detail).toContain('could not be checked');
+      expect(run.verdict).toBe('REQUEST CHANGES');
+    });
+
+    it('records the conversation of a stage whose answer was not usable', async () => {
+      // A stage that got a truncated answer answered in a conversation like any
+      // other: the record names it, and the audit of the isolation sees it. A
+      // run that keeps the conversation only of its successful stages hides a
+      // stage that shares the history of another one.
+      const backend = createFakeBackend([
+        { prompt: '# Role: correctness', answer: answerWith([]), truncated: true },
+        { prompt: '# Role: architecture', answer: answerWith([]) },
+        { prompt: '# Role: tests', answer: answerWith([]) },
+      ]);
+
+      const run = await runReviewPipeline({
+        backend,
+        target: { cwd: repo },
+        collect: async () => contextOf(),
+      });
+
+      const correctness = run.steps.find((step) => step.id === 'review-correctness');
+      expect(correctness?.status).toBe('failed');
+      expect(correctness?.conversationId).toBeDefined();
+      expect(correctness?.answered).toBe(true);
+      expect(run.verdict).toBe('REQUEST CHANGES');
+    });
+
     it('records an explicit skip reason when verification model work is redundant', async () => {
       // A finding that points at a line outside the file is mechanically
       // rejected from validated revision input. Asking a model cannot change

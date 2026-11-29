@@ -199,6 +199,16 @@ export interface StepOutcome {
    * documentation.
    */
   conversationId?: string;
+  /**
+   * The backend answered this step — the request reached the model and an
+   * answer came back.
+   *
+   * A step that never got an answer has no conversation and cannot share one:
+   * it is not a part of the isolation of the run. A step that got an answer
+   * without a conversation to name is the other case — its history is unknown,
+   * and the check of the isolation says so instead of passing over it.
+   */
+  answered?: boolean;
 }
 
 /** What answered a review run — the backend and the model of it. */
@@ -412,6 +422,23 @@ export interface ReviewImprovements {
   queueWaitMs?: number;
   /** Backend slots active while the assessment ran, when reported. */
   activeSlots?: number;
+  /**
+   * The backend answered the assessment — the request reached the model and an
+   * answer came back.
+   *
+   * The assessment is not a step and never gates the verdict, but it is a
+   * request to the backend like the others: it answers in a conversation, and
+   * that conversation is a part of the isolation of the run.
+   */
+  answered?: boolean;
+  /**
+   * The conversation the answer of the assessment came from.
+   *
+   * The audit of the isolation names it: the assessment shares the session of
+   * the run, and the check has to see that it answered in a conversation of its
+   * own.
+   */
+  conversationId?: string;
 }
 
 /**

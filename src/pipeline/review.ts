@@ -211,6 +211,7 @@ function step(
       | 'stage'
       | 'schemaHash'
       | 'conversationId'
+      | 'answered'
     >
   >,
 ): StepOutcome {
@@ -231,6 +232,7 @@ function step(
     ...(extra?.stage !== undefined ? { stage: extra.stage } : {}),
     ...(extra?.schemaHash !== undefined ? { schemaHash: extra.schemaHash } : {}),
     ...(extra?.conversationId !== undefined ? { conversationId: extra.conversationId } : {}),
+    ...(extra?.answered !== undefined ? { answered: extra.answered } : {}),
   };
 }
 
@@ -242,15 +244,30 @@ function step(
  * backend without a queue reports nothing, and the step says nothing either.
  * A failure carries its kind and whether it reached the model — it says what
  * can be done next: `not_submitted` can be sent again, `submitted` resumed.
+ *
+ * The conversation is reported for every answer, not only for the answer the
+ * stage was happy with: a stage that got a truncated or an unusable answer
+ * answered in a conversation like any other, and a run that keeps the
+ * conversation only of its successful stages hides a stage that shares the
+ * history of another one. Every branch that handled a response goes through
+ * this helper, so the branches cannot drift apart.
  */
 function backendExtra(
   outcome: BackendOutcome<BackendResponse>,
-): Partial<Pick<StepOutcome, 'queueWaitMs' | 'activeSlots' | 'submission' | 'failureKind'>> {
+): Partial<
+  Pick<
+    StepOutcome,
+    'queueWaitMs' | 'activeSlots' | 'submission' | 'failureKind' | 'conversationId' | 'answered'
+  >
+> {
   const queueWaitMs = outcome.ok ? outcome.value.queueWaitMs : outcome.failure.queueWaitMs;
   const activeSlots = outcome.ok ? outcome.value.activeSlots : outcome.failure.activeSlots;
+  const conversationId = outcome.ok ? outcome.value.conversationId : undefined;
   return {
     ...(queueWaitMs !== undefined ? { queueWaitMs } : {}),
     ...(activeSlots !== undefined ? { activeSlots } : {}),
+    ...(conversationId ? { conversationId } : {}),
+    ...(outcome.ok ? { answered: true } : {}),
     ...(outcome.ok
       ? {}
       : { failureKind: outcome.failure.kind, submission: outcome.failure.submission }),
@@ -266,30 +283,64 @@ function backendExtra(
  * evidence. The roles of a review are independent by contract, so two stages
  * that shared a conversation break it — the check names them and fails.
  *
- * A backend that reports no conversation cannot be checked: the check says so
- * instead of claiming an isolation it did not see.
+ * The check has three answers, and they are kept apart:
+ *
+ * - `passed` — every stage that got an answer named its conversation, and no
+ *   two of them share one;
+ * - `failed` — two stages answered in one conversation: the independence of
+ *   the roles is broken;
+ * - `unavailable` — the isolation could not be checked: the backend reported no
+ *   conversation, or reported one for only some of the stages that answered. A
+ *   check that saw nothing is not a check that passed — the run stays
+ *   incomplete, and it never claims an isolation it did not see.
  */
-function isolationOf(steps: readonly StepOutcome[]): { ok: boolean; detail: string } {
-  const byConversation = new Map<string, Set<string>>();
-  let reported = 0;
+function isolationOf(
+  steps: readonly StepOutcome[],
+  assessment?: { answered?: boolean; conversationId?: string },
+): { status: 'passed' | 'failed' | 'unavailable'; detail: string } {
+  const entries: { id: string; conversationId?: string }[] = [];
   for (const outcome of steps) {
-    if (!outcome.conversationId) continue;
-    reported += 1;
-    const stages = byConversation.get(outcome.conversationId) ?? new Set<string>();
-    stages.add(outcome.id);
-    byConversation.set(outcome.conversationId, stages);
+    if (outcome.answered !== true) continue;
+    entries.push({
+      id: outcome.id,
+      ...(outcome.conversationId ? { conversationId: outcome.conversationId } : {}),
+    });
   }
-  if (reported === 0) {
+  // The advisory assessment is not a step of the record, but it is a request of
+  // the run: it answers in a conversation, and the audit has to see it.
+  if (assessment?.answered === true) {
+    entries.push({
+      id: 'assessment',
+      ...(assessment.conversationId ? { conversationId: assessment.conversationId } : {}),
+    });
+  }
+  if (entries.length === 0) {
     return {
-      ok: true,
+      status: 'unavailable',
       detail:
-        'the backend reported no conversation — the isolation of the stages could not be checked',
+        'no stage of the run got an answer — the isolation of the stages could not be checked',
     };
+  }
+  const unnamed = entries.filter((entry) => !entry.conversationId);
+  if (unnamed.length > 0) {
+    return {
+      status: 'unavailable',
+      detail:
+        `the backend reported no conversation for ${unnamed.map((entry) => entry.id).join(', ')}` +
+        ' — the isolation of the stages could not be checked',
+    };
+  }
+  const byConversation = new Map<string, Set<string>>();
+  for (const entry of entries) {
+    const conversation = entry.conversationId as string;
+    const stages = byConversation.get(conversation) ?? new Set<string>();
+    stages.add(entry.id);
+    byConversation.set(conversation, stages);
   }
   const shared = [...byConversation.entries()].filter(([, stages]) => stages.size > 1);
   if (shared.length === 0) {
     return {
-      ok: true,
+      status: 'passed',
       detail: `${byConversation.size} conversations, no two stages of the run share one`,
     };
   }
@@ -300,7 +351,7 @@ function isolationOf(steps: readonly StepOutcome[]): { ok: boolean; detail: stri
     )
     .join('; ');
   return {
-    ok: false,
+    status: 'failed',
     detail: `the stages of the run are not isolated — ${detail}`,
   };
 }
@@ -996,7 +1047,6 @@ async function verifyCandidates(options: {
         requestId: request.requestId,
         stage: 'verification',
         schemaHash: schemaHashOf('verification'),
-        ...(outcome.value.conversationId ? { conversationId: outcome.value.conversationId } : {}),
       },
     ),
   };
@@ -1229,7 +1279,6 @@ async function runReviewerStage(
         requestId: request.requestId,
         stage: 'reviewer',
         schemaHash: schemaHashOf('reviewer'),
-        ...(outcome.value.conversationId ? { conversationId: outcome.value.conversationId } : {}),
       },
     ),
     findings: parsed.findings,
@@ -1681,23 +1730,17 @@ export async function runReviewPipeline(options: ReviewPipelineOptions): Promise
 
   // The independence of the roles is checked, not promised: two stages that
   // answered in one conversation share its history, and their agreement is no
-  // longer independent evidence.
+  // longer independent evidence. A check that could not be carried out is not
+  // a check that passed: the run stays incomplete instead of claiming an
+  // isolation it did not see.
   const isolationStart = now();
   if (refusal !== undefined) {
     steps.push(
       step(now, CHECK_ISOLATION_STEP, 'skipped', 'the run asked the model nothing', isolationStart),
     );
   } else {
-    const isolation = isolationOf(steps);
-    steps.push(
-      step(
-        now,
-        CHECK_ISOLATION_STEP,
-        isolation.ok ? 'passed' : 'failed',
-        isolation.detail,
-        isolationStart,
-      ),
-    );
+    const isolation = isolationOf(steps, state.improvements);
+    steps.push(step(now, CHECK_ISOLATION_STEP, isolation.status, isolation.detail, isolationStart));
   }
 
   const findings = state.findings;
@@ -1883,10 +1926,14 @@ async function assessImprovements(options: {
       durationMs,
       ...(queueWaitMs !== undefined ? { queueWaitMs } : {}),
       ...(activeSlots !== undefined ? { activeSlots } : {}),
+      ...(answered !== undefined ? { answered } : {}),
+      ...(conversationId ? { conversationId } : {}),
     };
   };
   let queueWaitMs: number | undefined;
   let activeSlots: number | undefined;
+  let answered: boolean | undefined;
+  let conversationId: string | undefined;
   let outputSchema: string | undefined;
   try {
     outputSchema = await schemaPathFor('assessment');
@@ -1924,6 +1971,10 @@ async function assessImprovements(options: {
 
   queueWaitMs = outcome.ok ? outcome.value.queueWaitMs : outcome.failure.queueWaitMs;
   activeSlots = outcome.ok ? outcome.value.activeSlots : outcome.failure.activeSlots;
+  // The assessment answered in a conversation like every other request of the
+  // run: it is named in the record, and the audit of the isolation sees it.
+  answered = outcome.ok ? true : undefined;
+  conversationId = outcome.ok ? outcome.value.conversationId : undefined;
   if (!outcome.ok) {
     return timed({
       status:
