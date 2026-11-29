@@ -15,6 +15,7 @@ import {
   readChatgptUseProjects,
   resolveChatgptProject,
 } from '../src/backend/chatgpt-use.js';
+import type { BackendFailureKind, BackendSubmission } from '../src/backend/contract.js';
 import { createRequestQueue, resetSharedRequestQueues } from '../src/backend/queue.js';
 import { providerOfBackend } from '../src/backend/registry.js';
 
@@ -598,43 +599,48 @@ describe('the ChatGPT backend of chatgpt-use', () => {
     expect(outcome.value.structured).toEqual(['one', 'two']);
   });
 
-  it('keeps an inline value whose only property is a wrapper name', async () => {
-    // The schema asks for a property called `text` — the value is the record
-    // itself, not the text under the wrapper key.
-    const schemaPath = await writeTempSchema({
-      required: ['text'],
-      properties: { text: { type: 'string' } },
+  for (const wrapperName of ['text', 'value', 'structured']) {
+    it(`keeps an inline value whose only property is the wrapper name '${wrapperName}'`, async () => {
+      // The schema asks for a property called like a wrapper key — the value
+      // is the record itself, not the value under the wrapper key.
+      const schemaPath = await writeTempSchema({
+        required: [wrapperName],
+        properties: { [wrapperName]: { type: 'string' } },
+      });
+      const { runner } = fakeRunner([
+        {
+          code: 0,
+          stdout: helpFor('ask', ['--session', '--output-schema', '--json']),
+          stderr: '',
+          timedOut: false,
+        },
+        { code: 0, stdout: 'chatgpt-use 0.1.0\n', stderr: '', timedOut: false },
+        {
+          code: 0,
+          stdout: JSON.stringify({
+            status: 'completed',
+            request_id: 'req-1',
+            conversation_id: 'conv-1',
+            result: { [wrapperName]: 'validated answer' },
+          }),
+          stderr: '',
+          timedOut: false,
+        },
+      ]);
+      const backend = createChatgptUseBackend({ runner });
+
+      const outcome = await backend.ask({ ...request, outputSchema: schemaPath });
+
+      expect(outcome.ok).toBe(true);
+      if (!outcome.ok) return;
+      expect(outcome.value.structured).toEqual({ [wrapperName]: 'validated answer' });
     });
-    const { runner } = fakeRunner([
-      {
-        code: 0,
-        stdout: helpFor('ask', ['--session', '--output-schema', '--json']),
-        stderr: '',
-        timedOut: false,
-      },
-      { code: 0, stdout: 'chatgpt-use 0.1.0\n', stderr: '', timedOut: false },
-      {
-        code: 0,
-        stdout: JSON.stringify({
-          status: 'completed',
-          request_id: 'req-1',
-          conversation_id: 'conv-1',
-          result: { text: 'validated answer' },
-        }),
-        stderr: '',
-        timedOut: false,
-      },
-    ]);
-    const backend = createChatgptUseBackend({ runner });
+  }
 
-    const outcome = await backend.ask({ ...request, outputSchema: schemaPath });
-
-    expect(outcome.ok).toBe(true);
-    if (!outcome.ok) return;
-    expect(outcome.value.structured).toEqual({ text: 'validated answer' });
-  });
-
-  it('reads the wrapper of the same schema when it holds a JSON document', async () => {
+  it('keeps a JSON-encoded string property when the schema asks for a string', async () => {
+    // The schema asks for a property called `text` that holds a string: the
+    // record is the value itself, even when the string is a JSON document.
+    // The validated answer is never rewritten.
     const schemaPath = await writeTempSchema({
       required: ['text'],
       properties: { text: { type: 'string' } },
@@ -665,17 +671,31 @@ describe('the ChatGPT backend of chatgpt-use', () => {
 
     expect(outcome.ok).toBe(true);
     if (!outcome.ok) return;
-    expect(outcome.value.structured).toEqual({ text: 'validated answer' });
+    expect(outcome.value.structured).toEqual({ text: '{"text":"validated answer"}' });
   });
 
-  it('keeps the reported state of a cancellation that never reached the model', async () => {
+  it('reads the wrapper of a key whose type the schema contradicts', async () => {
+    // The schema asks for an object under `text`: a string there is the
+    // wrapper of the value, not the value itself.
+    const schemaPath = await writeTempSchema({
+      required: ['text'],
+      properties: { text: { type: 'object' } },
+    });
     const { runner } = fakeRunner([
       {
         code: 0,
+        stdout: helpFor('ask', ['--session', '--output-schema', '--json']),
+        stderr: '',
+        timedOut: false,
+      },
+      { code: 0, stdout: 'chatgpt-use 0.1.0\n', stderr: '', timedOut: false },
+      {
+        code: 0,
         stdout: JSON.stringify({
-          status: 'cancelled',
+          status: 'completed',
           request_id: 'req-1',
-          error: { kind: 'cancelled', message: 'cancelled before submission', submitted: 'no' },
+          conversation_id: 'conv-1',
+          result: { text: '{"text":"validated answer"}' },
         }),
         stderr: '',
         timedOut: false,
@@ -683,14 +703,55 @@ describe('the ChatGPT backend of chatgpt-use', () => {
     ]);
     const backend = createChatgptUseBackend({ runner });
 
-    const outcome = await backend.ask(request);
+    const outcome = await backend.ask({ ...request, outputSchema: schemaPath });
 
-    expect(outcome.ok).toBe(false);
-    if (outcome.ok) return;
-    expect(outcome.failure.kind).toBe('cancelled');
-    // The request never reached ChatGPT: it may be sent again.
-    expect(outcome.failure.submission).toBe('not_submitted');
+    expect(outcome.ok).toBe(true);
+    if (!outcome.ok) return;
+    expect(outcome.value.structured).toEqual({ text: 'validated answer' });
   });
+
+  const CANCELLATION_STATES: {
+    submitted: string;
+    kind: BackendFailureKind;
+    submission: BackendSubmission;
+  }[] = [
+    // The request never reached ChatGPT: it may be sent again.
+    { submitted: 'no', kind: 'cancelled', submission: 'not_submitted' },
+    // The request reached ChatGPT: it must not be sent again.
+    { submitted: 'yes', kind: 'cancelled', submission: 'submitted' },
+    // The state of the request is unknown: it may have reached ChatGPT, so it
+    // is a failure of its own and it must not be sent again.
+    { submitted: 'unknown', kind: 'unknown_submission', submission: 'unknown' },
+  ];
+
+  for (const state of CANCELLATION_STATES) {
+    it(`keeps the reported state of a cancellation (submitted: '${state.submitted}')`, async () => {
+      const { runner } = fakeRunner([
+        {
+          code: 0,
+          stdout: JSON.stringify({
+            status: 'cancelled',
+            request_id: 'req-1',
+            error: {
+              kind: 'cancelled',
+              message: 'cancelled before submission',
+              submitted: state.submitted,
+            },
+          }),
+          stderr: '',
+          timedOut: false,
+        },
+      ]);
+      const backend = createChatgptUseBackend({ runner });
+
+      const outcome = await backend.ask(request);
+
+      expect(outcome.ok).toBe(false);
+      if (outcome.ok) return;
+      expect(outcome.failure.kind).toBe(state.kind);
+      expect(outcome.failure.submission).toBe(state.submission);
+    });
+  }
 
   it('rejects invalid session values before spawning ask', async () => {
     const { runner, calls } = fakeRunner([]);
@@ -1972,24 +2033,36 @@ describe('the ChatGPT backend of chatgpt-use', () => {
     let active = 0;
     let maxActive = 0;
     let release: (() => void) | undefined;
+    let started: (() => void) | undefined;
     const held = new Promise<void>((resolve) => {
       release = resolve;
     });
+    const firstStarted = new Promise<void>((resolve) => {
+      started = resolve;
+    });
+    const queue = createRequestQueue(1);
     const runner: ProcessRunner = {
       run: async (_command, args) => {
         const id = args[args.indexOf('--request-id') + 1] ?? 'req-1';
         active += 1;
         maxActive = Math.max(maxActive, active);
-        if (id === 'req-1') await held;
+        if (id === 'req-1') {
+          started?.();
+          await held;
+        }
         active -= 1;
         return { code: 0, stdout: completed('ok', id), stderr: '', timedOut: false };
       },
     };
-    const backend = createChatgptUseBackend({ runner });
+    const backend = createChatgptUseBackend({ runner, queue });
 
     const first = backend.ask(request);
     const second = backend.ask({ ...request, requestId: 'req-2' });
-    await new Promise((resolve) => setTimeout(resolve, 10));
+    // Barriers, not sleeps: the first request holds the slot and the second
+    // one waits for it. The test proceeds when the state it waits for is
+    // reached — a fixed delay would be a guess about the scheduler.
+    await firstStarted;
+    await until(() => queue.waiting === 1);
     release?.();
     const [one, two] = await Promise.all([first, second]);
 
@@ -2000,26 +2073,103 @@ describe('the ChatGPT backend of chatgpt-use', () => {
     expect(two.ok && two.value.activeSlots).toBe(1);
   });
 
-  it('cancels a queued request before it starts without submitting it', async () => {
+  it('keeps the concurrency of one account at one across different sessions', async () => {
+    // The capacity of an account is the capacity of the account, not of a
+    // session: two requests of two different sessions of the same account run
+    // one after the other.
+    let active = 0;
+    let maxActive = 0;
     let release: (() => void) | undefined;
+    let started: (() => void) | undefined;
     const held = new Promise<void>((resolve) => {
       release = resolve;
     });
+    const firstStarted = new Promise<void>((resolve) => {
+      started = resolve;
+    });
     const calls: string[][] = [];
+    const queue = createRequestQueue(1);
+    const runner: ProcessRunner = {
+      run: async (_command, args) => {
+        calls.push(args);
+        // The probes of the CLI are not requests: only the asks of the account
+        // share its single slot.
+        if (args.includes('--help')) {
+          return {
+            code: 0,
+            stdout: helpFor('ask', ['--session', '--output-schema', '--json']),
+            stderr: '',
+            timedOut: false,
+          };
+        }
+        if (args[0] === '--version') {
+          return { code: 0, stdout: 'chatgpt-use 0.1.0\n', stderr: '', timedOut: false };
+        }
+        const id = args[args.indexOf('--request-id') + 1] ?? 'req-1';
+        active += 1;
+        maxActive = Math.max(maxActive, active);
+        if (id === 'req-1') {
+          started?.();
+          await held;
+        }
+        active -= 1;
+        return { code: 0, stdout: completed('ok', id), stderr: '', timedOut: false };
+      },
+    };
+    const backend = createChatgptUseBackend({ runner, queue });
+
+    const first = backend.ask({ ...request, chatgptSession: 'session-a' });
+    const second = backend.ask({
+      ...request,
+      requestId: 'req-2',
+      chatgptSession: 'session-b',
+    });
+    await firstStarted;
+    await until(() => queue.waiting === 1);
+    release?.();
+    const [one, two] = await Promise.all([first, second]);
+
+    expect(one.ok).toBe(true);
+    expect(two.ok).toBe(true);
+    // The two requests carry two different sessions, and they still ran one
+    // after the other.
+    expect(maxActive).toBe(1);
+    const sessions = calls
+      .filter((args) => args[0] === 'ask')
+      .map((args) => args[args.indexOf('--session') + 1]);
+    expect(sessions).toContain('session-a');
+    expect(sessions).toContain('session-b');
+  });
+
+  it('cancels a queued request before it starts without submitting it', async () => {
+    let release: (() => void) | undefined;
+    let started: (() => void) | undefined;
+    const held = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const firstStarted = new Promise<void>((resolve) => {
+      started = resolve;
+    });
+    const calls: string[][] = [];
+    const queue = createRequestQueue(1);
     const runner: ProcessRunner = {
       run: async (_command, args) => {
         calls.push(args);
         const id = args[args.indexOf('--request-id') + 1] ?? 'req-1';
-        if (id === 'req-1') await held;
+        if (id === 'req-1') {
+          started?.();
+          await held;
+        }
         return { code: 0, stdout: completed('ok', id), stderr: '', timedOut: false };
       },
     };
-    const backend = createChatgptUseBackend({ runner });
+    const backend = createChatgptUseBackend({ runner, queue });
     const controller = new AbortController();
 
     const first = backend.ask(request);
     const second = backend.ask({ ...request, requestId: 'req-2', signal: controller.signal });
-    await new Promise((resolve) => setTimeout(resolve, 10));
+    await firstStarted;
+    await until(() => queue.waiting === 1);
     controller.abort();
     release?.();
 
@@ -2034,8 +2184,12 @@ describe('the ChatGPT backend of chatgpt-use', () => {
 
   it('requests backend cancellation for an active aborted request and does not retry unknown submission', async () => {
     let release: (() => void) | undefined;
+    let started: (() => void) | undefined;
     const held = new Promise<void>((resolve) => {
       release = resolve;
+    });
+    const firstStarted = new Promise<void>((resolve) => {
+      started = resolve;
     });
     const calls: string[][] = [];
     const runner: ProcessRunner = {
@@ -2050,6 +2204,7 @@ describe('the ChatGPT backend of chatgpt-use', () => {
             timedOut: false,
           };
         }
+        started?.();
         await held;
         return {
           code: 7,
@@ -2063,7 +2218,7 @@ describe('the ChatGPT backend of chatgpt-use', () => {
     const controller = new AbortController();
 
     const pending = backend.ask({ ...request, signal: controller.signal });
-    await new Promise((resolve) => setTimeout(resolve, 10));
+    await firstStarted;
     controller.abort();
     release?.();
     const outcome = await pending;

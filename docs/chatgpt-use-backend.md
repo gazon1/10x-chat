@@ -127,8 +127,13 @@ Two request fields of the contract reach the CLI as flags of the request:
   `result.value` and `result.text` are accepted as well — the plain `--json`
   mode of the CLI answers with `result.text`. The two shapes are told apart by
   the schema of the request: a record that carries every `required` key of the
-  schema is the value itself. 10x-chat never scrapes JSON out of Markdown or
-  free text for such a request.
+  schema, with the type the schema declares for it, **is** the value — the
+  validated answer is never rewritten, not even when one of its properties
+  holds a JSON document. A record that does not carry the value of the schema
+  is the wrapper of it: the value is read out of the wrapper key, and a JSON
+  document under that key is the value it holds. A schema that cannot be read
+  leaves the question open — the wrapper keys alone decide. 10x-chat never
+  scrapes JSON out of Markdown or free text for such a request.
 - **The compatibility of the CLI is checked, not assumed.** Before a request
   that needs `--session` or `--output-schema` starts, the adapter reads
   `chatgpt-use <subcommand> --help` and `chatgpt-use --version`: a flag the

@@ -180,6 +180,14 @@ export interface StepOutcome {
    * dir of the machine moves.
    */
   stage?: StructuredStage;
+  /**
+   * The identity of the schema of the request — the hash of its content.
+   *
+   * A recovery after an upgrade of the application must not continue a request
+   * with a schema that is not the one the request was made with: the hash
+   * tells the two apart.
+   */
+  schemaHash?: string;
 }
 
 /** What answered a review run — the backend and the model of it. */

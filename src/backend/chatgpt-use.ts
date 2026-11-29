@@ -510,8 +510,8 @@ export function createChatgptUseBackend(options: ChatgptUseBackendOptions = {}):
     // upstream-validated value arrives as a JSON string, decode it as
     // structured data; do not scrape/repair free-form markdown or prose.
     if (request.outputSchema) {
-      const required = await requiredKeysOfSchema(request.outputSchema);
-      const raw = validatedValueOf(envelope.result, required);
+      const contract = await schemaContractOf(request.outputSchema);
+      const raw = validatedValueOf(envelope.result, contract);
       if (raw === undefined) {
         return {
           ok: false,
@@ -1364,24 +1364,68 @@ function parseJsonValue(text: string): unknown {
 }
 
 /**
- * The `required` keys of the JSON Schema of a request.
+ * The contract of a schema — the keys the value must carry and the types it
+ * declares for them.
  *
  * The schema is the file the request itself carries: it is read to tell the
  * two shapes of the envelope apart — a record that holds the validated value
  * itself, and a record that wraps it. An unreadable schema leaves the
  * question open; the shape is then decided by the wrapper keys alone.
  */
-async function requiredKeysOfSchema(schemaPath: string): Promise<string[] | undefined> {
+interface SchemaContract {
+  /** The keys the value must carry. */
+  required: string[];
+  /** The declared type of every required key — a list, because a schema may allow several. */
+  types: Record<string, string[]>;
+}
+
+async function schemaContractOf(schemaPath: string): Promise<SchemaContract | undefined> {
   try {
     const parsed: unknown = JSON.parse(await readFile(schemaPath, 'utf8'));
     if (!isRecord(parsed)) return undefined;
     const required = parsed.required;
     if (!Array.isArray(required)) return undefined;
     const keys = required.filter((key): key is string => typeof key === 'string');
-    return keys.length > 0 ? keys : undefined;
+    if (keys.length === 0) return undefined;
+    const properties = isRecord(parsed.properties) ? parsed.properties : {};
+    const types: Record<string, string[]> = {};
+    for (const key of keys) {
+      const property = isRecord(properties[key]) ? properties[key] : undefined;
+      const type = property?.type;
+      if (typeof type === 'string') types[key] = [type];
+      else if (Array.isArray(type)) {
+        types[key] = type.filter((entry): entry is string => typeof entry === 'string');
+      }
+    }
+    return { required: keys, types };
   } catch {
     return undefined;
   }
+}
+
+/** Whether a value fits the type the schema declares for it. */
+function fitsType(value: unknown, types: string[] | undefined): boolean {
+  if (types === undefined || types.length === 0) return true;
+  return types.some((type) => {
+    switch (type) {
+      case 'string':
+        return typeof value === 'string';
+      case 'number':
+        return typeof value === 'number';
+      case 'integer':
+        return typeof value === 'number' && Number.isInteger(value);
+      case 'boolean':
+        return typeof value === 'boolean';
+      case 'array':
+        return Array.isArray(value);
+      case 'object':
+        return isRecord(value);
+      case 'null':
+        return value === null;
+      default:
+        return true;
+    }
+  });
 }
 
 /**
@@ -1392,40 +1436,39 @@ async function requiredKeysOfSchema(schemaPath: string): Promise<string[] | unde
  * (`structured`/`value`/`text`) are accepted as well, because the plain
  * `--json` mode of the CLI answers with `result.text`.
  *
- * The two shapes are told apart without guessing:
+ * The two shapes are told apart by the schema of the request:
  *
- * - a record that carries every required key of the schema is the value
- *   itself — the wrapper of a value never carries the keys of that value;
- * - when one of those required keys is itself a wrapper key, the value under
- *   it decides: a JSON document is the wrapper (the value it holds), anything
- *   else is the property of the value itself;
- * - a record that carries none of the required keys is the wrapper, and the
- *   value is read out of it;
+ * - a record that carries every required key of the schema, with the type the
+ *   schema declares for it, *is* the value — the validated answer is never
+ *   rewritten, not even when one of its properties holds a JSON document;
+ * - a record that does not carry the value of the schema is the wrapper of it:
+ *   the value is read out of the wrapper key, and a JSON document under that
+ *   key is the value it holds;
  * - a record without any wrapper key is the value.
+ *
+ * A schema that cannot be read leaves the question open: the wrapper keys
+ * alone decide, and a JSON document under one of them is the value.
  */
-function validatedValueOf(value: unknown, required: string[] | undefined): unknown {
+function validatedValueOf(value: unknown, contract: SchemaContract | undefined): unknown {
   // A schema may describe an array — the value is then the array itself.
   if (Array.isArray(value)) return value;
   if (!isRecord(value)) return undefined;
   const result = value;
   const keys = Object.keys(result);
   if (keys.length === 0) return undefined;
+  const carriesValue =
+    contract !== undefined &&
+    contract.required.every((key) => key in result && fitsType(result[key], contract.types[key]));
+  if (carriesValue) return result;
+  // The record does not carry the value of the schema: it is the wrapper.
   const wrapperKey = keys.find((key) => (VALUE_KEYS as readonly string[]).includes(key));
-  if (required !== undefined && required.every((key) => key in result)) {
-    // The record carries the keys of the value: it is the value — unless the
-    // only wrapper key it holds carries a JSON document, which is the wrapper
-    // of a value.
-    if (wrapperKey === undefined) return result;
-    const candidate = result[wrapperKey];
-    if (typeof candidate === 'string') {
-      const parsed = parseJsonValue(candidate);
-      if (parsed !== undefined && (isRecord(parsed) || Array.isArray(parsed))) return parsed;
-    }
-    return result;
+  if (wrapperKey === undefined) return result;
+  const candidate = result[wrapperKey];
+  if (typeof candidate === 'string') {
+    const parsed = parseJsonValue(candidate);
+    if (parsed !== undefined && (isRecord(parsed) || Array.isArray(parsed))) return parsed;
   }
-  if (wrapperKey !== undefined) return result[wrapperKey];
-  // No wrapper key at all: the record is the value.
-  return result;
+  return candidate;
 }
 
 /** The last line of the stderr of the CLI — the diagnostic of a failure. */

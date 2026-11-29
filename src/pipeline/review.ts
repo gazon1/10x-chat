@@ -27,7 +27,7 @@ import { DEFAULT_REVIEW_PROFILE, gateOf, resolveCatalogProfile } from './profile
 import { composeStagePrompt, contextBlock, requirementsBlock } from './prompts.js';
 import { renderReviewReport, verdictOf } from './report.js';
 import { advanceBaseline, checkFreshness } from './requirements.js';
-import { schemaPathFor } from './schemas.js';
+import { schemaHashOf, schemaPathFor } from './schemas.js';
 import { buildDefinitionSnapshot, type ReviewDefinitionSnapshot } from './snapshot.js';
 import {
   type ResolvedAssessmentStage,
@@ -206,6 +206,7 @@ function step(
       | 'omittedByProfile'
       | 'requestId'
       | 'stage'
+      | 'schemaHash'
     >
   >,
 ): StepOutcome {
@@ -224,6 +225,7 @@ function step(
     ...(extra?.omittedByProfile !== undefined ? { omittedByProfile: extra.omittedByProfile } : {}),
     ...(extra?.requestId !== undefined ? { requestId: extra.requestId } : {}),
     ...(extra?.stage !== undefined ? { stage: extra.stage } : {}),
+    ...(extra?.schemaHash !== undefined ? { schemaHash: extra.schemaHash } : {}),
   };
 }
 
@@ -826,7 +828,11 @@ async function verifyCandidates(options: {
           'failed',
           error instanceof Error ? error.message : String(error),
           startedAt,
-          { requestId: request.requestId, stage: 'verification' },
+          {
+            requestId: request.requestId,
+            stage: 'verification',
+            schemaHash: schemaHashOf('verification'),
+          },
         ),
       };
     }
@@ -840,7 +846,12 @@ async function verifyCandidates(options: {
         'failed',
         `${outcome.failure.kind}: ${outcome.failure.message}`,
         startedAt,
-        { ...backendExtra(outcome), requestId: request.requestId, stage: 'verification' },
+        {
+          ...backendExtra(outcome),
+          requestId: request.requestId,
+          stage: 'verification',
+          schemaHash: schemaHashOf('verification'),
+        },
       ),
     };
   }
@@ -853,7 +864,12 @@ async function verifyCandidates(options: {
         'failed',
         'the answer of the verifier was cut off',
         startedAt,
-        { ...backendExtra(outcome), requestId: request.requestId, stage: 'verification' },
+        {
+          ...backendExtra(outcome),
+          requestId: request.requestId,
+          stage: 'verification',
+          schemaHash: schemaHashOf('verification'),
+        },
       ),
     };
   }
@@ -868,7 +884,12 @@ async function verifyCandidates(options: {
         'failed',
         'the verifier answered without the validated structured result',
         startedAt,
-        { ...backendExtra(outcome), requestId: request.requestId, stage: 'verification' },
+        {
+          ...backendExtra(outcome),
+          requestId: request.requestId,
+          stage: 'verification',
+          schemaHash: schemaHashOf('verification'),
+        },
       ),
     };
   }
@@ -917,7 +938,12 @@ async function verifyCandidates(options: {
         (contradictory.size > 0 ? `, ${contradictory.size} contradictory verdicts` : '') +
         (complete ? '' : ' — the verification is incomplete'),
       startedAt,
-      { ...backendExtra(outcome), requestId: request.requestId, stage: 'verification' },
+      {
+        ...backendExtra(outcome),
+        requestId: request.requestId,
+        stage: 'verification',
+        schemaHash: schemaHashOf('verification'),
+      },
     ),
   };
 }
@@ -1071,7 +1097,7 @@ async function runReviewerStage(
           'failed',
           error instanceof Error ? error.message : String(error),
           roleStart,
-          { requestId: request.requestId, stage: 'reviewer' },
+          { requestId: request.requestId, stage: 'reviewer', schemaHash: schemaHashOf('reviewer') },
         ),
         findings: [],
         decisions: [],
@@ -1086,7 +1112,12 @@ async function runReviewerStage(
         'failed',
         `${outcome.failure.kind}: ${outcome.failure.message}`,
         roleStart,
-        { ...backendExtra(outcome), requestId: request.requestId, stage: 'reviewer' },
+        {
+          ...backendExtra(outcome),
+          requestId: request.requestId,
+          stage: 'reviewer',
+          schemaHash: schemaHashOf('reviewer'),
+        },
       ),
       findings: [],
       decisions: [],
@@ -1098,6 +1129,7 @@ async function runReviewerStage(
         ...backendExtra(outcome),
         requestId: request.requestId,
         stage: 'reviewer',
+        schemaHash: schemaHashOf('reviewer'),
       }),
       findings: [],
       decisions: [],
@@ -1112,7 +1144,12 @@ async function runReviewerStage(
         'failed',
         'the reviewer answered without the validated structured result',
         roleStart,
-        { ...backendExtra(outcome), requestId: request.requestId, stage: 'reviewer' },
+        {
+          ...backendExtra(outcome),
+          requestId: request.requestId,
+          stage: 'reviewer',
+          schemaHash: schemaHashOf('reviewer'),
+        },
       ),
       findings: [],
       decisions: [],
@@ -1133,7 +1170,12 @@ async function runReviewerStage(
       invalidEntries.length > 0 ? 'failed' : 'passed',
       `${parsed.findings.length} findings, ${parsedDecisions.decisions.length} decisions${invalid}${invalidEntries.length > 0 ? ` — ${invalidEntries.join('; ')}` : ''}`,
       roleStart,
-      { ...backendExtra(outcome), requestId: request.requestId, stage: 'reviewer' },
+      {
+        ...backendExtra(outcome),
+        requestId: request.requestId,
+        stage: 'reviewer',
+        schemaHash: schemaHashOf('reviewer'),
+      },
     ),
     findings: parsed.findings,
     decisions: parsedDecisions.decisions,

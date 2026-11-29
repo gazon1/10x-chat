@@ -17,7 +17,7 @@
  * of the request it lost.
  */
 
-import { schemaPathFor } from './schemas.js';
+import { schemaHashOf, schemaPathFor } from './schemas.js';
 import type { ReviewRun } from './types.js';
 
 /** The request of a step, rebuilt from the record of a run. */
@@ -36,6 +36,13 @@ export interface RecoveryRequest {
  * Absent when the record does not name the step, or when the step never
  * reached the backend: there is no request to continue in that case, and a
  * recovery that guessed one would ask the model a second time.
+ *
+ * Absent as well when the schema of the stage is not the schema the request
+ * was made with: the record carries the identity of the schema, and a
+ * request that was interrupted under another schema is not continued under
+ * this one — the answer of the model would be judged against a contract it
+ * was never asked for. A record of an older version, which names no schema
+ * identity, is recovered with the schema of the stage.
  */
 export async function recoveryRequestOf(
   run: ReviewRun,
@@ -43,6 +50,9 @@ export async function recoveryRequestOf(
 ): Promise<RecoveryRequest | undefined> {
   const step = run.steps.find((candidate) => candidate.id === stepId);
   if (!step?.requestId || !step.stage) return undefined;
+  if (step.schemaHash !== undefined && step.schemaHash !== schemaHashOf(step.stage)) {
+    return undefined;
+  }
   return {
     requestId: step.requestId,
     ...(run.chatgptSession ? { chatgptSession: run.chatgptSession } : {}),

@@ -7,7 +7,7 @@
  * boundary; it does not scrape JSON from free-form text for these stages.
  */
 
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { mkdir, rename, rm, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { getAppDir } from '../paths.js';
@@ -177,4 +177,15 @@ export async function schemaPathFor(stage: StructuredStage): Promise<string> {
 /** @internal test helper */
 export function resetSchemaPathCache(): void {
   schemaPaths.clear();
+}
+
+/**
+ * The identity of a schema — the hash of its content.
+ *
+ * A run records the identity of the schema of every request it made: a
+ * recovery after an upgrade of the application must not continue a request
+ * with a schema that is not the one the request was made with.
+ */
+export function schemaHashOf(stage: StructuredStage): string {
+  return createHash('sha256').update(JSON.stringify(SCHEMAS[stage])).digest('hex');
 }

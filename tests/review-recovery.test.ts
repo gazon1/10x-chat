@@ -1,4 +1,4 @@
-import { mkdtemp, readFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
@@ -6,7 +6,7 @@ import { createChatgptUseBackend, type ProcessRunner } from '../src/backend/chat
 import { resetSharedRequestQueues } from '../src/backend/queue.js';
 import { recoveryRequestOf } from '../src/pipeline/recovery.js';
 import { persistRun, runReviewPipeline } from '../src/pipeline/review.js';
-import { schemaPathFor } from '../src/pipeline/schemas.js';
+import { resetSchemaPathCache, schemaHashOf, schemaPathFor } from '../src/pipeline/schemas.js';
 import type { ReviewContext, ReviewRun } from '../src/pipeline/types.js';
 
 /** The help of the CLI double: it advertises the flags the adapter needs. */
@@ -129,11 +129,13 @@ describe('the recovery of a review run', () => {
 
     expect(stored.chatgptSession).toBe('session-issue-125');
 
-    // The record names the request of every step that reached the backend and
-    // the stage it was — the stage says which schema the request carried.
+    // The record names the request of every step that reached the backend, the
+    // stage it was — the stage says which schema the request carried — and the
+    // identity of that schema.
     const reviewerStep = stored.steps.find((candidate) => candidate.id === 'review-correctness');
     expect(reviewerStep?.requestId).toBe('run-recovery-correctness');
     expect(reviewerStep?.stage).toBe('reviewer');
+    expect(reviewerStep?.schemaHash).toBe(schemaHashOf('reviewer'));
 
     // The recovery of the run: the request that continues the interrupted one
     // is rebuilt from the persisted record, not from what the caller knows.
@@ -169,5 +171,66 @@ describe('the recovery of a review run', () => {
     const cancelCall = calls.find((args) => args[0] === 'cancel' && !args.includes('--help'));
     expect(cancelCall).toBeDefined();
     expect(cancelCall?.[cancelCall!.indexOf('--session') + 1]).toBe('session-issue-125');
+  });
+
+  it('refuses the recovery of a request whose schema is not the schema of the run', async () => {
+    // The request was made with one schema and the record says which one: a
+    // recovery under another schema would judge the answer of the model
+    // against a contract it was never asked for.
+    const run = {
+      id: 'run-stale',
+      chatgptSession: 'session-issue-125',
+      steps: [
+        {
+          id: 'review-correctness',
+          status: 'failed',
+          requestId: 'run-stale-correctness',
+          stage: 'reviewer',
+          schemaHash: 'a-hash-of-another-schema',
+        },
+      ],
+    } as unknown as ReviewRun;
+
+    expect(await recoveryRequestOf(run, 'review-correctness')).toBeUndefined();
+  });
+
+  it('recovers the request of a step after a restart of the process', async () => {
+    // A restart changes nothing of the record: the file on the disk is the
+    // only source of the recovery, and the schema it names is the one of the
+    // run — the cache of the paths is a cache, not a state.
+    const run = {
+      id: 'run-restarted',
+      chatgptSession: 'session-issue-125',
+      steps: [
+        {
+          id: 'review-correctness',
+          status: 'failed',
+          requestId: 'run-restarted-correctness',
+          stage: 'reviewer',
+          schemaHash: schemaHashOf('reviewer'),
+        },
+      ],
+    } as unknown as ReviewRun;
+    const dir = path.join(home, 'reviews', 'run-restarted');
+    await mkdir(dir, { recursive: true });
+    await writeFile(path.join(dir, 'review.json'), JSON.stringify(run), 'utf-8');
+
+    // The process restarts: nothing is in memory any more.
+    resetSchemaPathCache();
+
+    const stored = JSON.parse(await readFile(path.join(dir, 'review.json'), 'utf-8')) as ReviewRun;
+    const recovery = await recoveryRequestOf(stored, 'review-correctness');
+
+    expect(recovery).toBeDefined();
+    expect(recovery?.requestId).toBe('run-restarted-correctness');
+    expect(recovery?.chatgptSession).toBe('session-issue-125');
+    // The schema of the stage is written again — the file of the schema is
+    // rebuilt from the definitions of the stage, and the identity of the
+    // schema of the record is the identity of those definitions.
+    expect(recovery?.outputSchema).toBe(await schemaPathFor('reviewer'));
+    const written = JSON.parse(await readFile(recovery!.outputSchema, 'utf-8')) as {
+      required?: string[];
+    };
+    expect(written.required).toEqual(['findings', 'decisions']);
   });
 });

@@ -753,14 +753,19 @@ run — not a line of a log:
 | `activeSlots` | Backend slots active when the step outcome was reported, when reported by the backend. Completion-time snapshot, not peak concurrency. |
 | `failureKind`, `submission` | Why a failed step failed and whether the request reached the model: `not_submitted` can be sent again, `submitted` can only be resumed. |
 | `requestId`, `stage` | The id of the backend request of the step and the stage it was — the stage says which schema the request carried. They are what a recovery rebuilds the request from. |
+| `schemaHash` | The identity of the schema of the request — the hash of its content. It tells the schema a request was made with apart from the schema of the same stage today. |
 
 The **recovery of a run** reads the record of it: `recoveryRequestOf()` rebuilds
 the request of a step — its id, the session of the run and the path of the
 schema of its stage — from the persisted `review.json`. The path of the schema
 is derived from the stage and not read from the record, so a record written
 before the app dir moved still names the schema the request asked for. The
-record never holds a prompt: a recovery can look up the answer of the request
-it lost, but it never repeats the question.
+identity of the schema is recorded as well: a recovery is refused when the
+schema of the stage is not the schema the request was made with — the answer
+of the model would be judged against a contract it was never asked for. A
+record of an older version, which names no identity, is recovered with the
+schema of the stage. The record never holds a prompt: a recovery can look up
+the answer of the request it lost, but it never repeats the question.
 
 The **queue wait** belongs to the backend, not to the pipeline: only a backend
 that runs one request at a time knows when a request reached the front of its
