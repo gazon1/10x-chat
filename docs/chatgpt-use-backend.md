@@ -120,10 +120,15 @@ Two request fields of the contract reach the CLI as flags of the request:
 - **The schema is the upstream contract.** 10x-chat does not define a second
   schema DSL: the value is a path to a JSON Schema file, and the CLI validates
   the answer of the model against it. When the request asks for a schema, the
-  adapter consumes the **validated** result of the envelope
-  (`result.structured`, `result.value` or — the shape of chatgpt-use 0.1.0 —
-  `result.text`) and hands it to the caller as `BackendResponse.structured`.
-  10x-chat never scrapes JSON out of Markdown or free text for such a request.
+  adapter consumes the **validated** result of the envelope and hands it to the
+  caller as `BackendResponse.structured`. The validated value arrives in the
+  shape the CLI of 0.1.0 produces: the record of `result` **is** the value
+  (`{"result":{"ok":true}}`). The wrapper keys `result.structured`,
+  `result.value` and `result.text` are accepted as well — the plain `--json`
+  mode of the CLI answers with `result.text`. The two shapes are told apart by
+  the schema of the request: a record that carries every `required` key of the
+  schema is the value itself. 10x-chat never scrapes JSON out of Markdown or
+  free text for such a request.
 - **The compatibility of the CLI is checked, not assumed.** Before a request
   that needs `--session` or `--output-schema` starts, the adapter reads
   `chatgpt-use <subcommand> --help` and `chatgpt-use --version`: a flag the
@@ -152,8 +157,13 @@ Two request fields of the contract reach the CLI as flags of the request:
 
 ```json
 {"status":"completed","request_id":"…","conversation_id":"…","result":{"text":"…"}}
+{"status":"completed","request_id":"…","conversation_id":"…","result":{"ok":true}}
 {"status":"busy","request_id":"…","error":{"kind":"busy","message":"…","submitted":"no"}}
 ```
+
+The second envelope is the answer of a request with `--output-schema`: the
+record of `result` is the validated value itself. The first one is the answer
+of a plain `--json` request: `result.text` carries the text.
 
 The envelope is validated, not trusted: a JSON that is not an object, a
 completed answer without a text, a completed answer without the id of the

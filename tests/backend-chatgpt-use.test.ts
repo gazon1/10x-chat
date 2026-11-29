@@ -80,6 +80,17 @@ const request = {
 };
 
 /**
+ * Write a JSON Schema of a request into a private directory and return its
+ * path — the schema the request carries is the file the CLI is given.
+ */
+async function writeTempSchema(schema: Record<string, unknown>): Promise<string> {
+  const dir = await mkdtemp(path.join(os.tmpdir(), 'ten-x-chat-schema-'));
+  const schemaPath = path.join(dir, 'schema.json');
+  await writeFile(schemaPath, JSON.stringify(schema));
+  return schemaPath;
+}
+
+/**
  * Wait until a condition holds.
  *
  * The wait is a barrier, not a sleep: the test proceeds when the state it
@@ -449,6 +460,107 @@ describe('the ChatGPT backend of chatgpt-use', () => {
       ...request,
       outputSchema: '/tmp/schema.json',
     });
+
+    expect(outcome.ok).toBe(true);
+    if (!outcome.ok) return;
+    expect(outcome.value.structured).toEqual({ ok: true });
+  });
+
+  it('accepts the validated value inlined into the result (the live envelope of 0.1.0)', async () => {
+    const schemaPath = await writeTempSchema({
+      required: ['ok'],
+      properties: { ok: { type: 'boolean' } },
+    });
+    const { runner } = fakeRunner([
+      {
+        code: 0,
+        stdout: helpFor('ask', ['--session', '--output-schema', '--json']),
+        stderr: '',
+        timedOut: false,
+      },
+      { code: 0, stdout: 'chatgpt-use 0.1.0\n', stderr: '', timedOut: false },
+      {
+        code: 0,
+        stdout: JSON.stringify({
+          status: 'completed',
+          request_id: 'req-1',
+          conversation_id: 'conv-1',
+          result: { ok: true },
+        }),
+        stderr: '',
+        timedOut: false,
+      },
+    ]);
+    const backend = createChatgptUseBackend({ runner });
+
+    const outcome = await backend.ask({ ...request, outputSchema: schemaPath });
+
+    expect(outcome.ok).toBe(true);
+    if (!outcome.ok) return;
+    expect(outcome.value.structured).toEqual({ ok: true });
+  });
+
+  it('reads the inlined value without a readable schema', async () => {
+    const { runner } = fakeRunner([
+      {
+        code: 0,
+        stdout: helpFor('ask', ['--session', '--output-schema', '--json']),
+        stderr: '',
+        timedOut: false,
+      },
+      { code: 0, stdout: 'chatgpt-use 0.1.0\n', stderr: '', timedOut: false },
+      {
+        code: 0,
+        stdout: JSON.stringify({
+          status: 'completed',
+          request_id: 'req-1',
+          conversation_id: 'conv-1',
+          result: { ok: true },
+        }),
+        stderr: '',
+        timedOut: false,
+      },
+    ]);
+    const backend = createChatgptUseBackend({ runner });
+
+    const outcome = await backend.ask({
+      ...request,
+      outputSchema: '/tmp/schema-that-is-not-there.json',
+    });
+
+    expect(outcome.ok).toBe(true);
+    if (!outcome.ok) return;
+    expect(outcome.value.structured).toEqual({ ok: true });
+  });
+
+  it('reads the wrapper of the envelope when the schema asks for other keys', async () => {
+    const schemaPath = await writeTempSchema({
+      required: ['ok'],
+      properties: { ok: { type: 'boolean' } },
+    });
+    const { runner } = fakeRunner([
+      {
+        code: 0,
+        stdout: helpFor('ask', ['--session', '--output-schema', '--json']),
+        stderr: '',
+        timedOut: false,
+      },
+      { code: 0, stdout: 'chatgpt-use 0.1.0\n', stderr: '', timedOut: false },
+      {
+        code: 0,
+        stdout: JSON.stringify({
+          status: 'completed',
+          request_id: 'req-1',
+          conversation_id: 'conv-1',
+          result: { text: '{"ok":true}' },
+        }),
+        stderr: '',
+        timedOut: false,
+      },
+    ]);
+    const backend = createChatgptUseBackend({ runner });
+
+    const outcome = await backend.ask({ ...request, outputSchema: schemaPath });
 
     expect(outcome.ok).toBe(true);
     if (!outcome.ok) return;

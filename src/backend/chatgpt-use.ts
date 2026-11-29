@@ -161,6 +161,16 @@ const SUBMISSION_OF_KIND: Record<BackendFailureKind, BackendSubmission> = {
   rejected: 'not_submitted',
 };
 
+/**
+ * The keys of the envelope that carry a validated value.
+ *
+ * The CLI of 0.1.0 puts the validated value into `result` itself — the record
+ * of the envelope *is* the value. The wrapper keys are accepted defensively,
+ * because the older shape of the envelope (`result.text`) is what the help of
+ * of the CLI describes for the plain `--json` mode.
+ */
+const VALUE_KEYS = ['structured', 'value', 'text'] as const;
+
 /** The image types the CLI can upload. */
 const IMAGE_TYPES = new Set(['.png', '.jpg', '.jpeg', '.gif', '.webp']);
 
@@ -480,10 +490,10 @@ export function createChatgptUseBackend(options: ChatgptUseBackendOptions = {}):
   };
 
   /** The answer of a completed envelope. */
-  const responseOf = (
+  const responseOf = async (
     envelope: Envelope,
     request: BackendRequest,
-  ): BackendOutcome<BackendResponse> => {
+  ): Promise<BackendOutcome<BackendResponse>> => {
     const result = isRecord(envelope.result) ? envelope.result : undefined;
     const hasResultRecord = result !== undefined;
     const conversationId =
@@ -491,22 +501,14 @@ export function createChatgptUseBackend(options: ChatgptUseBackendOptions = {}):
         ? envelope.conversation_id
         : undefined;
 
-    // The upstream CLI (0.1.0) reports a validated output-schema value as
-    // `result.text` ("or the validated value when output_schema is given").
-    // Accept explicit `structured`/`value` keys defensively for forward
-    // compatibility. When the upstream-validated value arrives as a JSON
-    // string, decode it as structured data; do not scrape/repair free-form
-    // markdown or prose.
+    // The upstream CLI (0.1.0) reports the validated output-schema value in
+    // `result` itself — the record of the envelope is the value. The wrapper
+    // keys are accepted defensively for forward compatibility. When the
+    // upstream-validated value arrives as a JSON string, decode it as
+    // structured data; do not scrape/repair free-form markdown or prose.
     if (request.outputSchema) {
-      const raw = hasResultRecord
-        ? 'structured' in result
-          ? (result as Record<string, unknown>).structured
-          : 'value' in result
-            ? (result as Record<string, unknown>).value
-            : 'text' in result
-              ? (result as Record<string, unknown>).text
-              : undefined
-        : undefined;
+      const required = await requiredKeysOfSchema(request.outputSchema);
+      const raw = hasResultRecord ? validatedValueOf(result, required) : undefined;
       if (raw === undefined) {
         return {
           ok: false,
@@ -606,11 +608,11 @@ export function createChatgptUseBackend(options: ChatgptUseBackendOptions = {}):
   };
 
   /** The outcome of an envelope of the CLI. */
-  const outcomeOf = (
+  const outcomeOf = async (
     envelope: Envelope,
     request: BackendRequest,
     effectiveId: string,
-  ): BackendOutcome<BackendResponse> => {
+  ): Promise<BackendOutcome<BackendResponse>> => {
     // The answer of another request is not the answer of this one.
     if (typeof envelope.request_id === 'string' && envelope.request_id !== effectiveId) {
       return {
@@ -635,7 +637,7 @@ export function createChatgptUseBackend(options: ChatgptUseBackendOptions = {}):
           },
         };
       }
-      return responseOf(envelope, request);
+      return await responseOf(envelope, request);
     }
     // Schema-related upstream failures are explicit and never retried
     // blindly. Incomplete/unparseable output means the request reached the
@@ -829,7 +831,7 @@ export function createChatgptUseBackend(options: ChatgptUseBackendOptions = {}):
         },
       };
     }
-    const outcome = outcomeOf(envelope, request, id);
+    const outcome = await outcomeOf(envelope, request, id);
     if (project) return verifyProjectMembership(outcome, project, verifyMembership);
     return outcome;
   };
@@ -922,7 +924,7 @@ export function createChatgptUseBackend(options: ChatgptUseBackendOptions = {}):
         },
       };
     }
-    return outcomeOf(envelope, request, id);
+    return await outcomeOf(envelope, request, id);
   };
 
   return {
@@ -1347,6 +1349,56 @@ function parseJson(stdout: string): Envelope | undefined {
 /** Whether a value is an object with fields. */
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+/**
+ * The `required` keys of the JSON Schema of a request.
+ *
+ * The schema is the file the request itself carries: it is read to tell the
+ * two shapes of the envelope apart — a record that holds the validated value
+ * itself, and a record that wraps it. An unreadable schema leaves the
+ * question open; the shape is then decided by the wrapper keys alone.
+ */
+async function requiredKeysOfSchema(schemaPath: string): Promise<string[] | undefined> {
+  try {
+    const parsed: unknown = JSON.parse(await readFile(schemaPath, 'utf8'));
+    if (!isRecord(parsed)) return undefined;
+    const required = parsed.required;
+    if (!Array.isArray(required)) return undefined;
+    const keys = required.filter((key): key is string => typeof key === 'string');
+    return keys.length > 0 ? keys : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * The validated value of an envelope of a request with a schema.
+ *
+ * The CLI of 0.1.0 inlines the validated value into `result`: the record of
+ * the envelope *is* the value the model produced. The wrapper keys
+ * (`structured`/`value`/`text`) are accepted as well, because the plain
+ * `--json` mode of the CLI answers with `result.text`.
+ *
+ * The schema decides which of the two shapes it is: a record that carries
+ * every required key of the schema is the value itself. A record that holds
+ * only wrapper keys is the wrapper — the value is read out of it.
+ */
+function validatedValueOf(
+  result: Record<string, unknown>,
+  required: string[] | undefined,
+): unknown {
+  const keys = Object.keys(result);
+  if (keys.length === 0) return undefined;
+  const holdsValue =
+    required?.every((key) => key in result) === true &&
+    !keys.every((key) => (VALUE_KEYS as readonly string[]).includes(key));
+  if (holdsValue) return result;
+  for (const key of VALUE_KEYS) {
+    if (key in result) return result[key];
+  }
+  // No wrapper key at all: the record is the value.
+  return result;
 }
 
 /** The last line of the stderr of the CLI — the diagnostic of a failure. */
