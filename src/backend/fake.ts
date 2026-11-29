@@ -35,6 +35,8 @@ export interface FakeBackendRule {
   prompt: string;
   /** The answer of the rule. */
   answer?: string;
+  /** Structured answer for outputSchema requests. */
+  structured?: unknown;
   /** The failure of the rule — the request fails instead of being answered. */
   failure?: BackendFailureKind;
   /** The output the backend produced before the failure. */
@@ -92,14 +94,37 @@ export function createFakeBackend(rules: FakeBackendRule[] = []): AiBackend {
   };
 
   const answer = (request: BackendRequest, rule?: FakeBackendOutcome): BackendResponse => {
+    let structured = rule?.structured;
+    if (request.outputSchema && structured === undefined && rule?.answer !== undefined) {
+      try {
+        structured = JSON.parse(rule.answer) as unknown;
+      } catch {
+        // Leave undefined: a schema-requesting test that supplies non-JSON
+        // exercises the backend's missing-structured-result failure path.
+      }
+    }
+    if (request.outputSchema && structured === undefined && rule?.answer === undefined) {
+      // Deterministic default for schema-driven tests that only stub the
+      // prompts they care about. Keys cover all structured review stages;
+      // parsers pick the field they need.
+      structured = { findings: [], decisions: [], verdicts: [], recommendations: [] };
+    }
+    const text =
+      rule?.answer ??
+      (structured !== undefined
+        ? typeof structured === 'string'
+          ? structured
+          : JSON.stringify(structured)
+        : `Fake answer for: ${request.prompt}`);
     return {
       requestId: request.requestId,
       conversationId: request.conversationId ?? `fake-conversation-${request.requestId}`,
-      text: rule?.answer ?? `Fake answer for: ${request.prompt}`,
-      markdown: rule?.answer ?? `Fake answer for: ${request.prompt}`,
+      text,
+      markdown: text,
       model: request.model,
       truncated: rule?.truncated === true,
       submission: 'submitted',
+      ...(structured !== undefined ? { structured } : {}),
     };
   };
 
@@ -299,7 +324,10 @@ export function createFakeBackend(rules: FakeBackendRule[] = []): AiBackend {
       return run(entry.request, rule?.resume);
     },
 
-    cancel: async (requestId: string): Promise<BackendOutcome<{ cancelled: boolean }>> => {
+    cancel: async (
+      requestId: string,
+      _options?: { chatgptSession?: string },
+    ): Promise<BackendOutcome<{ cancelled: boolean }>> => {
       const entry = known.get(requestId);
       if (!entry) {
         return {

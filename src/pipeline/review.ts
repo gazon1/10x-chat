@@ -1,4 +1,4 @@
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { constants } from 'node:fs';
 import type { FileHandle } from 'node:fs/promises';
 import { chmod, link, lstat, mkdir, open, rename, rm, writeFile } from 'node:fs/promises';
@@ -19,10 +19,15 @@ import {
   dedupeDecisions,
   dedupeFindings,
   parseImprovementRecommendations,
+  parseImprovementRecommendationsFromValue,
   parseReviewerDecisions,
+  parseReviewerDecisionsFromValue,
   parseReviewerFindings,
+  parseReviewerFindingsFromValue,
   parseVerdicts,
+  parseVerdictsFromValue,
 } from './findings.js';
+import { schemaPathFor } from './schemas.js';
 import { DEFAULT_REVIEW_PROFILE, gateOf, resolveCatalogProfile } from './profiles.js';
 import { composeStagePrompt, contextBlock, requirementsBlock } from './prompts.js';
 import { renderReviewReport, verdictOf } from './report.js';
@@ -117,6 +122,14 @@ export interface ReviewPipelineOptions {
    */
   chatgptProject?: string;
   /**
+   * Explicit ChatGPT session override for every request in this run.
+   *
+   * When absent, a review with an Issue generates one stable, deterministic
+   * session per Issue and reuses it across all reviewer/verification/assessment
+   * requests for that Issue. This override is not a review profile.
+   */
+  chatgptSession?: string;
+  /**
    * The cost/coverage profile — `standard` (the full review) when absent.
    *
    * A stage the profile omits is reported as `skipped`, with the reason, so
@@ -155,6 +168,20 @@ function throwIfAborted(signal: AbortSignal | undefined): void {
   if (!signal?.aborted) return;
   const reason = (signal as AbortSignal & { reason?: unknown }).reason;
   throw reason instanceof Error ? reason : new Error('Review run cancelled');
+}
+
+/**
+ * Deterministic, collision-resistant ChatGPT session id for one Issue in one
+ * review run. Different Issues and different runs get different sessions by
+ * default. The format is readable but the hash makes collisions impractical.
+ */
+export function reviewIssueSessionId(runId: string, repository: string, issue: number): string {
+  const safeRun = runId.replace(/[^A-Za-z0-9._-]+/g, '-').slice(0, 48) || 'run';
+  const digest = createHash('sha256')
+    .update(`${runId}\n${repository}\n${issue}`)
+    .digest('hex')
+    .slice(0, 16);
+  return `10x-review-${safeRun}-i${issue}-${digest}`;
 }
 
 /** The clock of the pipeline — the seam the tests replace to read the timings. */
@@ -581,6 +608,7 @@ async function verifyCandidates(options: {
   model?: string;
   timeoutMs?: number;
   chatgptProject?: string;
+  chatgptSession?: string;
   /** Abort the verification: queued work must not start after abort. */
   signal?: AbortSignal;
   /** The clock of the run — the bounds and the duration of the stage. */
@@ -731,26 +759,40 @@ async function verifyCandidates(options: {
     };
   }
 
+  let outputSchema: string | undefined;
+  try {
+    outputSchema = await schemaPathFor('verification');
+  } catch (error) {
+    return {
+      findings: candidates,
+      step: step(
+        now,
+        'verify-findings',
+        'failed',
+        `verification schema unavailable: ${error instanceof Error ? error.message : String(error)}`,
+        startedAt,
+      ),
+    };
+  }
   const request = {
     requestId: `${runId}-verify`,
     // The verifier judges the claims against the same requirements the
     // reviewers got: a claim about the requirements of the change is settled
-    // against the Issue and not against the memory of a reviewer.
-    // The verification is owned by the application: its prompt carries no
-    // configured instructions, and nothing a definition says reaches it.
+    // against the Issue, the same as a claim about the code.
     prompt: composeStagePrompt('verification', {
-      context: [
-        ...(options.requirements ? [requirementsBlock(options.requirements)] : []),
-        ...material,
-      ],
+      context: [options.requirements ? requirementsBlock(options.requirements) : '', ...material].filter(
+        (part) => part !== '',
+      ),
     }),
     ...(options.model ? { model: options.model } : {}),
     ...(options.timeoutMs !== undefined ? { timeoutMs: options.timeoutMs } : {}),
     ...(options.chatgptProject ? { chatgptProject: options.chatgptProject } : {}),
+    ...(options.chatgptSession ? { chatgptSession: options.chatgptSession } : {}),
+    outputSchema,
     ...(options.signal ? { signal: options.signal } : {}),
   };
 
-  let outcome: Awaited<ReturnType<AiBackend['ask']>>;
+  let outcome: BackendOutcome<BackendResponse>;
   if (options.signal?.aborted) {
     outcome = cancelledOutcome(request.requestId);
   } else {
@@ -795,7 +837,10 @@ async function verifyCandidates(options: {
     };
   }
 
-  const parsed = parseVerdicts(outcome.value.text);
+  const parsed =
+    outcome.value.structured !== undefined
+      ? parseVerdictsFromValue(outcome.value.structured)
+      : parseVerdicts(outcome.value.text);
   // Two verdicts for one finding that contradict each other settle nothing:
   // the order of the answer must not decide the state of a finding.
   const verdicts = new Map<string, (typeof parsed.verdicts)[number]>();
@@ -906,6 +951,8 @@ interface StageRun {
   decisions: Decision[];
   /** The advisory assessment of the run. */
   improvements?: ReviewImprovements;
+  /** ChatGPT session assigned to this run's requests, when any. */
+  chatgptSession?: string;
 }
 
 /** What a reviewer pass reported — its step, its findings and its decisions. */
@@ -949,6 +996,22 @@ async function runReviewerStage(
       decisions: [],
     };
   }
+  let outputSchema: string | undefined;
+  try {
+    outputSchema = await schemaPathFor('reviewer');
+  } catch (error) {
+    return {
+      step: step(
+        now,
+        stage.id,
+        'failed',
+        `reviewer schema unavailable: ${error instanceof Error ? error.message : String(error)}`,
+        roleStart,
+      ),
+      findings: [],
+      decisions: [],
+    };
+  }
   const request = {
     requestId: `${runId}-${role}`,
     prompt: composeStagePrompt(role, {
@@ -958,6 +1021,8 @@ async function runReviewerStage(
     ...(options.model ? { model: options.model } : {}),
     ...(options.timeoutMs !== undefined ? { timeoutMs: options.timeoutMs } : {}),
     ...(options.chatgptProject ? { chatgptProject: options.chatgptProject } : {}),
+    ...(run.chatgptSession ? { chatgptSession: run.chatgptSession } : {}),
+    outputSchema,
     ...(options.signal ? { signal: options.signal } : {}),
   };
   let outcome: BackendOutcome<BackendResponse>;
@@ -994,18 +1059,6 @@ async function runReviewerStage(
       decisions: [],
     };
   }
-  const text = outcome.value.text;
-  if (text.trim() === '') {
-    return {
-      step: step(now, stage.id, 'failed', 'the reviewer answered with nothing', roleStart, {
-        ...backendExtra(outcome),
-      }),
-      findings: [],
-      decisions: [],
-    };
-  }
-  // A cut off answer is not an answer: the findings it carries may be half of
-  // the review.
   if (outcome.value.truncated) {
     return {
       step: step(
@@ -1020,11 +1073,31 @@ async function runReviewerStage(
       decisions: [],
     };
   }
-  const parsed = parseReviewerFindings(text, role);
-  // The decisions are not optional: the answer must carry the key of the
-  // decisions, even when the list is empty. An answer without it did not do
-  // the audit, and the step of the role fails instead of passing by silence.
-  const parsedDecisions = parseReviewerDecisions(text, role);
+  const structured = outcome.value.structured;
+  let parsed: ReturnType<typeof parseReviewerFindings>;
+  let parsedDecisions: ReturnType<typeof parseReviewerDecisions>;
+  if (structured !== undefined) {
+    // Structured output comes from the upstream schema-validated envelope.
+    // Do not scrape JSON from free-form text for structured stages.
+    parsed = parseReviewerFindingsFromValue(structured, role);
+    parsedDecisions = parseReviewerDecisionsFromValue(structured, role);
+  } else {
+    // Backward-compatible fallback for non-schema backends/tests that still
+    // return text only. Structured-capable ChatGPT runs pass outputSchema and
+    // are handled above.
+    const text = outcome.value.text;
+    if (text.trim() === '') {
+      return {
+        step: step(now, stage.id, 'failed', 'the reviewer answered with nothing', roleStart, {
+          ...backendExtra(outcome),
+        }),
+        findings: [],
+        decisions: [],
+      };
+    }
+    parsed = parseReviewerFindings(text, role);
+    parsedDecisions = parseReviewerDecisions(text, role);
+  }
   const invalidEntries = [...parsed.invalid, ...parsedDecisions.invalid];
   const invalid = invalidEntries.length > 0 ? `, ${invalidEntries.length} invalid` : '';
   return {
@@ -1101,6 +1174,7 @@ async function runVerificationStage(
     ...(run.options.model ? { model: run.options.model } : {}),
     ...(run.options.timeoutMs !== undefined ? { timeoutMs: run.options.timeoutMs } : {}),
     ...(run.options.chatgptProject ? { chatgptProject: run.options.chatgptProject } : {}),
+    ...(run.chatgptSession ? { chatgptSession: run.chatgptSession } : {}),
     ...(run.options.signal ? { signal: run.options.signal } : {}),
     now: run.now,
   });
@@ -1164,6 +1238,7 @@ async function runAssessmentStage(stage: ResolvedAssessmentStage, run: StageRun)
     ...(options.model ? { model: options.model } : {}),
     ...(options.timeoutMs !== undefined ? { timeoutMs: options.timeoutMs } : {}),
     ...(options.chatgptProject ? { chatgptProject: options.chatgptProject } : {}),
+    ...(run.chatgptSession ? { chatgptSession: run.chatgptSession } : {}),
     ...(options.signal ? { signal: options.signal } : {}),
     now: run.now,
   });
@@ -1439,6 +1514,22 @@ export async function runReviewPipeline(options: ReviewPipelineOptions): Promise
     steps.push(step(now, 'build-bundle', 'skipped', 'no context to bundle', bundleSkippedAt));
   }
 
+  // A review with a governing Issue gets one stable, deterministic ChatGPT
+  // session per Issue. All independent roles/stages for the same Issue reuse
+  // that session. Different Issues get different sessions; a new review run
+  // gets a new session by default because the run ID changes.
+  // An explicit user-supplied override wins and is not confused with review
+  // profiles. This is context isolation, not a concurrency pool.
+  const assignedChatgptSession =
+    options.chatgptSession?.trim() ||
+    (context?.requirements
+      ? reviewIssueSessionId(
+          runId,
+          context.requirements.repository,
+          context.requirements.number,
+        )
+      : undefined);
+
   // ── the stages of the run ──────────────────────────────────────
   // The plan is executed, not interpreted: every stage of it is run by the
   // handler the application registered for its kind, and the stages a profile
@@ -1453,6 +1544,7 @@ export async function runReviewPipeline(options: ReviewPipelineOptions): Promise
     candidates: [],
     findings: [],
     decisions: [],
+    ...(assignedChatgptSession ? { chatgptSession: assignedChatgptSession } : {}),
   };
   await executeStages(plan, state, refusal);
 
@@ -1520,6 +1612,7 @@ export async function runReviewPipeline(options: ReviewPipelineOptions): Promise
       ...(options.provider ? { provider: options.provider } : {}),
       ...(options.model ? { model: options.model } : {}),
     },
+    ...(assignedChatgptSession ? { chatgptSession: assignedChatgptSession } : {}),
     startedAt,
     finishedAt: new Date(now()).toISOString(),
   };
@@ -1606,6 +1699,7 @@ async function assessImprovements(options: {
   model?: string;
   timeoutMs?: number;
   chatgptProject?: string;
+  chatgptSession?: string;
   signal?: AbortSignal;
   /** The clock of the run — the duration of the assessment. */
   now: Clock;
@@ -1641,6 +1735,16 @@ async function assessImprovements(options: {
   };
   let queueWaitMs: number | undefined;
   let activeSlots: number | undefined;
+  let outputSchema: string | undefined;
+  try {
+    outputSchema = await schemaPathFor('assessment');
+  } catch (error) {
+    return timed({
+      status: 'failed',
+      recommendations: [],
+      detail: `assessment schema unavailable: ${error instanceof Error ? error.message : String(error)}`,
+    });
+  }
 
   let outcome: Awaited<ReturnType<AiBackend['ask']>>;
   if (options.signal?.aborted) {
@@ -1653,6 +1757,8 @@ async function assessImprovements(options: {
         ...(options.model ? { model: options.model } : {}),
         ...(options.timeoutMs !== undefined ? { timeoutMs: options.timeoutMs } : {}),
         ...(options.chatgptProject ? { chatgptProject: options.chatgptProject } : {}),
+        ...(options.chatgptSession ? { chatgptSession: options.chatgptSession } : {}),
+        outputSchema,
         ...(options.signal ? { signal: options.signal } : {}),
       });
     } catch (error) {
@@ -1676,13 +1782,6 @@ async function assessImprovements(options: {
       detail: `${outcome.failure.kind}: ${outcome.failure.message}`,
     });
   }
-  if (outcome.value.text.trim() === '') {
-    return timed({
-      status: 'failed',
-      recommendations: [],
-      detail: 'the assessment answered with nothing',
-    });
-  }
   if (outcome.value.truncated) {
     return timed({
       status: 'failed',
@@ -1691,13 +1790,14 @@ async function assessImprovements(options: {
     });
   }
 
-  // The fake backend's default answer is not a payload: existing tests that
-  // do not stub the assessment get a completed assessment with no advice.
-  if (outcome.value.text.startsWith('Fake answer for: # Follow-up improvements')) {
-    return timed({ status: 'completed', recommendations: [] });
-  }
-
-  const parsed = parseImprovementRecommendations(outcome.value.text);
+  const parsed =
+    outcome.value.structured !== undefined
+      ? parseImprovementRecommendationsFromValue(outcome.value.structured)
+      : outcome.value.text.startsWith('Fake answer for: # Follow-up improvements')
+        ? { recommendations: [], invalid: [], missing: false }
+        : outcome.value.text.trim() === ''
+          ? { recommendations: [], invalid: ['the assessment answered with nothing'], missing: true }
+          : parseImprovementRecommendations(outcome.value.text);
   if (parsed.missing) {
     return timed({
       status: 'failed',

@@ -189,6 +189,102 @@ async function fakeGh(dir: string, script: string): Promise<string> {
 }
 
 describe('the review pipeline', () => {
+  it('assigns one stable session per Issue and reuses it across reviewer/verification/assessment requests', async () => {
+    const requests: Array<{ prompt: string; chatgptSession?: string; outputSchema?: string }> = [];
+    const base = createFakeBackend([
+      { prompt: '# Role: correctness', answer: answerWith([FINDING]) },
+      { prompt: '# Role: architecture', answer: answerWith([]) },
+      { prompt: '# Role: tests', answer: answerWith([]) },
+      {
+        prompt: '# Verification',
+        answer: JSON.stringify({
+          verdicts: [
+            {
+              id: findingId({ file: FINDING.file, line: FINDING.line, title: FINDING.title }),
+              verdict: 'confirmed',
+              evidence: 'exec(input)',
+            },
+          ],
+        }),
+      },
+      {
+        prompt: '# Follow-up improvements',
+        answer: JSON.stringify({ recommendations: [] }),
+      },
+    ]);
+    const backend = {
+      ...base,
+      ask: async (request: any) => {
+        requests.push({
+          prompt: String(request.prompt),
+          chatgptSession: request.chatgptSession,
+          outputSchema: request.outputSchema,
+        });
+        return base.ask(request);
+      },
+    };
+
+    const ctx = contextOf({
+      requirements: {
+        repository: 'owner/name',
+        number: 125,
+        url: 'https://github.com/owner/name/issues/125',
+        title: 't',
+        body: 'b',
+        hash: 'h',
+        status: 'initial',
+        observedAt: new Date().toISOString(),
+      },
+    });
+    const run = await runReviewPipeline({
+      backend,
+      target: { cwd: repo, issue: 125 },
+      collect: async () => ctx,
+      runId: 'run-125',
+    });
+
+    const session = run.chatgptSession;
+    expect(session).toMatch(/^10x-review-run-125-i125-[a-f0-9]{16}$/);
+    const reviewRequests = requests.filter((r) => /# Role:|# Verification|# Follow-up improvements/.test(r.prompt));
+    expect(reviewRequests.length).toBeGreaterThanOrEqual(5);
+    for (const req of reviewRequests) {
+      expect(req.chatgptSession).toBe(session);
+      expect(req.outputSchema).toMatch(/\.schema\.json$/);
+    }
+  });
+
+  it('does not reuse generated session across different Issues/runs, honors explicit override', async () => {
+    const { reviewIssueSessionId } = await import('../src/pipeline/review.js');
+    const a = reviewIssueSessionId('run-1', 'owner/name', 125);
+    const b = reviewIssueSessionId('run-1', 'owner/name', 126);
+    const c = reviewIssueSessionId('run-2', 'owner/name', 125);
+    expect(new Set([a, b, c]).size).toBe(3);
+
+    const requests: any[] = [];
+    const base = createFakeBackend();
+    const backend = { ...base, ask: async (r: any) => { requests.push(r); return base.ask(r); } };
+    const run = await runReviewPipeline({
+      backend,
+      target: { cwd: repo, issue: 125 },
+      collect: async () =>
+        contextOf({
+          requirements: {
+            repository: 'owner/name',
+            number: 125,
+            url: 'u',
+            title: 't',
+            body: 'b',
+            hash: 'h',
+            status: 'initial',
+            observedAt: new Date().toISOString(),
+          },
+        }),
+      chatgptSession: 'explicit-session',
+    });
+    expect(run.chatgptSession).toBe('explicit-session');
+    expect(requests.some((r) => r.chatgptSession === 'explicit-session')).toBe(true);
+  });
+
   it('runs against the fake backend and reports every step', async () => {
     const backend = createFakeBackend([
       { prompt: '# Role: correctness', answer: answerWith([FINDING]) },

@@ -131,12 +131,25 @@ const FAILURE_KIND_OF: Record<string, BackendFailureKind> = {
   rate_limited: 'unavailable',
   not_submitted: 'unavailable',
   cancelled: 'cancelled',
+  // The reply was cut off before it was complete.
   incomplete: 'timeout',
+  // Schema-related: the model answered, but the structured output contract
+  // was not satisfied. Never retried blindly — the request reached ChatGPT.
+  schema_violation: 'invalid_output',
+  schema_error: 'invalid_output',
+  unparseable: 'invalid_output',
   duplicate_request: 'invalid_output',
   submit_unknown: 'unknown_submission',
   failed: 'invalid_output',
   error: 'invalid_output',
 };
+
+/** Upstream kinds that mean the schema contract was not satisfied. */
+const SCHEMA_FAILURE_KINDS = new Set([
+  'schema_violation',
+  'schema_error',
+  'unparseable',
+]);
 
 /** The state a failure of a kind claims. */
 const SUBMISSION_OF_KIND: Record<BackendFailureKind, BackendSubmission> = {
@@ -203,7 +216,21 @@ export function createChatgptUseBackend(options: ChatgptUseBackendOptions = {}):
       onActiveAbort: () => {
         // Best-effort: chatgpt-use supports cancellation; the running CLI may
         // also observe it. We never blindly retry unknown submissions.
-        void run(['cancel', effectiveId(request.requestId)]).catch(() => undefined);
+        const session =
+          request.chatgptSession !== undefined
+            ? (() => {
+                try {
+                  return safeCliValue('chatgptSession', request.chatgptSession);
+                } catch {
+                  return undefined;
+                }
+              })()
+            : undefined;
+        void run([
+          'cancel',
+          effectiveId(request.requestId),
+          ...(session ? ['--session', session] : []),
+        ]).catch(() => undefined);
       },
     });
 
@@ -223,6 +250,7 @@ export function createChatgptUseBackend(options: ChatgptUseBackendOptions = {}):
     stderr: string;
     timedOut: boolean;
     started: boolean;
+    exitCode: number | null;
     cancelled?: boolean;
   }> => {
     try {
@@ -237,6 +265,7 @@ export function createChatgptUseBackend(options: ChatgptUseBackendOptions = {}):
         stdout: result.stdout,
         stderr: result.stderr,
         timedOut: result.timedOut,
+        exitCode: result.code,
         started: true,
         ...(result.cancelled ? { cancelled: true } : {}),
       };
@@ -245,9 +274,55 @@ export function createChatgptUseBackend(options: ChatgptUseBackendOptions = {}):
         stdout: '',
         stderr: error instanceof Error ? error.message : String(error),
         timedOut: false,
+        exitCode: null,
         started: false,
       };
     }
+  };
+
+  const helpCache = new Map<string, Promise<string | null>>();
+  const helpText = async (subcommand: 'ask' | 'resume' | 'cancel'): Promise<string | null> => {
+    const cached = helpCache.get(subcommand);
+    if (cached) return cached;
+    const pending = (async () => {
+      const result = await run([subcommand, '--help'], 15_000);
+      if (!result.started) return null;
+      const text = `${result.stdout}\n${result.stderr}`;
+      return text.trim() === '' ? null : text;
+    })();
+    helpCache.set(subcommand, pending);
+    return pending;
+  };
+
+  const compatibilityFailure = (
+    subcommand: 'ask' | 'resume' | 'cancel',
+    flags: string[],
+    help: string | null,
+  ): BackendFailure => {
+    const versionHint = 'Run `chatgpt-use --version` and upgrade to a supported chatgpt-use CLI.';
+    const missing = flags.join(', ');
+    const detail = help
+      ? ` Installed CLI help for \`${command} ${subcommand} --help\` did not advertise ${missing}.`
+      : ` Could not read \`${command} ${subcommand} --help\` to verify ${missing}.`;
+    return {
+      kind: 'rejected',
+      submission: 'not_submitted',
+      message:
+        `The installed chatgpt-use CLI does not support required flag(s) for ${subcommand}: ${missing}.` +
+        detail +
+        ` ${versionHint}`,
+    };
+  };
+
+  const ensureFlagsSupported = async (
+    subcommand: 'ask' | 'resume' | 'cancel',
+    flags: string[],
+  ): Promise<BackendFailure | undefined> => {
+    if (flags.length === 0) return undefined;
+    const help = await helpText(subcommand);
+    if (!help) return compatibilityFailure(subcommand, flags, null);
+    const missing = flags.filter((flag) => !help.includes(flag));
+    return missing.length > 0 ? compatibilityFailure(subcommand, missing, help) : undefined;
   };
 
   /** The state of a request the CLI reported. */
@@ -276,6 +351,7 @@ export function createChatgptUseBackend(options: ChatgptUseBackendOptions = {}):
         kind: 'unknown_submission',
         message: `The submission state of the request is unknown: ${message}`,
         submission: 'unknown',
+        ...(kind ? { upstreamKind: kind } : {}),
       };
     }
     // The state of a failure follows its kind: a busy backend is the only one
@@ -286,7 +362,12 @@ export function createChatgptUseBackend(options: ChatgptUseBackendOptions = {}):
         : mapped === 'busy' || mapped === 'invalid_output'
           ? reported
           : SUBMISSION_OF_KIND[mapped];
-    return { kind: mapped, message, submission };
+    return {
+      kind: mapped,
+      message,
+      submission,
+      ...(kind ? { upstreamKind: kind } : {}),
+    };
   };
 
   /** The answer of a completed envelope. */
@@ -295,8 +376,104 @@ export function createChatgptUseBackend(options: ChatgptUseBackendOptions = {}):
     request: BackendRequest,
   ): BackendOutcome<BackendResponse> => {
     const result = isRecord(envelope.result) ? envelope.result : undefined;
+    const hasResultRecord = result !== undefined;
+    const conversationId =
+      typeof envelope.conversation_id === 'string' && envelope.conversation_id !== ''
+        ? envelope.conversation_id
+        : undefined;
+
+    // The upstream CLI (0.1.0) reports a validated output-schema value as
+    // `result.text` ("or the validated value when output_schema is given").
+    // Accept explicit `structured`/`value` keys defensively for forward
+    // compatibility. When the upstream-validated value arrives as a JSON
+    // string, decode it as structured data; do not scrape/repair free-form
+    // markdown or prose.
+    if (request.outputSchema) {
+      const raw = hasResultRecord
+        ? 'structured' in result
+          ? (result as Record<string, unknown>).structured
+          : 'value' in result
+            ? (result as Record<string, unknown>).value
+            : 'text' in result
+              ? (result as Record<string, unknown>).text
+              : undefined
+        : undefined;
+      if (raw === undefined) {
+        return {
+          ok: false,
+          failure: {
+            kind: 'invalid_output',
+            message:
+              'chatgpt-use completed with --output-schema but the envelope has no structured result.',
+            submission: 'submitted',
+          },
+        };
+      }
+      let structuredValue: unknown = raw;
+      if (typeof raw === 'string') {
+        const trimmed = raw.trim();
+        if (trimmed.startsWith('{') || trimmed.startsWith('[')) {
+          try {
+            structuredValue = JSON.parse(trimmed) as unknown;
+          } catch {
+            return {
+              ok: false,
+              failure: {
+                kind: 'invalid_output',
+                upstreamKind: 'unparseable',
+                message:
+                  'chatgpt-use completed with --output-schema but the structured result is not valid JSON.',
+                submission: 'submitted',
+              },
+            };
+          }
+        }
+      }
+      const rendered =
+        typeof structuredValue === 'string'
+          ? structuredValue
+          : JSON.stringify(structuredValue, null, 2);
+      return {
+        ok: true,
+        value: {
+          requestId: request.requestId,
+          ...(conversationId ? { conversationId } : {}),
+          text: rendered,
+          markdown: rendered,
+          ...(request.model ? { model: request.model } : {}),
+          truncated: false,
+          submission: 'submitted',
+          structured: structuredValue,
+        },
+      };
+    }
+
     const text = result?.text;
-    if (typeof text !== 'string' || text.trim() === '') {
+    const hasText = typeof text === 'string' && text.trim() !== '';
+    const structured = hasResultRecord
+      ? (result as Record<string, unknown>).structured
+      : undefined;
+    const hasStructured = structured !== undefined;
+    if (!hasText) {
+      // Upstream may return structured output even when no schema was asked
+      // for (future-proofing). Keep it usable, but don't invent text.
+      if (hasStructured) {
+        const rendered =
+          typeof structured === 'string' ? structured : JSON.stringify(structured, null, 2);
+        return {
+          ok: true,
+          value: {
+            requestId: request.requestId,
+            ...(conversationId ? { conversationId } : {}),
+            text: rendered,
+            markdown: rendered,
+            ...(request.model ? { model: request.model } : {}),
+            truncated: false,
+            submission: 'submitted',
+            structured,
+          },
+        };
+      }
       return {
         ok: false,
         failure: {
@@ -306,20 +483,17 @@ export function createChatgptUseBackend(options: ChatgptUseBackendOptions = {}):
         },
       };
     }
-    const conversationId =
-      typeof envelope.conversation_id === 'string' && envelope.conversation_id !== ''
-        ? envelope.conversation_id
-        : undefined;
     return {
       ok: true,
       value: {
         requestId: request.requestId,
         ...(conversationId ? { conversationId } : {}),
-        text,
-        markdown: text,
+        text: text as string,
+        markdown: text as string,
         ...(request.model ? { model: request.model } : {}),
         truncated: false,
         submission: 'submitted',
+        ...(hasStructured ? { structured } : {}),
       },
     };
   };
@@ -356,6 +530,24 @@ export function createChatgptUseBackend(options: ChatgptUseBackendOptions = {}):
       }
       return responseOf(envelope, request);
     }
+    // Schema-related upstream failures are explicit and never retried
+    // blindly. Incomplete/unparseable output means the request reached the
+    // model but the structured contract was not satisfied.
+    const error = isRecord(envelope.error) ? envelope.error : undefined;
+    const kind = typeof error?.kind === 'string' ? error.kind : '';
+    if (SCHEMA_FAILURE_KINDS.has(kind)) {
+      const failure = failureOf(envelope, 'chatgpt-use did not answer.');
+      // schema_error before submission is not_submitted; violation/unparseable
+      // after model output is submitted.
+      if (failure.submission === 'not_submitted' && kind !== 'schema_error') {
+        return { ok: false, failure: { ...failure, submission: 'submitted' } };
+      }
+      return { ok: false, failure };
+    }
+    if (kind === 'incomplete') {
+      const failure = failureOf(envelope, 'chatgpt-use did not answer.');
+      return { ok: false, failure };
+    }
     return { ok: false, failure: failureOf(envelope, 'chatgpt-use did not answer.') };
   };
 
@@ -369,6 +561,38 @@ export function createChatgptUseBackend(options: ChatgptUseBackendOptions = {}):
     // A raw menu label of the picker ("GPT-5.5") is accepted as it is.
     return model.trim();
   };
+
+  /**
+   * Validate CLI flag values before they become argv.
+   *
+   * Values are passed as argv (no shell), but a leading dash would be parsed
+   * as a flag by the CLI, and control characters/newlines are not valid
+   * session ids or file paths. Rejected before process start.
+   */
+  const safeCliValue = (name: string, value: string): string => {
+    const trimmed = value.trim();
+    if (trimmed === '') {
+      throw Object.assign(new Error(`The ${name} must not be empty.`), {
+        backendKind: 'rejected' as BackendFailureKind,
+      });
+    }
+    if (trimmed.startsWith('-')) {
+      throw Object.assign(new Error(`The ${name} must not start with '-': ${trimmed}`), {
+        backendKind: 'rejected' as BackendFailureKind,
+      });
+    }
+    if (/[\0\r\n]/.test(trimmed)) {
+      throw Object.assign(new Error(`The ${name} contains control characters.`), {
+        backendKind: 'rejected' as BackendFailureKind,
+      });
+    }
+    return trimmed;
+  };
+
+  const rejected = (message: string): BackendOutcome<never> => ({
+    ok: false,
+    failure: { kind: 'rejected', message, submission: 'not_submitted' },
+  });
 
   /** The attachments of the request: the images are uploaded, the rest is context. */
   const attachmentArgs = (attachments: string[]): string[] => {
@@ -400,7 +624,29 @@ export function createChatgptUseBackend(options: ChatgptUseBackendOptions = {}):
       if (!resolved.ok) return { ok: false, failure: resolved.failure };
       project = resolved.value;
     }
+    let session: string | undefined;
+    if (request.chatgptSession !== undefined) {
+      try {
+        session = safeCliValue('chatgptSession', request.chatgptSession);
+      } catch (error) {
+        return rejected(error instanceof Error ? error.message : String(error));
+      }
+    }
+    let outputSchema: string | undefined;
+    if (request.outputSchema !== undefined) {
+      try {
+        outputSchema = safeCliValue('outputSchema', request.outputSchema);
+      } catch (error) {
+        return rejected(error instanceof Error ? error.message : String(error));
+      }
+    }
     const id = effectiveId(request.requestId);
+    const requiredFlags = [
+      ...(session ? ['--session'] : []),
+      ...(outputSchema ? ['--output-schema'] : []),
+    ];
+    const compat = await ensureFlagsSupported('ask', requiredFlags);
+    if (compat) return { ok: false, failure: compat };
     // A prompt that does not fit into one argument of a process travels
     // through the stdin of the CLI: the kernel refuses a bigger argument
     // with `E2BIG` before the CLI sees it.
@@ -421,6 +667,8 @@ export function createChatgptUseBackend(options: ChatgptUseBackendOptions = {}):
       ...(throughStdin ? ['--stdin'] : ['--no-stdin']),
       ...(request.model ? ['--model', modelArg(request.model)] : []),
       ...(project ? ['--project', project.name] : []),
+      ...(session ? ['--session', session] : []),
+      ...(outputSchema ? ['--output-schema', outputSchema] : []),
       ...(request.timeoutMs ? ['--timeout', String(Math.ceil(request.timeoutMs / 1000))] : []),
       ...attachmentArgs(request.attachments ?? []),
       // The prompt is a positional argument: `--` keeps a prompt that starts
@@ -475,6 +723,27 @@ export function createChatgptUseBackend(options: ChatgptUseBackendOptions = {}):
 
   const resume = async (request: BackendRequest): Promise<BackendOutcome<BackendResponse>> => {
     const id = effectiveId(request.requestId);
+    let session: string | undefined;
+    if (request.chatgptSession !== undefined) {
+      try {
+        session = safeCliValue('chatgptSession', request.chatgptSession);
+      } catch (error) {
+        return rejected(error instanceof Error ? error.message : String(error));
+      }
+    }
+    let outputSchema: string | undefined;
+    if (request.outputSchema !== undefined) {
+      try {
+        outputSchema = safeCliValue('outputSchema', request.outputSchema);
+      } catch (error) {
+        return rejected(error instanceof Error ? error.message : String(error));
+      }
+    }
+    const compat = await ensureFlagsSupported('resume', [
+      ...(session ? ['--session'] : []),
+      ...(outputSchema ? ['--output-schema'] : []),
+    ]);
+    if (compat) return { ok: false, failure: compat };
     // `resume` waits for the reply of the request on the server — the prompt
     // is not sent again.
     const result = await run(
@@ -484,6 +753,8 @@ export function createChatgptUseBackend(options: ChatgptUseBackendOptions = {}):
         // The busy policy of the backend: the window is not waited for.
         '--busy',
         'fail',
+        ...(session ? ['--session', session] : []),
+        ...(outputSchema ? ['--output-schema', outputSchema] : []),
         ...(request.model ? ['--model', modelArg(request.model)] : []),
         ...(request.timeoutMs ? ['--timeout', String(Math.ceil(request.timeoutMs / 1000))] : []),
       ],
@@ -580,9 +851,24 @@ export function createChatgptUseBackend(options: ChatgptUseBackendOptions = {}):
       };
     },
 
-    cancel: async (requestId: string): Promise<BackendOutcome<{ cancelled: boolean }>> => {
+    cancel: async (
+      requestId: string,
+      options?: { chatgptSession?: string },
+    ): Promise<BackendOutcome<{ cancelled: boolean }>> => {
       const id = effectiveId(requestId);
-      const result = await run(['cancel', id]);
+      let session: string | undefined;
+      if (options?.chatgptSession !== undefined) {
+        try {
+          session = safeCliValue('chatgptSession', options.chatgptSession);
+        } catch (error) {
+          return rejected(error instanceof Error ? error.message : String(error));
+        }
+      }
+      if (session) {
+        const compat = await ensureFlagsSupported('cancel', ['--session']);
+        if (compat) return { ok: false, failure: compat };
+      }
+      const result = await run(['cancel', id, ...(session ? ['--session', session] : [])]);
       if (!result.started) {
         return { ok: false, failure: { ...UNAVAILABLE, message: result.stderr } };
       }

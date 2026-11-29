@@ -389,6 +389,20 @@ export function createChromeUsePerplexityBackend(
   };
 
   const ask = async (request: BackendRequest): Promise<BackendOutcome<BackendResponse>> => {
+    if (request.chatgptSession) {
+      return failure(
+        'rejected',
+        'not_submitted',
+        'The chrome-use Perplexity backend does not support ChatGPT sessions.',
+      );
+    }
+    if (request.outputSchema) {
+      return failure(
+        'rejected',
+        'not_submitted',
+        'The chrome-use Perplexity backend does not support output schemas.',
+      );
+    }
     if (request.attachments && request.attachments.length > 0) {
       return failure(
         'invalid_output',
@@ -744,7 +758,10 @@ export function createChromeUsePerplexityBackend(
         'unknown',
         `The chrome-use Perplexity backend does not support resuming requests (request '${request.requestId}').`,
       ),
-    cancel: async (_requestId: string): Promise<BackendOutcome<{ cancelled: boolean }>> => {
+    cancel: async (
+      _requestId: string,
+      _options?: { chatgptSession?: string },
+    ): Promise<BackendOutcome<{ cancelled: boolean }>> => {
       // This POC has no persistent receipt and cannot safely interrupt an active
       // chrome-use command across process boundaries. It reports the explicit
       // before-submission cancellation contract: queue/signal-driven cancellation

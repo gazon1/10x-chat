@@ -49,6 +49,22 @@ function completed(text: string, requestId = 'req-1'): string {
   });
 }
 
+/** The envelope of a completed structured answer. */
+function completedStructured(value: unknown, requestId = 'req-1'): string {
+  return JSON.stringify({
+    status: 'completed',
+    request_id: requestId,
+    conversation_id: 'conv-1',
+    result: { structured: value },
+  });
+}
+
+function helpFor(subcommand: string, flags: string[]): string {
+  return `Usage: chatgpt-use ${subcommand} [OPTIONS]\n\nOptions:\n${flags
+    .map((flag) => `  ${flag} <VALUE>`)
+    .join('\n')}\n`;
+}
+
 /** The envelope of a failure. */
 function failed(kind: string, submitted: string, message = 'boom'): string {
   return JSON.stringify({
@@ -266,6 +282,29 @@ describe('the ChatGPT backend of chatgpt-use', () => {
     expect(calls[0]?.args).not.toContain('hello');
   });
 
+  it('passes --session and --output-schema on resume', async () => {
+    const { runner, calls } = fakeRunner([
+      { code: 0, stdout: helpFor('resume', ['--session', '--output-schema']), stderr: '', timedOut: false },
+      { code: 0, stdout: completedStructured({ ok: true }), stderr: '', timedOut: false },
+    ]);
+    const backend = createChatgptUseBackend({ runner });
+
+    const outcome = await backend.resume({
+      ...request,
+      chatgptSession: 's1',
+      outputSchema: '/tmp/schema.json',
+    });
+
+    expect(outcome.ok).toBe(true);
+    if (!outcome.ok) return;
+    expect(outcome.value.structured).toEqual({ ok: true });
+    const resumeCall = calls[1];
+    expect(resumeCall?.args).toContain('--session');
+    expect(resumeCall?.args).toContain('s1');
+    expect(resumeCall?.args).toContain('--output-schema');
+    expect(resumeCall?.args).toContain('/tmp/schema.json');
+  });
+
   it('does not pass --project when chatgptProject is unconfigured', async () => {
     const { runner, calls } = fakeRunner([
       { code: 0, stdout: completed('ok'), stderr: '', timedOut: false },
@@ -276,6 +315,135 @@ describe('the ChatGPT backend of chatgpt-use', () => {
 
     expect(outcome.ok).toBe(true);
     expect(calls[0]?.args ?? []).not.toContain('--project');
+  });
+
+  it('passes --session and --output-schema as argv and returns structured result', async () => {
+    const { runner, calls } = fakeRunner([
+      { code: 0, stdout: helpFor('ask', ['--session', '--output-schema', '--json']), stderr: '', timedOut: false },
+      {
+        code: 0,
+        stdout: completedStructured({ verdict: 'ok' }),
+        stderr: '',
+        timedOut: false,
+      },
+    ]);
+    const backend = createChatgptUseBackend({ runner });
+
+    const outcome = await backend.ask({
+      ...request,
+      chatgptSession: '10x-review-run-i125',
+      outputSchema: '/tmp/schema.json',
+    });
+
+    expect(outcome.ok).toBe(true);
+    if (!outcome.ok) return;
+    expect(outcome.value.structured).toEqual({ verdict: 'ok' });
+    const askCall = calls[1];
+    expect(askCall?.args).toContain('--session');
+    expect(askCall?.args[askCall.args.indexOf('--session') + 1]).toBe('10x-review-run-i125');
+    expect(askCall?.args).toContain('--output-schema');
+    expect(askCall?.args[askCall.args.indexOf('--output-schema') + 1]).toBe('/tmp/schema.json');
+  });
+
+  it('accepts validated output-schema value in result.text (chatgpt-use 0.1.0 envelope)', async () => {
+    const { runner } = fakeRunner([
+      { code: 0, stdout: helpFor('ask', ['--session', '--output-schema', '--json']), stderr: '', timedOut: false },
+      {
+        code: 0,
+        stdout: JSON.stringify({
+          status: 'completed',
+          request_id: 'req-1',
+          result: { text: '{"ok":true}' },
+        }),
+        stderr: '',
+        timedOut: false,
+      },
+    ]);
+    const backend = createChatgptUseBackend({ runner });
+
+    const outcome = await backend.ask({
+      ...request,
+      outputSchema: '/tmp/schema.json',
+    });
+
+    expect(outcome.ok).toBe(true);
+    if (!outcome.ok) return;
+    expect(outcome.value.structured).toEqual({ ok: true });
+  });
+
+  it('rejects invalid session values before spawning ask', async () => {
+    const { runner, calls } = fakeRunner([]);
+    const backend = createChatgptUseBackend({ runner });
+
+    const outcome = await backend.ask({ ...request, chatgptSession: '--evil' });
+
+    expect(outcome.ok).toBe(false);
+    if (outcome.ok) return;
+    expect(outcome.failure.kind).toBe('rejected');
+    expect(outcome.failure.submission).toBe('not_submitted');
+    expect(calls).toHaveLength(0);
+  });
+
+  it('reports actionable compatibility diagnostics when output-schema flag is missing', async () => {
+    const { runner, calls } = fakeRunner([
+      { code: 0, stdout: 'Usage: chatgpt-use ask [OPTIONS]\n  --json <BOOL>\n', stderr: '', timedOut: false },
+    ]);
+    const backend = createChatgptUseBackend({ runner });
+
+    const outcome = await backend.ask({ ...request, outputSchema: '/tmp/schema.json' });
+
+    expect(outcome.ok).toBe(false);
+    if (outcome.ok) return;
+    expect(outcome.failure.kind).toBe('rejected');
+    expect(outcome.failure.message).toContain('--output-schema');
+    expect(outcome.failure.message).toContain('chatgpt-use --version');
+    expect(calls).toHaveLength(1);
+  });
+
+  it('maps schema_violation to invalid_output with upstreamKind and submitted state', async () => {
+    const { runner } = fakeRunner([
+      { code: 0, stdout: helpFor('ask', ['--output-schema']), stderr: '', timedOut: false },
+      {
+        code: 1,
+        stdout: JSON.stringify({
+          status: 'schema_violation',
+          request_id: 'req-1',
+          error: { kind: 'schema_violation', message: 'bad', submitted: 'yes' },
+        }),
+        stderr: '',
+        timedOut: false,
+      },
+    ]);
+    const backend = createChatgptUseBackend({ runner });
+    const outcome = await backend.ask({ ...request, outputSchema: '/tmp/schema.json' });
+    expect(outcome.ok).toBe(false);
+    if (outcome.ok) return;
+    expect(outcome.failure.kind).toBe('invalid_output');
+    expect(outcome.failure.upstreamKind).toBe('schema_violation');
+    expect(outcome.failure.submission).toBe('submitted');
+  });
+
+  it('maps schema_error before submission to invalid_output not_submitted', async () => {
+    const { runner } = fakeRunner([
+      { code: 0, stdout: helpFor('ask', ['--output-schema']), stderr: '', timedOut: false },
+      {
+        code: 1,
+        stdout: JSON.stringify({
+          status: 'schema_error',
+          request_id: 'req-1',
+          error: { kind: 'schema_error', message: 'missing schema', submitted: 'no' },
+        }),
+        stderr: '',
+        timedOut: false,
+      },
+    ]);
+    const backend = createChatgptUseBackend({ runner });
+    const outcome = await backend.ask({ ...request, outputSchema: '/tmp/schema.json' });
+    expect(outcome.ok).toBe(false);
+    if (outcome.ok) return;
+    expect(outcome.failure.kind).toBe('invalid_output');
+    expect(outcome.failure.upstreamKind).toBe('schema_error');
+    expect(outcome.failure.submission).toBe('not_submitted');
   });
 
   it('passes --project and verifies membership for a configured project', async () => {
@@ -465,6 +633,24 @@ describe('the ChatGPT backend of chatgpt-use', () => {
     const finished = await backend.cancel('req-1');
     expect(finished.ok).toBe(true);
     if (finished.ok) expect(finished.value.cancelled).toBe(false);
+  });
+
+  it('passes --session on cancel when provided', async () => {
+    const { runner, calls } = fakeRunner([
+      { code: 0, stdout: helpFor('cancel', ['--session']), stderr: '', timedOut: false },
+      {
+        code: 0,
+        stdout: JSON.stringify({ status: 'cancelled', request_id: 'req-1', submitted: 'yes' }),
+        stderr: '',
+        timedOut: false,
+      },
+    ]);
+    const backend = createChatgptUseBackend({ runner });
+    const outcome = await backend.cancel('req-1', { chatgptSession: 's1' });
+    expect(outcome.ok).toBe(true);
+    const cancelCall = calls[1];
+    expect(cancelCall?.args).toContain('--session');
+    expect(cancelCall?.args).toContain('s1');
   });
 
   it('runs one ask at a time', async () => {

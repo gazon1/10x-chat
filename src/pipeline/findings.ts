@@ -665,6 +665,24 @@ function brokenDecisionsOf(value: unknown): string | undefined {
  * pool: a payload under the key of the format must not hide a bare list that
  * carries the findings.
  */
+/** Parse a reviewer answer from a structured value (no text scraping). */
+export function parseReviewerFindingsFromValue(value: unknown, role: ReviewRole): ParsedFindings {
+  if (Array.isArray(value)) {
+    return parseFindingEntries(value, role);
+  }
+  if (!value || typeof value !== 'object') {
+    return { findings: [], invalid: ['the structured answer is not an object of findings'] };
+  }
+  const record = value as Record<string, unknown>;
+  if (!('findings' in record)) {
+    return { findings: [], invalid: ['the structured answer carries no findings field'] };
+  }
+  if (!Array.isArray(record.findings)) {
+    return { findings: [], invalid: ['the structured answer carries a findings field that is not a list of findings'] };
+  }
+  return parseFindingEntries(record.findings, role);
+}
+
 export function parseReviewerFindings(text: string, role: ReviewRole): ParsedFindings {
   const { candidates, exhausted } = jsonCandidates(text);
   // The bound of the candidates was reached: the payload of the answer may be
@@ -689,33 +707,7 @@ export function parseReviewerFindings(text: string, role: ReviewRole): ParsedFin
       ],
     };
   }
-  // A bare list is the answer of a reviewer that answered without the key.
-  if (Array.isArray(answer.value)) {
-    const parsed = parseFindingEntries(answer.value, role);
-    return { findings: parsed.findings, invalid: [...parsed.invalid, ...notes] };
-  }
-  const record = answer.value as Record<string, unknown>;
-  if (!('findings' in record)) {
-    // The answer carries the decisions and no findings: the key of the
-    // findings is missing, and a missing key is not an empty list of findings.
-    return {
-      findings: [],
-      invalid: [
-        `the answer contains no JSON payload of findings${shapeOfTheAnswer(text)}`,
-        ...notes,
-      ],
-    };
-  }
-  // A findings field that is there and is not a list of findings is a
-  // malformed answer: it must not pass as an answer without findings, and it
-  // must not fall back to an earlier payload of the answer.
-  if (!Array.isArray(record.findings)) {
-    return {
-      findings: [],
-      invalid: ['the answer carries a findings field that is not a list of findings', ...notes],
-    };
-  }
-  const parsed = parseFindingEntries(record.findings, role);
+  const parsed = parseReviewerFindingsFromValue(answer.value, role);
   return { findings: parsed.findings, invalid: [...parsed.invalid, ...notes] };
 }
 
@@ -924,6 +916,21 @@ export function decisionId(decision: string): string {
  * a model that repeats the format of the answer puts the format first, and
  * the answer that follows is the one that counts.
  */
+/** Parse reviewer decisions from a structured value (no text scraping). */
+export function parseReviewerDecisionsFromValue(value: unknown, role: ReviewRole): ParsedDecisions {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) {
+    return { decisions: [], invalid: ['the structured answer is not an object of decisions'] };
+  }
+  const record = value as Record<string, unknown>;
+  if (!('decisions' in record)) {
+    return { decisions: [], invalid: ['the structured answer carries no decisions field'] };
+  }
+  if (!Array.isArray(record.decisions)) {
+    return { decisions: [], invalid: ['decisions: the property is not an array'] };
+  }
+  return parseDecisionEntries(record.decisions, role);
+}
+
 export function parseReviewerDecisions(text: string, role: ReviewRole): ParsedDecisions {
   const { candidates } = jsonCandidates(text);
   // A payload that carries the key of the decisions with a broken list is
@@ -948,8 +955,7 @@ export function parseReviewerDecisions(text: string, role: ReviewRole): ParsedDe
       ],
     };
   }
-  const entries = (answer.value as Record<string, unknown>).decisions as unknown[];
-  const parsed = parseDecisionEntries(entries, role);
+  const parsed = parseReviewerDecisionsFromValue(answer.value, role);
   return { decisions: parsed.decisions, invalid: [...parsed.invalid, ...broken] };
 }
 
@@ -1049,6 +1055,21 @@ export function dedupeDecisions(decisions: Decision[]): Decision[] {
  * An answer may carry more than one payload: the payload that carries the
  * answer is the one that is read.
  */
+/** Parse verifier verdicts from a structured value (no text scraping). */
+export function parseVerdictsFromValue(value: unknown): ParsedVerdicts {
+  if (Array.isArray(value)) {
+    return parseVerdictEntries(value);
+  }
+  if (!value || typeof value !== 'object') {
+    return { verdicts: [], invalid: ['the structured answer is not an object of verdicts'] };
+  }
+  const record = value as Record<string, unknown>;
+  if (!Array.isArray(record.verdicts)) {
+    return { verdicts: [], invalid: ['the structured answer carries a verdicts field that is not a list of verdicts'] };
+  }
+  return parseVerdictEntries(record.verdicts);
+}
+
 export function parseVerdicts(text: string): ParsedVerdicts {
   const { candidates, exhausted } = jsonCandidates(text);
   const notes = exhausted
@@ -1074,19 +1095,7 @@ export function parseVerdicts(text: string): ParsedVerdicts {
       invalid: ['the answer contains no JSON payload of verdicts', ...notes],
     };
   }
-  // A bare list is the answer of a verifier that answered without the key.
-  if (Array.isArray(answer.value)) {
-    const parsed = parseVerdictEntries(answer.value);
-    return { verdicts: parsed.verdicts, invalid: [...parsed.invalid, ...notes] };
-  }
-  const record = answer.value as Record<string, unknown>;
-  if (!Array.isArray(record.verdicts)) {
-    return {
-      verdicts: [],
-      invalid: ['the answer carries a verdicts field that is not a list of verdicts', ...notes],
-    };
-  }
-  const parsed = parseVerdictEntries(record.verdicts);
+  const parsed = parseVerdictsFromValue(answer.value);
   return { verdicts: parsed.verdicts, invalid: [...parsed.invalid, ...notes] };
 }
 
@@ -1150,6 +1159,38 @@ function separateWorkOf(value: unknown): boolean | undefined {
  * malformed answer is the answer, and it is reported instead of falling back
  * to an earlier payload.
  */
+/** Parse assessment recommendations from a structured value (no text scraping). */
+export function parseImprovementRecommendationsFromValue(value: unknown): ParsedImprovements {
+  if (Array.isArray(value)) {
+    const parsed = parseImprovementEntries(value);
+    return { recommendations: parsed.recommendations, invalid: parsed.invalid, missing: false };
+  }
+  if (!value || typeof value !== 'object') {
+    return {
+      recommendations: [],
+      invalid: ['the structured answer is not an object of recommendations'],
+      missing: true,
+    };
+  }
+  const record = value as Record<string, unknown>;
+  if (!('recommendations' in record)) {
+    return {
+      recommendations: [],
+      invalid: ['the structured answer carries no recommendations field'],
+      missing: true,
+    };
+  }
+  if (!Array.isArray(record.recommendations)) {
+    return {
+      recommendations: [],
+      invalid: ['the structured answer carries a recommendations field that is not a list'],
+      missing: false,
+    };
+  }
+  const parsed = parseImprovementEntries(record.recommendations);
+  return { recommendations: parsed.recommendations, invalid: parsed.invalid, missing: false };
+}
+
 export function parseImprovementRecommendations(text: string): ParsedImprovements {
   const { candidates, exhausted } = jsonCandidates(text);
   const notes = exhausted
@@ -1165,31 +1206,11 @@ export function parseImprovementRecommendations(text: string): ParsedImprovement
       missing: true,
     };
   }
-  // A bare list is the answer of an assessment that answered without the key.
-  if (Array.isArray(answer.value)) {
-    const parsed = parseImprovementEntries(answer.value);
-    return {
-      recommendations: parsed.recommendations,
-      invalid: [...parsed.invalid, ...notes],
-      missing: false,
-    };
-  }
-  const record = answer.value as Record<string, unknown>;
-  if (!Array.isArray(record.recommendations)) {
-    return {
-      recommendations: [],
-      invalid: [
-        'the answer carries a recommendations field that is not a list of recommendations',
-        ...notes,
-      ],
-      missing: false,
-    };
-  }
-  const parsed = parseImprovementEntries(record.recommendations);
+  const parsed = parseImprovementRecommendationsFromValue(answer.value);
   return {
     recommendations: parsed.recommendations,
     invalid: [...parsed.invalid, ...notes],
-    missing: false,
+    missing: parsed.missing,
   };
 }
 

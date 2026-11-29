@@ -43,6 +43,11 @@ export function createReviewCommand(): Command {
         `critical (deep, and --issue is required) — or the id of a profile of yours ` +
         `(~/.10x-chat/review/profiles) — default: ${DEFAULT_REVIEW_PROFILE}`,
     )
+    .option(
+      '--chatgpt-session <id>',
+      'Explicit ChatGPT session override for this review run (not a review profile). ' +
+        'When absent, a review with --issue uses one stable generated session per Issue.',
+    )
     .option('--timeout <ms>', 'The timeout of a request, in milliseconds')
     .option('--out <file>', 'Write the report to a file as well')
     .action(async (options) => {
@@ -159,6 +164,14 @@ export function createReviewCommand(): Command {
       try {
         const config = await loadConfig();
         const chatgptProject = provider === 'chatgpt' ? config.chatgptProject : undefined;
+        const chatgptSession =
+          options.chatgptSession === undefined
+            ? undefined
+            : String(options.chatgptSession).trim();
+        if (chatgptSession !== undefined && chatgptSession === '') {
+          console.error(chalk.red('Invalid --chatgpt-session value: expected a non-empty string'));
+          process.exit(1);
+        }
         const run = await runReviewPipeline({
           backend,
           target: {
@@ -171,6 +184,7 @@ export function createReviewCommand(): Command {
           ...(options.model ? { model: options.model as string } : {}),
           ...(timeoutMs !== undefined ? { timeoutMs } : {}),
           ...(chatgptProject ? { chatgptProject } : {}),
+          ...(chatgptSession ? { chatgptSession } : {}),
           ...(provider ? { provider } : {}),
           profile,
           catalog,

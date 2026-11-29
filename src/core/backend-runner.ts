@@ -167,7 +167,12 @@ export async function runBackendChat(
     if (!backend.capabilities.cancellation) return;
     // The run is over anyway: a cancel that cannot reach the backend must not
     // turn an interrupt into a crash.
-    void backend.cancel(request.requestId).catch(() => undefined);
+    void backend
+      .cancel(
+        request.requestId,
+        request.chatgptSession ? { chatgptSession: request.chatgptSession } : undefined,
+      )
+      .catch(() => undefined);
   };
   process.once('SIGINT', cancel);
   try {

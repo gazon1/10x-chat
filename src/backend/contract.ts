@@ -96,6 +96,8 @@ export interface BackendFailure {
   submission: BackendSubmission;
   /** The output the backend produced before it failed. */
   partialText?: string;
+  /** Upstream/backend-specific error kind, when the contract kind is broader. */
+  upstreamKind?: string;
   /**
    * How long the request waited for the backend to be free, in milliseconds.
    *
@@ -157,6 +159,24 @@ export interface BackendRequest {
    */
   chatgptProject?: string;
   /**
+   * The ChatGPT session the CLI drives for this request.
+   *
+   * Passed as `chatgpt-use --session <id>`. It is a session boundary, not a
+   * concurrency pool: distinct sessions on one account still run at most one
+   * turn at a time in 10x-chat. A backend that does not drive ChatGPT sessions
+   * rejects the request.
+   */
+  chatgptSession?: string;
+  /**
+   * JSON Schema file the upstream CLI uses for structured output validation.
+   *
+   * Passed as `chatgpt-use --output-schema <path>`. The value is a file path,
+   * consistent with the upstream CLI contract; 10x-chat does not introduce a
+   * second schema DSL. When present, the structured result comes from the
+   * upstream envelope and must not be scraped from free-form text.
+   */
+  outputSchema?: string;
+  /**
    * Cancel the request before it starts or while it is waiting in a queue.
    *
    * A backend that queues must not start a request whose signal is already
@@ -184,6 +204,14 @@ export interface BackendResponse {
   submission: BackendSubmission;
   /** The images of the answer, when the backend produces them. */
   images?: GeneratedImage[];
+  /**
+   * Validated structured result from an upstream schema-validated response.
+   *
+   * Present only when the request asked for structured output and the upstream
+   * backend returned a completed, schema-valid result. Consumers must prefer
+   * this over scraping/parsing `text`.
+   */
+  structured?: unknown;
   /**
    * How long the request waited for the backend to be free, in milliseconds.
    *
@@ -275,7 +303,10 @@ export interface AiBackend {
   /** Continue a request that was cut off — the prompt is not sent again. */
   resume(request: BackendRequest): Promise<BackendOutcome<BackendResponse>>;
   /** Stop a running request. */
-  cancel(requestId: string): Promise<BackendOutcome<{ cancelled: boolean }>>;
+  cancel(
+    requestId: string,
+    options?: { chatgptSession?: string },
+  ): Promise<BackendOutcome<{ cancelled: boolean }>>;
 }
 
 /** A failure of a backend, as an error. */
