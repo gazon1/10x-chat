@@ -381,8 +381,11 @@ function definitionFiles(dir: string, required: boolean): DefinitionFile[] {
   // wherever the link points. The definitions of the user live in the home of
   // the application or nowhere.
   let linked: boolean;
+  let identity: Stats;
   try {
-    linked = lstatSync(dir).isSymbolicLink();
+    const stat = lstatSync(dir);
+    linked = stat.isSymbolicLink();
+    identity = stat;
   } catch (error) {
     if (isMissing(error)) {
       if (required) {
@@ -411,6 +414,25 @@ function definitionFiles(dir: string, required: boolean): DefinitionFile[] {
     root = realpathSync(dir);
   } catch (error) {
     throw new ReviewCatalogError(`cannot be read — ${message(error)}`, dir);
+  }
+
+  // The directory that was checked is not necessarily the directory that was
+  // read: a directory that is replaced by a link between the two checks
+  // resolves outside of the home, and the entries of the link would pass the
+  // containment test below, because the root would be the directory of the
+  // link. The identity of the two — the device and the inode — must be the
+  // same one, otherwise the boundary the loader holds is a fiction.
+  let current: Stats;
+  try {
+    current = lstatSync(root);
+  } catch (error) {
+    throw new ReviewCatalogError(`cannot be read — ${message(error)}`, dir);
+  }
+  if (current.dev !== identity.dev || current.ino !== identity.ino) {
+    throw new ReviewCatalogError(
+      'was replaced while it was read — the directory of the definitions is not the one that was checked',
+      dir,
+    );
   }
 
   const files: DefinitionFile[] = [];

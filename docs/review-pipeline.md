@@ -646,6 +646,24 @@ Two rules keep the repair honest:
   claim the directory. A snapshot is never thrown away to make room for
   another one.
 
+## The directory of a run
+
+A directory that holds the snapshot of a run belongs to that run. A second run
+that finds a snapshot of another configuration there asks nothing and writes
+nothing: not its own snapshot, and not its record. The record of the other run
+is evidence too, and a record that overwrites it is the record of nobody.
+
+Such a run is refused before the first request: every stage of its plan is
+recorded as `skipped` with the reason, the verdict is `REQUEST CHANGES`, and
+the directory of the other run is left exactly as it was.
+
+The loader of the catalog holds the same boundary. The directory of the
+definitions is inspected before it is read, and the identity of the directory
+that was inspected is compared with the identity of the directory that was
+resolved: a directory that is replaced by a link in between the two checks
+resolves outside of the home, and the containment test of the loader would hold
+nothing. Such a directory is refused.
+
 ## Running it
 
 ```bash

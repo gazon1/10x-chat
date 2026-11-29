@@ -6162,6 +6162,49 @@ instructions: |-
     expect(second.definition?.error).toContain('another run already stored a snapshot');
   });
 
+  it('writes nothing into the directory of another run', async () => {
+    // The directory of a run belongs to the run that published its snapshot.
+    // A second run with another configuration asks nothing and writes
+    // nothing into it: the record of the first run is evidence too.
+    await writeDefinition('profiles', 'security-review.yaml', USER_PROFILE);
+    await writeDefinition('prompts', 'security.yaml', USER_PROMPT);
+    await writeDefinition('profiles', 'two-roles.yaml', TWO_ROLES_PROFILE);
+    await writeDefinition('prompts', 'security-architecture.yaml', USER_ARCHITECTURE_PROMPT);
+
+    const first = await runReviewPipeline({
+      backend: createFakeBackend([{ prompt: '# Role: correctness', answer: answerWith([]) }]),
+      target: { cwd: repo },
+      collect: async () => contextOf(),
+      profile: 'security-review',
+    });
+    const dir = path.join(home, 'reviews', first.id);
+    const record = await readFile(path.join(dir, 'review.json'), 'utf-8');
+    const report = await readFile(path.join(dir, 'report.md'), 'utf-8');
+
+    const { backend, prompts } = recording([
+      { prompt: '# Role: correctness', answer: answerWith([]) },
+      { prompt: '# Role: architecture', answer: answerWith([]) },
+    ]);
+    const second = await runReviewPipeline({
+      backend,
+      target: { cwd: repo },
+      collect: async () => contextOf(),
+      profile: 'two-roles',
+      runId: first.id,
+      runDir: dir,
+    });
+
+    // The model is asked nothing: a run that judged nothing asks nothing.
+    expect(prompts).toEqual([]);
+    // The record of the other run is untouched.
+    expect(await readFile(path.join(dir, 'review.json'), 'utf-8')).toBe(record);
+    expect(await readFile(path.join(dir, 'report.md'), 'utf-8')).toBe(report);
+    // The run says why it refused the directory, and it does not approve.
+    expect(second.definition?.persisted).toBe(false);
+    expect(second.verdict).toBe('REQUEST CHANGES');
+    expect(second.report).toContain('the snapshot of another run');
+  });
+
   it('repairs a snapshot that parses but does not hold a configuration', async () => {
     // A file that is not JSON is a broken snapshot, and so is a file that is
     // JSON and that carries nothing of a configuration: the stages and the

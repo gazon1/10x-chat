@@ -1367,6 +1367,11 @@ export async function runReviewPipeline(options: ReviewPipelineOptions): Promise
   const runDir = options.runDir ?? getReviewDir(runId);
   const snapshot = buildDefinitionSnapshot(catalog, profile);
   const definition = await persistDefinition(snapshot, runDir);
+  // A directory that holds the snapshot of another run belongs to that run.
+  // This run asks nothing and writes nothing into it: the record of the other
+  // run is evidence too, and a record that overwrites it is not a record of
+  // anybody.
+  const foreign = definition.error === FOREIGN_DIRECTORY;
 
   // ── collect-context ───────────────────────────────────────────
   const collectStart = now();
@@ -1402,9 +1407,11 @@ export async function runReviewPipeline(options: ReviewPipelineOptions): Promise
   // The context of a run that judges the change against its Issue must hold
   // that Issue: a caller that collects the context itself decides what it
   // holds, and a context without the requirements is refused here, before
-  // the reviewers are asked.
-  const refusal =
-    requiresIssue && !context?.requirements
+  // the reviewers are asked. A run whose directory belongs to another run is
+  // refused as well: it judged nothing, so it asks nothing.
+  const refusal = foreign
+    ? 'the directory of the run holds the snapshot of another run — this run wrote nothing into it'
+    : requiresIssue && !context?.requirements
       ? `the ${profile} profile judges the change against the Issue that governs it — this run has no Issue`
       : undefined;
 
@@ -1528,7 +1535,11 @@ export async function runReviewPipeline(options: ReviewPipelineOptions): Promise
 
   // The run is written before the baseline of the Issue moves: a review that
   // could not be written did not happen, and its Issue was not reviewed.
-  await persistRun(run, runDir);
+  // The directory of another run is not written into: the record of that run
+  // is evidence, and this run refused the directory.
+  if (!foreign) {
+    await persistRun(run, runDir);
+  }
 
   if (pendingAdvance) {
     try {
@@ -1795,6 +1806,15 @@ async function persistDefinition(
   return provenance;
 }
 
+/**
+ * The error of a run whose directory holds the snapshot of another run.
+ *
+ * The directory of a run belongs to the run that published its snapshot: a
+ * second run with another configuration writes nothing into it — neither its
+ * snapshot nor its record. The record of the other run is evidence too.
+ */
+const FOREIGN_DIRECTORY = 'another run already stored a snapshot in this directory';
+
 /** The outcome of the publication of the snapshot of a run. */
 type PublishOutcome = { ok: true } | { ok: false; error: string };
 
@@ -1859,7 +1879,7 @@ async function publishSnapshot(
     // The snapshot of another run: this run does not claim it.
     return {
       ok: false,
-      error: 'another run already stored a snapshot in this directory',
+      error: FOREIGN_DIRECTORY,
     };
   }
 
@@ -1927,7 +1947,7 @@ async function linkOwn(temporary: string, file: string, content: string): Promis
     }
     return {
       ok: false,
-      error: 'another run already stored a snapshot in this directory',
+      error: FOREIGN_DIRECTORY,
     };
   }
 }
@@ -1950,9 +1970,7 @@ async function publishTaken(
   try {
     await link(broken, file);
     await rm(broken, { force: true }).catch(() => undefined);
-    return ours
-      ? { ok: true }
-      : { ok: false, error: 'another run already stored a snapshot in this directory' };
+    return ours ? { ok: true } : { ok: false, error: FOREIGN_DIRECTORY };
   } catch (linkError) {
     if (!isAlreadyThere(linkError)) throw linkError;
     const published = await readRegularFile(file);
@@ -1965,7 +1983,7 @@ async function publishTaken(
     // directory.
     return {
       ok: false,
-      error: 'another run already stored a snapshot in this directory',
+      error: FOREIGN_DIRECTORY,
     };
   }
 }

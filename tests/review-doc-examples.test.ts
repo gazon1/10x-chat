@@ -8,6 +8,8 @@ import { inspectReviewCatalog } from '../src/pipeline/catalog.js';
 const GUIDE = path.join(import.meta.dirname, '..', 'docs', 'review-custom-pipelines.md');
 
 let home = '';
+/** The home of the environment before the test changed it — it is restored, not deleted. */
+let previousHome: string | undefined;
 
 /** The YAML blocks of the guide — the definitions it shows. */
 async function examplesOfTheGuide(): Promise<string[]> {
@@ -30,12 +32,14 @@ function identityOf(block: string): { id: string; kind: 'profiles' | 'prompts' }
 
 beforeEach(async () => {
   home = await mkdtemp(path.join(os.tmpdir(), '10x-chat-review-doc-'));
+  previousHome = process.env.TEN_X_CHAT_HOME;
   process.env.TEN_X_CHAT_HOME = home;
   await mkdir(home, { recursive: true });
 });
 
 afterEach(async () => {
-  delete process.env.TEN_X_CHAT_HOME;
+  if (previousHome === undefined) delete process.env.TEN_X_CHAT_HOME;
+  else process.env.TEN_X_CHAT_HOME = previousHome;
   await rm(home, { recursive: true, force: true });
 });
 
