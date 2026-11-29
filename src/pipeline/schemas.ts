@@ -7,9 +7,10 @@
  * boundary; it does not scrape JSON from free-form text for these stages.
  */
 
-import { mkdtemp, writeFile } from 'node:fs/promises';
+import { mkdir, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
+import { getAppDir } from '../paths.js';
 
 export type StructuredStage = 'reviewer' | 'verification' | 'assessment';
 
@@ -128,16 +129,25 @@ const SCHEMAS: Record<StructuredStage, unknown> = {
 
 const schemaPaths = new Map<string, string>();
 
+/** Directory that holds generated stage schemas. Stable across processes so
+ *  resume/cancel can re-supply the same --output-schema path after restart. */
+function schemaDir(): string {
+  return path.join(getAppDir(), 'review-schemas');
+}
+
 /**
- * Write a stage schema to a temp file and return its absolute path.
+ * Write a stage schema to a stable file and return its absolute path.
  *
- * Paths are cached per process+stage so repeated requests do not spam temp
- * files. The file contains the canonical schema JSON; chatgpt-use reads it.
+ * The path is deterministic (per stage, under the app dir) so a resumed
+ * process can re-supply the same --output-schema. Cached per process to avoid
+ * redundant writes; the file is always (re)written on cache miss so a stale
+ * file from an older version is replaced.
  */
 export async function schemaPathFor(stage: StructuredStage): Promise<string> {
   const cached = schemaPaths.get(stage);
   if (cached) return cached;
-  const dir = await mkdtemp(path.join(os.tmpdir(), '10x-chat-schemas-'));
+  const dir = schemaDir();
+  await mkdir(dir, { recursive: true, mode: 0o700 });
   const file = path.join(dir, `${stage}.schema.json`);
   await writeFile(file, JSON.stringify(SCHEMAS[stage]), 'utf8');
   schemaPaths.set(stage, file);

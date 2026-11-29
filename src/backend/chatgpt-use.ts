@@ -280,6 +280,45 @@ export function createChatgptUseBackend(options: ChatgptUseBackendOptions = {}):
     }
   };
 
+  const versionCache: { promise?: Promise<string | null> } = {};
+  const versionText = async (): Promise<string | null> => {
+    if (versionCache.promise) return versionCache.promise;
+    versionCache.promise = (async () => {
+      const result = await run(['--version'], 15_000);
+      if (!result.started) return null;
+      const text = `${result.stdout}\n${result.stderr}`.trim();
+      return text === '' ? null : text;
+    })();
+    return versionCache.promise;
+  };
+
+  // Issue #125: verify installed chatgpt-use is a supported/pinned CLI version.
+  // 0.1.x is the supported line for this adapter contract (flag syntax + JSON
+  // envelope including schema statuses and validated structured result).
+  const SUPPORTED_VERSION = /^chatgpt-use\s+0\.1\.\d+(?:[+-].*)?$/i;
+  const ensureSupportedVersion = async (
+    subcommand: 'ask' | 'resume' | 'cancel',
+  ): Promise<BackendFailure | undefined> => {
+    const version = await versionText();
+    if (!version) return undefined;
+    // Only enforce when the output actually looks like a chatgpt-use version.
+    // Fake runners in tests may return unrelated canned answers; treat those
+    // as undetermined rather than falsely rejecting.
+    const firstLine = version.split('\n')[0]?.trim() ?? '';
+    // Only treat as a version string when it looks like "chatgpt-use <version>".
+    // Help text ("chatgpt-use ask ...") or unrelated output is undetermined.
+    if (!/^chatgpt-use\s+\d/i.test(firstLine)) return undefined;
+    if (SUPPORTED_VERSION.test(firstLine)) return undefined;
+    return {
+      kind: 'rejected',
+      submission: 'not_submitted',
+      message:
+        `The installed chatgpt-use CLI version is not supported for ${subcommand}. ` +
+        `Detected \`${firstLine}\`. ` +
+        'Install a supported chatgpt-use 0.1.x release and re-run `chatgpt-use --version`.',
+    };
+  };
+
   const helpCache = new Map<string, Promise<string | null>>();
   const helpText = async (subcommand: 'ask' | 'resume' | 'cancel'): Promise<string | null> => {
     const cached = helpCache.get(subcommand);
@@ -299,7 +338,8 @@ export function createChatgptUseBackend(options: ChatgptUseBackendOptions = {}):
     flags: string[],
     help: string | null,
   ): BackendFailure => {
-    const versionHint = 'Run `chatgpt-use --version` and upgrade to a supported chatgpt-use CLI.';
+    const versionHint =
+      'Run `chatgpt-use --version` and upgrade to a supported chatgpt-use 0.1.x CLI.';
     const missing = flags.join(', ');
     const detail = help
       ? ` Installed CLI help for \`${command} ${subcommand} --help\` did not advertise ${missing}.`
@@ -320,9 +360,20 @@ export function createChatgptUseBackend(options: ChatgptUseBackendOptions = {}):
   ): Promise<BackendFailure | undefined> => {
     if (flags.length === 0) return undefined;
     const help = await helpText(subcommand);
+    if (help) {
+      const missing = flags.filter((flag) => !help.includes(flag));
+      if (missing.length > 0) {
+        return compatibilityFailure(subcommand, missing, help);
+      }
+    }
+    // Help unavailable or flags advertised: verify CLI version is a supported
+    // 0.1.x line so we don't silently accept an incompatible JSON/schema
+    // envelope. When version is undetermined and help was unavailable, report
+    // the actionable "could not read help" diagnostic.
+    const versionFailure = await ensureSupportedVersion(subcommand);
+    if (versionFailure) return versionFailure;
     if (!help) return compatibilityFailure(subcommand, flags, null);
-    const missing = flags.filter((flag) => !help.includes(flag));
-    return missing.length > 0 ? compatibilityFailure(subcommand, missing, help) : undefined;
+    return undefined;
   };
 
   /** The state of a request the CLI reported. */
@@ -739,10 +790,11 @@ export function createChatgptUseBackend(options: ChatgptUseBackendOptions = {}):
         return rejected(error instanceof Error ? error.message : String(error));
       }
     }
-    const compat = await ensureFlagsSupported('resume', [
+    const resumeFlags = [
       ...(session ? ['--session'] : []),
       ...(outputSchema ? ['--output-schema'] : []),
-    ]);
+    ];
+    const compat = await ensureFlagsSupported('resume', resumeFlags);
     if (compat) return { ok: false, failure: compat };
     // `resume` waits for the reply of the request on the server — the prompt
     // is not sent again.
