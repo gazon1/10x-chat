@@ -5226,6 +5226,35 @@ describe('the review profiles', () => {
     expect(run.verdictReason).toContain('no Issue');
   });
 
+  it('asks nothing when a profile that demands the Issue has none', async () => {
+    // The command line refuses such a run before it starts, and the pipeline
+    // refuses it too: the reviewers would judge the change against nothing,
+    // and the model is not asked at all.
+    const asked: string[] = [];
+    const backend = createFakeBackend(CLEAN);
+    const counting = {
+      ...backend,
+      ask: (request: Parameters<typeof backend.ask>[0]) => {
+        asked.push(request.prompt);
+        return backend.ask(request);
+      },
+    };
+
+    const run = await runReviewPipeline({
+      backend: counting,
+      target: { cwd: repo },
+      collect: async () => contextOf(),
+      profile: 'critical',
+    });
+
+    expect(asked).toEqual([]);
+    const byId = new Map(run.steps.map((step) => [step.id, step]));
+    expect(byId.get('review-correctness')?.status).toBe('skipped');
+    expect(byId.get('review-correctness')?.detail).toContain('no Issue');
+    expect(byId.get('verify-findings')?.status).toBe('skipped');
+    expect(run.verdict).toBe('REQUEST CHANGES');
+  });
+
   it('refuses a profile that is not one of the four at the pipeline boundary', async () => {
     // The pipeline is exported and `profile` is typed, but a JavaScript caller
     // never sees the type. A typo must not be read as an unknown profile (a
@@ -6163,6 +6192,60 @@ instructions: |-
     expect(snapshot.profileId).toBe('standard');
     expect(snapshot.stages.length).toBeGreaterThan(0);
     expect(snapshot.prompts.length).toBeGreaterThan(0);
+  });
+
+  it('repairs a broken snapshot once when two runs repair it at the same time', async () => {
+    // Two runs that repair the same broken snapshot at the same time must
+    // not write over each other: the repair is published the way a first
+    // publication is — exclusively — so the first one wins and the other one
+    // says that its snapshot is not stored. A run never claims a snapshot
+    // that the disk does not hold.
+    await writeDefinition('profiles', 'security-review.yaml', USER_PROFILE);
+    await writeDefinition('prompts', 'security.yaml', USER_PROMPT);
+    await writeDefinition('profiles', 'two-roles.yaml', TWO_ROLES_PROFILE);
+    await writeDefinition('prompts', 'security-architecture.yaml', USER_ARCHITECTURE_PROMPT);
+    const dir = path.join(home, 'reviews', 'repairing-run');
+    await mkdir(dir, { recursive: true });
+    await writeFile(path.join(dir, 'definition.json'), '{ this is not json', 'utf-8');
+
+    const [one, other] = await Promise.all([
+      runReviewPipeline({
+        backend: createFakeBackend([{ prompt: '# Role: correctness', answer: answerWith([]) }]),
+        target: { cwd: repo },
+        collect: async () => contextOf(),
+        profile: 'security-review',
+        runId: 'repairing-run',
+        runDir: dir,
+      }),
+      runReviewPipeline({
+        backend: createFakeBackend([
+          { prompt: '# Role: correctness', answer: answerWith([]) },
+          { prompt: '# Role: architecture', answer: answerWith([]) },
+        ]),
+        target: { cwd: repo },
+        collect: async () => contextOf(),
+        profile: 'two-roles',
+        runId: 'repairing-run',
+        runDir: dir,
+      }),
+    ]);
+
+    const persisted = [one.definition?.persisted, other.definition?.persisted];
+    expect(persisted.filter((value) => value === true)).toHaveLength(1);
+    expect(persisted.filter((value) => value === false)).toHaveLength(1);
+    // The snapshot on the disk is a whole one: it holds the configuration of
+    // the run that wrote it, and not a mixture of two.
+    const snapshot = JSON.parse(await readFile(path.join(dir, 'definition.json'), 'utf-8')) as {
+      profileId: string;
+      stages: unknown[];
+      prompts: unknown[];
+    };
+    expect(['security-review', 'two-roles']).toContain(snapshot.profileId);
+    expect(snapshot.stages.length).toBeGreaterThan(0);
+    expect(snapshot.prompts.length).toBeGreaterThan(0);
+    // Nothing is left behind: neither a temporary file nor a broken file.
+    const left = await readdir(dir);
+    expect(left.filter((name) => name.startsWith('definition.json.'))).toEqual([]);
   });
 
   it('writes the snapshot of two runs that write it at the same time', async () => {

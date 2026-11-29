@@ -355,7 +355,12 @@ The snapshot of a run directory belongs to that run. It is published with a
 link, so a second run never replaces it: the same configuration keeps it, a
 run that asks for another configuration refuses it and says so, and a file
 that is not a snapshot at all — broken JSON, or JSON without the stages and
-the prompts of a run — is repaired by the next run.
+the prompts of a run — is repaired by the next run. The repair is exclusive
+as well: the broken file is taken out of the way atomically and the repair is
+published with the same link, so two runs that repair one directory do not
+write over each other — the first one wins, the other one says that its
+snapshot is not stored, and a run never claims a snapshot the disk does not
+hold.
 
 ## Where the built-in YAML is installed
 

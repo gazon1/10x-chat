@@ -163,8 +163,9 @@ an unsettled finding of any severity asks for changes. A *confirmed* `MINOR`
 or `INFO` is settled, and it stays below the gate of every profile. `critical` adds the one
 requirement the pipeline can actually enforce: a change is judged against the
 Issue that governs it, and a run without that Issue is refused — at the
-command line and again in `verdictOf`, so a caller of the library cannot get
-an approval out of it either.
+command line, in the pipeline (which asks the model nothing: every stage of
+the plan is recorded as `skipped`, with the reason) and again in `verdictOf`,
+so a caller of the library cannot get an approval out of it either.
 
 The profile is written to `review.json` as `profile` and to the report as the
 `Profile:` line, with the coverage in words. A run recorded before the

@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { chmod, link, mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises';
+import { chmod, link, lstat, mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import type { AiBackend, BackendOutcome, BackendResponse } from '../backend/contract.js';
 import { fenceFor } from '../core/bundle.js';
@@ -21,7 +21,7 @@ import {
   parseReviewerFindings,
   parseVerdicts,
 } from './findings.js';
-import { DEFAULT_REVIEW_PROFILE, resolveCatalogProfile } from './profiles.js';
+import { DEFAULT_REVIEW_PROFILE, gateOf, resolveCatalogProfile } from './profiles.js';
 import { composeStagePrompt, contextBlock, requirementsBlock } from './prompts.js';
 import { renderReviewReport, verdictOf } from './report.js';
 import { advanceBaseline, checkFreshness } from './requirements.js';
@@ -1201,10 +1201,50 @@ async function runStage(stage: ResolvedLaterStage, run: StageRun): Promise<void>
  * stages a profile omits keep their id in the record: an omission is
  * reported as skipped, never dropped.
  */
-async function executeStages(plan: ResolvedReviewProfile, run: StageRun): Promise<void> {
+async function executeStages(
+  plan: ResolvedReviewProfile,
+  run: StageRun,
+  refusal?: string,
+): Promise<void> {
   const reviewerStages = plan.stages.filter(
     (stage): stage is ResolvedReviewerStage => stage.kind === 'reviewer',
   );
+  if (refusal !== undefined) {
+    // The run is refused: it asks the model nothing, and every stage of the
+    // plan is recorded as skipped, with the reason. The stages the profile
+    // omits keep their own reason — the omission is the coverage of the
+    // profile, and the refusal is something else.
+    for (const stage of plan.stages) {
+      if (stage.kind === 'assessment') continue;
+      run.steps.push(step(run.now, stage.id, 'skipped', refusal, run.now()));
+    }
+    for (const role of REVIEW_ROLES) {
+      if (reviewerStages.some((stage) => stage.role === role)) continue;
+      run.steps.push(
+        step(
+          run.now,
+          `review-${role}`,
+          'skipped',
+          `the ${plan.id} profile does not run it`,
+          run.now(),
+          { omittedByProfile: true },
+        ),
+      );
+    }
+    if (!plan.stages.some((stage) => stage.kind === 'verification')) {
+      run.steps.push(
+        step(
+          run.now,
+          'verify-findings',
+          'skipped',
+          `the ${plan.id} profile does not verify the findings — every finding stays unverified`,
+          run.now(),
+          { omittedByProfile: true },
+        ),
+      );
+    }
+    return;
+  }
   const results = await runReviewerStages(reviewerStages, run);
   // The canonical order of the plan is the record order: concurrent execution
   // must not make steps, findings or decisions depend on which model answered
@@ -1304,6 +1344,15 @@ export async function runReviewPipeline(options: ReviewPipelineOptions): Promise
   // has no configured part at all.
   const plan = resolveReviewProfile(catalog, profile);
 
+  // A profile that demands the requirements judges the change against the
+  // Issue that governs it. The command line refuses such a run before it
+  // starts, and the pipeline refuses it too: a review that judged nothing
+  // is not a review, and the model is asked nothing. The gate of the verdict
+  // refuses the approval of such a run as well — this is the second line of
+  // the same rule, and it is the one a caller of the library meets.
+  const coverageOfProfile = catalog.profiles[profile]?.coverage;
+  const requiresIssue = coverageOfProfile !== undefined && gateOf(coverageOfProfile).requiresIssue;
+
   // The snapshot of the configuration is resolved once, here, and it is what
   // the run uses: a definition that changes under the run does not change the
   // run. It is written to the directory of the run before the first request,
@@ -1344,6 +1393,15 @@ export async function runReviewPipeline(options: ReviewPipelineOptions): Promise
     );
   }
 
+  // The context of a run that judges the change against its Issue must hold
+  // that Issue: a caller that collects the context itself decides what it
+  // holds, and a context without the requirements is refused here, before
+  // the reviewers are asked.
+  const refusal =
+    requiresIssue && !context?.requirements
+      ? `the ${profile} profile judges the change against the Issue that governs it — this run has no Issue`
+      : undefined;
+
   // ── build-bundle ──────────────────────────────────────────────
   // The brief carries the page of the change, not the change itself: a
   // reviewer that can open GitHub reads the whole change in its context, and a
@@ -1383,7 +1441,7 @@ export async function runReviewPipeline(options: ReviewPipelineOptions): Promise
     findings: [],
     decisions: [],
   };
-  await executeStages(plan, state);
+  await executeStages(plan, state, refusal);
 
   const findings = state.findings;
   const decisions = state.decisions;
@@ -1706,6 +1764,9 @@ async function persistDefinition(
   // half-written file of the other onto the snapshot.
   const temporary = `${file}.${randomUUID()}.tmp`;
   const content = `${JSON.stringify(snapshot, null, 2)}\n`;
+  // The name of the broken file that a repair takes out of the way — unique,
+  // so two repairs of one directory never touch the same one.
+  let broken: string | undefined;
   try {
     await mkdir(dir, { recursive: true, mode: 0o700 });
     if (process.platform !== 'win32') await chmod(dir, 0o700);
@@ -1727,15 +1788,59 @@ async function persistDefinition(
       const existing = await readFile(file, 'utf-8').catch(() => undefined);
       if (existing === content) {
         // The same configuration: the snapshot of the other run is this one.
-      } else if (existing === undefined || !isSnapshotOfARun(existing)) {
-        // A broken snapshot: the run repairs it.
-        await rename(temporary, file);
-      } else {
+      } else if (existing !== undefined && isSnapshotOfARun(existing)) {
+        // The snapshot of another run: this run does not claim it.
         return {
           ...provenance,
           persisted: false,
           error: 'another run already stored a snapshot in this directory',
         };
+      } else {
+        // The path holds something that is not the snapshot of a run. A file
+        // is a broken snapshot, and this run repairs it; anything else — a
+        // directory, a link — belongs to something else, and this run does
+        // not touch it.
+        const stat = await lstat(file).catch(() => undefined);
+        if (stat !== undefined && !stat.isFile()) {
+          return {
+            ...provenance,
+            persisted: false,
+            error: 'the snapshot of the run cannot be written — the path is not a file',
+          };
+        }
+        if (stat !== undefined) {
+          // A broken snapshot: the run repairs it. The broken file is taken
+          // out of the way first — the rename is atomic — and the repair is
+          // published with the same exclusive link as a first publication: two
+          // runs that repair one directory do not write over each other, the
+          // first one wins and the other one says that its snapshot is not
+          // stored. The file is absent for the moment the repair takes, and a
+          // reader of the snapshot of a run that is being repaired waits for
+          // the next one.
+          broken = `${file}.${randomUUID()}.broken`;
+          try {
+            await rename(file, broken);
+          } catch (renameError) {
+            // Another writer took the broken file away: it repairs it.
+            if (!isMissing(renameError)) throw renameError;
+            broken = undefined;
+          }
+        }
+        try {
+          await link(temporary, file);
+        } catch (linkError) {
+          if (!isAlreadyThere(linkError)) throw linkError;
+          // Another writer published its snapshot first: the file belongs to
+          // it, and this run does not claim it.
+          const published = await readFile(file, 'utf-8').catch(() => undefined);
+          if (published !== content) {
+            return {
+              ...provenance,
+              persisted: false,
+              error: 'another run already stored a snapshot in this directory',
+            };
+          }
+        }
       }
     }
     if (process.platform !== 'win32') await chmod(file, 0o600);
@@ -1750,6 +1855,9 @@ async function persistDefinition(
     };
   } finally {
     await rm(temporary, { force: true }).catch(() => undefined);
+    // The broken file of a repair is removed as well: it was taken out of
+    // the way only to be replaced.
+    if (broken !== undefined) await rm(broken, { force: true }).catch(() => undefined);
   }
   return provenance;
 }
@@ -1760,6 +1868,15 @@ function isAlreadyThere(error: unknown): boolean {
     typeof error === 'object' &&
     error !== null &&
     (error as NodeJS.ErrnoException).code === 'EEXIST'
+  );
+}
+
+/** Whether an error says that the file is not there. */
+function isMissing(error: unknown): boolean {
+  return (
+    typeof error === 'object' &&
+    error !== null &&
+    (error as NodeJS.ErrnoException).code === 'ENOENT'
   );
 }
 
