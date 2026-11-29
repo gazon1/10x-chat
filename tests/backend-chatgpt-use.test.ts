@@ -79,6 +79,22 @@ const request = {
   prompt: 'hello',
 };
 
+/**
+ * Wait until a condition holds.
+ *
+ * The wait is a barrier, not a sleep: the test proceeds when the state it
+ * waits for is reached, and it fails when the state never arrives. A fixed
+ * delay would be a guess about the scheduler of the machine the test runs
+ * on — and a guess that breaks under load.
+ */
+async function until(condition: () => boolean, attempts = 1000): Promise<void> {
+  for (let attempt = 0; attempt < attempts; attempt += 1) {
+    if (condition()) return;
+    await new Promise((resolve) => setImmediate(resolve));
+  }
+  expect(condition()).toBe(true);
+}
+
 describe('the ChatGPT backend of chatgpt-use', () => {
   afterEach(() => {
     resetSharedRequestQueues();
@@ -102,6 +118,10 @@ describe('the ChatGPT backend of chatgpt-use', () => {
     expect(calls[0]?.command).toBe('chatgpt-use');
     expect(calls[0]?.args).toContain('--json');
     expect(calls[0]?.args).toContain('req-1');
+    // The default request names neither a session nor a schema: a request
+    // without them must not invent one.
+    expect(calls[0]?.args).not.toContain('--session');
+    expect(calls[0]?.args).not.toContain('--output-schema');
     expect(calls[0]?.args.at(-1)).toBe('hello');
   });
 
@@ -877,7 +897,9 @@ describe('the ChatGPT backend of chatgpt-use', () => {
 
     const first = a.ask(request);
     const second = b.ask({ ...request, requestId: 'req-2' });
-    await new Promise((resolve) => setTimeout(resolve, 10));
+    // The second ask is behind the first one: the queue says so, and the
+    // second turn has not started while the first one is held open.
+    await until(() => queue.waiting === 1);
     expect(events).toEqual(['start:req-1']);
     release?.();
     await Promise.all([first, second]);
@@ -892,6 +914,12 @@ describe('the ChatGPT backend of chatgpt-use', () => {
     let running = 0;
     let peak = 0;
     const sessions: string[] = [];
+    // The first turn is held open by the test itself, so the second request
+    // is provably waiting while the first one runs — no wall-clock sleep.
+    let release: (() => void) | undefined;
+    const held = new Promise<void>((resolve) => {
+      release = resolve;
+    });
     const runner: ProcessRunner = {
       run: async (_command, args) => {
         running += 1;
@@ -900,8 +928,8 @@ describe('the ChatGPT backend of chatgpt-use', () => {
         // call that carries the session is a turn.
         if (args.includes('--session')) {
           sessions.push(args[args.indexOf('--session') + 1] ?? 'none');
+          if (args[args.indexOf('--request-id') + 1] === 'req-1') await held;
         }
-        await new Promise((resolve) => setTimeout(resolve, 5));
         running -= 1;
         if (args.includes('--help')) {
           return { code: 0, stdout: helpFor('ask', ['--session']), stderr: '', timedOut: false };
@@ -912,12 +940,17 @@ describe('the ChatGPT backend of chatgpt-use', () => {
         return { code: 0, stdout: completed('ok'), stderr: '', timedOut: false };
       },
     };
-    const backend = createChatgptUseBackend({ runner });
+    const queue = createRequestQueue(1);
+    const backend = createChatgptUseBackend({ runner, queue });
 
-    await Promise.all([
-      backend.ask({ ...request, chatgptSession: 'session-a' }),
-      backend.ask({ ...request, requestId: 'req-2', chatgptSession: 'session-b' }),
-    ]);
+    const first = backend.ask({ ...request, chatgptSession: 'session-a' });
+    const second = backend.ask({ ...request, requestId: 'req-2', chatgptSession: 'session-b' });
+    // The second request waits behind the first turn: while the first one is
+    // held open, nothing else runs.
+    await until(() => queue.waiting === 1);
+    expect(peak).toBe(1);
+    release?.();
+    await Promise.all([first, second]);
 
     expect(peak).toBe(1);
     // The sessions travel to the CLI, and they do not open a second slot.
