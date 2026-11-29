@@ -61,6 +61,9 @@ export const CHATGPT_USE_CAPABILITIES: BackendCapabilities = Object.freeze({
   conversationReuse: false,
   modelSelection: true,
   imageOutput: false,
+  // The CLI validates the answer against the schema of the request and
+  // returns the validated value.
+  structuredOutput: true,
   // One ChatGPT session/window at a time per configured account/session.
   maxConcurrentRequests: 1,
 });

@@ -627,6 +627,14 @@ answer of the model against it, and the pipeline reads the validated value.
   structured stage to succeed.
 - A schema failure upstream is an explicit failure of the step: the run says
   which stage failed and why, and the request is never sent again.
+- A backend that cannot answer with a validated structured result cannot
+  serve a review at all: the pipeline refuses it **before** the context is
+  collected and before the first request is issued, and the message names the
+  backend that works (`chatgpt-use`). The capability is declared by the
+  backend itself — `structuredOutput: true` in `BackendCapabilities`
+  ([src/backend/contract.ts](../src/backend/contract.ts)); a backend that
+  leaves it absent answers with free text only, and the stages of a review
+  have nothing to read then.
 
 ## The report
 

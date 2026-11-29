@@ -357,6 +357,52 @@ describe('the ChatGPT backend of chatgpt-use', () => {
     expect(askCall?.args[askCall!.args.indexOf('--output-schema') + 1]).toBe('/tmp/schema.json');
   });
 
+  it('passes --session alone, without an output schema', async () => {
+    // The two options are independent: a session does not require a schema
+    // and a schema does not require a session.
+    const { runner, calls } = fakeRunner([
+      {
+        code: 0,
+        stdout: helpFor('ask', ['--session', '--output-schema', '--json']),
+        stderr: '',
+        timedOut: false,
+      },
+      { code: 0, stdout: 'chatgpt-use 0.1.0\n', stderr: '', timedOut: false },
+      { code: 0, stdout: completed('ok'), stderr: '', timedOut: false },
+    ]);
+    const backend = createChatgptUseBackend({ runner });
+
+    const outcome = await backend.ask({ ...request, chatgptSession: 's1' });
+
+    expect(outcome.ok).toBe(true);
+    const askCall = calls.find((c) => c.args[0] === 'ask' && !c.args.includes('--help'));
+    expect(askCall?.args).toContain('--session');
+    expect(askCall?.args[askCall!.args.indexOf('--session') + 1]).toBe('s1');
+    expect(askCall?.args).not.toContain('--output-schema');
+  });
+
+  it('passes --output-schema alone, without a session', async () => {
+    const { runner, calls } = fakeRunner([
+      {
+        code: 0,
+        stdout: helpFor('ask', ['--session', '--output-schema', '--json']),
+        stderr: '',
+        timedOut: false,
+      },
+      { code: 0, stdout: 'chatgpt-use 0.1.0\n', stderr: '', timedOut: false },
+      { code: 0, stdout: completedStructured({ verdict: 'ok' }), stderr: '', timedOut: false },
+    ]);
+    const backend = createChatgptUseBackend({ runner });
+
+    const outcome = await backend.ask({ ...request, outputSchema: '/tmp/schema.json' });
+
+    expect(outcome.ok).toBe(true);
+    const askCall = calls.find((c) => c.args[0] === 'ask' && !c.args.includes('--help'));
+    expect(askCall?.args).toContain('--output-schema');
+    expect(askCall?.args[askCall!.args.indexOf('--output-schema') + 1]).toBe('/tmp/schema.json');
+    expect(askCall?.args).not.toContain('--session');
+  });
+
   it('accepts validated output-schema value in result.text (chatgpt-use 0.1.0 envelope)', async () => {
     const { runner } = fakeRunner([
       {

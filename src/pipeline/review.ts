@@ -1414,6 +1414,15 @@ async function executeStages(
  */
 export async function runReviewPipeline(options: ReviewPipelineOptions): Promise<ReviewRun> {
   const { backend, target } = options;
+  // Every stage of the plan of a review needs a validated structured result:
+  // a backend that answers with free text only cannot serve them. The run is
+  // refused here — before the context is collected and before a single
+  // request is issued — and the message names the backend that works.
+  if (!backend.capabilities.structuredOutput) {
+    throw new Error(
+      `The backend '${backend.name}' does not return a validated structured result — the review cannot run on it. Use the 'chatgpt-use' backend.`,
+    );
+  }
   const runId = options.runId ?? randomUUID();
   const now = options.now ?? Date.now;
   const startedAt = new Date(now()).toISOString();
@@ -1536,11 +1545,16 @@ export async function runReviewPipeline(options: ReviewPipelineOptions): Promise
   // gets a new session by default because the run ID changes.
   // An explicit user-supplied override wins and is not confused with review
   // profiles. This is context isolation, not a concurrency pool.
+  // The value is used as it was given: a session is an identifier, and a
+  // trimmed copy is a different session. Only a value that carries nothing
+  // but blanks is no value at all.
+  const explicitChatgptSession = options.chatgptSession;
   const assignedChatgptSession =
-    options.chatgptSession?.trim() ||
-    (context?.requirements
-      ? reviewIssueSessionId(runId, context.requirements.repository, context.requirements.number)
-      : undefined);
+    explicitChatgptSession !== undefined && explicitChatgptSession.trim() !== ''
+      ? explicitChatgptSession
+      : context?.requirements
+        ? reviewIssueSessionId(runId, context.requirements.repository, context.requirements.number)
+        : undefined;
 
   // ── the stages of the run ──────────────────────────────────────
   // The plan is executed, not interpreted: every stage of it is run by the

@@ -37,7 +37,13 @@ import {
 } from '../src/pipeline/findings.js';
 import { REVIEW_PROFILE_COVERAGE, REVIEW_PROFILES } from '../src/pipeline/profiles.js';
 import { renderReviewReport, verdictOf } from '../src/pipeline/report.js';
-import { callersOf, REVIEW_STEP_IDS, runReviewPipeline } from '../src/pipeline/review.js';
+import {
+  callersOf,
+  persistRun,
+  REVIEW_STEP_IDS,
+  runReviewPipeline,
+} from '../src/pipeline/review.js';
+import { schemaPathFor } from '../src/pipeline/schemas.js';
 import type { ReviewContext, ReviewProfile } from '../src/pipeline/types.js';
 
 const SOURCE = ['export function run(input: string) {', '  return exec(input);', '}'].join('\n');
@@ -335,6 +341,85 @@ describe('the review pipeline', () => {
     expect(first.chatgptSession).not.toBe(second.chatgptSession);
     const sessions = new Set(requests.map((r) => r.chatgptSession));
     expect(sessions).toEqual(new Set([first.chatgptSession, second.chatgptSession]));
+  });
+
+  it('refuses a backend that cannot answer with a validated structured result', async () => {
+    // Every stage of the plan needs a validated structured answer. A backend
+    // that answers with free text only must be refused before the run asks
+    // anything — otherwise every stage fails on the same ground.
+    const requests: any[] = [];
+    const base = createFakeBackend();
+    const backend = {
+      ...base,
+      capabilities: { ...base.capabilities, structuredOutput: false },
+      ask: async (r: any) => {
+        requests.push(r);
+        return base.ask(r);
+      },
+    };
+    await expect(
+      runReviewPipeline({
+        backend,
+        target: { cwd: repo },
+        collect: async () => contextOf(),
+      }),
+    ).rejects.toThrow(/does not return a validated structured result/);
+    expect(requests).toHaveLength(0);
+  });
+
+  it('uses the session as it was given, without trimming it', async () => {
+    // A session is an identifier: a trimmed copy is a different session.
+    const requests: any[] = [];
+    const base = createFakeBackend();
+    const backend = {
+      ...base,
+      ask: async (r: any) => {
+        requests.push(r);
+        return base.ask(r);
+      },
+    };
+    const run = await runReviewPipeline({
+      backend,
+      target: { cwd: repo },
+      collect: async () => contextOf(),
+      chatgptSession: ' session-issue-125 ',
+    });
+    expect(run.chatgptSession).toBe(' session-issue-125 ');
+    expect(requests.every((r) => r.chatgptSession === ' session-issue-125 ')).toBe(true);
+  });
+
+  it('keeps the session and the stage schema across the persistence of a run', async () => {
+    // The record of a run is what a later resume or a cancel reads: the
+    // session of the run and the schema of its stage must survive the write,
+    // otherwise a resumed request would reach another session.
+    const requests: Array<{ chatgptSession?: string; outputSchema?: string }> = [];
+    const base = createFakeBackend();
+    const backend = {
+      ...base,
+      ask: async (r: any) => {
+        requests.push({ chatgptSession: r.chatgptSession, outputSchema: r.outputSchema });
+        return base.ask(r);
+      },
+    };
+    const run = await runReviewPipeline({
+      backend,
+      target: { cwd: repo },
+      collect: async () => contextOf(),
+      chatgptSession: 'session-issue-125',
+    });
+
+    const dir = path.join(home, 'reviews', 'run-roundtrip');
+    await persistRun(run, dir);
+    const stored = JSON.parse(await readFile(path.join(dir, 'review.json'), 'utf-8'));
+
+    expect(stored.chatgptSession).toBe('session-issue-125');
+    expect(stored.chatgptSession).toBe(run.chatgptSession);
+    // The schema of a stage has a stable path: a resumed request carries the
+    // schema of the request it continues.
+    const reviewerSchema = await schemaPathFor('reviewer');
+    expect(requests.length).toBeGreaterThan(0);
+    expect(requests.every((r) => r.chatgptSession === 'session-issue-125')).toBe(true);
+    expect(requests.some((r) => r.outputSchema === reviewerSchema)).toBe(true);
   });
 
   it('runs against the fake backend and reports every step', async () => {

@@ -163,6 +163,13 @@ A backend that promises `streaming: true` writes every piece of the answer
 into the `onChunk` of the request — the same convention the browser providers
 use today. The final answer of the response stays the whole text.
 
+A backend that promises `structuredOutput: true` answers a request that
+carries a JSON Schema with a **validated** structured result
+(`response.structured`) — the schema is validated upstream, not by the
+application. The capability is absent by default: a backend that leaves it
+out answers with free text only, and a pipeline whose stages need a validated
+structure refuses it before it asks anything.
+
 A backend that produces images saves them itself: the request carries the
 target directory in `saveDir` — the `images/` directory of the session, unless
 the caller asked for another one — and the answer reports the local paths. The

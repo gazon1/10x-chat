@@ -266,6 +266,15 @@ export interface BackendCapabilities {
   /** The answer can contain images. */
   readonly imageOutput: boolean;
   /**
+   * The backend can answer a request with a validated structured result.
+   *
+   * Absent or `false` means it cannot: the caller gets a text answer at
+   * best, and a pipeline whose stages need a validated structure must refuse
+   * such a backend before it asks anything — a stage that parses the text of
+   * an unstructured answer is a second, weaker contract.
+   */
+  readonly structuredOutput?: boolean;
+  /**
    * How many requests the backend can run at the same time.
    *
    * Absent or `1` means the backend is serial: the caller must not issue

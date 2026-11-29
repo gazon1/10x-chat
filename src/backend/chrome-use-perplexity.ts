@@ -36,6 +36,8 @@ export const CHROME_USE_PERPLEXITY_CAPABILITIES: BackendCapabilities = Object.fr
   conversationReuse: false,
   modelSelection: false,
   imageOutput: false,
+  // No structured output: the POC rejects a request that carries a schema,
+  // so the flag is left absent on purpose.
   maxConcurrentRequests: 1,
 });
 

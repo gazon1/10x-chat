@@ -60,6 +60,8 @@ export const FAKE_BACKEND_CAPABILITIES: BackendCapabilities = Object.freeze({
   conversationReuse: true,
   modelSelection: true,
   imageOutput: false,
+  // The double answers a request with a structured value.
+  structuredOutput: true,
 });
 
 /** The state of a request the fake backend knows. */

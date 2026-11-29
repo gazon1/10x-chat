@@ -95,4 +95,14 @@ describe('the options of the review command', () => {
     expect(result.output).toContain('--chatgpt-session');
     expect(calls).toHaveLength(0);
   });
+
+  it('hands the session over as it was given, without trimming it', async () => {
+    // A trimmed session is a different session: the value that reaches the
+    // backend must be the value the user named.
+    const result = await run(['--pr', '130', '--chatgpt-session', ' session-issue-125 ']);
+
+    expect(result.code).toBe(0);
+    expect(calls).toHaveLength(1);
+    expect(calls[0]?.chatgptSession).toBe(' session-issue-125 ');
+  });
 });
