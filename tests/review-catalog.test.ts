@@ -5,7 +5,7 @@ import {
   mkdirSync,
   mkdtempSync,
   readSync,
-  rmSync,
+  renameSync,
   statSync,
   symlinkSync,
   writeFileSync,
@@ -586,8 +586,14 @@ instructions: ${'a'.repeat(300 * 1024)}
     const home = homeWith({ 'prompts/replaced.yaml': USER_PROMPT });
     const file = path.join(home, 'review', 'prompts', 'replaced.yaml');
     const beforeRead = (): void => {
-      rmSync(file);
-      writeFileSync(file, USER_PROMPT);
+      // The replacement is a new file that is renamed over the old one: the
+      // inode of the old file is still taken while the new one is created, so
+      // the two can never be the same inode. A file that is removed and
+      // written again may get the very same inode back from the filesystem,
+      // and the loader would read it as the file it looked at.
+      const replacement = `${file}.replacement`;
+      writeFileSync(replacement, USER_PROMPT);
+      renameSync(replacement, file);
     };
     expect(() => loadReviewCatalog({ home, beforeRead })).toThrow(/was replaced/);
   });

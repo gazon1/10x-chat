@@ -7,7 +7,8 @@
  * boundary; it does not scrape JSON from free-form text for these stages.
  */
 
-import { mkdir, writeFile } from 'node:fs/promises';
+import { randomUUID } from 'node:crypto';
+import { mkdir, rename, rm, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { getAppDir } from '../paths.js';
 
@@ -149,6 +150,11 @@ function schemaDir(): string {
  * process can re-supply the same --output-schema. Cached per process to avoid
  * redundant writes; the file is always (re)written on cache miss so a stale
  * file from an older version is replaced.
+ *
+ * The write is atomic: the schema is written to a unique temporary name in
+ * the same directory and renamed over the target. Two processes that write the
+ * same schema — two reviews of one machine — never leave a half-written file
+ * behind, and the CLI that reads the file always reads a complete schema.
  */
 export async function schemaPathFor(stage: StructuredStage): Promise<string> {
   const cached = schemaPaths.get(stage);
@@ -156,7 +162,14 @@ export async function schemaPathFor(stage: StructuredStage): Promise<string> {
   const dir = schemaDir();
   await mkdir(dir, { recursive: true, mode: 0o700 });
   const file = path.join(dir, `${stage}.schema.json`);
-  await writeFile(file, JSON.stringify(SCHEMAS[stage]), 'utf8');
+  const temp = path.join(dir, `.${stage}.schema.json.${randomUUID()}.tmp`);
+  try {
+    await writeFile(temp, JSON.stringify(SCHEMAS[stage]), 'utf8');
+    await rename(temp, file);
+  } catch (error) {
+    await rm(temp, { force: true }).catch(() => undefined);
+    throw error;
+  }
   schemaPaths.set(stage, file);
   return file;
 }

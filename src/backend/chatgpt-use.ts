@@ -296,14 +296,20 @@ export function createChatgptUseBackend(options: ChatgptUseBackendOptions = {}):
     subcommand: 'ask' | 'resume' | 'cancel',
   ): Promise<BackendFailure | undefined> => {
     const version = await versionText();
-    if (!version) return undefined;
-    // Only enforce when the output actually looks like a chatgpt-use version.
-    // Fake runners in tests may return unrelated canned answers; treat those
-    // as undetermined rather than falsely rejecting.
-    const firstLine = version.split('\n')[0]?.trim() ?? '';
-    // Only treat as a version string when it looks like "chatgpt-use <version>".
-    // Help text ("chatgpt-use ask ...") or unrelated output is undetermined.
-    if (!/^chatgpt-use\s+\d/i.test(firstLine)) return undefined;
+    const firstLine = version?.split('\n')[0]?.trim() ?? '';
+    // The version is established, never assumed: a CLI that does not report
+    // one is a CLI whose envelope was not verified, and a request that needs a
+    // flag of it is refused instead of being sent to an unknown program.
+    if (firstLine === '') {
+      return {
+        kind: 'rejected',
+        submission: 'not_submitted',
+        message:
+          `Could not read the version of the installed chatgpt-use CLI, so the compatibility ` +
+          `of \`${subcommand}\` could not be established. ` +
+          'Run `chatgpt-use --version` and install a supported chatgpt-use 0.1.x release.',
+      };
+    }
     if (SUPPORTED_VERSION.test(firstLine)) return undefined;
     return {
       kind: 'rejected',
@@ -350,6 +356,19 @@ export function createChatgptUseBackend(options: ChatgptUseBackendOptions = {}):
     };
   };
 
+  /**
+   * Whether the help of the CLI advertises a flag.
+   *
+   * The flag is a whole option, not a prefix of one: a help that offers
+   * `--session-id` does not offer `--session`, and a substring check would
+   * accept it and let the request fail inside the CLI instead of with an
+   * actionable compatibility diagnostic.
+   */
+  const advertisesFlag = (help: string, flag: string): boolean => {
+    const escaped = flag.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    return new RegExp(`(^|[\\s"'\`(])${escaped}(?![\\w-])`).test(help);
+  };
+
   const ensureFlagsSupported = async (
     subcommand: 'ask' | 'resume' | 'cancel',
     flags: string[],
@@ -357,7 +376,7 @@ export function createChatgptUseBackend(options: ChatgptUseBackendOptions = {}):
     if (flags.length === 0) return undefined;
     const help = await helpText(subcommand);
     if (help) {
-      const missing = flags.filter((flag) => !help.includes(flag));
+      const missing = flags.filter((flag) => !advertisesFlag(help, flag));
       if (missing.length > 0) {
         return compatibilityFailure(subcommand, missing, help);
       }
@@ -611,27 +630,33 @@ export function createChatgptUseBackend(options: ChatgptUseBackendOptions = {}):
    * Validate CLI flag values before they become argv.
    *
    * Values are passed as argv (no shell), but a leading dash would be parsed
-   * as a flag by the CLI, and control characters/newlines are not valid
-   * session ids or file paths. Rejected before process start.
+   * as a flag by the CLI, and a control character is not a valid session id
+   * nor a valid file path. Rejected before process start.
+   *
+   * The value is passed on as it was given: a value that is not empty and not
+   * broken is not silently changed here — a path with a trailing space is a
+   * different file than the path without it.
    */
   const safeCliValue = (name: string, value: string): string => {
-    const trimmed = value.trim();
-    if (trimmed === '') {
+    if (value.trim() === '') {
       throw Object.assign(new Error(`The ${name} must not be empty.`), {
         backendKind: 'rejected' as BackendFailureKind,
       });
     }
-    if (trimmed.startsWith('-')) {
-      throw Object.assign(new Error(`The ${name} must not start with '-': ${trimmed}`), {
-        backendKind: 'rejected' as BackendFailureKind,
-      });
-    }
-    if (/[\0\r\n]/.test(trimmed)) {
+    // Every C0 control character (including the tab, the line break and the
+    // escape), the delete and the C1 range: none of them belongs to a session
+    // id or to a path.
+    if (/[\u0000-\u001f\u007f-\u009f]/.test(value)) {
       throw Object.assign(new Error(`The ${name} contains control characters.`), {
         backendKind: 'rejected' as BackendFailureKind,
       });
     }
-    return trimmed;
+    if (value.trimStart().startsWith('-')) {
+      throw Object.assign(new Error(`The ${name} must not start with '-': ${value}`), {
+        backendKind: 'rejected' as BackendFailureKind,
+      });
+    }
+    return value;
   };
 
   const rejected = (message: string): BackendOutcome<never> => ({
