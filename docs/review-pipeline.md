@@ -26,6 +26,7 @@ the reason, never dropped from the table (see *The profiles*).
 | `review-tests` | The tests and verification pass. |
 | `verify-findings` | The independent verification of every candidate finding. |
 | `normalize-findings` | The merge of the duplicates and the states of the findings. |
+| `check-isolation` | The check that no two stages of the run answered in one conversation. |
 | `render-report` | The report of the run. |
 
 The three reviewer passes are isolated: each one is its own request to the
@@ -608,6 +609,23 @@ of another one.
   still runs one turn at a time (see
   [chatgpt-use-backend.md](chatgpt-use-backend.md#the-session-and-the-output-schema)).
 
+### The session is a tab, the conversation is the history
+
+The session of the CLI is a **chrome-use session** — the tab of the browser it
+drives. It is not a conversation, and sharing it does not share a history:
+every `ask` opens a new chat, so two stages of a run that share the session
+still answer in two conversations.
+
+That is the reason the roles of a review stay independent even though they
+share one session per Issue, and it is checked rather than promised: every
+step that reached a backend that reports a conversation records it as
+`conversationId`, and the step `check-isolation` fails the run when two stages
+of it answered in one conversation. A stage that answers in the conversation
+of another stage inherits its prompts and answers, and their agreement is no
+longer independent evidence — a run that cannot show the isolation does not
+approve itself. A backend that reports no conversation cannot be checked, and
+the step says so instead of claiming an isolation it did not see.
+
 ## The structured answers of the stages
 
 The reviewer, verification and assessment stages ask for a **structured
@@ -754,6 +772,7 @@ run — not a line of a log:
 | `failureKind`, `submission` | Why a failed step failed and whether the request reached the model: `not_submitted` can be sent again, `submitted` can only be resumed. |
 | `requestId`, `stage` | The id of the backend request of the step and the stage it was — the stage says which schema the request carried. They are what a recovery rebuilds the request from. |
 | `schemaHash` | The identity of the schema of the request — the hash of its content. It tells the schema a request was made with apart from the schema of the same stage today. |
+| `conversationId` | The conversation the answer of the step came from. Two stages that share one share its history, and the run does not approve itself in that case. |
 
 The **recovery of a run** reads the record of it: `recoveryRequestOf()` rebuilds
 the request of a step — its id, the session of the run and the path of the
@@ -763,9 +782,15 @@ before the app dir moved still names the schema the request asked for. The
 identity of the schema is recorded as well: a recovery is refused when the
 schema of the stage is not the schema the request was made with — the answer
 of the model would be judged against a contract it was never asked for. A
-record of an older version, which names no identity, is recovered with the
-schema of the stage. The record never holds a prompt: a recovery can look up
-the answer of the request it lost, but it never repeats the question.
+record that names no identity is refused as well: the schema it was made with
+cannot be established, and the check fails closed. The record never holds a
+prompt: a recovery can look up the answer of the request it lost, but it never
+repeats the question.
+
+The helper is the **seam of a recovery workflow**, not one: the CLI exposes no
+`review resume` yet, so the record of a run can be read and a request of it
+rebuilt, but no command of 10x-chat picks an interrupted run up on its own.
+The lifecycle of an interrupted run belongs to #79/#80.
 
 The **queue wait** belongs to the backend, not to the pipeline: only a backend
 that runs one request at a time knows when a request reached the front of its

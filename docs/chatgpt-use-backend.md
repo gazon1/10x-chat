@@ -116,6 +116,17 @@ Two request fields of the contract reach the CLI as flags of the request:
   in-process queue is keyed by the CLI command and the CLI itself refuses a
   second turn (`--busy fail`). A distinct session buys a distinct tab (a
   separate context of the conversation), never a second simultaneous turn.
+- **The session is a tab, the conversation is the history.** `--session` names
+  the chrome-use session — the tab of the browser of the CLI — and every `ask`
+  opens a new chat in it. The adapter declares `conversationReuse: false` and
+  refuses a request that names a conversation: there is no "continue this
+  chat" for `ask`. Two requests that share a session therefore answer in two
+  conversations, and neither sees the history of the other. The isolation of
+  the independent roles of a review is a property of the **conversation**, not
+  of the tab — the review pipeline records the conversation of every step
+  (`conversationId`) and fails the run when two stages of it answered in one
+  conversation (see
+  [review-pipeline.md](review-pipeline.md#the-session-is-a-tab-the-conversation-is-the-history)).
 - **The schema is the upstream contract.** 10x-chat does not define a second
   schema DSL: the value is a path to a JSON Schema file, and the CLI validates
   the answer of the model against it. When the request asks for a schema, the

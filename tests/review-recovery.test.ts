@@ -194,6 +194,26 @@ describe('the recovery of a review run', () => {
     expect(await recoveryRequestOf(run, 'review-correctness')).toBeUndefined();
   });
 
+  it('refuses the recovery of a request whose record names no schema identity', async () => {
+    // A record of a version that knew the schema of a request but not its
+    // identity cannot prove which schema the request was made with: the check
+    // fails closed, and the request is not continued under a guessed contract.
+    const run = {
+      id: 'run-without-identity',
+      chatgptSession: 'session-issue-125',
+      steps: [
+        {
+          id: 'review-correctness',
+          status: 'failed',
+          requestId: 'run-without-identity-correctness',
+          stage: 'reviewer',
+        },
+      ],
+    } as unknown as ReviewRun;
+
+    expect(await recoveryRequestOf(run, 'review-correctness')).toBeUndefined();
+  });
+
   it('recovers the request of a step after a restart of the process', async () => {
     // A restart changes nothing of the record: the file on the disk is the
     // only source of the recovery, and the schema it names is the one of the

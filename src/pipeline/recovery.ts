@@ -41,8 +41,10 @@ export interface RecoveryRequest {
  * was made with: the record carries the identity of the schema, and a
  * request that was interrupted under another schema is not continued under
  * this one — the answer of the model would be judged against a contract it
- * was never asked for. A record of an older version, which names no schema
- * identity, is recovered with the schema of the stage.
+ * was never asked for. A record that names no identity of the schema is
+ * refused as well: the schema it was made with cannot be established, and a
+ * recovery that guesses it would resume a request under a contract nobody
+ * asked for. The check fails closed.
  */
 export async function recoveryRequestOf(
   run: ReviewRun,
@@ -50,7 +52,10 @@ export async function recoveryRequestOf(
 ): Promise<RecoveryRequest | undefined> {
   const step = run.steps.find((candidate) => candidate.id === stepId);
   if (!step?.requestId || !step.stage) return undefined;
-  if (step.schemaHash !== undefined && step.schemaHash !== schemaHashOf(step.stage)) {
+  // Fail closed: a record that names no identity of the schema cannot prove
+  // that the request was made with the schema of the stage, and a request
+  // that was made with another schema must not be continued under this one.
+  if (step.schemaHash !== schemaHashOf(step.stage)) {
     return undefined;
   }
   return {

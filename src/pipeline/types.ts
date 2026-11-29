@@ -188,6 +188,17 @@ export interface StepOutcome {
    * tells the two apart.
    */
   schemaHash?: string;
+  /**
+   * The conversation the answer of the step came from.
+   *
+   * A conversation is the unit of the history of the model: two stages that
+   * answer in one conversation see each other's prompts and answers, and their
+   * agreement is no longer independent evidence. The record names the
+   * conversation of every step that reached a backend that reports one, so the
+   * isolation of the roles is a fact of the record and not a promise of the
+   * documentation.
+   */
+  conversationId?: string;
 }
 
 /** What answered a review run — the backend and the model of it. */

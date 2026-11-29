@@ -5797,8 +5797,59 @@ describe('the review profiles', () => {
         'review-tests',
         'verify-findings',
         'normalize-findings',
+        'check-isolation',
         'render-report',
       ]);
+    });
+
+    it('records the conversation of every stage and checks that no two share one', async () => {
+      const run = await runReviewPipeline({
+        backend: createFakeBackend(CLEAN),
+        target: { cwd: repo },
+        collect: async () => contextOf(),
+      });
+
+      // The conversation of every stage is a fact of the record: it is what
+      // makes the isolation of the roles visible.
+      const reviewerSteps = run.steps.filter((step) => step.id.startsWith('review-'));
+      expect(reviewerSteps).toHaveLength(3);
+      for (const step of reviewerSteps) {
+        expect(step.conversationId).toBeDefined();
+      }
+      expect(new Set(reviewerSteps.map((step) => step.conversationId)).size).toBe(3);
+
+      const isolation = run.steps.find((step) => step.id === 'check-isolation');
+      expect(isolation?.status).toBe('passed');
+      expect(run.verdict).toBe('APPROVE');
+    });
+
+    it('fails the run when two stages answered in one conversation', async () => {
+      // Two stages in one conversation share its history: the agreement of the
+      // roles is no longer independent evidence, and the run does not approve
+      // itself.
+      const backend = createFakeBackend(CLEAN);
+      const shared: typeof backend = {
+        ...backend,
+        ask: async (request) => {
+          const outcome = await backend.ask(request);
+          if (!outcome.ok) return outcome;
+          return {
+            ...outcome,
+            value: { ...outcome.value, conversationId: 'one-conversation' },
+          };
+        },
+      };
+
+      const run = await runReviewPipeline({
+        backend: shared,
+        target: { cwd: repo },
+        collect: async () => contextOf(),
+      });
+
+      const isolation = run.steps.find((step) => step.id === 'check-isolation');
+      expect(isolation?.status).toBe('failed');
+      expect(isolation?.detail).toContain('share the conversation one-conversation');
+      expect(run.verdict).toBe('REQUEST CHANGES');
     });
 
     it('records an explicit skip reason when verification model work is redundant', async () => {

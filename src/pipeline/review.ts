@@ -61,6 +61,7 @@ export const REVIEW_STEP_IDS = [
   'review-tests',
   'verify-findings',
   'normalize-findings',
+  'check-isolation',
   'render-report',
 ] as const;
 
@@ -72,6 +73,8 @@ export const REVIEW_STEP_IDS = [
  */
 const CHECK_REQUIREMENTS_STEP = 'check-requirements';
 const UPDATE_REQUIREMENTS_STEP = 'update-requirements';
+/** The step that checks that no two stages of the run shared a conversation. */
+const CHECK_ISOLATION_STEP = 'check-isolation';
 
 // A link is never followed when a file of the run is read: the file it names
 // is outside the run, and the run neither reads nor touches it.
@@ -207,6 +210,7 @@ function step(
       | 'requestId'
       | 'stage'
       | 'schemaHash'
+      | 'conversationId'
     >
   >,
 ): StepOutcome {
@@ -226,6 +230,7 @@ function step(
     ...(extra?.requestId !== undefined ? { requestId: extra.requestId } : {}),
     ...(extra?.stage !== undefined ? { stage: extra.stage } : {}),
     ...(extra?.schemaHash !== undefined ? { schemaHash: extra.schemaHash } : {}),
+    ...(extra?.conversationId !== undefined ? { conversationId: extra.conversationId } : {}),
   };
 }
 
@@ -249,6 +254,54 @@ function backendExtra(
     ...(outcome.ok
       ? {}
       : { failureKind: outcome.failure.kind, submission: outcome.failure.submission }),
+  };
+}
+
+/**
+ * The isolation of the stages of a run — checked, not promised.
+ *
+ * A conversation is the unit of the history of the model: a stage that answers
+ * in the conversation of another stage sees the prompts and the answers that
+ * came before it, and the agreement of the two is no longer independent
+ * evidence. The roles of a review are independent by contract, so two stages
+ * that shared a conversation break it — the check names them and fails.
+ *
+ * A backend that reports no conversation cannot be checked: the check says so
+ * instead of claiming an isolation it did not see.
+ */
+function isolationOf(steps: readonly StepOutcome[]): { ok: boolean; detail: string } {
+  const byConversation = new Map<string, Set<string>>();
+  let reported = 0;
+  for (const outcome of steps) {
+    if (!outcome.conversationId) continue;
+    reported += 1;
+    const stages = byConversation.get(outcome.conversationId) ?? new Set<string>();
+    stages.add(outcome.id);
+    byConversation.set(outcome.conversationId, stages);
+  }
+  if (reported === 0) {
+    return {
+      ok: true,
+      detail:
+        'the backend reported no conversation — the isolation of the stages could not be checked',
+    };
+  }
+  const shared = [...byConversation.entries()].filter(([, stages]) => stages.size > 1);
+  if (shared.length === 0) {
+    return {
+      ok: true,
+      detail: `${byConversation.size} conversations, no two stages of the run share one`,
+    };
+  }
+  const detail = shared
+    .map(
+      ([conversation, stages]) =>
+        `${[...stages].join(', ')} share the conversation ${conversation}`,
+    )
+    .join('; ');
+  return {
+    ok: false,
+    detail: `the stages of the run are not isolated — ${detail}`,
   };
 }
 
@@ -943,6 +996,7 @@ async function verifyCandidates(options: {
         requestId: request.requestId,
         stage: 'verification',
         schemaHash: schemaHashOf('verification'),
+        ...(outcome.value.conversationId ? { conversationId: outcome.value.conversationId } : {}),
       },
     ),
   };
@@ -1175,6 +1229,7 @@ async function runReviewerStage(
         requestId: request.requestId,
         stage: 'reviewer',
         schemaHash: schemaHashOf('reviewer'),
+        ...(outcome.value.conversationId ? { conversationId: outcome.value.conversationId } : {}),
       },
     ),
     findings: parsed.findings,
@@ -1623,6 +1678,27 @@ export async function runReviewPipeline(options: ReviewPipelineOptions): Promise
     ...(assignedChatgptSession ? { chatgptSession: assignedChatgptSession } : {}),
   };
   await executeStages(plan, state, refusal);
+
+  // The independence of the roles is checked, not promised: two stages that
+  // answered in one conversation share its history, and their agreement is no
+  // longer independent evidence.
+  const isolationStart = now();
+  if (refusal !== undefined) {
+    steps.push(
+      step(now, CHECK_ISOLATION_STEP, 'skipped', 'the run asked the model nothing', isolationStart),
+    );
+  } else {
+    const isolation = isolationOf(steps);
+    steps.push(
+      step(
+        now,
+        CHECK_ISOLATION_STEP,
+        isolation.ok ? 'passed' : 'failed',
+        isolation.detail,
+        isolationStart,
+      ),
+    );
+  }
 
   const findings = state.findings;
   const decisions = state.decisions;

@@ -95,6 +95,8 @@ function commandOf(step: StepOutcome, run: ReviewRun): string {
       return 'backend.ask(verify)';
     case 'normalize-findings':
       return 'dedupeFindings(findings)';
+    case 'check-isolation':
+      return 'the conversations of the steps of the run';
     case 'check-requirements':
       return 'gh issue view <number> --json number,url,title,body';
     case 'update-requirements':
