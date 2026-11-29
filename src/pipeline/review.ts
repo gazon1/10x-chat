@@ -1,5 +1,7 @@
 import { randomUUID } from 'node:crypto';
-import { chmod, link, lstat, mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises';
+import { constants } from 'node:fs';
+import type { FileHandle } from 'node:fs/promises';
+import { chmod, link, lstat, mkdir, open, rename, rm, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import type { AiBackend, BackendOutcome, BackendResponse } from '../backend/contract.js';
 import { fenceFor } from '../core/bundle.js';
@@ -69,6 +71,10 @@ export const REVIEW_STEP_IDS = [
  */
 const CHECK_REQUIREMENTS_STEP = 'check-requirements';
 const UPDATE_REQUIREMENTS_STEP = 'update-requirements';
+
+// A link is never followed when a file of the run is read: the file it names
+// is outside the run, and the run neither reads nor touches it.
+const NO_FOLLOW = process.platform === 'win32' ? 0 : constants.O_NOFOLLOW;
 
 export const REQUIREMENTS_STEP_IDS = [CHECK_REQUIREMENTS_STEP, UPDATE_REQUIREMENTS_STEP] as const;
 
@@ -1764,102 +1770,237 @@ async function persistDefinition(
   // half-written file of the other onto the snapshot.
   const temporary = `${file}.${randomUUID()}.tmp`;
   const content = `${JSON.stringify(snapshot, null, 2)}\n`;
-  // The name of the broken file that a repair takes out of the way — unique,
-  // so two repairs of one directory never touch the same one.
-  let broken: string | undefined;
   try {
     await mkdir(dir, { recursive: true, mode: 0o700 });
     if (process.platform !== 'win32') await chmod(dir, 0o700);
-    await writeFile(temporary, content, {
-      encoding: 'utf-8',
-      mode: 0o600,
-    });
-    // The snapshot of a run directory belongs to that run: a second run with
-    // the same directory must not replace it. The link is the check and the
-    // write in one: it fails when the snapshot is already there, and the file
-    // that appears is the whole one.
-    try {
-      await link(temporary, file);
-    } catch (error) {
-      if (!isAlreadyThere(error)) throw error;
-      // The snapshot is already there. The run keeps it when it is the same
-      // configuration, it repairs it when it is broken, and it refuses to
-      // claim a snapshot of another run.
-      const existing = await readFile(file, 'utf-8').catch(() => undefined);
-      if (existing === content) {
-        // The same configuration: the snapshot of the other run is this one.
-      } else if (existing !== undefined && isSnapshotOfARun(existing)) {
-        // The snapshot of another run: this run does not claim it.
-        return {
-          ...provenance,
-          persisted: false,
-          error: 'another run already stored a snapshot in this directory',
-        };
-      } else {
-        // The path holds something that is not the snapshot of a run. A file
-        // is a broken snapshot, and this run repairs it; anything else — a
-        // directory, a link — belongs to something else, and this run does
-        // not touch it.
-        const stat = await lstat(file).catch(() => undefined);
-        if (stat !== undefined && !stat.isFile()) {
-          return {
-            ...provenance,
-            persisted: false,
-            error: 'the snapshot of the run cannot be written — the path is not a file',
-          };
-        }
-        if (stat !== undefined) {
-          // A broken snapshot: the run repairs it. The broken file is taken
-          // out of the way first — the rename is atomic — and the repair is
-          // published with the same exclusive link as a first publication: two
-          // runs that repair one directory do not write over each other, the
-          // first one wins and the other one says that its snapshot is not
-          // stored. The file is absent for the moment the repair takes, and a
-          // reader of the snapshot of a run that is being repaired waits for
-          // the next one.
-          broken = `${file}.${randomUUID()}.broken`;
-          try {
-            await rename(file, broken);
-          } catch (renameError) {
-            // Another writer took the broken file away: it repairs it.
-            if (!isMissing(renameError)) throw renameError;
-            broken = undefined;
-          }
-        }
-        try {
-          await link(temporary, file);
-        } catch (linkError) {
-          if (!isAlreadyThere(linkError)) throw linkError;
-          // Another writer published its snapshot first: the file belongs to
-          // it, and this run does not claim it.
-          const published = await readFile(file, 'utf-8').catch(() => undefined);
-          if (published !== content) {
-            return {
-              ...provenance,
-              persisted: false,
-              error: 'another run already stored a snapshot in this directory',
-            };
-          }
-        }
-      }
+    // The temporary file is private before it is published: the link shares
+    // the file, so the mode of the snapshot on the disk is the mode of the
+    // file that was written.
+    await writePrivate(temporary, content);
+    const outcome = await publishSnapshot(temporary, file, content);
+    if (!outcome.ok) {
+      return { ...provenance, persisted: false, error: outcome.error };
     }
-    if (process.platform !== 'win32') await chmod(file, 0o600);
   } catch (error) {
-    // The temporary file is removed: a snapshot that could not be written must
-    // not leave a half-written file behind.
-    await rm(temporary, { force: true }).catch(() => undefined);
     return {
       ...provenance,
       persisted: false,
       error: error instanceof Error ? error.message : String(error),
     };
   } finally {
+    // The temporary file is removed: a snapshot that could not be written must
+    // not leave a half-written file behind.
     await rm(temporary, { force: true }).catch(() => undefined);
-    // The broken file of a repair is removed as well: it was taken out of
-    // the way only to be replaced.
-    if (broken !== undefined) await rm(broken, { force: true }).catch(() => undefined);
   }
   return provenance;
+}
+
+/** The outcome of the publication of the snapshot of a run. */
+type PublishOutcome = { ok: true } | { ok: false; error: string };
+
+/**
+ * Publish the snapshot of a run.
+ *
+ * The snapshot of a run directory belongs to that run: a second run with the
+ * same directory must not replace it. The link is the check and the write in
+ * one: it fails when the snapshot is already there, and the file that appears
+ * is the whole one.
+ *
+ * The path is inspected before it is read, and never through a link: a file
+ * outside the run directory is neither read nor touched.
+ *
+ * A broken snapshot is repaired: the file is taken out of the way — the
+ * rename is atomic — and the file that was taken is judged again, because
+ * another writer can publish a snapshot in between the reading and the
+ * taking. A snapshot of another run that this run took away is put back, and
+ * this run refuses to claim the directory.
+ */
+async function publishSnapshot(
+  temporary: string,
+  file: string,
+  content: string,
+): Promise<PublishOutcome> {
+  try {
+    await link(temporary, file);
+    return { ok: true };
+  } catch (error) {
+    if (!isAlreadyThere(error)) throw error;
+  }
+
+  // The snapshot is already there. The run keeps it when it is the same
+  // configuration, it repairs it when it is broken, and it refuses to claim
+  // a snapshot of another run.
+  const stat = await lstat(file).catch(() => undefined);
+  if (stat !== undefined && !stat.isFile()) {
+    // A directory, a link, a pipe: the path belongs to something else, and
+    // this run does not touch it.
+    return {
+      ok: false,
+      error: 'the snapshot of the run cannot be written — the path is not a file',
+    };
+  }
+  const existing = await readRegularFile(file);
+  if (existing.kind === 'not-a-file') {
+    return {
+      ok: false,
+      error: 'the snapshot of the run cannot be written — the path is not a file',
+    };
+  }
+  if (existing.kind === 'gone') {
+    // The file is gone: another writer took it away. This run publishes its
+    // own snapshot.
+    return linkOwn(temporary, file, content);
+  }
+  if (existing.text === content) {
+    // The same configuration: the snapshot of the other run is this one.
+    return { ok: true };
+  }
+  if (isSnapshotOfARun(existing.text)) {
+    // The snapshot of another run: this run does not claim it.
+    return {
+      ok: false,
+      error: 'another run already stored a snapshot in this directory',
+    };
+  }
+
+  // The path holds a broken snapshot, and this run repairs it. The broken
+  // file is taken out of the way first — the rename is atomic — and the file
+  // that was taken is judged again: another writer can publish a snapshot in
+  // between the reading and the taking, and the file that this run takes
+  // away must not be that one. The file is absent for the moment the repair
+  // takes, and a reader of the snapshot of a run that is being repaired waits
+  // for the next one.
+  const broken = `${file}.${randomUUID()}.broken`;
+  try {
+    await rename(file, broken);
+  } catch (renameError) {
+    // Another writer took the broken file away: it repairs it.
+    if (!isMissing(renameError)) throw renameError;
+    return linkOwn(temporary, file, content);
+  }
+  const taken = await readRegularFile(broken, 0o600);
+  if (taken.kind !== 'read') {
+    // The file that was taken is not a regular file: a link took its place in
+    // the moment of the rename. It is put back, and this run refuses.
+    await link(broken, file).catch(() => undefined);
+    return {
+      ok: false,
+      error: 'the snapshot of the run cannot be written — the path is not a file',
+    };
+  }
+  if (taken.text === content) {
+    // The file that was taken holds the snapshot of this run: it is published
+    // again, and this run keeps it.
+    return publishTaken(broken, file, content, true);
+  }
+  if (isSnapshotOfARun(taken.text)) {
+    // Another writer published its snapshot in between the reading and the
+    // taking: the file that was taken belongs to it, and it is put back.
+    return publishTaken(broken, file, content, false);
+  }
+  // The file that was taken is broken as well: this run publishes its own
+  // snapshot, and the broken file is removed.
+  const outcome = await linkOwn(temporary, file, content);
+  await rm(broken, { force: true }).catch(() => undefined);
+  return outcome;
+}
+
+/**
+ * Publish the snapshot of a run when the path holds another one.
+ *
+ * The link is exclusive: two runs that write the same directory do not write
+ * over each other, the first one wins and the other one says that its
+ * snapshot is not stored.
+ */
+async function linkOwn(temporary: string, file: string, content: string): Promise<PublishOutcome> {
+  try {
+    await link(temporary, file);
+    return { ok: true };
+  } catch (linkError) {
+    if (!isAlreadyThere(linkError)) throw linkError;
+    // Another writer published its snapshot first: the file belongs to it,
+    // and this run does not claim it.
+    const published = await readRegularFile(file);
+    if (published.kind === 'read' && published.text === content) {
+      // The same configuration: the snapshot of the other run is this one.
+      return { ok: true };
+    }
+    return {
+      ok: false,
+      error: 'another run already stored a snapshot in this directory',
+    };
+  }
+}
+
+/**
+ * Put a snapshot that was taken out of the way back, or publish it.
+ *
+ * The file is put back with an exclusive link: the path is free — this run
+ * took the file away and nobody else took it — and the snapshot that the
+ * other run published is there again. When the path is not free, the file
+ * that was taken stays where it is: it is the evidence of a snapshot that
+ * another run published, and a snapshot is never thrown away.
+ */
+async function publishTaken(
+  broken: string,
+  file: string,
+  content: string,
+  ours: boolean,
+): Promise<PublishOutcome> {
+  try {
+    await link(broken, file);
+    await rm(broken, { force: true }).catch(() => undefined);
+    return ours
+      ? { ok: true }
+      : { ok: false, error: 'another run already stored a snapshot in this directory' };
+  } catch (linkError) {
+    if (!isAlreadyThere(linkError)) throw linkError;
+    const published = await readRegularFile(file);
+    if (published.kind === 'read' && published.text === content) {
+      await rm(broken, { force: true }).catch(() => undefined);
+      return { ok: true };
+    }
+    // The path holds another snapshot and the file that was taken cannot be
+    // put back: it stays beside it, and this run does not claim the
+    // directory.
+    return {
+      ok: false,
+      error: 'another run already stored a snapshot in this directory',
+    };
+  }
+}
+
+/** The content of a file of the run, read without following a link. */
+type FileRead = { kind: 'read'; text: string } | { kind: 'gone' } | { kind: 'not-a-file' };
+
+/**
+ * Read a file of the run without following a link.
+ *
+ * The file is opened with `O_NOFOLLOW`: a link that took the place of the
+ * file is not read, and the file outside the run directory that it names is
+ * never opened. The mode is set on the file that was opened — never on its
+ * name — so the permissions of a file outside the run directory are never
+ * changed.
+ */
+async function readRegularFile(file: string, mode?: number): Promise<FileRead> {
+  let handle: FileHandle;
+  try {
+    handle = await open(file, constants.O_RDONLY | NO_FOLLOW);
+  } catch (error) {
+    if (isMissing(error)) return { kind: 'gone' };
+    // A link (the kernel refuses to open it) and every other refusal: the
+    // path is not the file of a run.
+    return { kind: 'not-a-file' };
+  }
+  try {
+    if (mode !== undefined && process.platform !== 'win32') await handle.chmod(mode);
+    return { kind: 'read', text: await handle.readFile('utf-8') };
+  } catch {
+    // A directory, a device: not the file of a run.
+    return { kind: 'not-a-file' };
+  } finally {
+    await handle.close().catch(() => undefined);
+  }
 }
 
 /** Whether an error says that the file is already there. */

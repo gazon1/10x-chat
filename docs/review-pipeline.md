@@ -624,6 +624,28 @@ the resolved pipeline, and the id, the stage and the hash of every prompt. The
 bodies of the prompts are **not** in the report — they are in the snapshot of
 the run, next to it.
 
+## The ownership of the snapshot
+
+The snapshot of a run (`definition.json`) belongs to the run that wrote it. A
+second run in the same directory finds it there: the same configuration keeps
+it, another configuration refuses it (`persisted: false`), and a file that is
+not a snapshot of a run at all (broken JSON, or JSON without the stages and the
+prompts of a run) is repaired.
+
+Two rules keep the repair honest:
+
+- **A link is never followed.** The path of the snapshot is inspected before it
+  is read, and it is opened with `O_NOFOLLOW`: a link in that place names a
+  file outside the run directory, and the run neither reads that file nor
+  changes its permissions. The permissions of the snapshot are set on the file
+  that was written — never on a name.
+- **The repair judges the file it took away.** The broken file is taken out of
+  the way atomically, and the file that was taken is read again: another writer
+  can publish a snapshot in between the reading and the taking. A snapshot of
+  another run that this run took away is put back, and this run refuses to
+  claim the directory. A snapshot is never thrown away to make room for
+  another one.
+
 ## Running it
 
 ```bash
