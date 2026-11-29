@@ -6133,6 +6133,125 @@ instructions: |-
     expect(second.definition?.error).toContain('another run already stored a snapshot');
   });
 
+  it('repairs a snapshot that parses but does not hold a configuration', async () => {
+    // A file that is not JSON is a broken snapshot, and so is a file that is
+    // JSON and that carries nothing of a configuration: the stages and the
+    // prompts of the run are missing from it, and it cannot reproduce what it
+    // claims. Such a file is repaired, not taken for the snapshot of another
+    // run.
+    const runDir = path.join(home, 'reviews', 'partial-run');
+    await mkdir(runDir, { recursive: true });
+    await writeFile(
+      path.join(runDir, 'definition.json'),
+      JSON.stringify({ profileId: 'old', hash: 'abc' }),
+      'utf-8',
+    );
+
+    const run = await runReviewPipeline({
+      backend: createFakeBackend([{ prompt: '# Role: correctness', answer: answerWith([]) }]),
+      target: { cwd: repo },
+      collect: async () => contextOf(),
+      runDir,
+    });
+
+    expect(run.definition?.persisted).toBe(true);
+    const snapshot = JSON.parse(await readFile(path.join(runDir, 'definition.json'), 'utf-8')) as {
+      profileId: string;
+      stages: unknown[];
+      prompts: unknown[];
+    };
+    expect(snapshot.profileId).toBe('standard');
+    expect(snapshot.stages.length).toBeGreaterThan(0);
+    expect(snapshot.prompts.length).toBeGreaterThan(0);
+  });
+
+  it('writes the snapshot of two runs that write it at the same time', async () => {
+    // The name of the temporary file is unique and the snapshot is published
+    // with a link, so two runs that write at the same time never write a
+    // half-written file and never take the snapshot of the other for their
+    // own.
+    await writeDefinition('profiles', 'security-review.yaml', USER_PROFILE);
+    await writeDefinition('prompts', 'security.yaml', USER_PROMPT);
+    const dir = path.join(home, 'reviews', 'concurrent-run');
+    await mkdir(dir, { recursive: true });
+
+    const runOf = () =>
+      runReviewPipeline({
+        backend: createFakeBackend([{ prompt: '# Role: correctness', answer: answerWith([]) }]),
+        target: { cwd: repo },
+        collect: async () => contextOf(),
+        profile: 'security-review',
+        runId: 'concurrent-run',
+        runDir: dir,
+      });
+
+    const [first, second] = await Promise.all([runOf(), runOf()]);
+
+    // The same configuration: both runs find the snapshot of the run, and
+    // the file holds it whole.
+    expect(first.definition?.persisted).toBe(true);
+    expect(second.definition?.persisted).toBe(true);
+    const snapshot = JSON.parse(await readFile(path.join(dir, 'definition.json'), 'utf-8')) as {
+      profileId: string;
+      prompts: Array<{ id: string; instructions: string }>;
+    };
+    expect(snapshot.profileId).toBe('security-review');
+    expect(snapshot.prompts[0]?.instructions).toContain('Look for security defects');
+    // Nothing is left behind: the temporary file of a snapshot is removed.
+    const left = await readdir(dir);
+    expect(left.filter((name) => name.endsWith('.tmp'))).toEqual([]);
+  });
+
+  it('gives the snapshot of a run to the run that wrote it first', async () => {
+    // Two runs that write at the same time and that ask for different
+    // configurations: the snapshot of the run directory belongs to one of
+    // them, and the other one says that its snapshot is not stored.
+    await writeDefinition('profiles', 'security-review.yaml', USER_PROFILE);
+    await writeDefinition('prompts', 'security.yaml', USER_PROMPT);
+    await writeDefinition('profiles', 'two-roles.yaml', TWO_ROLES_PROFILE);
+    await writeDefinition('prompts', 'security-architecture.yaml', USER_ARCHITECTURE_PROMPT);
+    const dir = path.join(home, 'reviews', 'racing-run');
+    await mkdir(dir, { recursive: true });
+
+    const [one, other] = await Promise.all([
+      runReviewPipeline({
+        backend: createFakeBackend([{ prompt: '# Role: correctness', answer: answerWith([]) }]),
+        target: { cwd: repo },
+        collect: async () => contextOf(),
+        profile: 'security-review',
+        runId: 'racing-run',
+        runDir: dir,
+      }),
+      runReviewPipeline({
+        backend: createFakeBackend([
+          { prompt: '# Role: correctness', answer: answerWith([]) },
+          { prompt: '# Role: architecture', answer: answerWith([]) },
+        ]),
+        target: { cwd: repo },
+        collect: async () => contextOf(),
+        profile: 'two-roles',
+        runId: 'racing-run',
+        runDir: dir,
+      }),
+    ]);
+
+    const persisted = [one.definition?.persisted, other.definition?.persisted];
+    expect(persisted.filter((value) => value === true)).toHaveLength(1);
+    expect(persisted.filter((value) => value === false)).toHaveLength(1);
+    const refused = one.definition?.persisted === false ? one : other;
+    expect(refused.definition?.error).toContain('another run already stored a snapshot');
+    // The snapshot on the disk is a whole one: it holds the configuration of
+    // the run that wrote it.
+    const snapshot = JSON.parse(await readFile(path.join(dir, 'definition.json'), 'utf-8')) as {
+      profileId: string;
+      stages: unknown[];
+      prompts: unknown[];
+    };
+    expect(['security-review', 'two-roles']).toContain(snapshot.profileId);
+    expect(snapshot.stages.length).toBeGreaterThan(0);
+    expect(snapshot.prompts.length).toBeGreaterThan(0);
+  });
+
   it('refuses a profile of the user that cannot be read, and names the file', async () => {
     await writeDefinition('profiles', 'broken.yaml', 'id: [unclosed\n');
 
@@ -6209,6 +6328,48 @@ instructions: |-
     const third = await runOf();
     expect(third.definition?.hash).not.toBe(first.definition?.hash);
     expect(third.definition?.prompts[0]?.hash).not.toBe(first.definition?.prompts[0]?.hash);
+  });
+
+  it('hashes the coverage of a profile into the pipeline, and not its summary', async () => {
+    // The hash of the pipeline is the identity of what the run asks for: the
+    // coverage of the profile is part of it, and the summary is not — a
+    // profile that is described differently runs exactly the same stages.
+    await writeDefinition('profiles', 'security-review.yaml', USER_PROFILE);
+    await writeDefinition('prompts', 'security.yaml', USER_PROMPT);
+    const backend = createFakeBackend([
+      { prompt: '# Role: correctness', answer: answerWith([]) },
+      { prompt: '# Verification', answer: JSON.stringify({ verdicts: [] }) },
+    ]);
+    const runOf = () =>
+      runReviewPipeline({
+        backend,
+        target: { cwd: repo },
+        collect: async () => contextOf(),
+        profile: 'security-review',
+      });
+
+    const first = await runOf();
+
+    // The same stages, described differently: the summary moves, the hash of
+    // the pipeline stays, and the hash of the profile moves with it.
+    await writeDefinition(
+      'profiles',
+      'security-review.yaml',
+      USER_PROFILE.replace('the security pass', 'the security pass of the user'),
+    );
+    const second = await runOf();
+    expect(second.definition?.hash).toBe(first.definition?.hash);
+    expect(second.definition?.profileHash).not.toBe(first.definition?.profileHash);
+
+    // Another coverage: the stages are the same, but the gate of the profile
+    // is not — the hash of the pipeline says so.
+    await writeDefinition(
+      'profiles',
+      'security-review.yaml',
+      USER_PROFILE.replace('settleEveryFinding: false', 'settleEveryFinding: true'),
+    );
+    const third = await runOf();
+    expect(third.definition?.hash).not.toBe(first.definition?.hash);
   });
 
   it('a corrupt snapshot of the run does not break the run', async () => {

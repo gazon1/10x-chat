@@ -473,11 +473,17 @@ prompts:
     // a link to a home elsewhere is followed, and the definitions are read
     // from the home it points to. The directories below the home may not be
     // links — that is the other rule.
-    const real = homeWith({ 'prompts/security.yaml': USER_PROMPT });
+    const real = homeWith({
+      'prompts/security.yaml': USER_PROMPT,
+      'profiles/security-review.yaml': USER_PROFILE,
+    });
     const link = path.join(scratchHome(), 'linked-home');
     symlinkSync(real, link);
     const catalog = loadReviewCatalog({ home: link });
     expect(catalog.prompts.security?.stage).toBe('correctness');
+    // The profiles of the user are read through the link as well: the home
+    // is the only thing that may be a link, and it is followed.
+    expect(catalog.profiles['security-review']?.summary).toBe('the security pass');
   });
 
   it('refuses instructions that carry nothing but whitespace', () => {

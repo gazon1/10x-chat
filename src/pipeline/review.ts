@@ -1763,14 +1763,79 @@ function isAlreadyThere(error: unknown): boolean {
   );
 }
 
-/** Whether a text is the snapshot of a run. */
+/**
+ * Whether a text is the snapshot of a run.
+ *
+ * The whole shape of the snapshot is checked, not two of its fields: a file
+ * that parses and that carries a profile and a hash is not a snapshot when
+ * the stages or the prompts of the run are missing from it — such a file
+ * cannot reproduce the configuration it claims, so a run repairs it instead
+ * of taking it for the snapshot of another run.
+ */
 function isSnapshotOfARun(text: string): boolean {
+  let value: unknown;
   try {
-    const value = JSON.parse(text) as { profileId?: unknown; hash?: unknown };
-    return typeof value?.profileId === 'string' && typeof value?.hash === 'string';
+    value = JSON.parse(text);
   } catch {
     return false;
   }
+  if (!isRecord(value)) return false;
+  return (
+    typeof value.version === 'number' &&
+    typeof value.profileId === 'string' &&
+    typeof value.summary === 'string' &&
+    typeof value.builtin === 'boolean' &&
+    typeof value.source === 'string' &&
+    typeof value.profileHash === 'string' &&
+    typeof value.hash === 'string' &&
+    isCoverage(value.coverage) &&
+    Array.isArray(value.stages) &&
+    value.stages.every(isSnapshotStage) &&
+    Array.isArray(value.prompts) &&
+    value.prompts.every(isSnapshotPrompt)
+  );
+}
+
+/** Whether a value is an object of its own. */
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+/** Whether a value is the coverage of a profile. */
+function isCoverage(value: unknown): boolean {
+  if (!isRecord(value)) return false;
+  return (
+    Array.isArray(value.roles) &&
+    value.roles.every((role) => typeof role === 'string') &&
+    typeof value.verification === 'boolean' &&
+    typeof value.assessment === 'boolean' &&
+    typeof value.settleEveryFinding === 'boolean' &&
+    typeof value.requiresIssue === 'boolean'
+  );
+}
+
+/** Whether a value is a stage of the snapshot. */
+function isSnapshotStage(value: unknown): boolean {
+  if (!isRecord(value)) return false;
+  return (
+    typeof value.id === 'string' &&
+    typeof value.kind === 'string' &&
+    (value.role === undefined || typeof value.role === 'string') &&
+    (value.promptId === undefined || typeof value.promptId === 'string')
+  );
+}
+
+/** Whether a value is a prompt of the snapshot. */
+function isSnapshotPrompt(value: unknown): boolean {
+  if (!isRecord(value)) return false;
+  return (
+    typeof value.id === 'string' &&
+    typeof value.stage === 'string' &&
+    typeof value.instructions === 'string' &&
+    typeof value.hash === 'string' &&
+    typeof value.builtin === 'boolean' &&
+    typeof value.source === 'string'
+  );
 }
 
 /** Write a file of the run, readable by its owner only. */

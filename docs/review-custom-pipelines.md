@@ -351,6 +351,12 @@ not change that review. The record of a run that could not store its snapshot
 says so, and such a run does not claim to be reproducible. A run of an older
 version, which has no snapshot at all, stays readable and is never reinterpreted.
 
+The snapshot of a run directory belongs to that run. It is published with a
+link, so a second run never replaces it: the same configuration keeps it, a
+run that asks for another configuration refuses it and says so, and a file
+that is not a snapshot at all — broken JSON, or JSON without the stages and
+the prompts of a run — is repaired by the next run.
+
 ## Where the built-in YAML is installed
 
 The definitions of the application are packaged with it, and the package
