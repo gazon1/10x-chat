@@ -268,20 +268,29 @@ it('configures proxy and shows effective state via CLI', async () => {
       env,
     );
     expect(res.code).toBe(0);
-    res = await runCli(['config', 'proxy', 'disable'], env);
-    expect(res.code).toBe(0);
-    res = await runCli(['config', 'proxy', 'clear'], env);
-    expect(res.code).toBe(0);
 
+    // The state of the credentials of the proxy is reported while the proxy is
+    // configured — the state, never the value.
     const secretValue = 'sk-e2e-do-not-print';
     res = await runCli(['secrets', 'set', 'proxy.username'], env, secretValue);
     expect(res.code).toBe(0);
 
     const show = await runCli(['config', 'show'], env);
     expect(show.code).toBe(0);
-    expect(show.output).toContain('username');
-    expect(show.output).toContain('configured');
+    expect(show.output).toContain('username=configured');
     expect(show.output).not.toContain(secretValue);
+
+    res = await runCli(['config', 'proxy', 'disable'], env);
+    expect(res.code).toBe(0);
+    res = await runCli(['config', 'proxy', 'clear'], env);
+    expect(res.code).toBe(0);
+
+    // A cleared proxy is gone: the effective state says so, and it does not
+    // report the credentials of a proxy that is not configured any more.
+    const cleared = await runCli(['config', 'show'], env);
+    expect(cleared.code).toBe(0);
+    expect(cleared.output).toContain('proxy: none');
+    expect(cleared.output).not.toContain('username=');
   });
 });
 
