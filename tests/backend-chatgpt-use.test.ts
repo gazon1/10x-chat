@@ -469,6 +469,65 @@ describe('the ChatGPT backend of chatgpt-use', () => {
     expect(calls).toHaveLength(1);
   });
 
+  it('refuses a request when the version probe fails, and probes again next time', async () => {
+    // A probe that failed is not the version of the CLI: the output of a
+    // program that did not answer is not read as one. The failed probe is not
+    // remembered either — the next request probes the CLI again.
+    const { runner, calls } = fakeRunner([
+      {
+        code: 0,
+        stdout: helpFor('ask', ['--session', '--output-schema', '--json']),
+        stderr: '',
+        timedOut: false,
+      },
+      { code: 1, stdout: 'chatgpt-use 0.1.0\n', stderr: 'boom', timedOut: false },
+      // The help probe succeeded, so it is not repeated; the version probe is.
+      { code: 0, stdout: 'chatgpt-use 0.1.0\n', stderr: '', timedOut: false },
+      { code: 0, stdout: completed('the answer'), stderr: '', timedOut: false },
+    ]);
+    const backend = createChatgptUseBackend({ runner });
+
+    const first = await backend.ask({ ...request, chatgptSession: 's1' });
+
+    expect(first.ok).toBe(false);
+    if (first.ok) return;
+    expect(first.failure.kind).toBe('rejected');
+    expect(first.failure.submission).toBe('not_submitted');
+    expect(first.failure.message).toContain('chatgpt-use --version');
+    // The request itself was never sent.
+    expect(calls.some((c) => c.args[0] === 'ask' && !c.args.includes('--help'))).toBe(false);
+
+    // The second request probes again: the failed version was not cached.
+    const second = await backend.ask({ ...request, chatgptSession: 's1' });
+
+    expect(second.ok).toBe(true);
+    const versionCalls = calls.filter((c) => c.args.includes('--version'));
+    expect(versionCalls).toHaveLength(2);
+  });
+
+  it('refuses a request when the help probe times out', async () => {
+    // A probe that hung did not answer: its output is not the help of the
+    // CLI, and the request is refused instead of being sent to a program
+    // whose flags were never verified.
+    const { runner, calls } = fakeRunner([
+      {
+        code: 0,
+        stdout: helpFor('ask', ['--session', '--output-schema', '--json']),
+        stderr: '',
+        timedOut: true,
+      },
+    ]);
+    const backend = createChatgptUseBackend({ runner });
+
+    const outcome = await backend.ask({ ...request, chatgptSession: 's1' });
+
+    expect(outcome.ok).toBe(false);
+    if (outcome.ok) return;
+    expect(outcome.failure.kind).toBe('rejected');
+    expect(outcome.failure.submission).toBe('not_submitted');
+    expect(calls.some((c) => c.args[0] === 'ask' && !c.args.includes('--help'))).toBe(false);
+  });
+
   it('rejects clearly unsupported chatgpt-use version when schema flags are used', async () => {
     const { runner, calls } = fakeRunner([
       {

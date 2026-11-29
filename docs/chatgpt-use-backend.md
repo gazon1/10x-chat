@@ -130,6 +130,17 @@ Two request fields of the contract reach the CLI as flags of the request:
   installed CLI does not advertise, or a version outside the supported
   `0.1.x` line, is a `rejected` failure that names the flag, the detected
   version and the command that upgrades the CLI. Nothing is sent in that case.
+  A probe counts only when it answered: the process started, exited with the
+  code `0`, did not time out and was not cancelled. The output of a probe that
+  failed is never read as the help or the version of the CLI, and a failed
+  probe is not remembered — the next request probes again.
+- **The supported version is the `0.1.x` line, not one patch release.** The
+  adapter accepts every `0.1.y` of the CLI: the flag syntax and the envelope
+  of the line are the contract this adapter is written against, and a patch
+  release of the same line does not change them. This is an explicit
+  decision, not an omission — a release of the line that changes the flags or
+  the envelope needs a new adapter, and the check that refuses a version
+  outside the line is the place where the new line is named.
 - **A schema failure is explicit and never retried.** The upstream statuses
   `schema_violation`, `schema_error` and `unparseable` become the contract kind
   `invalid_output` with the upstream kind kept in `BackendFailure.upstreamKind`;

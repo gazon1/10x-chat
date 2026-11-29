@@ -295,16 +295,36 @@ export function createChatgptUseBackend(options: ChatgptUseBackendOptions = {}):
     }
   };
 
+  /**
+   * Whether an inspection of the CLI produced a trustworthy result.
+   *
+   * The output of a probe that failed, that timed out or that was cancelled
+   * is not the output of the CLI — it is the output of a program that did not
+   * answer. A probe is read only when the process started, exited with the
+   * code 0, did not time out and was not cancelled.
+   */
+  const inspected = (result: {
+    started: boolean;
+    exitCode: number | null;
+    timedOut: boolean;
+    cancelled?: boolean;
+  }): boolean => result.started && result.exitCode === 0 && !result.timedOut && !result.cancelled;
+
   const versionCache: { promise?: Promise<string | null> } = {};
   const versionText = async (): Promise<string | null> => {
     if (versionCache.promise) return versionCache.promise;
-    versionCache.promise = (async () => {
+    const pending = (async () => {
       const result = await run(['--version'], 15_000);
-      if (!result.started) return null;
+      if (!inspected(result)) return null;
       const text = `${result.stdout}\n${result.stderr}`.trim();
       return text === '' ? null : text;
     })();
-    return versionCache.promise;
+    versionCache.promise = pending;
+    const version = await pending;
+    // Only a successful inspection is remembered: a probe that failed is
+    // probed again, so a CLI that was fixed in the meantime is seen.
+    if (version === null) versionCache.promise = undefined;
+    return version;
   };
 
   // Issue #125: verify installed chatgpt-use is a supported/pinned CLI version.
@@ -346,12 +366,16 @@ export function createChatgptUseBackend(options: ChatgptUseBackendOptions = {}):
     if (cached) return cached;
     const pending = (async () => {
       const result = await run([subcommand, '--help'], 15_000);
-      if (!result.started) return null;
+      if (!inspected(result)) return null;
       const text = `${result.stdout}\n${result.stderr}`;
       return text.trim() === '' ? null : text;
     })();
     helpCache.set(subcommand, pending);
-    return pending;
+    const help = await pending;
+    // Only a successful inspection is remembered: a probe that failed or that
+    // timed out is probed again by the next request.
+    if (help === null) helpCache.delete(subcommand);
+    return help;
   };
 
   const compatibilityFailure = (
