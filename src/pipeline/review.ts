@@ -199,7 +199,13 @@ function step(
   extra?: Partial<
     Pick<
       StepOutcome,
-      'queueWaitMs' | 'activeSlots' | 'submission' | 'failureKind' | 'omittedByProfile'
+      | 'queueWaitMs'
+      | 'activeSlots'
+      | 'submission'
+      | 'failureKind'
+      | 'omittedByProfile'
+      | 'requestId'
+      | 'stage'
     >
   >,
 ): StepOutcome {
@@ -216,6 +222,8 @@ function step(
     ...(extra?.submission !== undefined ? { submission: extra.submission } : {}),
     ...(extra?.failureKind !== undefined ? { failureKind: extra.failureKind } : {}),
     ...(extra?.omittedByProfile !== undefined ? { omittedByProfile: extra.omittedByProfile } : {}),
+    ...(extra?.requestId !== undefined ? { requestId: extra.requestId } : {}),
+    ...(extra?.stage !== undefined ? { stage: extra.stage } : {}),
   };
 }
 
@@ -818,6 +826,7 @@ async function verifyCandidates(options: {
           'failed',
           error instanceof Error ? error.message : String(error),
           startedAt,
+          { requestId: request.requestId, stage: 'verification' },
         ),
       };
     }
@@ -831,7 +840,7 @@ async function verifyCandidates(options: {
         'failed',
         `${outcome.failure.kind}: ${outcome.failure.message}`,
         startedAt,
-        backendExtra(outcome),
+        { ...backendExtra(outcome), requestId: request.requestId, stage: 'verification' },
       ),
     };
   }
@@ -844,6 +853,7 @@ async function verifyCandidates(options: {
         'failed',
         'the answer of the verifier was cut off',
         startedAt,
+        { ...backendExtra(outcome), requestId: request.requestId, stage: 'verification' },
       ),
     };
   }
@@ -858,7 +868,7 @@ async function verifyCandidates(options: {
         'failed',
         'the verifier answered without the validated structured result',
         startedAt,
-        backendExtra(outcome),
+        { ...backendExtra(outcome), requestId: request.requestId, stage: 'verification' },
       ),
     };
   }
@@ -907,7 +917,7 @@ async function verifyCandidates(options: {
         (contradictory.size > 0 ? `, ${contradictory.size} contradictory verdicts` : '') +
         (complete ? '' : ' — the verification is incomplete'),
       startedAt,
-      backendExtra(outcome),
+      { ...backendExtra(outcome), requestId: request.requestId, stage: 'verification' },
     ),
   };
 }
@@ -1061,6 +1071,7 @@ async function runReviewerStage(
           'failed',
           error instanceof Error ? error.message : String(error),
           roleStart,
+          { requestId: request.requestId, stage: 'reviewer' },
         ),
         findings: [],
         decisions: [],
@@ -1075,7 +1086,7 @@ async function runReviewerStage(
         'failed',
         `${outcome.failure.kind}: ${outcome.failure.message}`,
         roleStart,
-        backendExtra(outcome),
+        { ...backendExtra(outcome), requestId: request.requestId, stage: 'reviewer' },
       ),
       findings: [],
       decisions: [],
@@ -1083,14 +1094,11 @@ async function runReviewerStage(
   }
   if (outcome.value.truncated) {
     return {
-      step: step(
-        now,
-        stage.id,
-        'failed',
-        'the answer of the reviewer was cut off',
-        roleStart,
-        backendExtra(outcome),
-      ),
+      step: step(now, stage.id, 'failed', 'the answer of the reviewer was cut off', roleStart, {
+        ...backendExtra(outcome),
+        requestId: request.requestId,
+        stage: 'reviewer',
+      }),
       findings: [],
       decisions: [],
     };
@@ -1104,7 +1112,7 @@ async function runReviewerStage(
         'failed',
         'the reviewer answered without the validated structured result',
         roleStart,
-        backendExtra(outcome),
+        { ...backendExtra(outcome), requestId: request.requestId, stage: 'reviewer' },
       ),
       findings: [],
       decisions: [],
@@ -1125,7 +1133,7 @@ async function runReviewerStage(
       invalidEntries.length > 0 ? 'failed' : 'passed',
       `${parsed.findings.length} findings, ${parsedDecisions.decisions.length} decisions${invalid}${invalidEntries.length > 0 ? ` — ${invalidEntries.join('; ')}` : ''}`,
       roleStart,
-      backendExtra(outcome),
+      { ...backendExtra(outcome), requestId: request.requestId, stage: 'reviewer' },
     ),
     findings: parsed.findings,
     decisions: parsedDecisions.decisions,

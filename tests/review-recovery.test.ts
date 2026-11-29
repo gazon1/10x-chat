@@ -4,9 +4,10 @@ import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { createChatgptUseBackend, type ProcessRunner } from '../src/backend/chatgpt-use.js';
 import { resetSharedRequestQueues } from '../src/backend/queue.js';
+import { recoveryRequestOf } from '../src/pipeline/recovery.js';
 import { persistRun, runReviewPipeline } from '../src/pipeline/review.js';
 import { schemaPathFor } from '../src/pipeline/schemas.js';
-import type { ReviewContext } from '../src/pipeline/types.js';
+import type { ReviewContext, ReviewRun } from '../src/pipeline/types.js';
 
 /** The help of the CLI double: it advertises the flags the adapter needs. */
 function helpFor(subcommand: string, flags: string[]): string {
@@ -27,9 +28,9 @@ async function structuredFor(schemaPath: string): Promise<unknown> {
 }
 
 /** The context of a review of a local repository without a governing Issue. */
-function contextOf(): ReviewContext {
+function contextOf(repoRoot: string): ReviewContext {
   return {
-    repoRoot: home,
+    repoRoot,
     repository: 'owner/name',
     repositoryUrl: 'https://github.com/owner/name',
     pr: 130,
@@ -118,31 +119,41 @@ describe('the recovery of a review run', () => {
     const run = await runReviewPipeline({
       backend,
       target: { cwd: home },
-      collect: async () => contextOf(),
+      collect: async () => contextOf(home),
       chatgptSession: 'session-issue-125',
       runId: 'run-recovery',
     });
     const dir = path.join(home, 'reviews', 'run-recovery');
     await persistRun(run, dir);
-    const stored = JSON.parse(await readFile(path.join(dir, 'review.json'), 'utf-8')) as {
-      chatgptSession?: string;
-    };
+    const stored = JSON.parse(await readFile(path.join(dir, 'review.json'), 'utf-8')) as ReviewRun;
 
     expect(stored.chatgptSession).toBe('session-issue-125');
 
+    // The record names the request of every step that reached the backend and
+    // the stage it was — the stage says which schema the request carried.
+    const reviewerStep = stored.steps.find((candidate) => candidate.id === 'review-correctness');
+    expect(reviewerStep?.requestId).toBe('run-recovery-correctness');
+    expect(reviewerStep?.stage).toBe('reviewer');
+
     // The recovery of the run: the request that continues the interrupted one
-    // is rebuilt from the persisted record.
+    // is rebuilt from the persisted record, not from what the caller knows.
+    const recovery = await recoveryRequestOf(stored, 'review-correctness');
+    expect(recovery).toBeDefined();
+    expect(recovery?.requestId).toBe('run-recovery-correctness');
+    expect(recovery?.chatgptSession).toBe('session-issue-125');
+
     const resumed = await backend.resume({
-      requestId: 'run-recovery-correctness',
+      requestId: recovery!.requestId,
       prompt: 'the interrupted request',
-      chatgptSession: stored.chatgptSession,
-      outputSchema: await schemaPathFor('reviewer'),
+      chatgptSession: recovery!.chatgptSession,
+      outputSchema: recovery!.outputSchema,
     });
 
     expect(resumed.ok, JSON.stringify(resumed.ok ? '' : resumed.failure)).toBe(true);
     const resumeCall = calls.find((args) => args[0] === 'resume' && !args.includes('--help'));
     expect(resumeCall).toBeDefined();
     expect(resumeCall?.[resumeCall!.indexOf('--session') + 1]).toBe('session-issue-125');
+    expect(resumeCall?.[resumeCall!.indexOf('--output-schema') + 1]).toBe(recovery!.outputSchema);
     expect(resumeCall?.[resumeCall!.indexOf('--output-schema') + 1]).toBe(
       await schemaPathFor('reviewer'),
     );
@@ -150,8 +161,8 @@ describe('the recovery of a review run', () => {
     expect(resumeCall?.[1]).toBe('run-recovery-correctness');
 
     // The cancellation of the same run carries the session of the record too.
-    const cancelled = await backend.cancel('run-recovery-correctness', {
-      chatgptSession: stored.chatgptSession,
+    const cancelled = await backend.cancel(recovery!.requestId, {
+      chatgptSession: recovery!.chatgptSession,
     });
 
     expect(cancelled.ok, JSON.stringify(cancelled.ok ? '' : cancelled.failure)).toBe(true);

@@ -6,6 +6,7 @@
  */
 
 import type { BackendFailureKind, BackendSubmission } from '../backend/contract.js';
+import type { StructuredStage } from './schemas.js';
 
 /** The severities of the report format of the repository. */
 export type FindingSeverity = 'BLOCKING' | 'MAJOR' | 'MINOR' | 'INFO';
@@ -162,6 +163,23 @@ export interface StepOutcome {
    * own coverage has no verification.
    */
   omittedByProfile?: boolean;
+  /**
+   * The id of the backend request of the step.
+   *
+   * It is the id a `status`, a `resume` or a `cancel` of the step targets: the
+   * request of the stage, not of the run. It is recorded only for a step that
+   * reached the backend — a stage that never asked has no request to name.
+   */
+  requestId?: string;
+  /**
+   * The kind of the stage — the schema its request asked for.
+   *
+   * A recovery rebuilds the request of the step from the record of the run:
+   * the stage says which schema the request carried, and the path of the
+   * schema is derived from the stage, so the record stays true when the app
+   * dir of the machine moves.
+   */
+  stage?: StructuredStage;
 }
 
 /** What answered a review run — the backend and the model of it. */
