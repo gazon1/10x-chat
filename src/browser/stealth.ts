@@ -3,7 +3,7 @@
  *
  * Injected into every browser context via addInitScript() to patch
  * common automation detection signals. This helps provider sites
- * (ChatGPT, Claude, Grok, etc.) not flag the session as a bot.
+ * (ChatGPT, etc.) not flag the session as a bot.
  *
  * Layers:
  * 1. navigator.webdriver = false

@@ -27,7 +27,7 @@ export const LOGIN_URL = /\/login|\/signin|\/auth\/login|accounts\.google\.com/i
  * failure of the browser.
  */
 export const SIGNUP_WALL =
-  /sign up and repeat your request|sign in to (continue|ask|chat|use perplexity)|log in to (continue|chat)|create an account to continue|sign in or sign up to continue/i;
+  /sign up and repeat your request|sign in to (continue|ask|chat)|log in to (continue|chat)|create an account to continue|sign in or sign up to continue/i;
 
 /** The title of a Cloudflare interstitial. */
 export const CF_TITLE =

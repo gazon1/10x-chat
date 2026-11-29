@@ -51,12 +51,6 @@ interface ConversationFile {
  */
 const CONVERSATION_PATTERNS: Partial<Record<ProviderName, RegExp[]>> = {
   chatgpt: [/\/c\/([^/?#]+)/],
-  gemini: [/\/app\/([^/?#]+)/],
-  claude: [/\/chat\/([^/?#]+)/],
-  grok: [/\/c\/([^/?#]+)/, /\/chat\/([^/?#]+)/],
-  perplexity: [/\/search\/([^/?#]+)/, /\/thread\/([^/?#]+)/],
-  // DeepSeek uses /a/chat/s/<id>; keep the "s/" prefix with the id.
-  deepseek: [/\/a\/chat\/([^?#]+)/],
 };
 
 /**

@@ -1,6 +1,6 @@
 # 10x-chat
 
-> Chat with web AI agents (ChatGPT, Gemini, Claude, Grok, Perplexity, DeepSeek) from your terminal via browser automation.
+> Chat with web AI agents (ChatGPT) from your terminal via browser automation.
 
 10x-chat drives a **patched Chromium** ([CloakBrowser](https://www.npmjs.com/package/cloakbrowser)) through Playwright, with persisted login profiles. Login once, then send prompts — bundled with file context — from your CLI or AI coding agent.
 
@@ -18,7 +18,7 @@ https://raw.githubusercontent.com/gazon1/10x-chat/refs/heads/main/skills/10x-cha
 |---|---|
 | Node.js | ≥ 22 (or Bun ≥ 1.3) |
 | OS | Linux x86_64/arm64 — the supported platform (see the note below) |
-| Display | only for the headed mode — the headed mode is the default for ChatGPT, Claude and Perplexity |
+| Display | only for the headed mode — the headed mode is the default for ChatGPT |
 
 > [!NOTE]
 > **Linux only.** The browser build of CloakBrowser also ships for macOS and Windows, but 10x-chat does not run there: the lock that guards the browser profiles and the secrets store is an **abstract unix socket**, and only the kernel of Linux provides one. On macOS and Windows every launch of a browser and every command that touches the store fails with `The lock of 10x-chat is an abstract unix socket — it works on Linux only.`
@@ -97,53 +97,51 @@ The full contract (the order of the variables, where the credentials live, why S
 
 ## Secrets
 
-Provider API keys and proxy credentials are stored once — in the **system
-keyring** (the Secret Service of the desktop session) or, as a fallback, in
-`~/.10x-chat/secrets.json` (`0600` on Unix) — and referred to by name in the
-config file. `config show` never prints secret values and reports each
-reference as configured or missing.
+The credentials of the proxy are stored once — in the **system keyring** (the
+Secret Service of the desktop session) or, as a fallback, in
+`~/.10x-chat/secrets.json` (`0600` on Unix). The config file holds the settings
+of the run, never a credential; the browser only ever sees the bare proxy URL.
+
+`config show` never prints secret values and reports whether the proxy
+credentials are set.
 
 ```bash
-10x-chat secrets set deepseek-key   # asks for the value, input hidden
+10x-chat secrets set proxy.username   # asks for the value, input hidden
+10x-chat secrets set proxy.password   # asks for the value, input hidden
 10x-chat secrets list               # the names — never the values
-10x-chat secrets remove deepseek-key
+10x-chat secrets remove proxy.password
 
-10x-chat config set provider-key deepseek deepseek-key
-10x-chat config unset provider-key deepseek
 10x-chat config show                # stored config + effective non-secret state
 ```
 
-DeepSeek currently has a native API transport (OpenAI-compatible chat
-completions). As other native or OpenAI-compatible providers gain API
-transports, configure their key the same way. The backend is chosen by
+The ChatGPT backend is driven by the `chatgpt-use` CLI against the logged-in
+ChatGPT session — no API key is needed. The backend is chosen by
 `credentialStorage` (`auto`, `keyring`, or `file`). Details in
 [docs/secrets.md](docs/secrets.md).
 
 ## Login and sessions
 
-`login` opens a headed browser, waits until the provider reports a logged-in session and stores the cookies in the browser profile. In the default **shared** profile mode all providers use the same profile (`~/.10x-chat/profiles/default/storage-state.json`), so one login per provider is enough and parallel runs share it.
+`login` opens a headed browser, waits until the provider reports a logged-in session and stores the cookies in the browser profile. In the default **shared** profile mode the ChatGPT session uses the same profile (`~/.10x-chat/profiles/default/storage-state.json`), so one login is enough and parallel runs share it.
 
 ```bash
-10x-chat login chatgpt      # one provider
-10x-chat login --all        # every provider, one after another
-10x-chat login --all --tabs # every provider as a tab of one window
-10x-chat login --status     # check the login state of every provider
+10x-chat login chatgpt      # the supported provider
+10x-chat login --status     # check the login state of the provider
 ```
 
-- `--isolated-profile` gives every provider its own profile (`~/.10x-chat/profiles/<provider>`), `--profile <name>` a named one.
+- `--isolated-profile` gives the provider its own profile (`~/.10x-chat/profiles/<name>`), `--profile <name>` a named one.
 - `migrate` merges the old per-provider profiles into the shared one.
 - Every run writes its own session (`meta.json`, `bundle.md`, `response.md`) into `~/.10x-chat/sessions/<uuid>/`; `status` lists them, `session <id>` shows one.
 ## Conversation reuse
 
-A browser chat remembers the provider conversation of the current **git repository and branch**. The next `chat` run in the same repository and branch appends to that conversation instead of starting a new one — for every provider that exposes a stable conversation URL: Gemini, Claude, Grok, Perplexity and DeepSeek.
+A browser chat remembers the provider conversation of the current **git repository and branch**. The next `chat` run in the same repository and branch appends to that conversation instead of starting a new one — for every provider that exposes a stable conversation URL.
 
-**ChatGPT is the exception.** Its plain chat is served by the `chatgpt-use` backend, and that backend cannot continue a conversation: every `10x-chat chat --provider chatgpt` run is a new chat. A run that finds a stored ChatGPT conversation says so and starts a new one; the entry stays, because the browser path (`--headed`) still reopens it. For a multi-turn chat use another provider, or force the browser path of ChatGPT with one of the browser flags.
+**ChatGPT is the exception.** Its plain chat is served by the `chatgpt-use` backend, and that backend cannot continue a conversation: every `10x-chat chat --provider chatgpt` run is a new chat. A run that finds a stored ChatGPT conversation says so and starts a new one; the entry stays, because the browser path (`--headed`) still reopens it.
 
 ```bash
 cd ~/src/my-project          # branch: feature/login
-10x-chat chat -p "Implement the login form" --provider gemini
-10x-chat chat -p "Now add validation"       --provider gemini   # same chat
-10x-chat chat -p "Start over"               --provider gemini --new-chat
+10x-chat chat -p "Implement the login form" --provider chatgpt
+10x-chat chat -p "Now add validation"       --provider chatgpt   # same chat
+10x-chat chat -p "Start over"               --provider chatgpt --new-chat
 ```
 
 The cache lives in `~/.10x-chat/conversations.json`:
@@ -153,8 +151,7 @@ The cache lives in `~/.10x-chat/conversations.json`:
   repos: {
     "/home/me/src/my-project": {
       "feature/login": {
-        chatgpt: { url: "https://chatgpt.com/c/…", id: "…", updatedAt: "…" },
-        claude:  { url: "https://claude.ai/chat/…", id: "…", updatedAt: "…" }
+        chatgpt: { url: "https://chatgpt.com/c/…", id: "…", updatedAt: "…" }
       }
     }
   }
@@ -164,8 +161,6 @@ The cache lives in `~/.10x-chat/conversations.json`:
 - The key is the repository **root** (a run from a subdirectory finds the same chat) and the checked-out branch. A detached HEAD uses the short commit; outside git the working directory is used.
 - A conversation the provider no longer serves (deleted, expired, or redirected to a new chat) is dropped automatically and a new one is created.
 - `--new-chat` forces a fresh conversation and replaces the stored entry.
-- `chat --all` reuses one conversation per provider for the same repository and branch.
-- The API transport (`--transport api`) has no conversation — it is a single HTTP request.
 - `delegate` keeps one long-lived browser session; it does not use this cache.
 
 ## Models and headless
@@ -179,10 +174,10 @@ The model is chosen in this order: `--model` → `defaultModel` of the config fi
 
 ChatGPT's current UI (including the free plan) does not render a model picker. The CLI probes briefly and then keeps the account's current model; the `Selecting model: …` line is a no-op in that case.
 
-Claude and Perplexity set `requiresHeaded` because their sites block headless Chromium. ChatGPT is headless by default too (CloakBrowser clears its Cloudflare check); force a windowless browser on any provider with `--headless`, or a visible one with `--headed`:
+ChatGPT is headless by default too (CloakBrowser clears its Cloudflare check); force a windowless browser with `--headless`, or a visible one with `--headed`:
 
 ```bash
-10x-chat chat -p "…" --provider claude --headless
+10x-chat chat -p "…" --provider chatgpt --headless
 ```
 
 A Cloudflare challenge cannot be solved in a headless window: run once headed (or `10x-chat login <provider>`) to refresh the clearance cookie. If you need a headed browser that does not open on your desktop, run it under Xvfb (`sudo dnf install xorg-x11-server-Xvfb` on Fedora):
@@ -193,22 +188,6 @@ xvfb-run -a -s "-screen 0 1280x900x24" env -u WAYLAND_DISPLAY \
 ```
 
 The full practical guide — proxy precedence, proxy credentials, models, headless and Xvfb — is in [docs/usage.md](docs/usage.md).
-
-## Transports
-
-A prompt reaches a provider through the **browser** (the default — the web app is driven, a logged-in session is needed) or through the **HTTP API** of the provider (`--transport api` — an API key from the secrets store is needed, no browser is started).
-
-```bash
-10x-chat secrets set deepseek-key
-10x-chat config set provider-key deepseek deepseek-key
-10x-chat chat -p "Explain this" --provider deepseek --transport api
-```
-
-`chat --all` runs the browser transport only and cannot be combined with
-`--transport api` (no mixed transports, no unexpected paid API calls). DeepSeek
-currently has a native API transport (OpenAI-compatible chat completions); as
-other native or OpenAI-compatible providers gain API transports, configure them
-the same way. See [docs/transports.md](docs/transports.md).
 
 ## Backends
 
@@ -226,11 +205,10 @@ needs no `--backend`:
 10x-chat chat -p "Explain this" --backend chatgpt-use    # the same run, named
 ```
 
-A backend is not a provider and not a transport: `--all`, `--transport` and
-the browser flags are refused with it. `--new-chat` is accepted, since a
-backend run starts a new chat either way. The browser provider of ChatGPT is
-still the only path for `image`, `research`, `login`, `history` and `--all` —
-and for a `chat` run that passes one of the browser flags.
+A backend is not a provider: the browser flags and `--new-chat` are refused
+or accepted with it as before. The browser path of ChatGPT is the only path for
+`image`, `research`, `login`, `history` — and for a `chat` run that passes one
+of the browser flags.
 
 ## Commands
 
@@ -240,12 +218,7 @@ Opens a headed browser for you to authenticate. The session persists across runs
 
 ```bash
 10x-chat login chatgpt       # Login to ChatGPT
-10x-chat login gemini         # Login to Gemini
-10x-chat login claude         # Login to Claude
-10x-chat login grok           # Login to Grok
-10x-chat login perplexity     # Login to Perplexity
-10x-chat login deepseek       # Login to DeepSeek
-10x-chat login --status       # Check login status for all providers
+10x-chat login --status       # Check login status for the provider
 ```
 
 ### `chat`
@@ -263,9 +236,8 @@ Send a prompt to an AI provider via browser automation.
 | Flag | Description |
 |------|-------------|
 | `-p, --prompt <text>` | **(required)** The prompt to send |
-| `--provider <name>` | Provider: `chatgpt`, `gemini`, `claude`, `grok`, `perplexity`, `deepseek` (default: config) |
-| `--all` | Send to all chat providers in parallel via browser and compare the answers (browser transport only) |
-| `--model <name>` | Model/mode to select in the provider UI (e.g. ChatGPT: `GPT-5.6 Sol High`, `Pro`; Gemini: `Fast`, `Thinking`, `Deep Think`, `Pro`) |
+| `--provider <name>` | Provider: `chatgpt` (default: config) |
+| `--model <name>` | Model/mode to select in the provider UI (e.g. ChatGPT: `GPT-5.6 Sol High`, `Pro`) |
 | `-f, --file <paths...>` | Files/globs to bundle as context |
 | `-a, --attach <paths...>` | Images/files to upload as attachments |
 | `--copy` | Copy bundle to clipboard instead of sending |
@@ -273,7 +245,6 @@ Send a prompt to an AI provider via browser automation.
 | `--headed` | Show browser window during chat (for ChatGPT: the browser path instead of the backend) |
 | `--headless` | Force headless, also for the providers that normally run headed (for ChatGPT: the browser path instead of the backend) |
 | `--timeout <ms>` | Response timeout in milliseconds (default: the provider's — 1800000 for ChatGPT) |
-| `--transport <name>` | `browser` (default) or `api` (requires `--provider` with API support) — see [docs/transports.md](docs/transports.md) |
 | `--backend <name>` | Backend instead of the browser: `chatgpt-use` (the `chatgpt-use` CLI) — see [docs/chatgpt-use-backend.md](docs/chatgpt-use-backend.md) |
 | `--new-chat` | Start a new conversation instead of reusing the one stored for this repo/branch (no effect on the ChatGPT backend, which always starts a new chat) |
 | `--save-images <dir>` | Save the generated images to a directory |
@@ -286,7 +257,7 @@ Start a provider-specific JSONL delegate for external AI callers that need multi
 
 ```bash
 # One long-lived provider session controlled over JSONL
-10x-chat delegate gemini --model Pro <<'EOF'
+10x-chat delegate chatgpt --model Pro <<'EOF'
 {"id":1,"action":"status"}
 {"id":2,"action":"submit","prompt":"Draft three launch angles for this product."}
 {"id":3,"action":"capture","timeoutMs":600000}
@@ -295,7 +266,7 @@ EOF
 
 # Convenience combined action: select model/files, submit, capture
 printf '%s\n' '{"action":"chat","model":"Thinking","prompt":"Review this pasted plan."}' \
-  | 10x-chat delegate gemini
+  | 10x-chat delegate chatgpt
 ```
 
 Supported actions: `status`, `goto`, `selectModel`, `attach`, `submit`, `capture`, `chat`, `eval`, `close`.
@@ -310,37 +281,34 @@ Supported actions: `status`, `goto`, `selectModel`, `attach`, `submit`, `capture
 
 ### `image`
 
-Generate images via ChatGPT (DALL-E), Gemini (Imagen), or Grok with non-blocking polling.
+Generate images via ChatGPT (DALL-E) with non-blocking polling.
 
 ```bash
 10x-chat image -p "A fox astronaut in space, digital art" --provider chatgpt
-10x-chat image -p "Watercolor landscape" --provider gemini --save-dir ./images
-10x-chat image -p "Logo design" --provider grok --headed --timeout 120000
 ```
 
 | Flag | Description |
 |------|-------------|
 | `-p, --prompt <text>` | **(required)** The image generation prompt |
-| `--provider <name>` | Provider: `chatgpt`, `gemini`, `grok` (default: chatgpt) |
+| `--provider <name>` | Provider: `chatgpt` (default: chatgpt) |
 | `--headed` | Show browser window |
 | `--timeout <ms>` | Generation timeout (default: 120000) |
 | `--save-dir <dir>` | Directory to save generated images |
 
 ### `research`
 
-Deep research via ChatGPT, Gemini, or Perplexity with non-blocking progress polling. Designed for long-running research tasks (5-10+ minutes).
+Deep research via ChatGPT with non-blocking progress polling. Designed for long-running research tasks (5-10+ minutes).
 
 ```bash
-10x-chat research -p "Latest breakthroughs in quantum computing" --provider gemini
-10x-chat research -p "Hard technical research" --provider gemini --model "Deep Think"
+10x-chat research -p "Latest breakthroughs in quantum computing" --provider chatgpt
+10x-chat research -p "Hard technical research" --provider chatgpt --model "Extra High" --timeout 900000
 10x-chat research -p "Market analysis of EVs" --provider chatgpt --model "Extra High" --timeout 900000
-10x-chat research -p "Compare React vs Vue in 2026" --provider perplexity --save-dir ./reports
 ```
 
 | Flag | Description |
 |------|-------------|
 | `-p, --prompt <text>` | **(required)** The research query |
-| `--provider <name>` | Provider: `chatgpt`, `gemini`, `perplexity` (default: gemini) |
+| `--provider <name>` | Provider: `chatgpt` (default: chatgpt) |
 | `--model <name>` | Optional model/mode to select before starting research |
 | `--headed` | Show browser window |
 | `--timeout <ms>` | Total timeout (default: 600000 / 10 min) |
@@ -380,17 +348,16 @@ See [`docs/knowledge.md`](docs/knowledge.md).
 
 ### `history`
 
-List chat history visible in provider sidebars (ChatGPT, Gemini, Claude, Grok, Perplexity).
+List chat history visible in provider sidebars (ChatGPT).
 
 ```bash
-10x-chat history --provider gemini
-10x-chat history --provider all --limit 10
+10x-chat history --provider chatgpt --limit 10
 10x-chat history --provider chatgpt --json
 ```
 
 | Flag | Description |
 |------|-------------|
-| `--provider <name>` | Provider: `chatgpt`, `gemini`, `claude`, `grok`, `perplexity`, `deepseek`, or `all` (default: all) |
+| `--provider <name>` | Provider: `chatgpt` (default: chatgpt) |
 | `--limit <n>` | Maximum items per provider (default: 20) |
 | `--headed` | Show browser window |
 | `--json` | Output JSON |
@@ -415,18 +382,14 @@ View details of a specific session.
 ### `config`
 
 View or modify configuration (`config show` prints stored config plus effective
-non-secret state, with provider secret references marked configured/missing).
+non-secret state, with the proxy credentials marked configured/missing).
 
 ```bash
 10x-chat config show
-10x-chat config set provider gemini
+10x-chat config set provider chatgpt
 10x-chat config set timeout 600000
 10x-chat config set headless false
 10x-chat config set profile-mode isolated
-
-# provider API key reference (value lives in the secrets store)
-10x-chat config set provider-key deepseek deepseek-key
-10x-chat config unset provider-key deepseek
 
 # proxy (config > environment > none)
 10x-chat config proxy set http://proxy.example:3128 --bypass localhost,127.0.0.1
@@ -528,7 +491,7 @@ The skill's playbooks do not use it: a reviewer that receives a pasted diff cann
 10x-chat skill install
 ```
 
-This lets agents like Codex or Claude Code use 10x-chat to query other models for cross-validation, code review, or debugging help.
+This lets agents like Codex or Claude Code use 10x-chat to ask ChatGPT for a second opinion for cross-validation, code review, or debugging help.
 
 The skill ships three playbooks next to `SKILL.md`: `workflows/pr-review.md` (independent role-specific reviewers, a finding schema, verification and a final verdict), `workflows/helix-development.md` (gated checkpoints with acceptance criteria and evidence) and `workflows/idea-adoption.md` (an external source turned into reuse-first decisions, a plan and approved Issue drafts). The first two end in the shared report format in `workflows/report-format.md`.
 
@@ -541,13 +504,8 @@ The publication steps happen **only with the user's word** — a request to revi
 | Provider | Status | Models | URL |
 |----------|--------|--------|-----|
 | ChatGPT | ✅ chat + image | — | chatgpt.com |
-| Gemini | ✅ chat + image | Fast, **Thinking** (default), Deep Think, Pro | gemini.google.com |
-| Claude | ✅ chat | — | claude.ai |
-| Grok | ✅ chat + image | — | grok.com |
-| Perplexity | ✅ | — | perplexity.ai |
-| DeepSeek | ✅ | deepseek-chat, deepseek-reasoner | chat.deepseek.com |
 
-The provider UIs change without notice — Grok in particular is the most fragile one. A provider that stops answering is usually a changed selector, not a broken login.
+A provider that stops answering is usually a changed selector, not a broken login.
 
 ## Troubleshooting
 
@@ -555,8 +513,8 @@ The provider UIs change without notice — Grok in particular is the most fragil
 |---|---|
 | `CloakBrowser is not installed or failed to load` | `npm install -g @gazon1/10x-chat` again, or run `npx cloakbrowser install` |
 | The browser does not start / no window | the build is missing: `npx cloakbrowser install` (it lands in `~/.cloakbrowser/`) |
-| `Not logged in` although you logged in | the session expired — `10x-chat login <provider>` again; `login --status` shows the state of every provider |
-| Claude / Perplexity open a window even with headless | both are blocked by anti-bot protection and always run headed; `--headless` overrides it |
+| `Not logged in` although you logged in | the session expired — `10x-chat login chatgpt` again; `login --status` shows the state of the provider |
+| ChatGPT opens a window even with headless | the anti-bot protection of the site blocks headless Chromium; `--headless` overrides it |
 | The daemon is busy with another session | another run holds the shared browser — wait for it to finish, or use `--isolated-profile` |
 | `SOCKS proxy authentication is not supported…` | use an HTTP proxy with credentials, or a SOCKS proxy without them |
 | `Invalid config file …` | the config file is broken — it is an error, not a fallback; fix or delete `~/.10x-chat/config.json` |
@@ -589,8 +547,7 @@ bun run build                   # Build for production
 The live provider scenarios need a browser and a logged-in profile:
 
 ```bash
-TEN_X_CHAT_E2E_PROVIDERS=1 bun run test:e2e                 # every provider
-TEN_X_CHAT_E2E_PROVIDERS=gemini,deepseek bun run test:e2e   # only these
+TEN_X_CHAT_E2E_PROVIDERS=1 bun run test:e2e   # the ChatGPT provider
 ```
 
 The result of the last full check run — and the exceptions that are documented on purpose — is in [docs/verification.md](docs/verification.md).

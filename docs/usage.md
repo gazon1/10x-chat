@@ -110,14 +110,11 @@ costs the old 25-second picker wait. On a provider whose picker still exists,
 
 ## Headless and displays
 
-The provider decides the default mode. Claude and Perplexity set
-`requiresHeaded` because their sites block headless Chromium; the `headless`
-key of the config file does **not** override that. ChatGPT follows the config
-key (headless by default). Use `--headless` to force a windowless browser for
-any provider:
+The provider decides the default mode. ChatGPT follows the config key
+(headless by default). Use `--headless` to force a windowless browser:
 
 ```bash
-10x-chat chat -p 'Review this' --provider claude --headless
+10x-chat chat -p 'Review this' --provider chatgpt --headless
 ```
 
 > The plain ChatGPT chat does not use this browser at all: `chat --provider
@@ -201,24 +198,17 @@ continue a conversation:
 | Provider | Conversation URL | Reused by `chat` |
 |---|---|---|
 | ChatGPT | `https://chatgpt.com/c/…` | **no** — the backend starts a new chat every run |
-| Gemini | `https://gemini.google.com/app/…` | yes |
-| Claude | `https://claude.ai/chat/…` | yes |
-| Grok | `https://grok.com/c/…` or `https://grok.com/chat/…` | yes |
-| Perplexity | `https://www.perplexity.ai/search/…` or `/thread/…` | yes |
-| DeepSeek | `https://chat.deepseek.com/a/chat/…` | yes |
 
 ```bash
 cd ~/src/my-project          # branch: feature/login
-10x-chat chat -p 'Implement the login form' --provider gemini
-10x-chat chat -p 'Now add validation'       --provider gemini   # same chat
-10x-chat chat -p 'Start over'               --provider gemini --new-chat
+10x-chat chat -p 'Implement the login form' --provider chatgpt
+10x-chat chat -p 'Now add validation'       --provider chatgpt   # same chat
+10x-chat chat -p 'Start over'               --provider chatgpt --new-chat
 ```
 
 - **ChatGPT is the exception.** Every `10x-chat chat --provider chatgpt` run is
-  a new conversation: the `chatgpt-use` CLI has no "continue this chat". A chat
-  you want to follow up on needs a provider from the table above, or
-  `10x-chat chat --provider chatgpt --headed/--headless` with the browser path.
-  A run that finds a stored ChatGPT conversation says that it cannot continue it
+  a new conversation: the `chatgpt-use` CLI has no "continue this chat". A run
+  that finds a stored ChatGPT conversation says that it cannot continue it
   and starts a new one; the entry stays in the cache, because the browser path
   (`--headed`) still reopens that conversation.
 - The key is the **repository**, the checked-out branch and the provider. The
@@ -244,37 +234,31 @@ cd ~/src/my-project          # branch: feature/login
   a context that runs out while the answer is being generated also lands in the
   new chat. This is a property of the **browser path**: the `chatgpt-use`
   backend of the plain ChatGPT chat has no such continuation.
-- `chat --all` keeps one conversation per provider for the same repository and
-  branch (browser transport only).
-- The API transport has no conversation (`--transport api` is a single HTTP
-  request), and `delegate` keeps its own long-lived browser session.
+- `delegate` keeps its own long-lived browser session.
 
 The cache contains only conversation URLs — no cookies and no credentials. It
-is written atomically and guarded by a cross-process lock, so parallel
-`chat --all` runs do not lose each other's entries. A broken cache file is
-treated as empty and replaced on the next save.
+is written atomically and guarded by a cross-process lock, so parallel runs do
+not lose each other's entries. A broken cache file is treated as empty and
+replaced on the next save.
 
-## Web login vs API keys
+## Web login and the ChatGPT session
 
-These are two different credentials:
+The ChatGPT backend of the plain chat runs against the **logged-in ChatGPT
+session** — there is no API key to configure any more:
 
-- **Web chat** (the default browser transport) uses the login session in
+- **Web chat** (the browser path) uses the login session in
   `~/.10x-chat/profiles/default/storage-state.json`. Log in with
-  `10x-chat login <provider>`; `10x-chat login --status` checks the state. In
-  the shared profile mode one profile serves all providers.
-- **API transport** (`--transport api`) uses an API key from the secrets store,
-  referred to by `providerKeys.<provider>` in the config file. It starts no
-  browser and uses no profile. DeepSeek currently has a native API transport
-  (OpenAI-compatible chat completions); as other native or OpenAI-compatible
-  providers gain API transports, configure their key the same way.
+  `10x-chat login chatgpt`; `10x-chat login --status` checks the state.
+- **The plain ChatGPT chat** (the default) uses the same logged-in session
+  through the `chatgpt-use` backend.
 
 ```bash
-10x-chat secrets set deepseek-key
-10x-chat config set provider-key deepseek deepseek-key
-10x-chat chat -p 'Explain this' --provider deepseek --transport api
+10x-chat login chatgpt
 ```
 
-A provider without an API transport fails with an error; it never falls back to
-the browser behind your back. `chat --all` runs the browser transport only and
-cannot be combined with `--transport api`, so paid API calls are never mixed in
-unexpectedly. See [transports.md](transports.md).
+The proxy credentials, when a proxy is configured, are stored as the secrets
+`proxy.username` and `proxy.password` (see [secrets.md](secrets.md)).
+
+A run that needs a capability the backend has not is refused with an error; it
+never falls back to the browser behind your back. See
+[chatgpt-use-backend.md](chatgpt-use-backend.md).

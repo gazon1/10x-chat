@@ -18,7 +18,7 @@ adapter, so every scenario runs identically on both.
 | `proxy-matrix.mjs` | HTTP(S)/SOCKS5 (no auth / RFC 1929 auth), bypass list, env vars, credential leakage (incl. the production launch path) |
 | `lifecycle-matrix.mjs` | Persistent profile reuse, context isolation, `storageState`, upload/download, browser reuse, cleanup |
 | `ops-matrix.mjs` | Install footprint, cold/warm start, RSS, leftover processes, licensing facts |
-| `provider-matrix.mjs` | 3 providers × (10 runs, 30 for Cloudflare-dependent) × 2 engines + authorized round-trip (3 × 2 combinations, with a session-reuse check) |
+| `provider-matrix.mjs` | 1 provider × (30 runs) × 2 engines + authorized round-trip (1 × 2 combinations, with a session-reuse check) |
 | `round-trip.mjs` | state of the round-trip criterion (which combinations passed, skipped or failed) |
 | `report-compat.mjs` | when a saved report may be reused (`SPIKE_REUSE=1`) |
 | `socks5-relay.mjs` | **Experiment only**: local SOCKS5 adapter that authenticates upstream (cost assessment, not a production path) |
@@ -60,7 +60,7 @@ Useful environment variables:
 | `SPIKE_DISPLAY=:99` | the virtual display the browsers are opened on (default `:99`); a headed run refuses to start when it does not exist |
 | `SPIKE_PROXY=<url>` | proxy endpoint for both engines (default `http://127.0.0.1:3128`) |
 | `SPIKE_ENGINES=camoufox,cloakbrowser` | run a subset of engines; the result is merged into the existing report |
-| `SPIKE_PROVIDERS=gemini,claude` | run a subset of providers (smoke run of the harness itself) |
+| `SPIKE_PROVIDERS=chatgpt` | run a subset of providers (smoke run of the harness itself) |
 | `SPIKE_MAX_RUNS=1` | cap the runs per provider (smoke run); such a report is marked `reduced: true` and is never reused as a full result |
 | `SPIKE_REUSE=1` | `run-all.mjs` reuses finished reports instead of re-running the matrices — but only when the saved report has the same versions, proxy and headless setting, otherwise the matrix is re-run and the reasons are printed |
 
@@ -82,15 +82,16 @@ over the whole repository:
 | `1` | a check failed, a matrix crashed, or a report is partial/incomplete |
 | `2` | no hard failure, but a criterion is unfinished (e.g. no credentials) |
 
-The authorized round-trip is a matrix criterion: 3 providers × 2 engines = 6 mandatory
-combinations, each with its own result; the criterion is `done` only when all 6 passed.
+The authorized round-trip is a matrix criterion: 1 provider × 2 engines = 2 mandatory
+combinations, each with its own result; the criterion is `done` only when both passed.
 
-Two providers are **not** part of the matrix: Grok has no authorized session in this
-environment (its combinations could only ever be `skipped`), and Perplexity does not
-submit the prompt through its web UI here — the send button appears without a click
-handler, so neither a mouse click nor `Enter` sends anything. Neither of them says
-anything about the engines, so both were dropped from the matrix (a decision of the
-repository owner). The production providers themselves are untouched in `src/providers/`.
+The matrix covers the single supported chat provider — ChatGPT, driven by the
+`chatgpt-use` backend (the decision of issue
+[#126](https://github.com/gazon1/10x-chat/issues/126) removed the other web AI
+surfaces from the product). The removed providers are not part of the matrix:
+they left the supported surface, so no claim about them is made here. The
+production providers themselves are untouched in `src/providers/` (only the
+ChatGPT provider module remains).
 
 ## Notes
 
@@ -134,8 +135,8 @@ repository owner). The production providers themselves are untouched in `src/pro
   the composer proves that the prompt was submitted.
 - **One answer is counted once.** A selector that matches two DOM levels of the
   same answer (the container and the text inside it) counts every answer twice —
-  that is how Gemini reported `answersAfter: 2` for a single exchange. The
-  selector of a provider therefore addresses one DOM level
+  that is how a nested selector once reported `answersAfter: 2` for a single
+  exchange. The selector of a provider therefore addresses one DOM level
   (`spike/readiness/providers.mjs`), and `answers.mjs` reduces the matched
   elements to the outermost ones.
 - **The reports are public.** Every proxy URL (`HTTPS_PROXY`, `HTTP_PROXY`,

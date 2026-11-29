@@ -83,10 +83,7 @@ describe('the --backend option of chat (CLI)', () => {
   it('refuses the options that a backend cannot honour', async () => {
     const home = await tempHome();
     const cases: [string[], RegExp][] = [
-      [['--transport', 'api'], /backend and --transport/i],
       [['--headed'], /browser flags/i],
-      [['--all'], /--all and --backend/i],
-      [['--provider', 'gemini'], /drives chatgpt/i],
       [['--dry-run'], /--dry-run or --copy/i],
       [['--copy'], /--dry-run or --copy/i],
     ];

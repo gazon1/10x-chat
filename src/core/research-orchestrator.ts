@@ -8,7 +8,6 @@ import { launchBrowser } from '../browser/index.js';
 import { resolveHeadlessMode } from '../browser/mode.js';
 import { waitForUrlPathPrefix } from '../browser/page-utils.js';
 import { loadConfig } from '../config.js';
-import { activateGeminiTool } from '../providers/gemini.js';
 import { getProvider } from '../providers/index.js';
 import { createSession, saveBundle, saveResponse, updateSession } from '../session/index.js';
 import type { ProviderName, ResearchOptions, ResearchResult } from '../types.js';
@@ -33,99 +32,6 @@ interface ResearchProviderConfig {
   /** Extract the final research report HTML. */
   getReportHtml: (page: Page) => Promise<string>;
 }
-
-const geminiResearch: ResearchProviderConfig = {
-  async activateResearch(page: Page) {
-    // Gemini Deep Research: click the "Deep Research" chip/button
-    // It may appear as a button or in a menu depending on the model
-    const deepResearchBtn = page
-      .locator(
-        'button:has-text("Deep Research"), [aria-label*="Deep Research"], button:has-text("Research")',
-      )
-      .first();
-    const visible = await deepResearchBtn.isVisible().catch(() => false);
-    if (visible) {
-      await deepResearchBtn.click();
-      await page.waitForTimeout(1000);
-      return;
-    }
-
-    // Ultra accounts may expose Deep Research from the Gemini Tools menu.
-    const activated = await activateGeminiTool(page, 'Deep Research');
-    if (!activated) {
-      const available = await page.evaluate(() => {
-        const root = document.querySelector('.cdk-overlay-container') ?? document.body;
-        return Array.from(
-          root.querySelectorAll(
-            'button,[role="menuitem"],[role="option"],toolbox-drawer-item,gem-menu-item',
-          ),
-        )
-          .map((el) => (el.textContent ?? '').replace(/\s+/g, ' ').trim())
-          .filter(Boolean)
-          .filter((label, index, all) => all.indexOf(label) === index)
-          .slice(0, 20)
-          .join(', ');
-      });
-      throw new Error(
-        `Gemini Deep Research is not rendered in this profile${available ? ` (available: ${available})` : ''}. Use a profile/account where the Deep Research tool is visible.`,
-      );
-    }
-  },
-  progressSelector: '.research-progress, .thinking-indicator, model-response [class*="progress"]',
-  async getProgress(page: Page) {
-    const progress =
-      (await page
-        .locator('.research-progress, .thinking-indicator, model-response [class*="progress"]')
-        .first()
-        .textContent()
-        .catch(() => '')) ?? '';
-    if (progress.trim()) return progress.trim();
-
-    // Gemini may answer normally when Deep Research is unavailable; use the response text
-    // so the research command can finish instead of waiting for the full timeout.
-    return page
-      .locator('model-response .model-response-text, model-response message-content')
-      .last()
-      .evaluate((el) => ((el as HTMLElement).innerText || el.textContent || '').trim())
-      .catch(() => '');
-  },
-  async isResearching(page: Page) {
-    // Check for active research indicators
-    const indicators = [
-      '.research-progress',
-      '.thinking-indicator',
-      'button[aria-label="Stop generating"]',
-      'button[aria-label="Cancel"]',
-      'model-response [class*="loading"]',
-      'model-response [class*="progress"]',
-    ];
-    for (const sel of indicators) {
-      const visible = await page
-        .locator(sel)
-        .first()
-        .isVisible()
-        .catch(() => false);
-      if (visible) return true;
-    }
-    return false;
-  },
-  async getReport(page: Page) {
-    const responseTurn = page
-      .locator('model-response .model-response-text, model-response message-content')
-      .last();
-    return (
-      (await responseTurn
-        .evaluate((el) => ((el as HTMLElement).innerText || el.textContent || '').trim())
-        .catch(() => '')) ?? ''
-    );
-  },
-  async getReportHtml(page: Page) {
-    const responseTurn = page
-      .locator('model-response .model-response-text, model-response message-content')
-      .last();
-    return (await responseTurn.innerHTML().catch(() => '')) ?? '';
-  },
-};
 
 async function isChatGPTDeepResearchActive(page: Page): Promise<boolean> {
   return page.evaluate(() => {
@@ -524,47 +430,8 @@ const chatgptResearch: ResearchProviderConfig = {
   },
 };
 
-const perplexityResearch: ResearchProviderConfig = {
-  async activateResearch(page: Page) {
-    // Perplexity: toggle "Pro Search" or "Deep Research" if available
-    const proBtn = page
-      .locator('button:has-text("Pro"), button:has-text("Deep"), [aria-label*="Pro Search"]')
-      .first();
-    const visible = await proBtn.isVisible().catch(() => false);
-    if (visible) {
-      await proBtn.click();
-      await page.waitForTimeout(500);
-    }
-  },
-  progressSelector: '.prose',
-  async getProgress(page: Page) {
-    const prose = page.locator('.prose').first();
-    const text = (await prose.textContent().catch(() => ''))?.trim() ?? '';
-    return text.slice(0, 200);
-  },
-  async isResearching(page: Page) {
-    // Perplexity shows a pulsing indicator or "Searching..." text while working
-    const searching = await page
-      .locator('[class*="searching"], [class*="loading"], [class*="animate-pulse"]')
-      .first()
-      .isVisible()
-      .catch(() => false);
-    return searching;
-  },
-  async getReport(page: Page) {
-    const prose = page.locator('.prose').first();
-    return (await prose.textContent().catch(() => ''))?.trim() ?? '';
-  },
-  async getReportHtml(page: Page) {
-    const prose = page.locator('.prose').first();
-    return (await prose.innerHTML().catch(() => '')) ?? '';
-  },
-};
-
-const RESEARCH_CONFIGS: Partial<Record<ProviderName, ResearchProviderConfig>> = {
-  gemini: geminiResearch,
+const RESEARCH_CONFIGS: Record<ProviderName, ResearchProviderConfig> = {
   chatgpt: chatgptResearch,
-  perplexity: perplexityResearch,
 };
 
 /**
@@ -578,15 +445,9 @@ const RESEARCH_CONFIGS: Partial<Record<ProviderName, ResearchProviderConfig>> = 
  */
 export async function runResearch(options: ResearchOptions): Promise<ResearchResult> {
   const config = await loadConfig();
-  const providerName = options.provider ?? 'gemini';
+  const providerName = options.provider ?? 'chatgpt';
   const provider = getProvider(providerName);
   const researchConfig = RESEARCH_CONFIGS[providerName];
-
-  if (!researchConfig) {
-    throw new Error(
-      `Provider "${providerName}" does not support deep research. Use: gemini, chatgpt, perplexity`,
-    );
-  }
 
   const timeoutMs = commandTimeoutMs(options.timeoutMs, RESEARCH_TIMEOUT_MS);
   const pollIntervalMs = options.pollIntervalMs ?? 5_000;

@@ -63,13 +63,13 @@ describe('Paths', () => {
 
   it('should return isolated profile dir for a provider', () => {
     delete process.env.TEN_X_CHAT_HOME;
-    expect(getIsolatedProfileDir('gemini')).toBe(
-      path.join(os.homedir(), '.10x-chat', 'profiles', 'gemini'),
+    expect(getIsolatedProfileDir('chatgpt')).toBe(
+      path.join(os.homedir(), '.10x-chat', 'profiles', 'chatgpt'),
     );
   });
 
   it('should reject unsafe profile names', () => {
-    expect(() => getIsolatedProfileDir('../gemini')).toThrow(/Profile name/);
+    expect(() => getIsolatedProfileDir('../evil')).toThrow(/Profile name/);
   });
 
   it('should reject a review id that is a path', () => {

@@ -22,12 +22,10 @@ export {
 } from './backend/index.js';
 export { type BrowserSession, launchBrowser } from './browser/index.js';
 export { loadConfig, resolveEffectiveProxy, saveConfig } from './config.js';
-export { getProviderApiKey } from './core/credentials.js';
 export {
   buildBundle,
   type ChatDeps,
   type ChatResult,
-  runApiChat,
   runBackendChat,
   runChat,
 } from './core/index.js';
@@ -132,7 +130,6 @@ export type {
   StepStatus,
 } from './pipeline/types.js';
 export { REVIEW_ROLES } from './pipeline/types.js';
-export { getApiTransport, listApiProviders } from './providers/api/registry.js';
 export { getProvider, isValidProvider, listProviders } from './providers/index.js';
 export {
   getSecretStore,
@@ -147,11 +144,6 @@ export {
   listSessions,
 } from './session/index.js';
 export type {
-  ApiHttpClient,
-  ApiHttpRequest,
-  ApiHttpResponse,
-  ApiRequest,
-  ApiTransport,
   AppConfig,
   CapturedResponse,
   ChatOptions,
@@ -163,6 +155,4 @@ export type {
   ProviderName,
   SessionMeta,
   SessionResult,
-  TransportCapabilities,
-  TransportName,
 } from './types.js';

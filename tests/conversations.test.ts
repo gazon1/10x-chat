@@ -44,18 +44,6 @@ describe('conversationIdFromUrl', () => {
     ['chatgpt', 'https://chatgpt.com/g/g-1/c/abc-123?model=x', 'abc-123'],
     ['chatgpt', 'https://chatgpt.com/', undefined],
     ['chatgpt', 'https://chatgpt.com/share/abc', undefined],
-    ['gemini', 'https://gemini.google.com/app/abc?hl=en', 'abc'],
-    ['gemini', 'https://gemini.google.com/app', undefined],
-    ['claude', 'https://claude.ai/chat/abc', 'abc'],
-    ['claude', 'https://claude.ai/new', undefined],
-    ['grok', 'https://grok.com/c/abc', 'abc'],
-    ['grok', 'https://grok.com/chat/abc', 'abc'],
-    ['grok', 'https://grok.com/', undefined],
-    ['perplexity', 'https://www.perplexity.ai/search/slug-abc', 'slug-abc'],
-    ['perplexity', 'https://www.perplexity.ai/thread/abc', 'abc'],
-    ['perplexity', 'https://www.perplexity.ai/', undefined],
-    ['deepseek', 'https://chat.deepseek.com/a/chat/s/abc', 's/abc'],
-    ['deepseek', 'https://chat.deepseek.com/', undefined],
   ];
 
   for (const [provider, url, expected] of cases) {
@@ -105,12 +93,14 @@ describe('conversation cache', () => {
       'chatgpt',
       conversation('def', 'https://chatgpt.com/c/def'),
     );
-    await saveStoredConversation(main, 'claude', conversation('ghi', 'https://claude.ai/chat/ghi'));
+    await saveStoredConversation(main, 'chatgpt', conversation('ghi', 'https://chatgpt.com/c/ghi'));
 
-    expect((await getStoredConversation(main, 'chatgpt'))?.id).toBe('abc');
+    expect((await getStoredConversation(main, 'chatgpt'))?.id).toBe('ghi');
     expect((await getStoredConversation(feature, 'chatgpt'))?.id).toBe('def');
-    expect((await getStoredConversation(main, 'claude'))?.id).toBe('ghi');
-    expect(await getStoredConversation(main, 'gemini')).toBeUndefined();
+    expect((await getStoredConversation(main, 'chatgpt'))?.id).toBe('ghi');
+    expect(
+      await getStoredConversation({ repo: '/repo/other', branch: 'main' }, 'chatgpt'),
+    ).toBeUndefined();
   });
 
   it('does not store a chat that has no permanent URL yet', async () => {
@@ -165,12 +155,11 @@ describe('conversation cache', () => {
 
   it('clears only the requested conversation', async () => {
     await saveStoredConversation(main, 'chatgpt', conversation('abc', 'https://chatgpt.com/c/abc'));
-    await saveStoredConversation(main, 'claude', conversation('def', 'https://claude.ai/chat/def'));
+    await saveStoredConversation(main, 'chatgpt', conversation('def', 'https://chatgpt.com/c/def'));
 
     await clearStoredConversation(main, 'chatgpt');
 
     expect(await getStoredConversation(main, 'chatgpt')).toBeUndefined();
-    expect((await getStoredConversation(main, 'claude'))?.id).toBe('def');
   });
 
   it('treats a broken file as an empty cache and replaces it', async () => {
@@ -183,18 +172,18 @@ describe('conversation cache', () => {
     expect((await getStoredConversation(main, 'chatgpt'))?.id).toBe('abc');
   });
 
-  it('keeps the entries of two providers saved at the same time', async () => {
+  it('keeps the entries of two conversations saved at the same time', async () => {
     await Promise.all([
       saveStoredConversation(main, 'chatgpt', conversation('abc', 'https://chatgpt.com/c/abc')),
-      saveStoredConversation(main, 'claude', conversation('def', 'https://claude.ai/chat/def')),
+      saveStoredConversation(feature, 'chatgpt', conversation('def', 'https://chatgpt.com/c/def')),
     ]);
 
     expect((await getStoredConversation(main, 'chatgpt'))?.id).toBe('abc');
-    expect((await getStoredConversation(main, 'claude'))?.id).toBe('def');
+    expect((await getStoredConversation(feature, 'chatgpt'))?.id).toBe('def');
   });
 
   it('does not throw when clearing a conversation that is not stored', async () => {
-    await expect(clearStoredConversation(main, 'gemini')).resolves.toBeUndefined();
+    await expect(clearStoredConversation(main, 'chatgpt')).resolves.toBeUndefined();
   });
 });
 

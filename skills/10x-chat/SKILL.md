@@ -1,6 +1,6 @@
 ---
 name: 10x-chat
-description: Ask another AI model (ChatGPT, Gemini, Claude, Grok, Perplexity, DeepSeek) from the terminal using your logged-in browser — no API key. Use for a second opinion on a bug, cross-model code review, PR review, gated Helix-style development, deep research, or image generation. Load when the user mentions 10x-chat or asks how to use it.
+description: Ask another AI model (ChatGPT) from the terminal using your logged-in browser — no API key. Use for a second opinion on a bug, code review, PR review, gated Helix-style development, deep research, or image generation. Load when the user mentions 10x-chat or asks how to use it.
 ---
 
 # 10x-chat
@@ -9,7 +9,7 @@ description: Ask another AI model (ChatGPT, Gemini, Claude, Grok, Perplexity, De
 
 ## Why it exists
 
-- **No API key, no per-token bill.** It reuses the subscriptions the user already pays for (ChatGPT, Gemini, Claude Pro, etc.).
+- **No API key, no per-token bill.** It reuses the subscription the user already pays for (ChatGPT Pro, etc.).
 - **A different model, not a bigger context window.** The point is a second opinion: a reviewer that did not write the code, a model with different training data, a cross-check before shipping.
 - **One command, scriptable.** Output goes to stdout, so it drops into any agent workflow or CI-ish shell script.
 
@@ -48,12 +48,12 @@ The fork is published under the scoped name `@gazon1/10x-chat`, because the unsc
 
 ```bash
 10x-chat --version
-10x-chat login --status        # login state of every provider
+10x-chat login chatgpt --status   # login state of the provider
 ```
 
-- If a provider is **not logged in**, stop and ask the user to run `10x-chat login <provider>`. It opens a browser window that needs a human. Never try to type credentials, solve a CAPTCHA, or reuse the user's cookies yourself.
-- Providers marked **headed** (`claude`, `perplexity`) need a display. On a headless machine wrap the command: `xvfb-run -a 10x-chat ...`.
-- `chatgpt` and `perplexity` are Cloudflare-protected. An `antibot` failure means a human must solve the challenge in the window that stays open — tell the user, don't retry in a loop.
+- If ChatGPT is **not logged in**, stop and ask the user to run `10x-chat login chatgpt`. It opens a browser window that needs a human. Never try to type credentials, solve a CAPTCHA, or reuse the user's cookies yourself.
+- The ChatGPT browser path runs **headed** by default; on a headless machine wrap the command: `xvfb-run -a 10x-chat ...`. The ChatGPT backend (`chatgpt-use`) runs headless.
+- `chatgpt` is Cloudflare-protected. An `antibot` failure means a human must solve the challenge in the window that stays open — tell the user, don't retry in a loop.
 
 ## Core commands
 
@@ -62,24 +62,21 @@ The fork is published under the scoped name `@gazon1/10x-chat`, because the unsc
 10x-chat chat --provider chatgpt --new-chat \
   -p "Review https://github.com/owner/repo/pull/42 (base <sha>, head <sha>). Report only real problems."
 
-# Fresh conversation (providers other than chatgpt reuse the one stored per repo+branch+provider)
-10x-chat chat --provider claude --new-chat -p "..."
-
-# Ask every chat provider in parallel
-10x-chat chat --all --new-chat -p "..."
+# Fresh conversation (the chatgpt backend starts a new chat on every run)
+10x-chat chat --provider chatgpt --new-chat -p "..."
 
 # Preview exactly what will be sent (no browser)
 10x-chat chat -p "..." --dry-run
 
 # Deep research (minutes, not seconds)
-10x-chat research --provider perplexity --timeout 900000 \
+10x-chat research --provider chatgpt --timeout 900000 \
   -p "..." --save-dir ./notes
 
 # Image generation
-10x-chat image --provider gemini --save-dir ./assets -p "..."
+10x-chat image --provider chatgpt --save-dir ./assets -p "..."
 
 # History and past sessions
-10x-chat history --provider gemini --limit 10
+10x-chat history --provider chatgpt --limit 10
 10x-chat status
 10x-chat session <id> --render
 
@@ -171,8 +168,7 @@ Then ask for the review — the brief carries the PR coordinates, or the compare
 - **A pull request is opened only with the user's word — and it is optional.** If the user wants one, ask: *"The branch `<branch>` has no pull request — may I open one?"* Only after the answer comes `gh pr create --base "$BASE_REF" --head <branch> --title "<title>" --body "<what changed>"`. Without that answer nothing is created — and the review still runs on the branch.
 - **Never commit what you did not read.** Adding everything at once (the all-files flag of `git add`) sweeps in a leftover file, a local config, a `.env` with credentials. Read `git status --short`, add the paths of the change by name, and read the staged diff before the commit.
 - Use `--new-chat` for every independent review; otherwise the same conversation continues and the model remembers the previous verdict. With `--provider chatgpt` the flag is harmless but unnecessary: the ChatGPT backend starts a new chat on every run and cannot continue one (`docs/capability-matrix.md`).
-- `claude` and `perplexity` are the strongest reviewers but run headed. `gemini` is the cheapest reliable headless option.
-- `chat --all` sends the *same* prompt to every chat provider. It is a cross-model second opinion on one question — it does **not** give one prompt per reviewer role. Role-specific reviews need one `--provider` run each.
+- Only ChatGPT is a chat provider now: the reviewer passes of a review all run through the `chatgpt-use` backend, one provider, one backend. A cross-model second opinion is no longer available; a grounded cross-check goes through the `knowledge` provider (`10x-chat knowledge ask`).
 - The reviewer sees what is pushed to `origin`, so the branch must be pushed before asking — when the user asked for the publication. Nothing is attached to the prompt — the reviewer reads the repository itself.
 
 ### 2. Second opinion on a failure
@@ -191,13 +187,16 @@ The reviewer opens the failing file on GitHub itself — paste only the failing 
 ### 3. Cross-validation of a decision
 
 ```bash
-10x-chat chat --all --new-chat -p "Compare PostgreSQL advisory locks and a Redis lock for this use case. Name the failure mode of each." > /tmp/compare.txt
+# Grounded cross-check: the sources of a notebook against the reasoning of the model
+10x-chat knowledge ask --notebook <notebook-id> --question \
+  "Compare PostgreSQL advisory locks and a Redis lock for this use case. Name the failure mode of each." \
+  --json > /tmp/compare.json
 ```
 
 ### 4. Long-form research
 
 ```bash
-10x-chat research --provider perplexity --timeout 900000 \
+10x-chat research --provider chatgpt --timeout 900000 \
   -p "State of the art in browser automation anti-bot evasion in 2026" --save-dir ./docs/notes
 ```
 
@@ -208,7 +207,7 @@ The reviewer opens the failing file on GitHub itself — paste only the failing 
 - **Keep the brief short.** The prompt carries coordinates, the role and the expected output format — not the code. Use `--dry-run` when unsure what will be sent.
 - **Timeout deliberately.** Defaults are in seconds-to-minutes; research and reasoning models need `--timeout 600000`–`900000`. A truncated answer prints a warning — re-run with a larger timeout rather than trusting it.
 - **Conversation reuse is a feature.** Within the same git repo + branch + provider, follow-ups land in the same chat. Use that for "now fix it"; use `--new-chat` for independent judgments.
-- **Exit code 1 means failure**, with a hint printed. `antibot` → ask the user to solve it; `unauthorized` → `10x-chat login <provider>`; `unavailable` → retry later or another provider.
+- **Exit code 1 means failure**, with a hint printed. `antibot` → ask the user to solve it; `unauthorized` → `10x-chat login chatgpt`; `unavailable` → retry later or check the backend.
 - **Never send secrets.** Do not bundle `.env`, keys, tokens, or private customer data. Treat the session like the user's own browser — it is.
 
 ## Providers
@@ -216,20 +215,15 @@ The reviewer opens the failing file on GitHub itself — paste only the failing 
 | Provider | Chat | Image | Research | Default mode | Notes |
 |---|---|---|---|---|---|
 | chatgpt | yes (`chatgpt-use` backend) | DALL-E | yes | the CLI's own window | Cloudflare-protected; strongest general model. `chat` drives the backend, so no conversation is reused and `--headed/--headless` switch to the browser path |
-| gemini | yes | Imagen | yes | headless | Modes: Fast, Thinking (default), Deep Think, Pro via `--model` |
-| claude | yes | no | no | **headed** | Best for code review |
-| grok | yes | yes | no | headless | UI changes often; use `--headed` if flaky |
-| perplexity | yes | no | yes | **headed** | Cloudflare-protected; best for research |
-| deepseek | yes | no | no | headless | `--model deepseek-chat` or `deepseek-reasoner` |
 
-`--headed` / `--headless` override the default. Parallel runs share one Chromium daemon (tabs, ref-counted), so `chat --all` and backgrounded runs are safe.
+`--headed` / `--headless` override the default. Parallel runs share one Chromium daemon (tabs, ref-counted), so backgrounded runs are safe.
 
 ## Delegate (advanced)
 
-For multi-step scripted control from another program, `delegate <provider>` keeps one tab alive and speaks JSONL over stdin/stdout:
+For multi-step scripted control from another program, `delegate chatgpt` keeps one tab alive and speaks JSONL over stdin/stdout:
 
 ```bash
-10x-chat delegate gemini --model Pro <<'EOF'
+10x-chat delegate chatgpt <<'EOF'
 {"id":1,"action":"status"}
 {"id":2,"action":"chat","prompt":"Review this plan."}
 {"id":3,"action":"close"}
@@ -254,9 +248,9 @@ Verify any downloaded ZIP before reporting success: `sha256sum file.zip && unzip
 
 ## Troubleshooting
 
-- **"Not logged in"** → `10x-chat login <provider>` (human required).
+- **"Not logged in"** → `10x-chat login chatgpt` (human required).
 - **Bot challenge** → leave the window open and ask the user to solve it; the clearance is saved for the next run.
 - **Empty or truncated answer** → raise `--timeout`, retry with `--headed`.
-- **Flaky UI** → retry `--headed`; if it persists, the provider's selectors changed — use another provider.
+- **Flaky UI** → retry `--headed`; if it persists, the selectors changed — report it.
 - **Debug artifacts** → `TEN_X_CHAT_BROWSER_DEBUG=1` before the command writes to `~/.10x-chat/debug/`.
 - **Proxy** → `HTTPS_PROXY` / `HTTP_PROXY` / `NO_PROXY`, or the `proxy` section of `~/.10x-chat/config.json`.

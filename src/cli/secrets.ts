@@ -30,12 +30,12 @@ export async function readValue(input: SecretInput = process.stdin): Promise<str
 
 export function createSecretsCommand(): Command {
   const cmd = new Command('secrets')
-    .description('Store credentials (API keys, proxy URLs) outside of the config file')
+    .description('Store credentials outside of the config file')
     .addHelpText(
       'after',
       '\nThe value of a secret is read from stdin or asked for with the echo switched off:\n' +
-        '  10x-chat secrets set openai-key\n' +
-        '  printf %s "$KEY" | 10x-chat secrets set openai-key\n' +
+        '  10x-chat secrets set <name>\n' +
+        '  printf %s "$KEY" | 10x-chat secrets set <name>\n' +
         '\nThe credentials of the proxy are two secrets of the store:\n' +
         '  10x-chat secrets set proxy.username\n' +
         '  10x-chat secrets set proxy.password\n',

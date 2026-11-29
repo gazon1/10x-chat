@@ -90,7 +90,7 @@ async function runMigration(options: { dryRun?: boolean; source?: string; keep?:
   }
 
   // Scan existing isolated profiles
-  const knownProviders = ['chatgpt', 'gemini', 'claude', 'grok', 'perplexity', 'deepseek'];
+  const knownProviders = ['chatgpt'];
   const profiles: ProfileInfo[] = [];
 
   for (const name of knownProviders) {

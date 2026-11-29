@@ -56,7 +56,7 @@ describe('storage state', () => {
 
   it('gives every save its own temp file', () => {
     const statePath = getStorageStatePath();
-    // Parallel saves of one process (chat --all) must not share a temp file.
+    // Parallel saves of one process must not share a temp file.
     expect(tempStatePath(statePath)).not.toBe(tempStatePath(statePath));
   });
 

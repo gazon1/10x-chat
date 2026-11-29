@@ -1,46 +1,15 @@
 import { mkdir, readFile, rename, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { type BrowserProxy, proxyFromEnv } from './browser/proxy.js';
-import { configError, validateConfig } from './config-schema.js';
+import { configError, hasLegacyProviderValue, validateConfig } from './config-schema.js';
 import { getConfigPath } from './paths.js';
-import {
-  getSecretStore,
-  PROXY_PASSWORD_SECRET,
-  PROXY_USERNAME_SECRET,
-  requireSecret,
-} from './secrets.js';
+import { getSecretStore, PROXY_PASSWORD_SECRET, PROXY_USERNAME_SECRET } from './secrets.js';
 import { type AppConfig, DEFAULT_CONFIG } from './types.js';
 
 export { CONFIG_KEYS, validateConfig } from './config-schema.js';
 
 function message(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
-}
-
-/**
- * Check that every secret the config refers to is stored.
- *
- * A reference to a secret that does not exist is a configuration error: the
- * run would fail later with a much worse message. The error names the
- * reference and the provider — never the value of the secret.
- */
-async function validateSecretReferences(
-  config: Partial<AppConfig>,
-  configPath: string,
-): Promise<void> {
-  const store = getSecretStore();
-  const references: [string, string][] = [];
-  for (const [provider, name] of Object.entries(config.providerKeys ?? {})) {
-    references.push([name, `config key "providerKeys.${provider}"`]);
-  }
-
-  for (const [name, context] of references) {
-    try {
-      await requireSecret(store, name, context);
-    } catch (error) {
-      throw configError(configPath, message(error));
-    }
-  }
 }
 
 /**
@@ -59,9 +28,7 @@ async function validateSecretReferences(
 export async function resolveEffectiveProxy(
   env: NodeJS.ProcessEnv = process.env,
 ): Promise<BrowserProxy | null> {
-  // The secret references are not checked here: a missing API key of a
-  // provider must not keep the browser from starting.
-  const config = await loadConfig({ checkSecrets: false });
+  const config = await loadConfig();
 
   if (config.proxy) {
     if (!config.proxy.enabled) return null;
@@ -94,11 +61,8 @@ export async function resolveEffectiveProxy(
  * A missing file yields the built-in defaults — that is the only case that
  * falls back. An unreadable or invalid file is an error that names the file
  * and the problem (see `docs/config-contract.md`).
- *
- * @param options `checkSecrets: false` skips the check of the secret
- *   references — used by the commands that repair the config
  */
-export async function loadConfig(options: { checkSecrets?: boolean } = {}): Promise<AppConfig> {
+export async function loadConfig(): Promise<AppConfig> {
   const configPath = getConfigPath();
 
   let raw: string;
@@ -121,8 +85,12 @@ export async function loadConfig(options: { checkSecrets?: boolean } = {}): Prom
   }
 
   const config = { ...DEFAULT_CONFIG, ...validateConfig(parsed, configPath) };
-  if (options.checkSecrets !== false) {
-    await validateSecretReferences(config, configPath);
+  // A config of a previous version may still name a provider this build
+  // removed: the migration replaces the default with the supported provider
+  // and drops the obsolete provider keys, then persists the file — the next
+  // runs read the migrated values instead of failing on them.
+  if (hasLegacyProviderValue(parsed)) {
+    await saveConfig(config);
   }
   return config;
 }

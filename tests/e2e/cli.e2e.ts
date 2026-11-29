@@ -64,12 +64,12 @@ describe('cli flows', () => {
 
   it('writes and reads the configuration', async () => {
     await withTempHome(async (home) => {
-      const set = await runCli(['config', 'set', 'provider', 'gemini'], { TEN_X_CHAT_HOME: home });
+      const set = await runCli(['config', 'set', 'provider', 'chatgpt'], { TEN_X_CHAT_HOME: home });
       expect(set.code).toBe(0);
 
       const show = await runCli(['config', 'show'], { TEN_X_CHAT_HOME: home });
       expect(show.code).toBe(0);
-      expect(show.output).toContain('"defaultProvider": "gemini"');
+      expect(show.output).toContain('"defaultProvider": "chatgpt"');
     });
   });
 
@@ -109,13 +109,13 @@ describe('cli flows', () => {
       const value = 'sk-do-not-print-me';
       const env = { TEN_X_CHAT_HOME: home };
 
-      const set = await runCli(['secrets', 'set', 'openai-key'], env, value);
+      const set = await runCli(['secrets', 'set', 'proxy.username'], env, value);
       expect(set.code).toBe(0);
       expect(set.output).not.toContain(value);
 
       const list = await runCli(['secrets', 'list'], env);
       expect(list.code).toBe(0);
-      expect(list.output).toContain('openai-key');
+      expect(list.output).toContain('proxy.username');
       expect(list.output).not.toContain(value);
 
       // The secret is still there in the next invocation.
@@ -123,11 +123,11 @@ describe('cli flows', () => {
       expect(show.code).toBe(0);
       expect(show.output).not.toContain(value);
 
-      const remove = await runCli(['secrets', 'remove', 'openai-key'], env);
+      const remove = await runCli(['secrets', 'remove', 'proxy.username'], env);
       expect(remove.code).toBe(0);
 
       const empty = await runCli(['secrets', 'list'], env);
-      expect(empty.output).not.toContain('openai-key');
+      expect(empty.output).not.toContain('proxy.username');
     });
   });
 
@@ -142,7 +142,7 @@ describe('cli flows', () => {
       // of the user — the config file chooses where the secrets live. The
       // environment must not decide it either.
       const result = await runCli(
-        ['secrets', 'set', 'openai-key'],
+        ['secrets', 'set', 'proxy.username'],
         { TEN_X_CHAT_HOME: home, TEN_X_CHAT_CREDENTIAL_STORAGE: undefined },
         'value',
       );
@@ -154,22 +154,22 @@ describe('cli flows', () => {
     });
   });
 
-  it('refuses a config file that refers to a secret that does not exist', async () => {
+  it('migrates a config that still holds provider-key references', async () => {
     await withTempHome(async (home) => {
       const { mkdir, writeFile } = await import('node:fs/promises');
       const path = await import('node:path');
       await mkdir(home, { recursive: true });
       await writeFile(
         path.join(home, 'config.json'),
-        JSON.stringify({ providerKeys: { chatgpt: 'openai-key' } }),
+        JSON.stringify({ defaultProvider: 'chatgpt', providerKeys: { chatgpt: 'openai-key' } }),
       );
 
-      const result = await runCli(['config', 'show'], { TEN_X_CHAT_HOME: home });
-      expect(result.code).toBe(0);
+      const show = await runCli(['config', 'show'], { TEN_X_CHAT_HOME: home });
+      expect(show.code).toBe(0);
+      expect(show.output).not.toContain('providerKeys');
 
       const history = await runCli(['history'], { TEN_X_CHAT_HOME: home });
-      expect(history.code).toBe(1);
-      expect(history.output).toContain('No secret named "openai-key"');
+      expect(history.code).toBe(0);
     });
   });
 
@@ -259,19 +259,7 @@ describe('cli flows', () => {
   });
 });
 
-it('rejects --all with the api transport', async () => {
-  await withTempHome(async (home) => {
-    const result = await runCli(['chat', '-p', 'hi', '--all', '--transport', 'api'], {
-      TEN_X_CHAT_HOME: home,
-    });
-    expect(result.code).toBe(1);
-    expect(result.output).toMatch(
-      /--all.*--transport api|transport api.*--all|browser transport only/i,
-    );
-  });
-});
-
-it('configures proxy and provider key via CLI and shows effective state', async () => {
+it('configures proxy and shows effective state via CLI', async () => {
   await withTempHome(async (home) => {
     const env = { TEN_X_CHAT_HOME: home, TEN_X_CHAT_CREDENTIAL_STORAGE: 'file' };
 
@@ -286,17 +274,23 @@ it('configures proxy and provider key via CLI and shows effective state', async 
     expect(res.code).toBe(0);
 
     const secretValue = 'sk-e2e-do-not-print';
-    res = await runCli(['secrets', 'set', 'deepseek-key'], env, secretValue);
-    expect(res.code).toBe(0);
-    res = await runCli(['config', 'set', 'provider-key', 'deepseek', 'deepseek-key'], env);
+    res = await runCli(['secrets', 'set', 'proxy.username'], env, secretValue);
     expect(res.code).toBe(0);
 
     const show = await runCli(['config', 'show'], env);
     expect(show.code).toBe(0);
-    expect(show.output).toContain('deepseek-key');
+    expect(show.output).toContain('username');
     expect(show.output).toContain('configured');
-    expect(show.output).toContain('browser, api');
     expect(show.output).not.toContain(secretValue);
+  });
+});
+
+it('refuses an unknown backend of the chat command', async () => {
+  await withTempHome(async (home) => {
+    const env = { TEN_X_CHAT_HOME: home };
+    const result = await runCli(['chat', '-p', 'hi', '--backend', 'nope'], env);
+    expect(result.code).toBe(1);
+    expect(result.output).toContain('Unknown backend');
   });
 });
 
@@ -313,22 +307,13 @@ it('rejects proxy URL with embedded credentials via CLI', async () => {
   });
 });
 
-it('rejects --transport api without --provider even when defaultProvider is configured for api', async () => {
+it('refuses a backend that is not there for the chat command', async () => {
   await withTempHome(async (home) => {
-    const { writeFile } = await import('node:fs/promises');
-    const path = await import('node:path');
     const env = { TEN_X_CHAT_HOME: home, TEN_X_CHAT_CREDENTIAL_STORAGE: 'file' };
-    await writeFile(
-      path.join(home, 'config.json'),
-      JSON.stringify({ defaultProvider: 'deepseek', providerKeys: { deepseek: 'deepseek-key' } }),
-    );
-    const set = await runCli(['secrets', 'set', 'deepseek-key'], env, 'sk-test-key');
-    expect(set.code).toBe(0);
 
-    const result = await runCli(['chat', '-p', 'hi', '--transport', 'api'], env);
+    const result = await runCli(['chat', '-p', 'hi', '--backend', 'nope'], env);
     expect(result.code).toBe(1);
-    expect(result.output).toMatch(/requires --provider/i);
-    expect(result.output).not.toContain('sk-test-key');
+    expect(result.output).toContain('Unknown backend');
   });
 });
 
