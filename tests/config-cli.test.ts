@@ -126,33 +126,27 @@ describe('config chatgpt-project', () => {
 });
 
 describe('config show effective state', () => {
-  it('reports provider secret configured/missing and proxy without printing secret values', async () => {
-    const secretValue = 'sk-do-not-print-me';
-    await getSecretStore().set('deepseek-key', secretValue);
+  it('reports the proxy and the credential storage without printing secret values', async () => {
+    const secretValue = 'proxy-user-secret';
     await writeFile(
       path.join(home, 'config.json'),
       JSON.stringify({
-        providerKeys: { deepseek: 'deepseek-key', chatgpt: 'missing-key' },
         proxy: { enabled: true, server: 'http://proxy.example:3128' },
       }),
       'utf-8',
     );
-    await getSecretStore().set('proxy.username', 'proxy-user-secret');
+    await getSecretStore().set('proxy.username', secretValue);
     await getSecretStore().set('proxy.password', 'proxy-pass-secret');
 
     const out = await run(['show']);
-    expect(out).toContain('deepseek');
-    expect(out).toContain('configured');
     expect(out).toContain('chatgpt');
-    expect(out).toContain('missing secret');
     expect(out).toContain('proxy');
     expect(out).toContain('config (enabled)');
     expect(out).toContain('http://proxy.example:3128');
     expect(out).toContain('username=configured');
     expect(out).toContain('password=configured');
-    expect(out).toContain('browser, api');
+    expect(out).toContain('credentialStorage');
     expect(out).not.toContain(secretValue);
-    expect(out).not.toContain('proxy-user-secret');
     expect(out).not.toContain('proxy-pass-secret');
   });
 });

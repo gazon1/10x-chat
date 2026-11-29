@@ -21,12 +21,11 @@ no browser type crosses the seam.
   no `--backend`: it reaches the backend through the registry
   (`plainChatBackend` in [src/backend/registry.ts](../src/backend/registry.ts)).
   The browser provider of ChatGPT stays for `image`, `research`, `login`,
-  `history`, `--all`, and for a `chat` run that asks for the browser.
-- The backend is not a provider and not a transport: `--all`, `--transport`
-  and the browser flags (`--headed`, `--headless`, `--profile`,
-  `--isolated-profile`) are refused with it, not ignored. `--new-chat` is
-  accepted: the run never hands a conversation to the backend, so a new chat
-  is what happens either way.
+  `history`, and for a `chat` run that asks for the browser.
+- The backend is not a provider: the browser flags (`--headed`, `--headless`,
+  `--profile`, `--isolated-profile`) are refused with it, not ignored, and
+  `--new-chat` is accepted: the run never hands a conversation to the backend,
+  so a new chat is what happens either way.
 - The backend drives ChatGPT: the provider of the run is `chatgpt`, and
   another one is refused.
 - The backend saves no image: `--save-images` is refused with it, not ignored.

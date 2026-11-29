@@ -105,19 +105,15 @@ describe('the plain chat of ChatGPT has one path', () => {
     registerBackend(stubBackend(await stubCli(stdout)), 'chatgpt');
   }
 
-  it('serves chatgpt through its backend and leaves the others alone', () => {
+  it('serves chatgpt through its backend', () => {
     expect(plainChatBackend('chatgpt')?.name).toBe('chatgpt-use');
-    expect(plainChatBackend('gemini')).toBeUndefined();
-    expect(plainChatBackend('claude')).toBeUndefined();
-    expect(plainChatBackend('deepseek')).toBeUndefined();
   });
 
-  it('keeps the browser when the run names the browser transport', () => {
-    // `--transport browser` is the caller's choice of a transport: the backend
-    // must not answer a run that named the browser, nor refuse it as if the
-    // option did not apply.
-    expect(wantsBrowser({ prompt: 'hello', transport: 'browser' })).toBe(true);
-    // A run that names no transport keeps the backend.
+  it('keeps the browser when the run asks for the browser', () => {
+    // The browser flags of the command are the caller's choice of a window: the
+    // backend must not answer a run that asks for the browser.
+    expect(wantsBrowser({ prompt: 'hello', headed: true })).toBe(true);
+    // A run that asks for no browser keeps the backend.
     expect(wantsBrowser({ prompt: 'hello' })).toBe(false);
   });
 
@@ -326,24 +322,24 @@ describe('the conversation a backend cannot continue', () => {
   });
 
   it('keeps the stored conversation of a provider whose browser path still reuses it', async () => {
-    // An opt-in backend is a second path beside the browser: the perplexity
-    // conversation belongs to the browser run, which can still reopen it. Only
-    // the backend that serves the provider's plain chat even looks at it.
+    // The backend that serves the plain chat cannot continue a stored
+    // conversation: the loss is named, and the entry stays for the browser run,
+    // which is the only path that can act on it.
     const context = await resolveConversationContext();
-    await saveStoredConversation(context, 'perplexity', {
-      id: 'perplexity-chat',
-      url: 'https://www.perplexity.ai/search/perplexity-chat',
+    await saveStoredConversation(context, 'chatgpt', {
+      id: 'chatgpt-chat',
+      url: 'https://chatgpt.com/c/chatgpt-chat',
       updatedAt: '2026-01-01T00:00:00.000Z',
     });
-    registerBackend(stubBackend(await stubCli(COMPLETED)), 'perplexity');
+    registerBackend(stubBackend(await stubCli(COMPLETED)), 'chatgpt');
     const optIn = stubBackend(await stubCli(COMPLETED));
 
     const output = await printed(() =>
-      runChat({ prompt: 'hello', provider: 'perplexity' }, { backend: optIn }),
+      runChat({ prompt: 'hello', provider: 'chatgpt' }, { backend: optIn }),
     );
 
-    expect(output).not.toMatch(/cannot continue/);
-    expect(await getStoredConversation(context, 'perplexity')).toBeDefined();
+    expect(output).toMatch(/cannot continue the chat chatgpt-chat/);
+    expect(await getStoredConversation(context, 'chatgpt')).toBeDefined();
   });
 
   it('states the same loss through --backend as through --provider', async () => {

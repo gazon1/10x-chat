@@ -7,14 +7,7 @@ import { checkProviderSession, printFailureHint } from '../core/failures.js';
 import { getProvider, isValidProvider } from '../providers/index.js';
 import type { ProfileMode, ProviderName } from '../types.js';
 
-const HISTORY_PROVIDERS: ProviderName[] = [
-  'chatgpt',
-  'gemini',
-  'claude',
-  'grok',
-  'perplexity',
-  'deepseek',
-];
+const HISTORY_PROVIDERS: ProviderName[] = ['chatgpt'];
 
 interface HistoryItem {
   title: string;
@@ -29,41 +22,30 @@ interface HistoryResult {
 
 const HISTORY_URL_HINTS: Partial<Record<ProviderName, RegExp[]>> = {
   chatgpt: [/\/c\//, /chatgpt\.com\/share\//],
-  gemini: [/gemini\.google\.com\/app\//],
-  claude: [/claude\.ai\/chat\//],
-  grok: [/grok\.com\/chat\//],
-  perplexity: [/perplexity\.ai\/(?:search|thread)\//],
-  deepseek: [/deepseek\.com\/a\/chat\//],
 };
 
 const HISTORY_SELECTOR_HINTS: Partial<Record<ProviderName, string>> = {
   chatgpt: '[data-testid^="history-item"], nav a, a',
-  gemini: 'a[data-test-id="conversation"], [data-test-id="conversation"], nav a, a',
-  claude: 'nav a, a[href*="/chat/"], a',
-  grok: 'nav a, a[href*="/chat/"], a',
-  perplexity: 'nav a, a[href*="/search/"], a[href*="/thread/"], a',
-  deepseek: 'nav a, a[href*="/a/chat/"], a',
 };
 
 export function createHistoryCommand(): Command {
   return new Command('history')
     .description('List chat history visible in provider sidebars')
-    .option('--provider <name>', `Provider (${HISTORY_PROVIDERS.join(', ')}, all)`, 'all')
+    .option('--provider <name>', `Provider (${HISTORY_PROVIDERS.join(', ')})`, 'chatgpt')
     .option('--limit <n>', 'Maximum items per provider', '20')
     .option('--headed', 'Show browser window')
     .option('--json', 'Output JSON')
     .option('--profile <name>', 'Use named browser profile')
     .option('--isolated-profile', 'Use per-provider browser profiles')
     .action(async (options) => {
-      const providerOption = String(options.provider ?? 'all');
+      const providerOption = String(options.provider ?? 'chatgpt');
       const limit = Math.max(1, Number.parseInt(options.limit, 10) || 20);
 
       const providers = (() => {
-        if (providerOption === 'all') return HISTORY_PROVIDERS;
         if (!isValidProvider(providerOption) || !HISTORY_PROVIDERS.includes(providerOption)) {
           console.error(
             chalk.red(
-              `Unknown or unsupported provider: ${providerOption}. Use: ${HISTORY_PROVIDERS.join(', ')}, all`,
+              `Unknown or unsupported provider: ${providerOption}. Use: ${HISTORY_PROVIDERS.join(', ')}`,
             ),
           );
           process.exit(1);
@@ -169,15 +151,6 @@ async function revealHistory(
     if (await searchButton.isVisible().catch(() => false)) return;
   }
 
-  if (providerName === 'gemini') {
-    const historyVisible = await page
-      .locator('a[data-test-id="conversation"], [data-test-id="conversation"]')
-      .first()
-      .isVisible()
-      .catch(() => false);
-    if (historyVisible) return;
-  }
-
   const maybeOpenSidebar = page
     .locator(
       [
@@ -202,7 +175,7 @@ async function extractHistoryItems(
   limit: number,
 ): Promise<HistoryItem[]> {
   return page.evaluate(
-    ({ provider, limit: maxItems, selector, urlHints }) => {
+    ({ limit: maxItems, selector, urlHints }) => {
       const normalize = (value: string | null | undefined) =>
         (value ?? '').replace(/\s+/g, ' ').trim();
       const isVisible = (el: Element): boolean => {
@@ -240,12 +213,7 @@ async function extractHistoryItems(
           continue;
         }
 
-        const providerSpecific = (() => {
-          if (provider === 'gemini')
-            return el.getAttribute('data-test-id') === 'conversation' || matchesUrlHint(href);
-          if (provider === 'chatgpt') return matchesUrlHint(href);
-          return matchesUrlHint(href);
-        })();
+        const providerSpecific = matchesUrlHint(href);
         if (!providerSpecific) continue;
 
         const key = href || title.toLowerCase();

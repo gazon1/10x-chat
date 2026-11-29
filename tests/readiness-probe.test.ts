@@ -21,8 +21,8 @@ describe('classifyOutcome', () => {
   it('reports a redirect to the login page as an auth wall, not a provider error', () => {
     const outcome = classifyOutcome({
       status: 200,
-      title: 'Claude',
-      url: 'https://claude.ai/login?from=logout&reauth=1',
+      title: 'ChatGPT',
+      url: 'https://chatgpt.com/auth/login?from=logout&reauth=1',
       composerVisible: false,
       loginVisible: false,
     });
@@ -41,14 +41,14 @@ describe('classifyOutcome', () => {
   });
 
   it('reports a reachable composer as composer-visible', () => {
-    expect(
-      classifyOutcome({ status: 200, title: 'Perplexity', url: 'https://www.perplexity.ai' }),
-    ).toBe('provider-error');
+    expect(classifyOutcome({ status: 200, title: 'ChatGPT', url: 'https://chatgpt.com' })).toBe(
+      'provider-error',
+    );
     expect(
       classifyOutcome({
         status: 200,
-        title: 'Perplexity',
-        url: 'https://www.perplexity.ai',
+        title: 'ChatGPT',
+        url: 'https://chatgpt.com',
         composerVisible: true,
       }),
     ).toBe('composer-visible');
@@ -68,7 +68,7 @@ describe('the paywall of a guest session', () => {
   });
 
   it('does not mistake a real answer for a paywall', () => {
-    expect(SIGNUP_WALL.test('Claude responded: READY')).toBe(false);
+    expect(SIGNUP_WALL.test('ChatGPT responded: READY')).toBe(false);
     expect(SIGNUP_WALL.test('Sign up')).toBe(false);
     expect(SIGNUP_WALL.test('Log in')).toBe(false);
   });

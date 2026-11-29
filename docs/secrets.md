@@ -1,8 +1,7 @@
 # Secrets
 
-The secrets store keeps credentials — provider API keys, the credentials of a
-proxy — **out of `config.json`, out of the command line, out of the logs and
-out of the session files**.
+The secrets store keeps the credentials of the proxy — **out of `config.json`,
+out of the command line, out of the logs and out of the session files**.
 
 The store has two backends:
 
@@ -11,13 +10,14 @@ The store has two backends:
 | **keyring** (the default) | the system keyring — the Secret Service of the desktop session (`gnome-keyring`, `kwallet`, …) |
 | **file** (the fallback) | `~/.10x-chat/secrets.json` (`TEN_X_CHAT_HOME` moves the whole directory), `0600` on Unix |
 
-The name of a secret is what the config file refers to; the value lives only
-in the store.
+The name of a secret is what the store holds; the value lives only in the
+store. The config file never refers to a credential — it holds the settings of
+the run.
 
 ```text
 ~/.10x-chat/
-├── config.json      ← references only: { "providerKeys": { "chatgpt": "openai-key" } }
-└── secrets.json     ← the values (only when the file store is used)
+├── config.json      ← the settings of the run (never a credential)
+└── secrets.json     ← the credentials (only when the file store is used)
 ```
 
 ## The CLI
@@ -27,10 +27,10 @@ table would keep it. It is read from stdin or asked for with the echo switched
 off (the prompt of `@inquirer/prompts`).
 
 ```bash
-10x-chat secrets set openai-key        # asks for the value, input hidden
-printf %s "$KEY" | 10x-chat secrets set openai-key   # or from a pipe
+10x-chat secrets set proxy.username   # asks for the value, input hidden
+printf %s "$KEY" | 10x-chat secrets set proxy.username   # or from a pipe
 10x-chat secrets list                  # the names — never the values
-10x-chat secrets remove openai-key     # delete a secret
+10x-chat secrets remove proxy.username     # delete a secret
 ```
 
 `secrets set` replaces a secret with the same name; `secrets list` prints the
@@ -165,9 +165,9 @@ secret, never its value:
 
 ```text
 The secrets of the file store could not be migrated into the system keyring:
-the keyring already holds a different value for "openai-key". The file is kept
-and the keyring is untouched — remove the secret from the keyring or update
-the file, then try again.
+the keyring already holds a different value for "proxy.username". The file is
+kept and the keyring is untouched — remove the secret from the keyring or
+update the file, then try again.
 ```
 
 A migration that cannot be verified — a keyring that answers with a different
@@ -179,35 +179,6 @@ To keep the secrets in the file, set `credentialStorage: file`.
 A switch back to `file` starts with an **empty** file: the secrets of the
 keyring are not written back into it. Set them again (`10x-chat secrets set …`)
 or read them out of the keyring with `secret-tool` first.
-
-## References in the config file
-
-```json5
-{
-  providerKeys: { chatgpt: 'openai-key' },         // the API key of a provider
-}
-```
-
-| Key | What it refers to |
-|---|---|
-| `providerKeys.<provider>` | The API key of the provider (`chatgpt`, `gemini`, `claude`, `grok`, `perplexity`, `deepseek`) |
-
-It can be written with the CLI:
-
-```bash
-10x-chat config set provider-key chatgpt openai-key
-```
-
-A reference to a secret that is not stored is an error — the run stops with a
-message that names the reference and the provider, never the value:
-
-```text
-Invalid config file ~/.10x-chat/config.json: No secret named "openai-key"
-(config key "providerKeys.chatgpt"). Create it with: 10x-chat secrets set openai-key
-```
-
-`10x-chat config show` prints the references (the names) and never a value.
-Even a value that leaked into another config key is redacted from the output.
 
 ## The proxy
 
@@ -323,17 +294,14 @@ underscores. Repair or delete the file, then set the secret again.
   defined twice`) — the value would depend on the order of the keys of the
   file.
 
-## Rotating and revoking a key
+## Rotating and revoking a credential
 
-1. Create a new key at the provider.
-2. `10x-chat secrets set openai-key` (the value is asked for, hidden).
-3. The next run uses the new key — nothing else has to change, the reference
-   stays the same.
-4. Revoke the old key at the provider.
+1. Create a new credential — for the proxy, when the proxy needs one.
+2. `10x-chat secrets set proxy.username` (the value is asked for, hidden).
+3. The next run uses the new value — nothing else has to change.
+4. Remove the old one: `10x-chat secrets remove proxy.username`.
 
-To remove a key completely: revoke it at the provider, then
-`10x-chat secrets remove openai-key` and
-`10x-chat config unset provider-key chatgpt`. The credentials of the proxy are
-removed with `10x-chat secrets remove proxy.username` and
+To remove a credential completely: delete it from the store with
+`10x-chat secrets remove proxy.username` and
 `10x-chat secrets remove proxy.password`. A missing secret is reported by
 name, never by value.

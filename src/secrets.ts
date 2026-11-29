@@ -23,8 +23,8 @@ export const CREDENTIAL_STORAGE_ENV = 'TEN_X_CHAT_CREDENTIAL_STORAGE';
 /**
  * The secrets store.
  *
- * A secret is a named value (a provider API key, the credentials of the proxy)
- * that must not live in `config.json`, in the command line, in a log or in a
+ * A secret is a named value (the credentials of the proxy) that must not live
+ * in `config.json`, in the command line, in a log or in a
  * session file. The store is deliberately narrow — a list, a read, a write and
  * a delete — so that an OS keychain can replace the file later without
  * touching a single caller.
@@ -617,27 +617,6 @@ async function readConfigFile(): Promise<Partial<AppConfig> | undefined> {
 /** The store of the data directory of this run. */
 export function getSecretStore(options: SecretStoreOptions = {}): SecretStore {
   return new SelectedSecretStore(getSecretsPath(), options);
-}
-
-/**
- * The value of a secret, with an error that names the reference — never the
- * value — when it is missing.
- *
- * @param name the name of the secret
- * @param context what refers to it (e.g. `providerKeys.chatgpt`), for the message
- */
-export async function requireSecret(
-  store: SecretStore,
-  name: string,
-  context: string,
-): Promise<string> {
-  const value = await store.get(name);
-  if (value === undefined) {
-    throw new Error(
-      `No secret named "${name}" (${context}). Create it with: 10x-chat secrets set ${name}`,
-    );
-  }
-  return value;
 }
 
 /**

@@ -1,5 +1,10 @@
 import { validateProxyServer } from './browser/proxy.js';
-import { isValidProvider, listProviders } from './providers/index.js';
+import {
+  isLegacyProviderName,
+  isValidProvider,
+  listProviders,
+  SUPPORTED_PROVIDER,
+} from './providers/index.js';
 import type {
   AppConfig,
   CredentialStorage,
@@ -18,7 +23,10 @@ import type {
 
 /**
  * The keys of the config file. Every other key is an error — a typo like
- * `profile_mod` would otherwise be silently ignored.
+ * `profile_mod` would otherwise be silently ignored. `providerKeys` is kept
+ * as an accepted key only so that a config of a previous version — which
+ * named the API key of a removed provider — is migrated instead of refused;
+ * the migration drops it, because no supported provider consumes an API key.
  */
 export const CONFIG_KEYS = [
   'defaultProvider',
@@ -144,25 +152,51 @@ export function validateConfig(raw: unknown, configPath: string): Partial<AppCon
 
   const config: Partial<AppConfig> = {};
 
+  // A config that migrated its default provider from a removed one also loses
+  // the model of that provider: it may name a model of another provider, and
+  // the run must not be pointed at a model the supported provider does not serve.
+  let migratedFromRemovedProvider = false;
+
   if (parsed.defaultProvider !== undefined) {
-    if (typeof parsed.defaultProvider !== 'string' || !isValidProvider(parsed.defaultProvider)) {
+    const requested = parsed.defaultProvider;
+    if (typeof requested !== 'string') {
       throw configError(
         configPath,
         `"defaultProvider" must be one of: ${listProviders().join(', ')} ` +
-          `(got ${JSON.stringify(parsed.defaultProvider)})`,
+          `(got ${JSON.stringify(requested)})`,
       );
     }
-    config.defaultProvider = parsed.defaultProvider;
+    let provider: ProviderName;
+    if (isValidProvider(requested)) {
+      provider = requested;
+    } else if (isLegacyProviderName(requested)) {
+      // The default of a provider that this build removed is migrated to the
+      // one it supports — a config of a previous version must not become
+      // unusable by the upgrade.
+      provider = SUPPORTED_PROVIDER;
+      migratedFromRemovedProvider = true;
+    } else {
+      throw configError(
+        configPath,
+        `"defaultProvider" must be one of: ${listProviders().join(', ')} ` +
+          `(got ${JSON.stringify(requested)})`,
+      );
+    }
+    config.defaultProvider = provider;
   }
 
   if (parsed.defaultModel !== undefined) {
-    if (typeof parsed.defaultModel !== 'string') {
-      throw configError(
-        configPath,
-        `"defaultModel" must be a string (got ${JSON.stringify(parsed.defaultModel)})`,
-      );
+    if (migratedFromRemovedProvider) {
+      delete config.defaultModel;
+    } else {
+      if (typeof parsed.defaultModel !== 'string') {
+        throw configError(
+          configPath,
+          `"defaultModel" must be a string (got ${JSON.stringify(parsed.defaultModel)})`,
+        );
+      }
+      config.defaultModel = parsed.defaultModel;
     }
-    config.defaultModel = parsed.defaultModel;
   }
 
   if (parsed.defaultTimeoutMs !== undefined) {
@@ -209,24 +243,19 @@ export function validateConfig(raw: unknown, configPath: string): Partial<AppCon
         '"providerKeys" must be an object with the provider names as keys',
       );
     }
-    const providerKeys: Partial<Record<ProviderName, string>> = {};
+    // The API-key surface is gone from the supported providers: the references
+    // of a previous version are checked for shape and then dropped — the
+    // migration persists the drop, so a config of a previous version keeps
+    // loading after the upgrade instead of failing on a credential that no
+    // run consumes any more.
     for (const [provider, secret] of Object.entries(keys)) {
-      if (!isValidProvider(provider)) {
-        throw configError(
-          configPath,
-          `"providerKeys" has an unknown provider "${provider}" ` +
-            `(known providers: ${listProviders().join(', ')})`,
-        );
-      }
       if (typeof secret !== 'string' || !secret.trim()) {
         throw configError(
           configPath,
           `"providerKeys.${provider}" must be the name of a secret (a non-empty string)`,
         );
       }
-      providerKeys[provider as ProviderName] = secret;
     }
-    config.providerKeys = providerKeys;
   }
 
   if (parsed.proxy !== undefined) {
@@ -252,4 +281,26 @@ export function validateConfig(raw: unknown, configPath: string): Partial<AppCon
   }
 
   return config;
+}
+
+/**
+ * Did the parsed config carry a provider that this build removed?
+ *
+ * Such a config is migrated on load — the removed default becomes the
+ * supported provider and the obsolete provider keys are dropped — so a config
+ * of a previous version keeps working after the upgrade instead of failing.
+ */
+export function hasLegacyProviderValue(parsed: unknown): boolean {
+  if (typeof parsed !== 'object' || parsed === null) return false;
+  const raw = parsed as Record<string, unknown>;
+  if (typeof raw.defaultProvider === 'string' && isLegacyProviderName(raw.defaultProvider)) {
+    return true;
+  }
+  const keys = raw.providerKeys;
+  if (typeof keys === 'object' && keys !== null && !Array.isArray(keys)) {
+    // A config that still holds provider-key references is a config of a
+    // previous version: the migration drops them.
+    return true;
+  }
+  return false;
 }

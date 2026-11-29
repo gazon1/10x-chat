@@ -30,7 +30,7 @@ describe('Session store', () => {
   });
 
   it('updates a session', async () => {
-    const meta = await store.createSession('gemini', 'hi');
+    const meta = await store.createSession('chatgpt', 'hi');
     const updated = await store.updateSession(meta.id, { status: 'completed', durationMs: 1234 });
 
     expect(updated.status).toBe('completed');
@@ -39,7 +39,7 @@ describe('Session store', () => {
   });
 
   it('finds a session by a unique prefix', async () => {
-    const meta = await store.createSession('claude', 'hi');
+    const meta = await store.createSession('chatgpt', 'hi');
     const result = await store.getSession(meta.id.slice(0, 8));
     expect(result.meta.id).toBe(meta.id);
   });
@@ -54,7 +54,7 @@ describe('Session store', () => {
         path.join(dir, 'meta.json'),
         JSON.stringify({
           id,
-          provider: 'claude',
+          provider: 'chatgpt',
           promptPreview: 'hi',
           createdAt: new Date().toISOString(),
           updatedAt: new Date().toISOString(),
@@ -72,14 +72,14 @@ describe('Session store', () => {
   });
 
   it('reports a corrupted session instead of swallowing it', async () => {
-    const meta = await store.createSession('grok', 'hi');
+    const meta = await store.createSession('chatgpt', 'hi');
     await writeFile(path.join(tempHome, 'sessions', meta.id, 'meta.json'), '{ broken', 'utf8');
 
     await expect(store.getSession(meta.id)).rejects.toThrow(/Corrupted session/);
   });
 
   it('reports a session whose metadata has no fields', async () => {
-    const meta = await store.createSession('grok', 'hi');
+    const meta = await store.createSession('chatgpt', 'hi');
     await writeFile(
       path.join(tempHome, 'sessions', meta.id, 'meta.json'),
       JSON.stringify({ foo: 'bar' }),
@@ -90,7 +90,7 @@ describe('Session store', () => {
   });
 
   it('reports a session whose metadata is only partly filled', async () => {
-    const meta = await store.createSession('grok', 'hi');
+    const meta = await store.createSession('chatgpt', 'hi');
     // Valid JSON, but the fields that the CLI reads are missing.
     await writeFile(
       path.join(tempHome, 'sessions', meta.id, 'meta.json'),
@@ -102,10 +102,10 @@ describe('Session store', () => {
   });
 
   it('reports a session whose metadata has an unknown provider or status', async () => {
-    const meta = await store.createSession('grok', 'hi');
+    const meta = await store.createSession('chatgpt', 'hi');
     const complete = {
       id: meta.id,
-      provider: 'grok',
+      provider: 'chatgpt',
       promptPreview: 'hi',
       createdAt: new Date().toISOString(),
       updatedAt: new Date().toISOString(),
@@ -128,8 +128,8 @@ describe('Session store', () => {
   });
 
   it('skips a session with incomplete metadata when listing the sessions', async () => {
-    await store.createSession('grok', 'hi');
-    const partial = await store.createSession('grok', 'hi');
+    await store.createSession('chatgpt', 'hi');
+    const partial = await store.createSession('chatgpt', 'hi');
     await writeFile(
       path.join(tempHome, 'sessions', partial.id, 'meta.json'),
       JSON.stringify({ id: partial.id, createdAt: new Date().toISOString() }),
@@ -141,9 +141,32 @@ describe('Session store', () => {
     expect(sessions[0].id).not.toBe(partial.id);
   });
 
+  it('reads a session whose provider was removed from the supported set', async () => {
+    const meta = await store.createSession('chatgpt', 'hi');
+    await writeFile(
+      path.join(tempHome, 'sessions', meta.id, 'meta.json'),
+      JSON.stringify({
+        id: meta.id,
+        provider: 'gemini',
+        promptPreview: 'hi',
+        createdAt: new Date().toISOString(),
+        updatedAt: new Date().toISOString(),
+        status: 'completed',
+      }),
+      'utf8',
+    );
+
+    const result = await store.getSession(meta.id);
+    expect(result.meta.provider as string).toBe('gemini');
+
+    const sessions = await store.listSessions();
+    expect(sessions).toHaveLength(1);
+    expect(sessions[0].provider as string).toBe('gemini');
+  });
+
   it('skips a corrupted session when listing the sessions', async () => {
-    await store.createSession('grok', 'hi');
-    const broken = await store.createSession('grok', 'hi');
+    await store.createSession('chatgpt', 'hi');
+    const broken = await store.createSession('chatgpt', 'hi');
     await writeFile(path.join(tempHome, 'sessions', broken.id, 'meta.json'), '{ broken', 'utf8');
 
     const sessions = await store.listSessions();
@@ -156,9 +179,9 @@ describe('Session store', () => {
   });
 
   it('lists the sessions newest first', async () => {
-    const first = await store.createSession('grok', 'first');
+    const first = await store.createSession('chatgpt', 'first');
     await new Promise((resolve) => setTimeout(resolve, 5));
-    const second = await store.createSession('grok', 'second');
+    const second = await store.createSession('chatgpt', 'second');
 
     const sessions = await store.listSessions();
     expect(sessions[0].id).toBe(second.id);
@@ -166,7 +189,7 @@ describe('Session store', () => {
   });
 
   it('leaves no temporary file behind when the metadata is written', async () => {
-    const meta = await store.createSession('grok', 'hi');
+    const meta = await store.createSession('chatgpt', 'hi');
     const dir = path.join(tempHome, 'sessions', meta.id);
     await mkdir(dir, { recursive: true });
 

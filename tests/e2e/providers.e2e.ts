@@ -2,14 +2,14 @@ import { randomBytes } from 'node:crypto';
 import { describe, expect, it } from 'vitest';
 import { runCli } from './helpers.ts';
 
-const PROVIDERS = ['chatgpt', 'gemini', 'claude', 'grok', 'perplexity', 'deepseek'] as const;
+const PROVIDERS = ['chatgpt'] as const;
 
-const DISPLAY_NAMES = ['ChatGPT', 'Gemini', 'Claude', 'Grok', 'Perplexity', 'DeepSeek'] as const;
+const DISPLAY_NAMES = ['ChatGPT'] as const;
 
 /**
  * The live provider scenarios need a browser and a logged-in profile, so they
  * are opt-in: `TEN_X_CHAT_E2E_PROVIDERS=1` runs every provider, a comma
- * separated list (`chatgpt,gemini`) runs only those.
+ * separated list (`chatgpt`) runs only those.
  *
  * They use the real data directory (`TEN_X_CHAT_HOME`, `~/.10x-chat` by
  * default), because the login lives in the browser profile there.

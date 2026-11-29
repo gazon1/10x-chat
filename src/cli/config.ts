@@ -3,7 +3,6 @@ import { Command } from 'commander';
 import { proxyFromEnv, splitProxyCredentials } from '../browser/proxy.js';
 import { loadConfig, saveConfig } from '../config.js';
 import { getConfigPath } from '../paths.js';
-import { getApiTransport } from '../providers/api/registry.js';
 import { isValidProvider, listProviders } from '../providers/index.js';
 import {
   CREDENTIAL_STORAGE_VALUES,
@@ -25,14 +24,6 @@ async function storedSecretValues(): Promise<string[]> {
   const names = await store.list();
   const values = await Promise.all(names.map((name) => store.get(name)));
   return values.filter((value): value is string => typeof value === 'string');
-}
-
-/** Check that a secret exists — a config file may only refer to a stored secret. */
-async function assertSecretExists(name: string): Promise<void> {
-  const store = getSecretStore();
-  if ((await store.get(name)) === undefined) {
-    throw new Error(`No secret named "${name}". Create it with: 10x-chat secrets set ${name}`);
-  }
 }
 
 function parseBypass(value: string): string[] {
@@ -68,21 +59,6 @@ async function printEffective(config: AppConfig): Promise<void> {
     console.log(`  proxy: ${env ? `environment (${env.server})` : 'none'}`);
   }
 
-  // Provider secret references + transport capability
-  const refs = Object.entries(config.providerKeys ?? {}) as [ProviderName, string][];
-  if (refs.length > 0) {
-    console.log('  providerKeys:');
-    for (const [provider, secret] of refs.sort(([a], [b]) => a.localeCompare(b))) {
-      const state = has(secret)
-        ? chalk.green('configured')
-        : chalk.red(`missing secret "${secret}"`);
-      const transports = getApiTransport(provider) ? 'browser, api' : 'browser';
-      console.log(`    ${provider}: secret=${secret} [${state}] transports=${transports}`);
-    }
-  } else {
-    console.log('  providerKeys: (none)');
-  }
-
   console.log(
     `  credentialStorage: config=${config.credentialStorage ?? 'auto'} actual=${await store.location()}`,
   );
@@ -96,12 +72,12 @@ export function createConfigCommand(): Command {
     .command('show')
     .description('Show stored configuration and effective non-secret state')
     .action(async () => {
-      const config = await loadConfig({ checkSecrets: false });
+      const config = await loadConfig();
       console.log(chalk.bold('Current Configuration\n'));
       console.log(`  ${chalk.dim('file:')} ${getConfigPath()}`);
       console.log();
-      // The config file holds references, not values — but a secret that
-      // leaked into a value must not reach the terminal either.
+      // The config file holds the settings of the run, not a credential —
+      // but a value that leaked into a setting must not reach the terminal.
       const text = redactSecretValues(JSON.stringify(config, null, 2), await storedSecretValues());
       console.log(text);
       await printEffective(config);
@@ -112,12 +88,11 @@ export function createConfigCommand(): Command {
     .description('Set a configuration value')
     .argument(
       '<key>',
-      'Configuration key (provider, model, timeout, headless, profile-mode, provider-key, credential-storage, chatgpt-project)',
+      'Configuration key (provider, model, timeout, headless, profile-mode, credential-storage, chatgpt-project)',
     )
     .argument('<value>', 'Configuration value')
-    .argument('[secret]', 'Name of the secret (for provider-key)')
-    .action(async (key: string, value: string, secret?: string) => {
-      const config = await loadConfig({ checkSecrets: false });
+    .action(async (key: string, value: string) => {
+      const config = await loadConfig();
       const name = normalizeKey(key);
 
       switch (name) {
@@ -184,23 +159,6 @@ export function createConfigCommand(): Command {
           }
           config.chatgptProject = value.trim();
           break;
-        case 'providerkey': {
-          if (!secret) {
-            console.error(
-              chalk.red('Usage: 10x-chat config set provider-key <provider> <secret-name>'),
-            );
-            process.exit(1);
-          }
-          if (!isValidProvider(value)) {
-            console.error(
-              chalk.red(`Invalid provider: ${value} (available: ${listProviders().join(', ')})`),
-            );
-            process.exit(1);
-          }
-          await assertSecretExists(secret);
-          config.providerKeys = { ...config.providerKeys, [value]: secret };
-          break;
-        }
         case 'proxysecret':
           console.error(
             chalk.red(
@@ -214,7 +172,7 @@ export function createConfigCommand(): Command {
           console.error(chalk.red(`Unknown config key: ${key}`));
           console.log(
             chalk.dim(
-              'Available keys: provider, model, timeout, headless, profile-mode, provider-key, credential-storage, chatgpt-project. ' +
+              'Available keys: provider, model, timeout, headless, profile-mode, credential-storage, chatgpt-project. ' +
                 'Use "10x-chat config proxy ..." for proxy settings.',
             ),
           );
@@ -229,39 +187,11 @@ export function createConfigCommand(): Command {
   cmd
     .command('unset')
     .description('Remove a configuration value')
-    .argument(
-      '<key>',
-      'Configuration key (provider-key, credential-storage, proxy, chatgpt-project)',
-    )
-    .argument('[value]', 'Provider (for provider-key)')
-    .action(async (key: string, value?: string) => {
-      const config = await loadConfig({ checkSecrets: false });
+    .argument('<key>', 'Configuration key (credential-storage, proxy, chatgpt-project)')
+    .action(async (key: string) => {
+      const config = await loadConfig();
 
       switch (normalizeKey(key)) {
-        case 'providerkey': {
-          if (!value) {
-            console.error(chalk.red('Usage: 10x-chat config unset provider-key <provider>'));
-            process.exit(1);
-          }
-          if (!isValidProvider(value)) {
-            console.error(
-              chalk.red(`Invalid provider: ${value} (available: ${listProviders().join(', ')})`),
-            );
-            process.exit(1);
-          }
-          const providerKeys = { ...config.providerKeys };
-          if (!providerKeys[value as ProviderName]) {
-            console.error(chalk.red(`No API key is configured for provider "${value}"`));
-            process.exit(1);
-          }
-          delete providerKeys[value as ProviderName];
-          if (Object.keys(providerKeys).length > 0) {
-            config.providerKeys = providerKeys;
-          } else {
-            delete config.providerKeys;
-          }
-          break;
-        }
         case 'credentialstorage':
           delete config.credentialStorage;
           break;
@@ -281,9 +211,7 @@ export function createConfigCommand(): Command {
           break;
         default:
           console.error(chalk.red(`Unknown config key: ${key}`));
-          console.log(
-            chalk.dim('Available keys: provider-key, credential-storage, proxy, chatgpt-project'),
-          );
+          console.log(chalk.dim('Available keys: credential-storage, proxy, chatgpt-project'));
           process.exit(1);
       }
 
@@ -312,7 +240,7 @@ export function createConfigCommand(): Command {
         );
         process.exit(1);
       }
-      const config = await loadConfig({ checkSecrets: false });
+      const config = await loadConfig();
       const bypass =
         options.bypass !== undefined ? parseBypass(options.bypass) : config.proxy?.bypass;
       config.proxy = {
@@ -333,7 +261,7 @@ export function createConfigCommand(): Command {
     .command('disable')
     .description('Disable the proxy without removing its settings (environment is ignored)')
     .action(async () => {
-      const config = await loadConfig({ checkSecrets: false });
+      const config = await loadConfig();
       config.proxy = config.proxy ? { ...config.proxy, enabled: false } : { enabled: false };
       await saveConfig(config);
       console.log(chalk.green('✓ Proxy disabled (environment fallback suppressed)'));
@@ -343,7 +271,7 @@ export function createConfigCommand(): Command {
     .command('clear')
     .description('Remove proxy settings (falls back to environment proxy variables)')
     .action(async () => {
-      const config = await loadConfig({ checkSecrets: false });
+      const config = await loadConfig();
       delete config.proxy;
       await saveConfig(config);
       console.log(chalk.green('✓ Proxy cleared (environment proxy will be used if set)'));

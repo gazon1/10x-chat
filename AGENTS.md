@@ -6,17 +6,14 @@
 
 | Path | What |
 |------|------|
-| `src/providers/` | One file per AI provider (chatgpt, gemini, claude, grok, perplexity, deepseek) |
+| `src/providers/` | The AI provider of the product: ChatGPT (`chatgpt`) |
 | `src/providers/registry.ts` | Provider name → config + actions mapping |
 | `src/providers/submit.ts` | Shared prompt submission helper (composer → type → send) |
-| `src/core/orchestrator.ts` | Single + parallel chat execution (`runChat`, `runChatAll`) |
-| `src/core/api-orchestrator.ts` | The same chat through the HTTP API of a provider (`runApiChat`) |
+| `src/core/orchestrator.ts` | The chat execution (`runChat`) — the plain ChatGPT chat runs through the `chatgpt-use` backend |
 | `src/backend/contract.ts` | The provider-independent backend contract (`AiBackend`: `ask`/`status`/`resume`/`cancel`) |
 | `src/backend/fake.ts` | The deterministic backend of the tests (`createFakeBackend`) |
 | `src/backend/chatgpt-use.ts` | The ChatGPT backend, driven by the `chatgpt-use` CLI (see [docs/chatgpt-use-backend.md](docs/chatgpt-use-backend.md)) |
 | `src/backend/registry.ts` | Backend name → backend mapping, the injection point of the contract |
-| `src/transport/http.ts` | The shared HTTP client of the API transports (honors the effective proxy) |
-| `src/providers/api/` | The API transports of the providers (`registry.ts` maps a provider to its transport) |
 | `src/core/failures.ts` | Bot-challenge detection, failure kinds (`antibot`/`unauthorized`/`unavailable`) |
 | `src/core/polling.ts` | `pollUntilStable` — waits for streamed response to stop changing |
 | `src/core/conversations.ts` | Conversation reuse per git repo + branch: URL extraction, git context, `~/.10x-chat/conversations.json` |
@@ -34,7 +31,7 @@
 | `src/types.ts` | Core types: `ProviderName`, `ProviderConfig`, `ProviderActions`, `ChatOptions` |
 | `src/secrets.ts` | The secrets store: named values in the system keyring or in the file (`0600` on Unix) |
 | `src/keyring.ts` | The adapter of the system keyring (Linux: the Secret Service) |
-| `src/core/credentials.ts` | The proxy and the provider keys of this run (store first, environment second) |
+| `src/config.ts` | The config file and the effective proxy of a run: config file, environment, secrets (`proxy.username` / `proxy.password`) |
 | `src/session/` | Session storage (metadata, bundles, responses) |
 | `tests/` | Vitest unit tests |
 | `tests/e2e/` | End-to-end scenarios: CLI flows (always) and live provider round trips (opt-in) |
@@ -94,8 +91,8 @@ Provider actions implement:
 - **Force-click**: Some providers need `click({ force: true })` to bypass overlay interception
 - **Secrets**: credentials live in the secrets store — the system keyring (the Secret Service of the
   desktop session) or, as a fallback, `~/.10x-chat/secrets.json` (`0600` on Unix), a map of names
-  to values. The config file refers to a secret by name (`providerKeys`); the credentials of the
-  proxy are the two secrets `proxy.username` and `proxy.password`. The value is never an
+  to values. The credentials of the proxy are the two secrets `proxy.username` and
+  `proxy.password`; the config file never carries a credential. The value is never an
   argument of a command, never in a log and never in the config file — see `docs/secrets.md`
 - **The backend of the secrets store**: `credentialStorage` in the config file (`auto` — the
   keyring when it is reachable, the file otherwise; `keyring` — the keyring only; `file` — the
@@ -120,10 +117,8 @@ Provider actions implement:
 - **The input of a secret**: a piped stdin is read as is, a terminal asks with the echo switched
   off (`@inquirer/prompts`, `password()`) — no patching of the private fields of `readline`
 - **Conversation reuse**: `runChat` opens the conversation stored for the current git repo + branch + provider (`~/.10x-chat/conversations.json`), or a new chat when the provider no longer serves it. The repository is identified by its origin URL, so worktrees and clones of one repo share the chat; without a remote the git common dir is used. `--new-chat` forces a new conversation. Every provider baselines its existing turns in `submitPrompt` so the capture does not return the previous answer
-- **Model selection**: Orchestrator calls `selectModel()` before `submitPrompt()` if the provider implements it. Model resolved from `--model` flag → `defaultModel` of the config file → `provider.config.defaultModel` (chat commands only). Gemini supports modes: Fast, Thinking (default), Pro. ChatGPT's current UI has no picker; `selectModel` probes briefly and keeps the current model
-- **The transport**: `--transport browser|api` (the browser is the default). The API transport (`src/core/api-orchestrator.ts`) sends the prompt to the HTTP API of the provider with the key of `providerKeys.<provider>` — no browser, no login check, no profile. A capability the transport does not have (attachments, streaming, cancellation) is **rejected**, never ignored. The key never reaches an error message (`redactSecretValues`) — see `docs/transports.md`
-- **The `--backend` option**: `chat --backend <name>` runs a chat through a backend of the registry (`src/backend/registry.ts`) instead of a browser — `chatgpt-use` and the `chrome-use-perplexity` POC today. A backend is not a provider and not a transport: `--all`, `--transport` and the browser flags are refused with it. `--new-chat` is accepted (a backend run hands no conversation, so a new chat is what happens either way)
-- **The plain ChatGPT chat is served by its backend**: `plainChatBackend()` in the registry maps `chatgpt` → `chatgpt-use`, and `runChat` takes that path unless the run asks for the browser itself (`wantsBrowser()`: `--headed`/`--headless`/`--profile`/`--isolated-profile`/`--save-images`, or `--all`, which passes `providers` down). No other provider is routed this way — a new one is an entry in that map, never "any registered backend". The cost is deliberate: the backend cannot continue a conversation (`conversationReuse: false`), so a stored conversation is named and **kept** (`announceUncontinuableConversation`: the browser path still reopens it) and a request that names one is `rejected` with `not_submitted` — never a silent new chat. The gain is `cancellation: true`, which no browser provider has. Recorded in `docs/capability-matrix.md` and `docs/playwright-inventory.md`
+- **Model selection**: Orchestrator calls `selectModel()` before `submitPrompt()` if the provider implements it. Model resolved from `--model` flag → `defaultModel` of the config file → `provider.config.defaultModel` (chat commands only). ChatGPT's current UI has no picker; `selectModel` probes briefly and keeps the current model
+- **The chat path**: the browser is the default; the plain ChatGPT chat is served by the `chatgpt-use` backend (`plainChatBackend()` in the registry maps `chatgpt` → `chatgpt-use`, and `runChat` takes that path unless the run asks for the browser itself (`wantsBrowser()`: `--headed`/`--headless`/`--profile`/`--isolated-profile`/`--save-images`). No other provider is routed this way — a new one is an entry in that map, never "any registered backend". The cost is deliberate: the backend cannot continue a conversation (`conversationReuse: false`), so a stored conversation is named and **kept** (`announceUncontinuableConversation`: the browser path still reopens it) and a request that names one is `rejected` with `not_submitted` — never a silent new chat. The gain is `cancellation: true`, which no browser provider has. Recorded in `docs/capability-matrix.md` and `docs/playwright-inventory.md`
 - **The ChatGPT backend**: `src/backend/chatgpt-use.ts` drives the `chatgpt-use` CLI instead of a browser: the CLI owns the window of ChatGPT, its JSON envelope is validated, and the receipt of the CLI (`--request-id`) is the record of a request — an unknown submission state is never a retry. The busy policy: the asks of one process run one after the other, another process is refused by the CLI (`--busy fail`) and becomes a `busy` failure. See [docs/chatgpt-use-backend.md](docs/chatgpt-use-backend.md)
 - **The backend contract**: `src/backend/contract.ts` is the provider-independent seam — `ask`, `status`, `resume`, `cancel` over typed requests, responses and failures, without a page, a selector or a session. A failure is never an empty answer: the submission state (`not_submitted`/`submitted`/`unknown`) and the failure kind (`busy`/`unavailable`/`timeout`/`invalid_output`/`cancelled`/`unknown_submission`/`rejected`) say what happened. An empty answer is not a success either — it is `invalid_output`. `runChat(options, { backend })` runs a chat through it instead of a browser. Only the plain ChatGPT chat is migrated so far (`plainChatBackend`); every other provider still runs through the browser — the capabilities of each are in `docs/capability-matrix.md`. A backend declares `structuredOutput: true` when it answers a schema-requesting request with a **validated** structured result; the review pipeline refuses a backend without it before it asks anything
 - **The session and the schema of a request**: the contract of the backend carries two request fields for ChatGPT — `chatgptSession` (the chrome-use session, passed as `chatgpt-use --session <id>`) and `outputSchema` (a JSON Schema file, passed as `chatgpt-use --output-schema <path>`). The values are argv elements, never a shell string, and they are validated before the process starts (not empty, no leading `-`, no control character). The session is **context isolation, not a throughput pool**: the queue is keyed by the CLI command and the account still runs one turn at a time. The schema is the upstream contract — the CLI validates the answer of the model, and the adapter hands the validated value over as `BackendResponse.structured`; 10x-chat never scrapes JSON out of free text for such a request. The compatibility of the installed CLI is checked before a request that needs a flag: a flag the CLI does not advertise, or a version outside the supported `0.1.x` line, is a `rejected` failure that names the flag and the version. A schema failure upstream is an explicit `invalid_output` (the upstream kind is kept in `BackendFailure.upstreamKind`) and is never resubmitted. See [docs/chatgpt-use-backend.md](docs/chatgpt-use-backend.md)

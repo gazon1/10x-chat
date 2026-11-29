@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { mkdir, readdir, readFile, rename, rm, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { getSessionDir, getSessionsDir } from '../paths.js';
-import { isValidProvider } from '../providers/index.js';
+import { isLegacyProviderName, isValidProvider } from '../providers/index.js';
 import type { ProviderName, SessionMeta, SessionResult, SessionStatus } from '../types.js';
 
 const SESSION_STATUSES: readonly SessionStatus[] = [
@@ -60,7 +60,10 @@ function isValidSessionMeta(value: unknown): value is SessionMeta {
   const meta = value as Partial<SessionMeta>;
 
   if (typeof meta.id !== 'string' || meta.id === '') return false;
-  if (typeof meta.provider !== 'string' || !isValidProvider(meta.provider)) return false;
+  if (typeof meta.provider !== 'string') return false;
+  // A session of a provider that this build removed is still history: it is
+  // read, never answered — only the supported providers are offered for a run.
+  if (!isValidProvider(meta.provider) && !isLegacyProviderName(meta.provider)) return false;
   if (typeof meta.promptPreview !== 'string') return false;
   if (typeof meta.status !== 'string' || !SESSION_STATUSES.includes(meta.status)) return false;
   if (typeof meta.createdAt !== 'string' || Number.isNaN(Date.parse(meta.createdAt))) return false;

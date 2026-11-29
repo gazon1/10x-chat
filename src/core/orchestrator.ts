@@ -8,7 +8,6 @@ import { loadConfig } from '../config.js';
 import { getProvider } from '../providers/index.js';
 import { createSession, saveBundle, saveResponse, updateSession } from '../session/index.js';
 import type { CapturedResponse, ChatOptions, GeneratedImage, ProviderName } from '../types.js';
-import { type ApiChatDeps, resolveTransport, runApiChat } from './api-orchestrator.js';
 import { runBackendChat } from './backend-runner.js';
 import { buildBundle } from './bundle.js';
 import {
@@ -20,7 +19,6 @@ import {
   type StoredConversation,
   storeCurrentConversation,
 } from './conversations.js';
-import type { FailureKind } from './failures.js';
 import {
   ContextWindowFullError,
   checkProviderSession,
@@ -58,16 +56,6 @@ function commonPrefixLength(left: string, right: string): number {
   return index;
 }
 
-/** Providers supported by chat --all (excludes special-purpose providers). */
-const CHAT_PROVIDERS: ProviderName[] = [
-  'chatgpt',
-  'gemini',
-  'claude',
-  'grok',
-  'perplexity',
-  'deepseek',
-];
-
 export interface ChatResult {
   sessionId: string;
   provider: ProviderName;
@@ -88,7 +76,7 @@ export interface ChatResult {
  * The backend is the seam: a run with a backend never touches a browser.
  * Without one, the provider path of the browser runs as before.
  */
-export interface ChatDeps extends ApiChatDeps {
+export interface ChatDeps {
   /** The backend of the run — the provider path is not used when it is set. */
   backend?: AiBackend;
 }
@@ -96,12 +84,11 @@ export interface ChatDeps extends ApiChatDeps {
 /**
  * Does the run ask for the browser itself?
  *
- * The browser knobs decide the window of a provider, an explicit transport is
- * the caller's choice of a transport, image output is not a capability of any
- * backend today (`imageOutput: false`), and `--all` runs the providers side by
- * side — things a backend cannot serve. A run that asks for one of them keeps
- * the browser path; nothing is silently dropped or silently replaced. A
- * backend of the same provider is still reachable through `--backend`.
+ * The browser knobs decide the window of a provider, the image output is not a
+ * capability of every backend, and the flags of a browser are refused by a
+ * backend run. A run that asks for one of them keeps the browser path;
+ * nothing is silently dropped or silently replaced. A backend of the same
+ * provider is still reachable through `--backend`.
  */
 export function wantsBrowser(options: ChatOptions): boolean {
   return Boolean(
@@ -109,11 +96,7 @@ export function wantsBrowser(options: ChatOptions): boolean {
       options.headless ||
       options.profile ||
       options.isolatedProfile ||
-      options.saveImages ||
-      // `--transport browser` names the transport: a run that named the
-      // browser must not be answered by a backend.
-      options.transport === 'browser' ||
-      (options.providers && options.providers.length > 0),
+      options.saveImages,
   );
 }
 
@@ -126,18 +109,11 @@ export function wantsBrowser(options: ChatOptions): boolean {
  * 5. Capture the response
  * 6. Save session
  *
- * With `--transport api` the prompt goes to the HTTP API of the provider
- * instead: no browser, no login check, the API key of the secrets store.
- *
  * With a backend the prompt goes to that backend: no browser, no provider.
  */
 export async function runChat(options: ChatOptions, deps: ChatDeps = {}): Promise<ChatResult> {
   if (deps.backend) {
     return runBackendChat(options, deps.backend);
-  }
-
-  if (resolveTransport(options) === 'api') {
-    return runApiChat(options, deps);
   }
 
   const config = await loadConfig();
@@ -146,8 +122,8 @@ export async function runChat(options: ChatOptions, deps: ChatDeps = {}): Promis
 
   // The plain chat of a provider has one implementation: its backend. A run
   // that asks for the browser itself keeps the browser path — the backend
-  // owns its own window, so its flags and its parallel form (`--all`) do not
-  // apply to it. See docs/capability-matrix.md.
+  // owns its own window, so its flags do not apply to it. See
+  // docs/capability-matrix.md.
   if (!wantsBrowser(options)) {
     const backend = plainChatBackend(providerName);
     if (backend) {
@@ -641,47 +617,4 @@ export async function runChat(options: ChatOptions, deps: ChatDeps = {}): Promis
   } finally {
     await browser.close();
   }
-}
-
-export interface ChatAllResult {
-  provider: ProviderName;
-  result?: ChatResult;
-  error?: string;
-  /** The kind of the failure — the CLI turns it into a hint. */
-  kind?: FailureKind;
-}
-
-/** The result of a provider that failed in a parallel run. */
-export function failedChatAllResult(provider: ProviderName, error: unknown): ChatAllResult {
-  return {
-    provider,
-    error: error instanceof Error ? error.message : String(error),
-    kind: failureKind(error),
-  };
-}
-
-/**
- * Run the same prompt against multiple providers in parallel.
- * Uses the shared browser daemon — all providers reuse one Chromium process.
- */
-export async function runChatAll(options: ChatOptions): Promise<ChatAllResult[]> {
-  const targets = options.providers ?? CHAT_PROVIDERS;
-
-  console.log(chalk.bold.blue(`\n🚀 Sending to ${targets.length} providers in parallel...\n`));
-
-  const tasks = targets.map(async (provider): Promise<ChatAllResult> => {
-    try {
-      // The parallel run is a browser run: every target keeps the browser
-      // path, also a provider whose plain chat is served by a backend.
-      const result = await runChat({ ...options, provider, providers: targets });
-      return { provider, result };
-    } catch (error) {
-      return failedChatAllResult(provider, error);
-    }
-  });
-
-  // Each task catches its own errors and resolves to a ChatAllResult, so it
-  // never rejects — Promise.all preserves per-provider error attribution
-  // (the previous Promise.allSettled fallback hard-coded provider: 'chatgpt').
-  return Promise.all(tasks);
 }

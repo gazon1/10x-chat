@@ -637,13 +637,6 @@ describe('Chat through the backend contract', () => {
     ).rejects.toThrow('does not use a browser');
   });
 
-  it('rejects the options a backend run cannot honour', async () => {
-    const backend = createFakeBackend();
-    await expect(
-      runChat({ prompt: 'hello', provider: 'chatgpt', transport: 'api' }, { backend }),
-    ).rejects.toThrow('is not a transport');
-  });
-
   it('treats --new-chat as what a backend run always does', async () => {
     // The run hands no conversation to the backend, so a new chat is the
     // outcome with or without the flag — it must not fail the run.
@@ -724,14 +717,15 @@ describe('Chat through the backend contract', () => {
     expect(backendFailureKind(error)).toBe('invalid_output');
   });
 
-  it('refuses a provider the backend does not drive', async () => {
-    // The backend drives ChatGPT: the session of the run must not claim
-    // another provider.
+  it('answers a run of the provider the backend drives', async () => {
+    // The backend drives ChatGPT: a run of ChatGPT may go through it, and the
+    // session of the run claims the provider that answered.
     const backend = registerBackend({ ...recordingBackend([]), name: 'driven-backend' }, 'chatgpt');
 
-    await expect(runChat({ prompt: 'hello', provider: 'gemini' }, { backend })).rejects.toThrow(
-      /drives chatgpt/,
-    );
+    const result = await runChat({ prompt: 'hello', provider: 'chatgpt' }, { backend });
+    expect(result.provider).toBe('chatgpt');
+    expect(result.backend).toBe('driven-backend');
+    expect(result.response).toContain('Fake answer for: hello');
   });
 
   it('gives a backend the directory of the images it has to save', async () => {

@@ -52,8 +52,7 @@ export async function runBackendChat(
   }
   const provider = options.provider ?? backendProvider ?? config.defaultProvider;
 
-  // A capability the backend does not have is rejected, never ignored — the
-  // same rule the API transport follows.
+  // A capability the backend does not have is rejected, never ignored.
   if (options.attach && options.attach.length > 0 && !backend.capabilities.attachments) {
     throw new Error(`The backend '${backend.name}' does not support attachments.`);
   }
@@ -72,15 +71,6 @@ export async function runBackendChat(
         'the browser flags (--headed, --headless, --profile, --isolated-profile) do not apply.',
     );
   }
-  // A backend is no transport: the option that asks for one is refused, not
-  // ignored. `newChat` is not refused — the run hands no conversation to the
-  // backend, so a new chat is what happens whether the flag is there or not.
-  if (options.transport) {
-    throw new Error(
-      `The backend '${backend.name}' is not a transport — the option 'transport' does not apply.`,
-    );
-  }
-
   const attachments =
     options.attach && options.attach.length > 0 ? await resolveAttachPaths(options.attach) : [];
 
@@ -284,9 +274,8 @@ async function announceUncontinuableConversation(
   backend: AiBackend,
 ): Promise<void> {
   if (options.newChat || backend.capabilities.conversationReuse) return;
-  // Only the backend that serves the provider's plain chat looks here. An
-  // opt-in backend (`--backend chrome-use-perplexity`) is a second path beside
-  // the browser and says nothing about the conversation of it.
+  // Only the backend that serves the provider's plain chat looks here. The
+  // browser path still continues the stored conversation of the provider.
   if (plainChatBackend(providerName)?.name !== backend.name) return;
   const context = await resolveConversationContext();
   const stored = await getStoredConversation(context, providerName).catch(() => undefined);

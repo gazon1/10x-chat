@@ -218,7 +218,7 @@ If you find nothing blocking, say so. Do not invent problems, and do not rewrite
 
 Fill every placeholder with the coordinates of the target of step 6: for target **A** the pull request coordinates, for target **B** the base and head SHA and the compare URL. **A pull request is never a precondition** — the review of a pushed branch runs exactly the same way.
 
-Use a second provider for the same checkpoint when the change is risky — two independent adversarial reviews catch more than one twice. `chat --all` sends the *same* prompt to every provider, so it works here as a second opinion on one role, but not as role-specific reviews.
+Use a second independent review — a second adversarial reviewer conversation — for the same checkpoint when the change is risky: two independent adversarial reviews catch more than one twice. There is no cross-provider fan-out any more (the product supports a single chat provider, ChatGPT), so a second opinion within that provider is another reviewer conversation, not a parallel split of one prompt.
 
 **A full context window is not a failed review.** When the conversation runs out of context (ChatGPT shows a banner with a "Continue in a new chat" button), 10x-chat continues in a new chat with an automatic summary of the old one and asks there — the same conversation, a fresh window. The new chat stays bound to the same repository and branch, so the following checkpoint appends to it. Treat the answer as the answer of that reviewer; never restart a role because the chat was continued.
 

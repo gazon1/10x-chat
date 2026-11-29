@@ -18,6 +18,12 @@
  * @property {string} login the login wall of the provider
  */
 
+/**
+ * The supported chat surface of the product (issue #126): the single provider
+ * ChatGPT, driven by the `chatgpt-use` backend.
+ *
+ * The matrix of the readiness harness measures that provider only.
+ */
 /** @type {Provider[]} */
 export const PROVIDERS = [
   {
@@ -33,38 +39,6 @@ export const PROVIDERS = [
     response:
       '[data-conversation-role="assistant"], [data-message-author-role="assistant"], .agent-turn',
     login: 'button:has-text("Log in"), button:has-text("Sign up")',
-  },
-  {
-    name: 'gemini',
-    url: 'https://gemini.google.com/app',
-    runs: 10,
-    cloudflare: false,
-    composer: '.ql-editor[contenteditable="true"], div[role="textbox"][aria-label*="Enter"]',
-    send: 'button.send-button, button[aria-label="Send message"]',
-    // One DOM level: the text of the answer. The container `model-response`
-    // holds the answer as `message-content` as well — a selector that matches
-    // both counts every answer twice.
-    response: 'model-response .model-response-text',
-    login: 'a:has-text("Sign in")',
-  },
-  {
-    name: 'claude',
-    url: 'https://claude.ai/new',
-    runs: 10,
-    cloudflare: false,
-    // The composer is the ProseMirror textbox. The UI also keeps a hidden
-    // TEXTAREA (the same enterkeyhint) that comes first in the DOM under
-    // Firefox — filling that one silently loses the prompt, so the textbox
-    // is addressed explicitly.
-    composer:
-      'div.ProseMirror[contenteditable="true"][role="textbox"], div[contenteditable="true"][role="textbox"], div[enterkeyhint="enter"][role="textbox"]',
-    send: 'button[aria-label="Send message"], button[aria-label*="Send"], button[type="submit"]',
-    // The current Claude UI marks the assistant turn with
-    // data-testid="assistant-message"; the answer text itself lives in
-    // [data-perf-reply-text] inside it. The user turn is
-    // [data-testid="user-message"].
-    response: '[data-testid="assistant-message"], [data-cds="AssistantMessage"]',
-    login: 'button:has-text("Log in")',
   },
 ];
 

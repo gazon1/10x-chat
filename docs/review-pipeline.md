@@ -769,13 +769,12 @@ the answer of the request it lost, but it never repeats the question.
 
 The **queue wait** belongs to the backend, not to the pipeline: only a backend
 that runs one request at a time knows when a request reached the front of its
-queue. `chatgpt-use` and `chrome-use-perplexity` stamp the wait on the answer
-and on the failure; a backend without a queue reports nothing, and the step
-keeps the field absent rather than claiming a wait of zero. The time the
-provider really worked is `durationMs - queueWaitMs`. Queued requests that are
-cancelled before start are marked `cancelled`/`not_submitted`; active
-cancellation depends on backend support and is never blindly retried when
-submission state is unknown.
+queue. `chatgpt-use` stamps the wait on the answer and on the failure; a backend
+without a queue reports nothing, and the step keeps the field absent rather than
+claiming a wait of zero. The time the provider really worked is
+`durationMs - queueWaitMs`. Queued requests that are cancelled before start are
+marked `cancelled`/`not_submitted`; active cancellation depends on backend
+support and is never blindly retried when submission state is unknown.
 
 The run itself names what answered it: `backend` in `review.json` carries the
 backend, its provider and the model. A run recorded before this existed has
