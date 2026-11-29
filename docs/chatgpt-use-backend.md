@@ -99,6 +99,44 @@ chatgpt-use ask --json --request-id <id> --busy fail [--model <level>] \
   The name is resolved from `~/.chatgpt-use/projects.json` before the CLI runs;
   an unresolved name is a `rejected` failure and the CLI is not started.
 
+## The session and the output schema
+
+Two request fields of the contract reach the CLI as flags of the request:
+
+| The field of the contract | The flag of the CLI | What it means |
+| --- | --- | --- |
+| `chatgptSession` | `--session <id>` | The chrome-use session (the tab of the browser of the CLI) the turn runs in. |
+| `outputSchema` | `--output-schema <path>` | A JSON Schema file: the CLI validates the answer of the model against it. |
+
+- **The values are argv elements, never a shell string.** They are validated
+  before the process starts: a value that is empty, that starts with `-` (it
+  would be read as a flag) or that carries a control character is a `rejected`
+  failure with `not_submitted` — the CLI is never started.
+- **The session is a context boundary, not a concurrency pool.** Two requests
+  with distinct sessions still run one turn at a time on one account: the
+  in-process queue is keyed by the CLI command and the CLI itself refuses a
+  second turn (`--busy fail`). A distinct session buys a distinct tab (a
+  separate context of the conversation), never a second simultaneous turn.
+- **The schema is the upstream contract.** 10x-chat does not define a second
+  schema DSL: the value is a path to a JSON Schema file, and the CLI validates
+  the answer of the model against it. When the request asks for a schema, the
+  adapter consumes the **validated** result of the envelope
+  (`result.structured`, `result.value` or — the shape of chatgpt-use 0.1.0 —
+  `result.text`) and hands it to the caller as `BackendResponse.structured`.
+  10x-chat never scrapes JSON out of Markdown or free text for such a request.
+- **The compatibility of the CLI is checked, not assumed.** Before a request
+  that needs `--session` or `--output-schema` starts, the adapter reads
+  `chatgpt-use <subcommand> --help` and `chatgpt-use --version`: a flag the
+  installed CLI does not advertise, or a version outside the supported
+  `0.1.x` line, is a `rejected` failure that names the flag, the detected
+  version and the command that upgrades the CLI. Nothing is sent in that case.
+- **A schema failure is explicit and never retried.** The upstream statuses
+  `schema_violation`, `schema_error` and `unparseable` become the contract kind
+  `invalid_output` with the upstream kind kept in `BackendFailure.upstreamKind`;
+  `incomplete` stays a `timeout`. The request reached the model, so it is
+  never sent again — a retry is an explicit orchestration decision with a new
+  request id.
+
 ## The envelope
 
 ```json

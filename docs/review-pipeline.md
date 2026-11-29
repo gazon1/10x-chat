@@ -586,6 +586,46 @@ Issue that changed in the meantime makes the run incomplete: a review of
 stale requirements is never an approval, and the report says that the
 requirements drifted.
 
+## The session of a run
+
+A review that has a governing Issue runs its requests in **one ChatGPT
+session per Issue**: the reviewers, the verification and the assessment of
+that Issue share it, so the context of one Issue never mixes with the context
+of another one.
+
+- The id is derived from the run, the repository and the Issue:
+  `10x-review-<run-id>-i<issue>-<sha256-prefix>`. It is deterministic
+  (the same run and Issue always produce it) and collision-resistant (the
+  digest covers the run id, the repository and the Issue number).
+- Different Issues get different sessions, and a new run gets a new session,
+  because the run id is part of the digest.
+- The session is written into the run metadata (`review.json`), so a resume or
+  a cancel of the run targets the session of the original run.
+- `--chatgpt-session <id>` overrides the generated id for the whole run. It is
+  an explicit override of the session and **not** a review profile: the two
+  options are unrelated, and `--profile` keeps its own meaning.
+- The session is **context isolation, not throughput**: the ChatGPT account
+  still runs one turn at a time (see
+  [chatgpt-use-backend.md](chatgpt-use-backend.md#the-session-and-the-output-schema)).
+
+## The structured answers of the stages
+
+The reviewer, verification and assessment stages ask for a **structured
+answer**: the request carries a stage-specific JSON Schema
+([src/pipeline/schemas.ts](../src/pipeline/schemas.ts)), the CLI validates the
+answer of the model against it, and the pipeline reads the validated value.
+
+- The reviewer stage answers with the findings and the decisions, the
+  verification stage with the verdicts and the assessment stage with the
+  recommendations. The schemas reuse the shapes of the domain types of the
+  pipeline ([src/pipeline/types.ts](../src/pipeline/types.ts)).
+- A stage that asks for a schema **never** extracts JSON from free-form text:
+  there is no fence-stripping, no repair of malformed JSON and no second
+  extraction pipeline. The text parsing stays only as the fallback for a
+  backend that answers without a structured result.
+- A schema failure upstream is an explicit failure of the step: the run says
+  which stage failed and why, and the request is never sent again.
+
 ## The report
 
 The report is the one of
