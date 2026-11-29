@@ -2,6 +2,7 @@ import { mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { CHATGPT_DEFAULT_MODEL } from '../src/backend/chatgpt-use.js';
 import { SUBMISSIONS_OF_FAILURE, withQueueWait } from '../src/backend/contract.js';
 import {
   type AiBackend,
@@ -17,8 +18,8 @@ import {
   registerBackend,
   resetBackends,
 } from '../src/backend/index.js';
-import { runChat } from '../src/core/orchestrator.js';
-import { CHATGPT_CONFIG } from '../src/providers/chatgpt.js';
+import { runChat } from '../src/core/backend-runner.js';
+import { hasInterruptHandler, runInterruptHandler } from '../src/core/interrupt.js';
 import { getSession, listSessions, saveBundle, saveResponse } from '../src/session/index.js';
 
 vi.mock('../src/session/index.js', async (importOriginal) => {
@@ -569,7 +570,7 @@ describe('Chat through the backend contract', () => {
       { prompt: 'hello', provider: 'chatgpt' },
       { backend: recordingBackend(requests) },
     );
-    expect(requests[0].model).toBe(CHATGPT_CONFIG.defaultModel);
+    expect(requests[0].model).toBe(CHATGPT_DEFAULT_MODEL);
   });
 
   it('passes an interrupt to the backend it advertises cancellation for', async () => {
@@ -581,8 +582,7 @@ describe('Chat through the backend contract', () => {
       ...base,
       ask: async (request) => {
         // The interrupt arrives while the request is in flight.
-        process.emit('SIGINT');
-        await Promise.resolve();
+        await runInterruptHandler();
         return base.ask(request);
       },
       cancel: async (requestId) => {
@@ -595,8 +595,8 @@ describe('Chat through the backend contract', () => {
 
     // The interrupt reached the backend, with the id of this run.
     expect(cancelled).toEqual([result.sessionId]);
-    // The listener does not outlive the run.
-    expect(process.listenerCount('SIGINT')).toBe(0);
+    // The handler does not outlive the run.
+    expect(hasInterruptHandler()).toBe(false);
   });
 
   it('does not cancel a backend that cannot cancel', async () => {
@@ -606,8 +606,8 @@ describe('Chat through the backend contract', () => {
       ...base,
       capabilities: { ...base.capabilities, cancellation: false },
       ask: async (request) => {
-        process.emit('SIGINT');
-        await Promise.resolve();
+        // The interrupt arrives while the request is in flight.
+        await runInterruptHandler();
         return base.ask(request);
       },
       cancel,
@@ -615,6 +615,9 @@ describe('Chat through the backend contract', () => {
 
     await runChat({ prompt: 'hello', provider: 'chatgpt' }, { backend });
     expect(cancel).not.toHaveBeenCalled();
+    // A backend that cannot cancel has nothing to hand the interrupt to: the
+    // command line leaves the process at once.
+    expect(hasInterruptHandler()).toBe(false);
   });
 
   it('fails the session when the backend throws', async () => {
@@ -630,13 +633,6 @@ describe('Chat through the backend contract', () => {
     ).rejects.toThrow('the backend exploded');
   });
 
-  it('rejects the browser flags — a backend run uses no browser', async () => {
-    const backend = createFakeBackend();
-    await expect(
-      runChat({ prompt: 'hello', provider: 'chatgpt', headed: true }, { backend }),
-    ).rejects.toThrow('does not use a browser');
-  });
-
   it('treats --new-chat as what a backend run always does', async () => {
     // The run hands no conversation to the backend, so a new chat is the
     // outcome with or without the flag — it must not fail the run.
@@ -646,15 +642,6 @@ describe('Chat through the backend contract', () => {
       { backend },
     );
     expect(result.response).toContain('Fake answer for: hello');
-  });
-
-  it('rejects --save-images for a backend that produces none, also in code', async () => {
-    // The CLI checks this too, but the programmatic entry point is a caller as
-    // well: it must not have the request silently ignored.
-    const backend = createFakeBackend();
-    await expect(
-      runChat({ prompt: 'hello', provider: 'chatgpt', saveImages: '/tmp/x' }, { backend }),
-    ).rejects.toThrow('does not support image output');
   });
 
   it('rejects a capability the backend does not have', async () => {
@@ -728,15 +715,6 @@ describe('Chat through the backend contract', () => {
     expect(result.response).toContain('Fake answer for: hello');
   });
 
-  it('gives a backend the directory of the images it has to save', async () => {
-    const requests: BackendRequest[] = [];
-    // A backend that saves images: the others refuse --save-images.
-    const backend = imageBackend(recordingBackend(requests));
-    const wanted = path.join(tempHome, 'images');
-    await runChat({ prompt: 'hello', provider: 'chatgpt', saveImages: wanted }, { backend });
-    expect(requests[0].saveDir).toBe(wanted);
-  });
-
   it('gives a backend the image directory of the session by default', async () => {
     const requests: BackendRequest[] = [];
     const backend = recordingBackend(requests);
@@ -763,20 +741,6 @@ describe('Chat through the backend contract', () => {
     const session = await getSession(requests[0].requestId);
     expect(session.responsePath).toBeDefined();
     await expect(readFile(session.responsePath as string, 'utf8')).resolves.toBe('half of it');
-  });
-
-  it('fails the session when the image directory cannot be created', async () => {
-    const blocker = path.join(tempHome, 'blocker');
-    await writeFile(blocker, 'not a directory');
-    const backend = imageBackend(createFakeBackend());
-    await expect(
-      runChat(
-        { prompt: 'hello', provider: 'chatgpt', saveImages: path.join(blocker, 'images') },
-        { backend },
-      ),
-    ).rejects.toThrow();
-    const sessions = await listSessions();
-    expect(sessions[0].status).toBe('failed');
   });
 
   it('fails the run when the backend answers with a malformed response', async () => {

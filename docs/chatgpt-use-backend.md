@@ -20,20 +20,16 @@ no browser type crosses the seam.
 - **This backend is the plain chat of ChatGPT.** `chat --provider chatgpt` needs
   no `--backend`: it reaches the backend through the registry
   (`plainChatBackend` in [src/backend/registry.ts](../src/backend/registry.ts)).
-  The browser provider of ChatGPT stays for `image`, `research`, `login`,
-  `history`, and for a `chat` run that asks for the browser.
-- The backend is not a provider: the browser flags (`--headed`, `--headless`,
-  `--profile`, `--isolated-profile`) are refused with it, not ignored, and
-  `--new-chat` is accepted: the run never hands a conversation to the backend,
-  so a new chat is what happens either way.
+  It is the **only** implementation of the chat: the browser runtime of
+  10x-chat is gone ([docs/external-clis.md](external-clis.md)).
+- The backend is not a provider: `--new-chat` is accepted: the run never hands
+  a conversation to the backend, so a new chat is what happens either way.
 - The backend drives ChatGPT: the provider of the run is `chatgpt`, and
   another one is refused.
-- The backend saves no image: `--save-images` is refused with it, not ignored.
 - The backend cannot continue a conversation (`conversationReuse: false`). A
   request that names one is refused with `rejected` and the CLI is never
-  started; a run that finds a conversation stored for the repository and branch
-  says so and leaves the entry alone — the browser path (`--headed`) still
-  reopens it — instead of silently starting a new chat.
+  started. The conversations of an older version stay on the disk — they are
+  neither read nor written any more.
 - The run is stored like any other session — the history of the runs shows it.
 - The failure of a backend has its own hint (`busy`, `unavailable`, `timeout`,
   `unknown_submission`, `rejected`, …), not the hint of a provider run.
@@ -53,26 +49,49 @@ identity.
   CLI. An unknown name is rejected (`rejected`, `not_submitted`) with an
   actionable message; 10x-chat never passes an unknown name through, because the
   CLI would create a project for it.
-- After a successful answer, 10x-chat verifies membership with the project's
-  Chats list after a reload — the primary signal from
-  [docs/chatgpt-projects.md](chatgpt-projects.md). A bare `/c/<id>` redirect is
-  corroboration only. If the conversation is not in that list, the run fails; it
-  is not reported as a success.
-- Membership is verified through the 10x-chat browser profile. The `chatgpt-use`
-  CLI runs in its own browser, so that 10x-chat profile must be logged into the
-  same ChatGPT account. `10x-chat login chatgpt` is the normal way to establish
-  it.
+- The filing itself belongs to the CLI: `--project <name>` is what puts the
+  conversation under the project. 10x-chat does **not** verify the membership
+  at runtime — the receipt and the ledger of the CLI record no project. The
+  filing is observable outside of them: the URL of the tab of the session names
+  the project of the conversation (`https://chatgpt.com/g/g-p-<id>/c/<conversation>`),
+  and the live scenario of `tests/e2e/chatgpt-use.e2e.ts` proves it against a
+  real ChatGPT — the conversation of the request lands under the named project,
+  while a plain chat of the same CLI carries no project in its URL. The old
+  browser-based verification was removed with the browser runtime; see
+  [docs/chatgpt-projects.md](chatgpt-projects.md).
 - The setting is ChatGPT-only. A backend that cannot file a conversation into a
   project rejects the request; nothing is silently created outside the project.
 - With nothing configured, behaviour is unchanged. An unconfigured `review` still
   follows the `chatgpt-use` CLI default — today that is the CLI's own
   `chatgpt-use` project — and 10x-chat does not change that by accident.
 
+## The session of the request
+
+`--session <name>` names the group of tabs of `chrome-use` that the request
+runs in — the tabs live in the Chrome of the user. The default of the CLI is
+the shared session `chatgpt-web`.
+
+- A **review** gives every stage of one run the same session: the name is
+  `10x-review-<runId>-i<issue>` (the run id is hashed when it is not a plain
+  name), so two Issues are two groups of tabs. A session is tabs, not a
+conversation: every stage of a run starts its own chat. The name is
+  in the record of the run (`review.json`), and `--chatgpt-session` overrides
+  it.
+- A run **without an Issue** has no session of its own and uses the shared one.
+- The sessions **isolate, they do not parallelize**: the concurrency of the
+  ChatGPT account stays 1, and the sessions are visible to the user
+  (`chrome-use session list`).
+- The busy refusal is **account-wide**: the lock of the CLI is on the window of
+  ChatGPT, not on the name of the session, so a second process is refused with
+  the kind `busy` even when it uses a session of its own.
+
+
 ## How it is called
 
 ```bash
-chatgpt-use ask --json --request-id <id> --busy fail [--model <level>] \
-  [--timeout <seconds>] [--file <path> | --image <path>]... -- "<prompt>"
+chatgpt-use ask --json --request-id <id> --busy fail [--session <name>] \
+  [--model <level>] [--timeout <seconds>] \
+  [--file <path> | --image <path>]... -- "<prompt>"
 ```
 
 - The process is started **without a shell**, so a prompt or a path is never
@@ -88,7 +107,11 @@ chatgpt-use ask --json --request-id <id> --busy fail [--model <level>] \
   32 767 characters, and a prompt that is bigger is refused before the CLI
   sees it. The stdin is read as the context of the request, and the
   positional argument asks for the answer of it. The stdin is never read for a
-  prompt that fits into an argument (`--no-stdin`).
+  prompt that fits into an argument (`--no-stdin`). The CLI reads at most
+  **512 KiB** from its stdin and refuses anything bigger before it sends it
+  ("Over 512 KiB also fails before anything is sent", the README of
+  `chatgpt-use` 0.1.0) — such a prompt is refused by the adapter as a
+  `rejected` request, with the size in the message, and no turn is spent.
 - The attachments of the request are `--file` (the contents become context);
   the images (png, jpg, jpeg, gif, webp) are `--image` (ChatGPT sees them).
 - The model of the request is the level of the composer of ChatGPT
@@ -97,6 +120,15 @@ chatgpt-use ask --json --request-id <id> --busy fail [--model <level>] \
 - When `chatgptProject` is configured, the adapter passes `--project <name>`.
   The name is resolved from `~/.chatgpt-use/projects.json` before the CLI runs;
   an unresolved name is a `rejected` failure and the CLI is not started.
+- When the request names a session, the adapter passes `--session <name>`.
+- `--output-schema <file>` asks the CLI for **one** JSON value and validates it
+  against a JSON Schema file. The states of the CLI are then `completed`,
+  `schema_violation`, `unparseable`, `incomplete`, `unavailable`, `failed` and
+  `schema_error`: a `schema_violation` and an `unparseable` answer are
+  `invalid_output` (the request was submitted), a `schema_error` is a
+  `rejected` request (nothing was submitted). A request that may have reached
+  ChatGPT is never sent again. The answer of a schema run is the JSON of the
+  value — `null` is a value of a schema, not an empty answer.
 
 ## The envelope
 
@@ -107,7 +139,13 @@ chatgpt-use ask --json --request-id <id> --busy fail [--model <level>] \
 
 The envelope is validated, not trusted: a JSON that is not an object, a
 completed answer without a text, a completed answer without the id of the
-request and the answer of another request are all `invalid_output`.
+request and the answer of another request are all `invalid_output`. An output
+that was **cut off** is not a whole envelope either — the runner bounds the
+output of a process, and a half of an envelope is no answer (`invalid_output`).
+The same holds for the receipt of `status` and for the answer of `cancel`.
+Only the stdout is the envelope: the stderr holds the diagnostics of the CLI,
+so a cut stderr says nothing about the answer and does not make it unusable
+(the two streams have their own flags in the result of the runner).
 
 | The kind of the CLI                        | The kind of the contract      | The state         |
 | ------------------------------------------ | ----------------------------- | ----------------- |
@@ -141,11 +179,14 @@ names cannot collide.
 
 - `status` prints the receipt: the state of the request, whether it reached
   ChatGPT (`yes`, `no`, `unknown`) and the conversation it belongs to. A
-  request without a receipt was never submitted.
+  request without a receipt was never submitted. The call is bounded (30 s):
+  a receipt that never comes leaves the state of the request unknown, not a
+  process that stays.
 - `resume` waits for the reply of a request whose caller lost it — **the
   prompt is not sent again**. It is the way to recover an interrupted run.
 - `cancel` stops the generation behind a request. A request that is already
-  finished cannot be cancelled (`cancelled: false`).
+  finished cannot be cancelled (`cancelled: false`). The call is bounded
+  (30 s) as well.
 
 `status`, `resume` and `cancel` are the primitives of the backend contract:
 the adapter implements them and the tests cover them, but the command of
@@ -173,7 +214,27 @@ A queued request whose `AbortSignal` is already aborted, or becomes aborted
 before it reaches the front of the queue, is removed and fails as `cancelled`
 with `not_submitted`. An active request is cancelled through the backend's
 normal cancellation path (`chatgpt-use cancel`) when possible; the backend
-never blindly retries an unknown submission.
+never blindly retries an unknown submission. The queue **waits for that cancel**
+before it reports the outcome of the request: the caller may leave the process
+right after the outcome, and a cancel that is still on its way would leave the
+request of the external CLI alive — it holds the account of ChatGPT against
+every other run.
+
+A Ctrl+C is that abort: the command line cancels the request of the backend
+and waits for the cancel before the process leaves. The review path waits for
+the whole run to end — the run cannot end before the cancel of the request is
+over — and leaves with the code of the signal (130 for a Ctrl+C, 143 for a
+SIGTERM). The wait is bounded — an interrupt always ends the process, and a
+backend that does not answer its cancel does not hold it: the cancel itself
+has a timeout (30 s), a cancel that runs out is a `timeout` failure, and the
+queue reports the outcome of the aborted request either way.
+
+The cancel waits for the window of ChatGPT (`--busy wait`), it does not
+refuse it: the abort kills the process of the request first, and the cancel
+needs that window to stop the generation behind the request. The order of the
+listeners of a signal is the order of their registration, and the listener of
+the command line is registered first: the cancel is therefore explicit
+(`src/core/interrupt.ts`), not a listener that races with the exit.
 
 The wait inside the queue is measured and stamped on the answer and on the
 failure (`queueWaitMs` and `activeSlots` of the contract). `activeSlots` is a
@@ -191,6 +252,8 @@ behind another one (see [review-pipeline.md](review-pipeline.md#the-timing-of-a-
 | Conversation reuse    | no   | `ask` has no "continue this conversation"                |
 | Model selection       | yes  | the level of the composer                               |
 | Image output          | no   | the plain `ask` mode returns text                       |
+| Named sessions        | yes  | `--session` — the isolation of two Issues               |
+| Schema answers        | yes  | `--output-schema` — one JSON value, validated           |
 
 The matrix of every provider is [docs/capability-matrix.md](capability-matrix.md).
 

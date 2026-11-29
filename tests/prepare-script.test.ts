@@ -57,7 +57,11 @@ describe('the packaging of a git install', () => {
     expect(scripts.prepare).toBe('node scripts/prepare.mjs');
     // The build compiles the code and copies the packaged review definitions
     // next to it: a package without them cannot read its own profiles.
-    expect(scripts.build).toBe('tsc -p tsconfig.build.json && node scripts/copy-assets.mjs');
+    // The build removes dist/ first: the output of a deleted module must not
+    // stay in the package of a later build.
+    expect(scripts.build).toBe(
+      "node -e \"require('fs').rmSync('dist',{recursive:true,force:true})\" && tsc -p tsconfig.build.json && node scripts/copy-assets.mjs",
+    );
     // A git install has no dist/ in the repository: without prepare the binary
     // target does not exist and npm links no command.
     const ignored = readFileSync(path.join(REPO_ROOT, '.gitignore'), 'utf8').split('\n');

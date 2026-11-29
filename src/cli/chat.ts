@@ -3,12 +3,12 @@ import { Command } from 'commander';
 import { getBackend, listBackends } from '../backend/index.js';
 import { buildBundle } from '../core/bundle.js';
 import { type ChatResult, printFailureHint, runChat } from '../core/index.js';
-import { isValidProvider } from '../providers/index.js';
+import { isValidProvider } from '../provider-name.js';
 import type { ProviderName } from '../types.js';
 
 export function createChatCommand(): Command {
   const cmd = new Command('chat')
-    .description('Chat with an AI provider via browser automation')
+    .description('Chat with an AI provider through its backend')
     .requiredOption('-p, --prompt <text>', 'The prompt to send')
     .option('--provider <name>', 'Provider to use (chatgpt)')
     .option('--model <name>', 'Model to select')
@@ -16,25 +16,13 @@ export function createChatCommand(): Command {
     .option('-a, --attach <paths...>', 'Images/files to upload as attachments')
     .option('--copy', 'Copy the bundle to clipboard instead of sending')
     .option('--dry-run', 'Preview the bundle without sending')
-    .option('--headed', 'Show browser window during chat')
-    .option('--headless', 'Force headless browser even for providers that prefer headed')
     .option('--timeout <ms>', 'Response timeout in milliseconds (overrides the config)')
-    .option('--backend <name>', 'Backend to use instead of the browser (chatgpt-use)')
-    .option(
-      '--new-chat',
-      'Start a new conversation instead of reusing the one stored for this repo/branch',
-    )
-    .option('--save-images <dir>', 'Save generated images to directory')
-    .option('--profile <name>', 'Use named browser profile')
-    .option('--isolated-profile', 'Use per-provider browser profiles (backward compat)')
+    .option('--backend <name>', 'Backend to use instead of the one of the provider (chatgpt-use)')
+    .option('--new-chat', 'Start a new conversation (the chatgpt-use backend always does)')
     .action(async (options) => {
       const provider = options.provider as string | undefined;
       if (provider && !isValidProvider(provider)) {
         console.error(chalk.red(`Unknown provider: ${provider}`));
-        process.exit(1);
-      }
-      if (options.headed && options.headless) {
-        console.error(chalk.red('Cannot use --headed and --headless together.'));
         process.exit(1);
       }
 
@@ -49,16 +37,6 @@ export function createChatCommand(): Command {
         if (!available.includes(backendName)) {
           console.error(
             chalk.red(`Unknown backend: ${backendName}. Available: ${available.join(', ')}`),
-          );
-          process.exit(1);
-        }
-        // The backend drives the plain chat of ChatGPT, so its window replaces
-        // the browser: the browser flags of the command do not apply.
-        if (options.headed || options.headless || options.profile || options.isolatedProfile) {
-          console.error(
-            chalk.red(
-              'The browser flags (--headed, --headless, --profile, --isolated-profile) do not apply to a backend.',
-            ),
           );
           process.exit(1);
         }
@@ -93,11 +71,6 @@ export function createChatCommand(): Command {
         model: options.model,
         file: options.file,
         attach: options.attach,
-        headed: options.headed,
-        headless: options.headless,
-        saveImages: options.saveImages,
-        isolatedProfile: options.isolatedProfile,
-        profile: options.profile,
         timeoutMs,
         newChat: options.newChat === true,
       };

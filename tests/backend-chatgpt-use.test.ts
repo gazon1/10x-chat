@@ -4,14 +4,13 @@ import os from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
+  CHATGPT_CANCEL_TIMEOUT_MS,
+  CHATGPT_STATUS_TIMEOUT_MS,
   CHATGPT_USE_BACKEND_NAME,
-  conversationHrefMatches,
   createChatgptUseBackend,
-  isProjectChatsListAnchor,
   nodeProcessRunner,
   type ProcessResult,
   type ProcessRunner,
-  projectChatsListDomPredicate,
   readChatgptUseProjects,
   resolveChatgptProject,
 } from '../src/backend/chatgpt-use.js';
@@ -266,6 +265,25 @@ describe('the ChatGPT backend of chatgpt-use', () => {
     expect(calls[0]?.args).not.toContain('hello');
   });
 
+  it('never waits for the window of ChatGPT', async () => {
+    // The concurrency of ChatGPT is 1 for the account: another process must
+    // be refused at once, never queued behind the first one. The flag is the
+    // only proof of the policy — the CLI refuses with a `busy` failure.
+    const { runner, calls } = fakeRunner([
+      { code: 0, stdout: completed('the answer'), stderr: '', timedOut: false },
+      { code: 0, stdout: completed('the rest'), stderr: '', timedOut: false },
+    ]);
+    const backend = createChatgptUseBackend({ runner });
+
+    await backend.ask(request);
+    await backend.resume(request);
+
+    for (const call of calls) {
+      expect(call.args).toContain('--busy');
+      expect(call.args[call.args.indexOf('--busy') + 1]).toBe('fail');
+    }
+  });
+
   it('does not pass --project when chatgptProject is unconfigured', async () => {
     const { runner, calls } = fakeRunner([
       { code: 0, stdout: completed('ok'), stderr: '', timedOut: false },
@@ -278,7 +296,7 @@ describe('the ChatGPT backend of chatgpt-use', () => {
     expect(calls[0]?.args ?? []).not.toContain('--project');
   });
 
-  it('passes --project and verifies membership for a configured project', async () => {
+  it('passes --project for a configured project', async () => {
     const dir = await mkdtemp(path.join(os.tmpdir(), 'ten-x-chat-projects-'));
     const projectsPath = path.join(dir, 'projects.json');
     await writeFile(
@@ -286,8 +304,6 @@ describe('the ChatGPT backend of chatgpt-use', () => {
       JSON.stringify({ 'chatgpt-use': 'g-p-6afee1f89d048191922c5b25247b5a95' }),
       'utf8',
     );
-    const verifications: Array<{ conversationId: string; project: { name: string; id: string } }> =
-      [];
     const { runner, calls } = fakeRunner([
       {
         code: 0,
@@ -301,26 +317,13 @@ describe('the ChatGPT backend of chatgpt-use', () => {
         timedOut: false,
       },
     ]);
-    const backend = createChatgptUseBackend({
-      runner,
-      projectsPath,
-      verifyProjectMembership: async (conversationId, project) => {
-        verifications.push({ conversationId, project });
-        return undefined;
-      },
-    });
+    const backend = createChatgptUseBackend({ runner, projectsPath });
 
     const outcome = await backend.ask({ ...request, chatgptProject: 'chatgpt-use' });
 
     expect(outcome.ok).toBe(true);
     const args = calls[0]?.args ?? [];
     expect(args[args.indexOf('--project') + 1]).toBe('chatgpt-use');
-    expect(verifications).toEqual([
-      {
-        conversationId: 'conv-1',
-        project: { name: 'chatgpt-use', id: 'g-p-6afee1f89d048191922c5b25247b5a95' },
-      },
-    ]);
   });
 
   it('fails explicitly and does not run the CLI when the configured project is unresolved', async () => {
@@ -344,46 +347,6 @@ describe('the ChatGPT backend of chatgpt-use', () => {
     expect(outcome.failure.message).toContain(projectsPath);
     expect(outcome.failure.message).toContain('would make chatgpt-use create a project');
     expect(calls).toHaveLength(0);
-  });
-
-  it('fails the membership check when the conversation is not in the project list', async () => {
-    const dir = await mkdtemp(path.join(os.tmpdir(), 'ten-x-chat-projects-'));
-    const projectsPath = path.join(dir, 'projects.json');
-    await writeFile(
-      projectsPath,
-      JSON.stringify({ 'chatgpt-use': 'g-p-6afee1f89d048191922c5b25247b5a95' }),
-      'utf8',
-    );
-    const { runner } = fakeRunner([
-      {
-        code: 0,
-        stdout: JSON.stringify({
-          status: 'completed',
-          request_id: 'req-1',
-          conversation_id: 'conv-1',
-          result: { text: 'ok' },
-        }),
-        stderr: '',
-        timedOut: false,
-      },
-    ]);
-    const backend = createChatgptUseBackend({
-      runner,
-      projectsPath,
-      verifyProjectMembership: async () => ({
-        kind: 'invalid_output',
-        message: 'conversation not in project Chats list after reload',
-        submission: 'submitted',
-      }),
-    });
-
-    const outcome = await backend.ask({ ...request, chatgptProject: 'chatgpt-use' });
-
-    expect(outcome.ok).toBe(false);
-    if (outcome.ok) return;
-    expect(outcome.failure.kind).toBe('invalid_output');
-    expect(outcome.failure.submission).toBe('submitted');
-    expect(outcome.failure.message).toContain('Chats list');
   });
 
   it('reads projects.json and resolves a configured project name', async () => {
@@ -467,6 +430,39 @@ describe('the ChatGPT backend of chatgpt-use', () => {
     if (finished.ok) expect(finished.value.cancelled).toBe(false);
   });
 
+  it('resumes a request in the session it was sent in', async () => {
+    // The resume waits for the reply of the request on the server: it has to
+    // look into the session of the request, not into the shared default one.
+    const { runner, calls } = fakeRunner([
+      { code: 0, stdout: completed('the rest'), stderr: '', timedOut: false },
+    ]);
+    const backend = createChatgptUseBackend({ runner });
+
+    await backend.resume({ ...request, chatgptSession: 'issue-127' });
+
+    const args = calls[0]?.args ?? [];
+    expect(args[args.indexOf('--session') + 1]).toBe('issue-127');
+  });
+
+  it('cancels a request in the session it was sent in', async () => {
+    // The cancel looks for the conversation of the request: without the
+    // session it would stop the generation of the wrong browser session.
+    const { runner, calls } = fakeRunner([
+      {
+        code: 0,
+        stdout: JSON.stringify({ status: 'cancelled', request_id: 'req-1', submitted: 'yes' }),
+        stderr: '',
+        timedOut: false,
+      },
+    ]);
+    const backend = createChatgptUseBackend({ runner });
+
+    await backend.cancel('req-1', { ...request, chatgptSession: 'issue-127' });
+
+    const args = calls[0]?.args ?? [];
+    expect(args[args.indexOf('--session') + 1]).toBe('issue-127');
+  });
+
   it('runs one ask at a time', async () => {
     let running = 0;
     let peak = 0;
@@ -520,6 +516,55 @@ describe('the ChatGPT backend of chatgpt-use', () => {
 
     expect(maxActive).toBe(1);
     expect(events.indexOf('start:req-2')).toBeGreaterThan(events.indexOf('end:req-1'));
+  });
+
+  it('keeps the session and the answer of a request when two compete', async () => {
+    // Two requests are submitted at the same time: the queue runs them one
+    // after the other, every request keeps its own session, and the answer of
+    // one request never becomes the answer of the other.
+    const events: string[] = [];
+    const runner: ProcessRunner = {
+      run: async (_command, args) => {
+        const id = args[args.indexOf('--request-id') + 1] ?? 'req';
+        const session = args[args.indexOf('--session') + 1] ?? 'none';
+        const prompt = args.at(-1) ?? '';
+        events.push(`start:${id}:${session}`);
+        await new Promise((resolve) => setTimeout(resolve, 5));
+        events.push(`end:${id}:${session}`);
+        // The CLI answers with the prompt it was given.
+        return { code: 0, stdout: completed(prompt, id), stderr: '', timedOut: false };
+      },
+    };
+    const backend = createChatgptUseBackend({ runner });
+
+    const [first, second] = await Promise.all([
+      backend.ask({
+        requestId: 'req-1',
+        prompt: 'marker-one',
+        chatgptSession: 'session-one',
+      }),
+      backend.ask({
+        requestId: 'req-2',
+        prompt: 'marker-two',
+        chatgptSession: 'session-two',
+      }),
+    ]);
+
+    expect(first.ok).toBe(true);
+    expect(second.ok).toBe(true);
+    if (!first.ok || !second.ok) return;
+    expect(first.value.text).toBe('marker-one');
+    expect(second.value.text).toBe('marker-two');
+    expect(first.value.requestId).toBe('req-1');
+    expect(second.value.requestId).toBe('req-2');
+    // The first request is served before the second one, and every request
+    // carries its own session.
+    expect(events).toEqual([
+      'start:req-1:session-one',
+      'end:req-1:session-one',
+      'start:req-2:session-two',
+      'end:req-2:session-two',
+    ]);
   });
 
   it('reports how long an ask waited for the queue', async () => {
@@ -863,434 +908,6 @@ describe('the ChatGPT backend of chatgpt-use', () => {
     expect(calls).toHaveLength(0);
   });
 
-  it('treats project Chats anchors as membership evidence and ignores global navigation', () => {
-    const origin = 'https://chatgpt.com';
-    const cid = 'conv-1';
-
-    expect(
-      isProjectChatsListAnchor({ href: `/g/g-p-1/c/${cid}`, insideGlobalNav: false }, cid, origin),
-    ).toBe(true);
-    expect(
-      isProjectChatsListAnchor({ href: `/g/g-p-1/c/${cid}`, insideGlobalNav: true }, cid, origin),
-    ).toBe(false);
-    expect(
-      isProjectChatsListAnchor({ href: `/g/g-p-1/c/other`, insideGlobalNav: false }, cid, origin),
-    ).toBe(false);
-    expect(conversationHrefMatches(`https://chatgpt.com/g/g-p-1/c/${cid}`, cid, origin)).toBe(true);
-  });
-
-  it('does not treat a conversation id prefix as the same conversation', () => {
-    const origin = 'https://chatgpt.com';
-    expect(
-      conversationHrefMatches('https://chatgpt.com/g/g-p-1/c/conv-123-extra', 'conv-123', origin),
-    ).toBe(false);
-    expect(conversationHrefMatches('https://chatgpt.com/g/g-p-1/c/conv-10', 'conv-1', origin)).toBe(
-      false,
-    );
-    expect(
-      conversationHrefMatches('https://chatgpt.com/g/g-p-1/c/conv-1?x=1', 'conv-1', origin),
-    ).toBe(true);
-    expect(
-      conversationHrefMatches('https://chatgpt.com/g/g-p-1/c/conv-1#tail', 'conv-1', origin),
-    ).toBe(true);
-    expect(
-      isProjectChatsListAnchor(
-        { href: '/g/g-p-1/c/conv-123-extra', insideGlobalNav: false },
-        'conv-123',
-        origin,
-      ),
-    ).toBe(false);
-
-    const originalDocument = (globalThis as { document?: unknown }).document;
-    try {
-      (globalThis as { document?: unknown }).document = {
-        querySelectorAll: (selector: string) => {
-          if (selector === 'main, [role="main"]')
-            return [
-              {
-                querySelectorAll: () => [
-                  {
-                    href: 'https://chatgpt.com/g/g-p-1/c/conv-10',
-                    closest: () => null,
-                  },
-                ],
-              },
-            ];
-          if (selector === 'a[href*="/c/"]') return [];
-          return [];
-        },
-      };
-      expect(projectChatsListDomPredicate('conv-1')).toBe(false);
-    } finally {
-      if (originalDocument === undefined) delete (globalThis as { document?: unknown }).document;
-      else (globalThis as { document?: unknown }).document = originalDocument;
-    }
-  });
-
-  it('checks project Chats list anchors in main content before global navigation', () => {
-    const cid = 'conv-1';
-    const originalDocument = (globalThis as { document?: unknown }).document;
-    const makeAnchor = (href: string, nav: boolean) => ({
-      href,
-      closest: (selector: string) => {
-        if (!nav) return null;
-        return selector.includes('nav') ? {} : null;
-      },
-    });
-    const sidebarLink = makeAnchor(`https://chatgpt.com/c/${cid}`, true);
-    const mainLink = makeAnchor(`https://chatgpt.com/g/g-p-1/c/${cid}`, false);
-    try {
-      (globalThis as { document?: unknown }).document = {
-        querySelectorAll: (selector: string) => {
-          if (selector === 'main, [role="main"]') return [{ querySelectorAll: () => [mainLink] }];
-          if (selector === 'a[href*="/c/"]') return [sidebarLink, mainLink];
-          return [];
-        },
-      };
-      expect(projectChatsListDomPredicate(cid)).toBe(true);
-
-      // Sidebar has the conversation, but main content does not: not a Chats-list hit.
-      (globalThis as { document?: unknown }).document = {
-        querySelectorAll: (selector: string) => {
-          if (selector === 'main, [role="main"]') return [{ querySelectorAll: () => [] }];
-          if (selector === 'a[href*="/c/"]') return [sidebarLink];
-          return [];
-        },
-      };
-      expect(projectChatsListDomPredicate(cid)).toBe(false);
-    } finally {
-      if (originalDocument === undefined) {
-        delete (globalThis as { document?: unknown }).document;
-      } else {
-        (globalThis as { document?: unknown }).document = originalDocument;
-      }
-    }
-  });
-
-  it('falls back to non-nav document anchors when main content is absent', () => {
-    const cid = 'conv-1';
-    const originalDocument = (globalThis as { document?: unknown }).document;
-    const makeAnchor = (href: string, nav: boolean) => ({
-      href,
-      closest: (selector: string) => (nav && selector.includes('nav') ? {} : null),
-    });
-    try {
-      (globalThis as { document?: unknown }).document = {
-        querySelectorAll: (selector: string) => {
-          if (selector === 'main, [role="main"]') return [];
-          if (selector === 'a[href*="/c/"]')
-            return [
-              makeAnchor(`https://chatgpt.com/c/${cid}`, true),
-              makeAnchor(`https://chatgpt.com/g/g-p-1/c/${cid}`, false),
-            ];
-          return [];
-        },
-      };
-      expect(projectChatsListDomPredicate(cid)).toBe(true);
-    } finally {
-      if (originalDocument === undefined) {
-        delete (globalThis as { document?: unknown }).document;
-      } else {
-        (globalThis as { document?: unknown }).document = originalDocument;
-      }
-    }
-  });
-
-  it('verifies membership through the browser predicate: list match, sidebar-only miss, reload success, absent, browser failure', async () => {
-    const dir = await mkdtemp(path.join(os.tmpdir(), 'ten-x-chat-projects-'));
-    const projectsPath = path.join(dir, 'projects.json');
-    await writeFile(
-      projectsPath,
-      JSON.stringify({ 'chatgpt-use': 'g-p-6afee1f89d048191922c5b25247b5a95' }),
-      'utf8',
-    );
-
-    const makeAnchor = (href: string, nav: boolean) => ({
-      href,
-      closest: (selector: string) => (nav && selector.includes('nav') ? {} : null),
-    });
-    const installDocument = (opts: {
-      mainAnchors: Array<{ href: string; nav: boolean }>;
-      docAnchors?: Array<{ href: string; nav: boolean }>;
-    }) => {
-      const main = {
-        querySelectorAll: () => opts.mainAnchors.map((a) => makeAnchor(a.href, a.nav)),
-      };
-      (globalThis as { document?: unknown }).document = {
-        querySelectorAll: (selector: string) => {
-          if (selector === 'main, [role="main"]') return [main];
-          if (selector === 'a[href*="/c/"]')
-            return (opts.docAnchors ?? opts.mainAnchors).map((a) => makeAnchor(a.href, a.nav));
-          return [];
-        },
-      };
-    };
-
-    const originalDocument = (globalThis as { document?: unknown }).document;
-    const browserModule = await import('../src/browser/index.js');
-    const providersModule = await import('../src/providers/index.js');
-    let reloadCount = 0;
-    let gotoCount = 0;
-    let closeCount = 0;
-    let onReload: () => void = () => {};
-    const fakePage = {
-      goto: async () => {
-        gotoCount += 1;
-      },
-      reload: async () => {
-        reloadCount += 1;
-        onReload();
-      },
-      waitForTimeout: async () => {},
-      evaluate: async (fn: (cid: string) => boolean, cid: string) => fn(cid),
-    };
-    const launchSpy = vi.spyOn(browserModule, 'launchBrowser').mockImplementation(
-      async () =>
-        ({
-          page: fakePage,
-          close: async () => {
-            closeCount += 1;
-          },
-        }) as never,
-    );
-    const providerSpy = vi.spyOn(providersModule, 'getProvider').mockReturnValue({
-      actions: { isLoggedIn: async () => true },
-    } as never);
-
-    try {
-      // 1) Present before reload and after reload: primary post-reload signal passes.
-      installDocument({
-        mainAnchors: [{ href: 'https://chatgpt.com/g/g-p-1/c/conv-1', nav: false }],
-      });
-      onReload = () => {
-        installDocument({
-          mainAnchors: [{ href: 'https://chatgpt.com/g/g-p-1/c/conv-1', nav: false }],
-        });
-      };
-      const backend1 = createChatgptUseBackend({
-        runner: fakeRunner([
-          {
-            code: 0,
-            stdout: JSON.stringify({
-              status: 'completed',
-              request_id: 'req-1',
-              conversation_id: 'conv-1',
-              result: { text: 'ok' },
-            }),
-            stderr: '',
-            timedOut: false,
-          },
-        ]).runner,
-        projectsPath,
-      });
-      await expect(
-        backend1.ask({ ...request, chatgptProject: 'chatgpt-use' }),
-      ).resolves.toMatchObject({ ok: true });
-      expect(gotoCount).toBe(1);
-      expect(reloadCount).toBe(1);
-
-      // 1b) Visible before reload but absent after reload: fail, do not trust pre-reload DOM.
-      installDocument({
-        mainAnchors: [{ href: 'https://chatgpt.com/g/g-p-1/c/conv-1', nav: false }],
-      });
-      onReload = () => {
-        installDocument({ mainAnchors: [], docAnchors: [] });
-      };
-      reloadCount = 0;
-      const backend1b = createChatgptUseBackend({
-        runner: fakeRunner([
-          {
-            code: 0,
-            stdout: JSON.stringify({
-              status: 'completed',
-              request_id: 'req-1',
-              conversation_id: 'conv-1',
-              result: { text: 'ok' },
-            }),
-            stderr: '',
-            timedOut: false,
-          },
-        ]).runner,
-        projectsPath,
-      });
-      const preReloadOnly = await backend1b.ask({ ...request, chatgptProject: 'chatgpt-use' });
-      expect(preReloadOnly.ok).toBe(false);
-      if (!preReloadOnly.ok) expect(preReloadOnly.failure.kind).toBe('invalid_output');
-      expect(reloadCount).toBe(1);
-
-      installDocument({
-        mainAnchors: [],
-        docAnchors: [{ href: 'https://chatgpt.com/c/conv-1', nav: true }],
-      });
-      onReload = () => {};
-      reloadCount = 0;
-      const backend2 = createChatgptUseBackend({
-        runner: fakeRunner([
-          {
-            code: 0,
-            stdout: JSON.stringify({
-              status: 'completed',
-              request_id: 'req-1',
-              conversation_id: 'conv-1',
-              result: { text: 'ok' },
-            }),
-            stderr: '',
-            timedOut: false,
-          },
-        ]).runner,
-        projectsPath,
-      });
-      const sidebarOnly = await backend2.ask({ ...request, chatgptProject: 'chatgpt-use' });
-      expect(sidebarOnly.ok).toBe(false);
-      if (!sidebarOnly.ok) expect(sidebarOnly.failure.kind).toBe('invalid_output');
-      expect(reloadCount).toBe(1);
-
-      installDocument({ mainAnchors: [] });
-      reloadCount = 0;
-      onReload = () => {
-        installDocument({
-          mainAnchors: [{ href: 'https://chatgpt.com/g/g-p-1/c/conv-1', nav: false }],
-        });
-      };
-      const backend3 = createChatgptUseBackend({
-        runner: fakeRunner([
-          {
-            code: 0,
-            stdout: JSON.stringify({
-              status: 'completed',
-              request_id: 'req-1',
-              conversation_id: 'conv-1',
-              result: { text: 'ok' },
-            }),
-            stderr: '',
-            timedOut: false,
-          },
-        ]).runner,
-        projectsPath,
-      });
-      await expect(
-        backend3.ask({ ...request, chatgptProject: 'chatgpt-use' }),
-      ).resolves.toMatchObject({ ok: true });
-      expect(reloadCount).toBe(1);
-      onReload = () => {};
-
-      installDocument({ mainAnchors: [], docAnchors: [] });
-      const backend4 = createChatgptUseBackend({
-        runner: fakeRunner([
-          {
-            code: 0,
-            stdout: JSON.stringify({
-              status: 'completed',
-              request_id: 'req-1',
-              conversation_id: 'conv-1',
-              result: { text: 'ok' },
-            }),
-            stderr: '',
-            timedOut: false,
-          },
-        ]).runner,
-        projectsPath,
-      });
-      const absent = await backend4.ask({ ...request, chatgptProject: 'chatgpt-use' });
-      expect(absent.ok).toBe(false);
-      if (!absent.ok) expect(absent.failure.kind).toBe('invalid_output');
-
-      launchSpy.mockImplementationOnce(async () => {
-        throw new Error('browser unavailable');
-      });
-      const backend5 = createChatgptUseBackend({
-        runner: fakeRunner([
-          {
-            code: 0,
-            stdout: JSON.stringify({
-              status: 'completed',
-              request_id: 'req-1',
-              conversation_id: 'conv-1',
-              result: { text: 'ok' },
-            }),
-            stderr: '',
-            timedOut: false,
-          },
-        ]).runner,
-        projectsPath,
-      });
-      const browserFailure = await backend5.ask({ ...request, chatgptProject: 'chatgpt-use' });
-      expect(browserFailure.ok).toBe(false);
-      if (!browserFailure.ok) {
-        expect(browserFailure.failure.kind).toBe('unavailable');
-        expect(browserFailure.failure.submission).toBe('submitted');
-        expect(browserFailure.failure.message).toContain('browser unavailable');
-      }
-
-      providerSpy.mockReturnValueOnce({
-        actions: { isLoggedIn: async () => false },
-      } as never);
-      const backend6 = createChatgptUseBackend({
-        runner: fakeRunner([
-          {
-            code: 0,
-            stdout: JSON.stringify({
-              status: 'completed',
-              request_id: 'req-1',
-              conversation_id: 'conv-1',
-              result: { text: 'ok' },
-            }),
-            stderr: '',
-            timedOut: false,
-          },
-        ]).runner,
-        projectsPath,
-      });
-      const notLoggedIn = await backend6.ask({ ...request, chatgptProject: 'chatgpt-use' });
-      expect(notLoggedIn.ok).toBe(false);
-      if (!notLoggedIn.ok) {
-        expect(notLoggedIn.failure.kind).toBe('unavailable');
-        expect(notLoggedIn.failure.submission).toBe('submitted');
-        expect(notLoggedIn.failure.message).toContain('10x-chat login chatgpt');
-      }
-
-      providerSpy.mockReturnValueOnce({
-        actions: {
-          isLoggedIn: async () => {
-            throw new Error('challenge visible');
-          },
-        },
-      } as never);
-      const backend7 = createChatgptUseBackend({
-        runner: fakeRunner([
-          {
-            code: 0,
-            stdout: JSON.stringify({
-              status: 'completed',
-              request_id: 'req-1',
-              conversation_id: 'conv-1',
-              result: { text: 'ok' },
-            }),
-            stderr: '',
-            timedOut: false,
-          },
-        ]).runner,
-        projectsPath,
-      });
-      const loginCheckFailed = await backend7.ask({ ...request, chatgptProject: 'chatgpt-use' });
-      expect(loginCheckFailed.ok).toBe(false);
-      if (!loginCheckFailed.ok) {
-        expect(loginCheckFailed.failure.kind).toBe('unavailable');
-        expect(loginCheckFailed.failure.submission).toBe('submitted');
-        expect(loginCheckFailed.failure.message).toContain('challenge visible');
-      }
-    } finally {
-      launchSpy.mockRestore();
-      providerSpy.mockRestore();
-      if (originalDocument === undefined) {
-        delete (globalThis as { document?: unknown }).document;
-      } else {
-        (globalThis as { document?: unknown }).document = originalDocument;
-      }
-      expect(closeCount).toBeGreaterThan(0);
-    }
-  });
-
   it('declares serial ChatGPT capacity at the backend boundary', () => {
     const backend = createChatgptUseBackend();
     expect(backend.capabilities.maxConcurrentRequests).toBe(1);
@@ -1404,6 +1021,107 @@ describe('the ChatGPT backend of chatgpt-use', () => {
     expect(calls.some((args) => args[0] === 'cancel' && args.includes('req-1'))).toBe(true);
   });
 
+  it('waits for the cancel of an aborted request before it reports the outcome', async () => {
+    // The process may leave right after the outcome: a cancel that is still
+    // running would leave the request of the external CLI alive — it holds
+    // the account of ChatGPT against every other run.
+    let cancelFinished = false;
+    const runner: ProcessRunner = {
+      run: async (_command, args) => {
+        const id = args[args.indexOf('--request-id') + 1] ?? 'req-1';
+        if (args[0] === 'cancel') {
+          await new Promise((resolve) => setTimeout(resolve, 50));
+          cancelFinished = true;
+          return {
+            code: 0,
+            stdout: JSON.stringify({ status: 'cancelled', request_id: id }),
+            stderr: '',
+            timedOut: false,
+          };
+        }
+        await new Promise((resolve) => setTimeout(resolve, 30));
+        return { code: 0, stdout: completed('ok', id), stderr: '', timedOut: false };
+      },
+    };
+    const backend = createChatgptUseBackend({ runner });
+    const controller = new AbortController();
+
+    const pending = backend.ask({ ...request, signal: controller.signal });
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    controller.abort();
+    const outcome = await pending;
+
+    expect(cancelFinished).toBe(true);
+    expect(outcome.ok).toBe(false);
+  });
+
+  it('bounds the calls of the CLI that do not wait for a turn', async () => {
+    // The receipt and the cancel are short calls: a call that never answers
+    // would keep the process alive for nothing.
+    const timeouts: Record<string, number | undefined> = {};
+    const runner: ProcessRunner = {
+      run: async (_command, args, options) => {
+        timeouts[args[0]] = options?.timeoutMs;
+        return {
+          code: 0,
+          stdout: JSON.stringify({ status: 'completed', request_id: 'req-1' }),
+          stderr: '',
+          timedOut: false,
+        };
+      },
+    };
+    const backend = createChatgptUseBackend({ runner });
+
+    await backend.status('req-1');
+    await backend.cancel('req-1', request);
+
+    expect(timeouts.status).toBe(CHATGPT_STATUS_TIMEOUT_MS);
+    expect(timeouts.cancel).toBe(CHATGPT_CANCEL_TIMEOUT_MS);
+  });
+
+  it('bounds the cancel of an aborted request with a timeout', async () => {
+    // The queue waits for the cancel before it reports the outcome: a cancel
+    // that hangs forever would keep the process alive forever.
+    let cancelTimeoutMs: number | undefined;
+    const runner: ProcessRunner = {
+      run: async (_command, args, options) => {
+        const id = args[args.indexOf('--request-id') + 1] ?? 'req-1';
+        if (args[0] === 'cancel') {
+          cancelTimeoutMs = options?.timeoutMs;
+          return {
+            code: 0,
+            stdout: JSON.stringify({ status: 'cancelled', request_id: id }),
+            stderr: '',
+            timedOut: false,
+          };
+        }
+        await new Promise((resolve) => setTimeout(resolve, 30));
+        return { code: 0, stdout: completed('ok', id), stderr: '', timedOut: false };
+      },
+    };
+    const backend = createChatgptUseBackend({ runner });
+    const controller = new AbortController();
+
+    const pending = backend.ask({ ...request, signal: controller.signal });
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    controller.abort();
+    await pending;
+
+    expect(cancelTimeoutMs).toBeGreaterThan(0);
+  });
+
+  it('reports a cancel that did not answer in time as a timeout', async () => {
+    const { runner } = fakeRunner([{ code: 0, stdout: '', stderr: '', timedOut: true }]);
+    const backend = createChatgptUseBackend({ runner });
+
+    const outcome = await backend.cancel('req-1', request);
+
+    expect(outcome.ok).toBe(false);
+    if (outcome.ok) return;
+    expect(outcome.failure.kind).toBe('timeout');
+    expect(outcome.failure.submission).toBe('submitted');
+  });
+
   it('keeps the hash of an id out of the namespace of the ordinary ids', async () => {
     // The receipt of the empty id is the hash of it — an ordinary id that is
     // the hash itself must not land on the same receipt.
@@ -1427,5 +1145,280 @@ describe('the ChatGPT backend of chatgpt-use', () => {
 
   it('is registered with the provider it drives', () => {
     expect(providerOfBackend(CHATGPT_USE_BACKEND_NAME)).toBe('chatgpt');
+  });
+});
+
+describe('the ChatGPT session and the output schema of chatgpt-use', () => {
+  afterEach(() => {
+    resetSharedRequestQueues();
+  });
+
+  it('runs a request in the session of the caller', async () => {
+    const { runner, calls } = fakeRunner([
+      { code: 0, stdout: completed('the answer'), stderr: '', timedOut: false },
+    ]);
+    const backend = createChatgptUseBackend({ runner });
+
+    const outcome = await backend.ask({ ...request, chatgptSession: '10x-review-abc-i42' });
+
+    expect(outcome.ok).toBe(true);
+    const args = calls[0]?.args ?? [];
+    expect(args[args.indexOf('--session') + 1]).toBe('10x-review-abc-i42');
+  });
+
+  it('leaves the session out when the caller asks for none', async () => {
+    const { runner, calls } = fakeRunner([
+      { code: 0, stdout: completed('the answer'), stderr: '', timedOut: false },
+    ]);
+    const backend = createChatgptUseBackend({ runner });
+
+    await backend.ask(request);
+
+    expect(calls[0]?.args).not.toContain('--session');
+  });
+
+  it('refuses a session name the CLI cannot take without spending a turn', async () => {
+    const { runner, calls } = fakeRunner([]);
+    const backend = createChatgptUseBackend({ runner });
+
+    const outcome = await backend.ask({ ...request, chatgptSession: '--not-a-session' });
+
+    expect(outcome.ok).toBe(false);
+    if (outcome.ok) return;
+    expect(outcome.failure.kind).toBe('rejected');
+    expect(outcome.failure.submission).toBe('not_submitted');
+    // The CLI was never started: no turn of the model was spent.
+    expect(calls).toHaveLength(0);
+  });
+
+  it('keeps the session of a resume and of a cancel', async () => {
+    const { runner, calls } = fakeRunner([
+      { code: 0, stdout: completed('the rest'), stderr: '', timedOut: false },
+      {
+        code: 0,
+        stdout: JSON.stringify({ status: 'cancelled', request_id: 'req-1' }),
+        stderr: '',
+        timedOut: false,
+      },
+    ]);
+    const backend = createChatgptUseBackend({ runner });
+
+    await backend.resume({ ...request, chatgptSession: 'session-a' });
+    await backend.cancel('req-1', { ...request, chatgptSession: 'session-a' });
+
+    const resumeArgs = calls[0]?.args ?? [];
+    expect(resumeArgs[resumeArgs.indexOf('--session') + 1]).toBe('session-a');
+    const cancelArgs = calls[1]?.args ?? [];
+    expect(cancelArgs[cancelArgs.indexOf('--session') + 1]).toBe('session-a');
+  });
+
+  it('asks the CLI for a validated value and reports it as the answer', async () => {
+    const dir = await mkdtemp(path.join(os.tmpdir(), '10x-schema-'));
+    const schema = path.join(dir, 'schema.json');
+    await writeFile(schema, JSON.stringify({ type: 'object' }));
+    const { runner, calls } = fakeRunner([
+      {
+        code: 0,
+        stdout: JSON.stringify({
+          status: 'completed',
+          request_id: 'req-1',
+          conversation_id: 'conv-1',
+          // With a schema the result is the value itself.
+          result: { ok: true, marker: 'probe1' },
+        }),
+        stderr: '',
+        timedOut: false,
+      },
+    ]);
+    const backend = createChatgptUseBackend({ runner });
+
+    const outcome = await backend.ask({ ...request, outputSchemaPath: schema });
+
+    expect(outcome.ok).toBe(true);
+    if (!outcome.ok) return;
+    const args = calls[0]?.args ?? [];
+    expect(args[args.indexOf('--output-schema') + 1]).toBe(schema);
+    // The value is never scraped out of free text: the answer is its JSON.
+    expect(JSON.parse(outcome.value.text)).toEqual({ ok: true, marker: 'probe1' });
+  });
+
+  it('accepts a structured value of null as an answer', async () => {
+    // A JSON Schema may allow `null` — it is a value of the schema, not an
+    // empty answer.
+    const dir = await mkdtemp(path.join(os.tmpdir(), '10x-schema-null-'));
+    const schema = path.join(dir, 'schema.json');
+    await writeFile(schema, JSON.stringify({ type: 'null' }));
+    const { runner } = fakeRunner([
+      {
+        code: 0,
+        stdout: JSON.stringify({ status: 'completed', request_id: 'req-1', result: null }),
+        stderr: '',
+        timedOut: false,
+      },
+    ]);
+    const backend = createChatgptUseBackend({ runner });
+
+    const outcome = await backend.ask({ ...request, outputSchemaPath: schema });
+
+    expect(outcome.ok).toBe(true);
+    if (!outcome.ok) return;
+    expect(outcome.value.text).toBe('null');
+  });
+
+  it('refuses an answer that was cut off', async () => {
+    // The output of a process is bounded: a cut output is not a whole
+    // envelope, and a half of an envelope is no answer.
+    const { runner } = fakeRunner([
+      {
+        code: 0,
+        stdout: completed('the answer'),
+        stderr: '',
+        timedOut: false,
+        truncated: true,
+      },
+    ]);
+    const backend = createChatgptUseBackend({ runner });
+
+    const outcome = await backend.ask(request);
+
+    expect(outcome.ok).toBe(false);
+    if (outcome.ok) return;
+    expect(outcome.failure.kind).toBe('invalid_output');
+    expect(outcome.failure.submission).toBe('submitted');
+  });
+
+  it('keeps an answer whose diagnostics were cut', async () => {
+    // The stderr is a diagnostic: a cut stderr says nothing about the answer,
+    // so the answer of the CLI stays whole.
+    const { runner } = fakeRunner([
+      {
+        code: 0,
+        stdout: completed('the answer'),
+        stderr: 'x'.repeat(1024),
+        timedOut: false,
+        stderrTruncated: true,
+      },
+    ]);
+    const backend = createChatgptUseBackend({ runner });
+
+    const outcome = await backend.ask(request);
+
+    expect(outcome.ok).toBe(true);
+    if (!outcome.ok) return;
+    expect(outcome.value.text).toBe('the answer');
+  });
+
+  it('refuses a prompt that the CLI of ChatGPT cannot read from its stdin', async () => {
+    // The CLI reads at most 512 KiB from its stdin and refuses anything
+    // bigger before it sends it: the request is refused here, with the
+    // reason, and no turn is spent.
+    const { runner, calls } = fakeRunner([]);
+    const backend = createChatgptUseBackend({ runner });
+
+    const outcome = await backend.ask({ ...request, prompt: 'x'.repeat(512 * 1024 + 1) });
+
+    expect(outcome.ok).toBe(false);
+    if (outcome.ok) return;
+    expect(outcome.failure.kind).toBe('rejected');
+    expect(outcome.failure.submission).toBe('not_submitted');
+    expect(outcome.failure.message).toMatch(/512/);
+    expect(calls).toHaveLength(0);
+  });
+
+  it('does not read a cut receipt and a cut cancel as an answer', async () => {
+    const { runner } = fakeRunner([
+      {
+        code: 0,
+        stdout: JSON.stringify({ request_id: 'req-1', state: 'cancelled' }),
+        stderr: '',
+        timedOut: false,
+        truncated: true,
+      },
+      {
+        code: 0,
+        stdout: JSON.stringify({ status: 'cancelled', request_id: 'req-1' }),
+        stderr: '',
+        timedOut: false,
+        truncated: true,
+      },
+    ]);
+    const backend = createChatgptUseBackend({ runner });
+
+    const state = await backend.status('req-1');
+    expect(state.submission).toBe('unknown');
+
+    const cancelled = await backend.cancel('req-1');
+    expect(cancelled.ok).toBe(false);
+    if (cancelled.ok) return;
+    expect(cancelled.failure.kind).toBe('invalid_output');
+  });
+
+  it('refuses a schema that cannot be read without spending a turn', async () => {
+    const { runner, calls } = fakeRunner([]);
+    const backend = createChatgptUseBackend({ runner });
+
+    const outcome = await backend.ask({
+      ...request,
+      outputSchemaPath: path.join(os.tmpdir(), '10x-chat-missing-schema.json'),
+    });
+
+    expect(outcome.ok).toBe(false);
+    if (outcome.ok) return;
+    expect(outcome.failure.kind).toBe('rejected');
+    expect(outcome.failure.submission).toBe('not_submitted');
+    expect(calls).toHaveLength(0);
+  });
+
+  it('maps a schema violation to an unusable answer', async () => {
+    const { runner } = fakeRunner([
+      {
+        code: 0,
+        stdout: JSON.stringify({
+          status: 'schema_violation',
+          request_id: 'req-1',
+          error: {
+            kind: 'schema_violation',
+            message: 'the answer does not satisfy the schema',
+            submitted: 'yes',
+          },
+        }),
+        stderr: '',
+        timedOut: false,
+      },
+    ]);
+    const backend = createChatgptUseBackend({ runner });
+
+    const outcome = await backend.ask(request);
+
+    expect(outcome.ok).toBe(false);
+    if (outcome.ok) return;
+    expect(outcome.failure.kind).toBe('invalid_output');
+  });
+
+  it('maps a broken schema to a refused request', async () => {
+    const { runner } = fakeRunner([
+      {
+        code: 0,
+        stdout: JSON.stringify({
+          status: 'schema_error',
+          request_id: 'req-1',
+          error: {
+            kind: 'schema_error',
+            message: 'the schema is not a JSON Schema',
+            submitted: 'no',
+          },
+        }),
+        stderr: '',
+        timedOut: false,
+      },
+    ]);
+    const backend = createChatgptUseBackend({ runner });
+
+    const outcome = await backend.ask(request);
+
+    expect(outcome.ok).toBe(false);
+    if (outcome.ok) return;
+    expect(outcome.failure.kind).toBe('rejected');
+    expect(outcome.failure.submission).toBe('not_submitted');
   });
 });

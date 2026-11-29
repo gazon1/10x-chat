@@ -1,0 +1,299 @@
+# The external CLIs of 10x-chat
+
+10x-chat does not speak to ChatGPT or to NotebookLM over an API. It drives
+three external command line programs, and every one of them is a dependency
+with its own version, its own contract and its own upgrade.
+
+This document is the inventory of those dependencies: which versions were
+tested, what each CLI can actually do, how a new version is checked before it
+is supported, and what became of every consumer of the old browser runtime.
+
+Read the source, not this document, when the two disagree — the code is the
+truth.
+
+## The dependencies
+
+| CLI | What 10x-chat uses it for | Tested | Supported range |
+| --- | --- | --- | --- |
+| `chatgpt-use` | the ChatGPT backend: ask, resume, cancel | 0.1.0 | `>=0.1.0 <0.2.0` |
+| `chrome-use` | the browser `chatgpt-use` drives; the login state | 1.5.296 | `>=1.5.0 <1.6.0` |
+| `notebooklm` | the knowledge provider: notebooks, sources, questions | 0.8.6 | `>=0.8.0 <0.9.0` |
+
+The ranges live in `TESTED_VERSIONS` in `src/core/doctor.ts` — the doctor
+reads the same table, so the document and the code cannot drift apart.
+
+The upper bound is the **next minor line**: a new minor line may change the
+contract of the CLI, so it is checked by hand before it is supported. A patch
+release inside the range is expected to be compatible; the doctor only looks
+at the version, it never looks at the behaviour.
+
+`10x-chat doctor` reports the state of all three in one run: it checks the
+executable, the version, the flags 10x-chat uses and the login — and it asks
+no model, changes no notebook and touches no page.
+
+```bash
+10x-chat doctor
+```
+
+## What each CLI can actually do
+
+The inventory was taken from the CLIs themselves, not from their documentation.
+Every line below was checked on the machine of the migration.
+
+### `chatgpt-use`
+
+| Capability | How | Notes |
+| --- | --- | --- |
+| ask a question | `ask --json --request-id <id> --busy fail --session <name> -- <prompt>` | one JSON envelope on stdout, one exit code that matches it |
+| attach file context | `ask --file <path>` | the contents are prepended as context |
+| attach images | `ask --image <path>` | png, jpg, jpeg, gif, webp; plain ask mode only |
+| pick a model | `ask --model <name>` | |
+| file the chat under a Project | `ask --project <name>` | the name is resolved to an id by the CLI |
+| answer with a schema | `ask --output-schema <file>` | one JSON value, validated against a JSON Schema file |
+| continue a chat | `resume --session <name>` | |
+| cancel a running request | `cancel --session <name> --busy wait` | the cancel waits for the window of ChatGPT instead of refusing it |
+| refuse a busy CLI | `--busy fail` | another process is refused and becomes a `busy` failure |
+| name the browser session | `--session <name>` | the session of `chrome-use`; the default is the shared `chatgpt-web` |
+| record a request | `--request-id <id>` | the receipt lands at `~/.chatgpt-use/requests/<id>.json` |
+
+What it does **not** have:
+
+- **no conversation list** — there is no command that returns the past chats
+- **no artifact download** — nothing fetches the code ZIP of a conversation
+- **no project membership in the receipt** — the receipt and the ledger
+  (`~/.chatgpt-use/ledger.jsonl`) record no project. The filing is observable
+  outside of them: the URL of the tab of the session names the project of the
+  conversation (`/g/g-p-<id>/c/<conversation>`)
+- **no page inspection** — the CLI owns the page; 10x-chat never drives it
+
+`chatgpt-use init` is the one-time setup: it writes the auth token to
+`~/.chatgpt-use/auth.json` and prints the next steps. That is the login of
+10x-chat now — the CLI no longer opens a browser of its own.
+
+### `chrome-use`
+
+| Capability | How | Notes |
+| --- | --- | --- |
+| attach to the logged-in Chrome | `chrome-use browsers --json` | `{"data":{"browsers":[{"connected":true,…}]},"success":true}` |
+| name the signed-in profile | `chrome-use browsers --who chatgpt.com` | prints the profile, the cookies it holds and whether session cookies are present |
+| list the live sessions | `chrome-use session list` | one line per session, with its pid |
+| list the tabs of a session | `chrome-use --session <name> tab list --json` | the URL of a tab names the project of the conversation it shows |
+
+`chrome-use read <url>` gets HTTP 403 on ChatGPT — the pages of ChatGPT are
+not readable from the outside. The **URL of a tab** is not a page: it names the
+project of the conversation that the tab shows, and that is where the filing
+under a Project is observable. The session stays the only isolation there is.
+
+### `notebooklm`
+
+| Capability | How | Notes |
+| --- | --- | --- |
+| the login state | `notebooklm auth check --test --passive --json` | `{"status":"ok"\|"error",…}`, exit 1 on error; the passive probe never rotates a cookie |
+| the notebooks | `notebooklm list --json` | |
+| the sources of a notebook | `notebooklm source list --json` | |
+
+The credentials of NotebookLM stay in the profile of `notebooklm-py` — the
+secrets store of 10x-chat never sees them.
+
+## The upgrade of a dependency
+
+An upgrade of one of the three CLIs is a change of a contract, not a
+`bun update`. The procedure:
+
+1. **Read the changelog of the CLI** and check whether the flags 10x-chat
+   uses are still there. The list is in `CHATGPT_USE_FLAGS` and
+   `NOTEBOOKLM_FLAGS` in `src/core/doctor.ts`.
+2. **Run the doctor** against the new version:
+   ```bash
+   10x-chat doctor
+   ```
+   A version outside the supported range is reported as `unsupported` with a
+   hint — the run is refused until the range is widened, on purpose.
+3. **Run the live scenarios** of the end-to-end suite. They are opt-in and
+   need a logged-in account:
+   ```bash
+   TEN_X_CHAT_E2E_CHATGPT_USE=1 bun run test:e2e     # chatgpt-use
+   TEN_X_CHAT_E2E_NOTEBOOKLM=1 bun run test:e2e       # notebooklm
+   TEN_X_CHAT_E2E_PROVIDERS=1 bun run test:e2e        # the chat round trip
+   ```
+4. **Widen the range and record the version** in `TESTED_VERSIONS`, when the
+   checks pass:
+   ```ts
+   'chatgpt-use': { tested: '0.2.0', range: '>=0.2.0 <0.3.0' },
+   ```
+5. **Run the whole check suite** and update the version column of this
+   document:
+   ```bash
+   bun run typecheck && bun run lint && bun run knip && bun run test && bun run build
+   ```
+
+A new **minor** line always widens the range to that line only — never to
+`latest` — because the doctor has to be able to refuse a version it was not
+tested against.
+
+## The decision per consumer of the old browser runtime
+
+Before the browser runtime was deleted, every consumer of it got an explicit
+decision: keep it, migrate it to the backend, or remove it. The inventory
+lives here now — the old `docs/playwright-inventory.md` described a stack
+that no longer exists.
+
+| Consumer | Decision | Reason |
+| --- | --- | --- |
+| the plain chat (`chat`) | **migrate** | it runs through the `chatgpt-use` backend; one implementation, one set of failure states |
+| the review pipeline | **keep (no browser)** | it only depends on the backend contract and on the repository |
+| the knowledge provider | **keep (no browser)** | `notebooklm` is a CLI, not a page |
+| the login | **migrate** | `chatgpt-use init` writes the token; `chrome-use browsers --who chatgpt.com` reports the signed-in profile |
+| `image` | **remove** | `chatgpt-use` uploads images (`--image`), it does not generate them |
+| `research` | **remove** | `chatgpt-use ask --mode research` is a different behaviour (a delegation packet, not a research run in the UI) |
+| `history` | **remove** | no upstream command lists the past chats |
+| `delegate` | **remove** | the RPC to the browser is gone, and no second provider is left |
+| `daemon` | **remove** | the shared browser is `chrome-use`'s session, not a daemon of 10x-chat |
+| `migrate` | **remove** | it moved browser profiles, and there are no browser profiles left |
+| the skill helper (`skills/10x-chat/scripts/chatgpt-files.mjs`) | **remove** | it drove CloakBrowser itself to list, inspect, download and upload; `chatgpt-use` has no command for any of it |
+| the proxy of the config file | **remove** | the proxy of ChatGPT is the setting of Chrome, the proxy of NotebookLM is the environment of its CLI |
+| the browser profiles (`~/.10x-chat/profiles/`) | **left on the disk** | they are not read and not written any more, and deleting a user's data is not the job of an upgrade |
+
+The removed commands are a **public break of the CLI**: `daemon`, `delegate`,
+`history`, `image`, `research` and `migrate` are gone, and the flags that
+selected the browser (`--headed`, `--headless`, `--profile`,
+`--isolated-profile`, `--save-images`) are refused with an explanation
+instead of being ignored.
+
+The browser runtime itself — `src/browser/` (the daemon, the RPC server, the
+engine, the stealth options, the proxy support) and `src/providers/` (the
+page actions of ChatGPT) — is deleted, together with the dependencies
+`playwright`, `playwright-core` and `cloakbrowser`. The package has no
+`postinstall` step any more: it downloads nothing.
+
+## The session is the only isolation
+
+A session of `chrome-use` is a **named group of tabs in the Chrome of the
+user** — the tabs of an agent open in the background of the user's own
+window, in the tab group of the project the session works on (`✦ <project>`;
+`AGENT_BROWSER_DEDICATED_WINDOW=1` puts them into a separate agent window
+instead). It is not a window of its own and it is not a browser of its own.
+The sessions of 10x-chat keep the reviews of two Issues apart, and nothing
+else:
+
+- one **stable session per review Issue** — the name is
+  `10x-review-<runId>-i<issue>` (the run id is hashed when it is not a plain
+  name), so every stage of one review works in the same group of tabs. A
+  session is tabs, not a conversation: the backend cannot continue a chat, so
+  every stage starts its own conversation and gets the context of the stage in
+  its prompt;
+- the name fits what the CLI of ChatGPT accepts: at most 64 characters, so a
+  long run id and a long Issue number are hashed into the name;
+- `--chatgpt-session` overrides the name when a run needs its own;
+- a run **without an Issue has no session** — the shared `chatgpt-web` is
+  used;
+- the **concurrency of ChatGPT stays 1**: the sessions isolate, they do not
+  parallelize. There is no pool, no lease and no second Chromium.
+
+The sessions are visible to the user: `chrome-use session list` shows them
+next to the shared `chatgpt-web`.
+
+## The lifecycle of the browser and of the sessions
+
+The browser is not owned by 10x-chat — `chrome-use` owns it and `chatgpt-use`
+drives it. This is the audit of that lifecycle: what creates it, what ends
+it, what happens when it breaks, and what 10x-chat does about it. Every line
+was read from the CLIs themselves (`chrome-use --help`, `chrome-use session
+--help`, `chrome-use close --help`, `chrome-use skills get
+core/session-management`) on the machine of the migration.
+
+### What a session is, exactly
+
+| Property | What it is |
+| --- | --- |
+| the tabs | the tabs of the session are its **lease**: another running session never adopts them, and different projects never share them |
+| the group | the tabs live in the tab group of the project (`✦ <project>`), in the window of the user; the tabs of the user are never moved or grouped |
+| the cookies | the cookies and the login belong to the **profile** and are shared by every session — a session does not isolate them (only a separately launched browser does) |
+| the daemon | the session has a daemon of `chrome-use` behind it; `chrome-use session list` shows the session with its pid |
+
+### The phases
+
+| Phase | What happens | Who does it |
+| --- | --- | --- |
+| creation | there is no `session create`: the **first command of a name** creates the daemon, the tab group and the tabs | `chrome-use`, on demand |
+| discovery | `chrome-use session list` (the live sessions with their pids), `chrome-use session status` (the current owner), `chrome-use session last` (what happened to the recent commands) | `chrome-use` |
+| the work | `ask` / `resume` / `cancel` of `chatgpt-use` drive the session; `cancel` is a cancellation of the request, not of the session | `chatgpt-use` |
+| hand-off | `chrome-use session handoff` gives the control to the user, `handoff --wait` takes it back and prints what changed | `chrome-use` |
+| ending | `chrome-use done` closes the tabs the session opened (the ones to keep are kept for the user), `chrome-use close` closes the browser of the session | `chrome-use` |
+| idle | the daemon exits after **10 idle minutes** and leaves its tabs open; after **30 minutes** (`AGENT_BROWSER_GROUP_CLEANUP_MS`) the background cleanup closes the tabs of the ended sessions | `chrome-use` |
+
+`chatgpt-use` has no lifecycle commands of its own: it knows `ask`, `resume`,
+`cancel` and `status`, and nothing else. The lifecycle of the browser is the
+lifecycle of `chrome-use`.
+
+### What 10x-chat does — and does not do
+
+- 10x-chat **never** starts a browser, never opens a tab of its own, never
+  closes one: the tabs of a review are opened by `chrome-use` and are closed
+  by its idle cleanup, minutes after the review is over. The user sees them
+  in the tab strip until then — that is the upstream behaviour, not a leak of
+  10x-chat.
+- 10x-chat **never** runs `done` and never runs `close`: `close` closes the
+  **browser** of the session, and the browser of the user is not ours to
+  close. A run that closed it would take the tabs of the other sessions with
+  it.
+- 10x-chat **never** hands the session over: the review owns its session
+  from the first stage to the last one, and the handoff of a session is a
+  decision of the user.
+
+### When the browser breaks
+
+| Case | What upstream does |
+| --- | --- |
+| the daemon loses its socket | the next browser command stops the unreachable worker and starts a **clean replacement for the same session** — the tabs of the session are found again |
+| the browser cannot be rediscovered | the **ownership is retained**: the command asks to reconnect with the original options and to run `close` afterwards |
+| `close` cannot confirm a tab as gone | it fails with `close incomplete`, names the tabs and **keeps the session and its tab ownership** — `close` is retried, not forced |
+| a command was sent but never confirmed | `session last` reports it as `unknown`: the daemon stopped while it ran, and the side effect may already have happened |
+
+### The scope of the busy gate
+
+The concurrency of ChatGPT is **1 for the account**, not for a session. The
+lock of `chatgpt-use` is on the window of ChatGPT: a second process is
+refused with the kind `busy` even when it uses a session of its own, and the
+message names the pid of the process that holds the window. The backend of
+10x-chat always passes `--busy fail` (`src/backend/chatgpt-use.ts`), so a
+second process fails at once instead of waiting behind the first one. Inside
+one process the requests of 10x-chat run one after the other, in the order
+they came, in the queue of `src/backend/queue.ts`.
+
+Two sessions therefore isolate the **chats**, never the **concurrency**: there
+is no way to make two ChatGPT windows run at the same time, and 10x-chat does
+not try to.
+
+## The prerequisites of the browser
+
+| Prerequisite | What it is | How it is checked |
+| --- | --- | --- |
+| a Chrome of the user | the real Chrome, with the profile that is signed in to chatgpt.com | `chrome-use browsers --json` (`connected: true`) and `chrome-use browsers --who chatgpt.com` |
+| the relay of `chrome-use` | the extension in the Chrome and its native host — the way to the real browser | `chrome-use extension install` (a guided setup), `chrome-use reconnect` re-binds a dropped relay without a reinstall |
+| `ab-connect` 0.5.33+ | the native host of the relay; with it, `close` can read the closed tabs back through the relay and confirm that they are gone | `chrome-use close` reports `tabsClosed` and `verifiedAbsent: true` only with the relay |
+| the login of ChatGPT | the token of `chatgpt-use`, the signed-in profile of Chrome and the account behind it | `chatgpt-use init` writes the token; `10x-chat login --status` reports the profile and names the account (`chrome-use --browser <profile> site chatgpt/me` reads it) |
+
+The two CLIs are self-contained binaries — there is no runtime to install
+next to them. Upstream supports Linux, macOS and Windows; the migration was
+verified on Linux (Fedora 44) with Chrome, and the other two systems were
+not exercised here.
+
+`10x-chat doctor` checks the parts of this list that are checkable without a
+browser: the executable, the version and the flags of each CLI, and the token
+of `chatgpt-use` — the file `~/.chatgpt-use/auth.json` that `chatgpt-use init`
+writes (the value of the token is never printed). A flag is looked for as a
+whole option name: `--busy-timeout` does not prove that the CLI knows `--busy`.
+The state of the relay and of the signed-in profile of Chrome is reported by
+`10x-chat login --status`.
+
+## The verification of the migration
+
+```bash
+bun run typecheck   # no caller of a removed symbol
+bun run lint
+bun run knip        # no unused dependency left over
+bun run test        # the unit tests of the deterministic fake runner
+bun run test:e2e    # the CLI flows; the live scenarios are opt-in
+bun run build
+```

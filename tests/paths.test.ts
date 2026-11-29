@@ -4,11 +4,9 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import {
   getAppDir,
   getConfigPath,
-  getIsolatedProfileDir,
   getReviewDir,
   getSessionDir,
   getSessionsDir,
-  getSharedProfileDir,
 } from '../src/paths.js';
 
 describe('Paths', () => {
@@ -32,13 +30,6 @@ describe('Paths', () => {
     expect(getAppDir()).toBe('/custom/path');
   });
 
-  it('should return isolated profile dir for a provider (backward-compat)', () => {
-    delete process.env.TEN_X_CHAT_HOME;
-    expect(getIsolatedProfileDir('chatgpt')).toBe(
-      path.join(os.homedir(), '.10x-chat', 'profiles', 'chatgpt'),
-    );
-  });
-
   it('should return sessions dir', () => {
     delete process.env.TEN_X_CHAT_HOME;
     expect(getSessionsDir()).toBe(path.join(os.homedir(), '.10x-chat', 'sessions'));
@@ -54,22 +45,6 @@ describe('Paths', () => {
   it('should return config path', () => {
     delete process.env.TEN_X_CHAT_HOME;
     expect(getConfigPath()).toBe(path.join(os.homedir(), '.10x-chat', 'config.json'));
-  });
-
-  it('should return shared profile dir', () => {
-    delete process.env.TEN_X_CHAT_HOME;
-    expect(getSharedProfileDir()).toBe(path.join(os.homedir(), '.10x-chat', 'profiles', 'default'));
-  });
-
-  it('should return isolated profile dir for a provider', () => {
-    delete process.env.TEN_X_CHAT_HOME;
-    expect(getIsolatedProfileDir('chatgpt')).toBe(
-      path.join(os.homedir(), '.10x-chat', 'profiles', 'chatgpt'),
-    );
-  });
-
-  it('should reject unsafe profile names', () => {
-    expect(() => getIsolatedProfileDir('../evil')).toThrow(/Profile name/);
   });
 
   it('should reject a review id that is a path', () => {

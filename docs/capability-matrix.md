@@ -1,4 +1,4 @@
-# Capability matrix of the current provider
+# Capability matrix of the supported provider
 
 The inventory of what the supported provider of the plain chat can do. It is
 the base of the backend contract (`src/backend/contract.ts`): the capabilities
@@ -17,30 +17,30 @@ model a separate session. The review pipeline runs independent reviewer roles
 concurrently only when this capacity allows it and otherwise keeps
 deterministic serialized execution.
 
-The decision per provider — migrate to a backend or retain the browser — and the
-inventory of the browser consumers are in
-[docs/playwright-inventory.md](playwright-inventory.md).
+The decision per consumer of the old browser runtime and the versions of the
+external CLIs are in [docs/external-clis.md](external-clis.md).
 
-## The migration of the plain chat
+## One backend, one provider
 
-`chat --provider chatgpt` is served by the `chatgpt-use` backend, not by the
-browser provider: one implementation, one set of failure states. The browser
-provider of ChatGPT stays for the commands that need a page (`image`,
-`research`, `login`, `history`) and for a `chat` run that asks for the browser
-itself (`--headed`, `--headless`, `--profile`, `--isolated-profile`,
-`--save-images`).
+ChatGPT is served by the `chatgpt-use` backend, and the browser runtime of
+10x-chat is gone. There is no second implementation of the chat, and no
+browser path that could be selected with a flag:
 
-Two consequences are deliberate and not accidents:
-
-- **Conversation reuse is retired for the plain ChatGPT chat.** The CLI has no
-  "continue this conversation" for `ask`, so every run starts a new chat. A run
-  that finds a stored conversation says so and keeps the entry for the browser
-  path, which still reopens it; a request that names a conversation is refused
-  with `rejected` instead of quietly starting a new chat. The context-window
-  continuation of the browser path is the only continuation left.
+- **Conversation reuse is retired.** The CLI has no "continue this
+  conversation" for `ask`, so every run starts a new chat. A request that
+  names a stored conversation is refused with `rejected` instead of quietly
+  starting a new chat. `--new-chat` is kept as an accepted no-op: the
+  backend always starts a new chat.
 - **Cancellation is gained.** The backend promises `cancellation: true`
-  (`chatgpt-use cancel`), which the matrix records as `no` for every browser
-  provider.
+  (`chatgpt-use cancel`), which no browser provider had. A Ctrl+C cancels the
+  request of the external CLI and waits for the cancel before the process
+  leaves — a request that keeps running holds the account of ChatGPT against
+  every other run. The review path waits for the run to end as well, so the
+  cancel is over before the process leaves. The cancel is bounded (30 s): a
+  cancel that does not answer in time is a `timeout`, not a process that stays.
+- **The session is the only isolation.** A named group of tabs of
+  `chrome-use` keeps two Issues apart — nothing more. The concurrency of the ChatGPT
+  account stays 1.
 
 ## The matrix
 
@@ -52,25 +52,28 @@ Two consequences are deliberate and not accidents:
 | `conversationReuse`        | no — every `ask` is a new chat |
 | `modelSelection`           | yes |
 | `imageOutput`              | no — the plain `ask` returns text |
+| `maxConcurrentRequests`    | 1 — the account of the user is serialized |
 
 ## The details behind the cells
 
 ### Auth
 
-- **chatgpt** — `botProtected: true`: a Cloudflare challenge is a state of its
-  own, the user solves it in the visible window. `isLoggedIn` reports the
-  challenge itself as an error, not as a lost session.
+- **chatgpt** — the browser belongs to `chatgpt-use`: `chatgpt-use init` writes
+  the token, `chrome-use browsers --who chatgpt.com` reports the signed-in
+  profile. A Cloudflare challenge is a state of its own: the user solves it in
+  the visible window of Chrome.
 
 ### Model selection
 
-- A picker with a menu: chatgpt (the level of the composer — Instant…Pro).
-- The CLI probes briefly and keeps the current model when the picker is not
-  found — it warns, it does not fail the run.
+- The model comes from `--model`, from `defaultModel` of the config file or
+  from the default of the backend (`Pro`).
+- The CLI never opens the picker of ChatGPT: the browser belongs to
+  `chatgpt-use`.
 
 ### Attachments
 
-- chatgpt stores the paths and uploads them in `submitPrompt` — the upload
-  happens with the send, not before it.
+- chatgpt sends the paths with the request: `chatgpt-use ask --file` (the
+  contents as context) and `--image` (the images as attachments).
 
 ### Streaming and completion
 
@@ -80,52 +83,30 @@ Two consequences are deliberate and not accidents:
 ### Cancellation
 
 The **`chatgpt-use` backend can cancel a running request** (`chatgpt-use
-cancel`), and the contract of the backend carries it.
-
-**No browser provider can cancel a running request.** The stop button of
-chatgpt and the stop/cancel button of the composer are read as "the answer is
-still coming", but they are never clicked.
-
-A backend that promises `cancellation: true` must implement it itself — the
-browser providers of today cannot.
+cancel`), and the contract of the backend carries it. The request that reaches
+ChatGPT is never sent again: the receipt of the request id
+(`~/.chatgpt-use/requests/<id>.json`) is the record of what was submitted.
 
 ### Conversation reuse
 
 - The plain **ChatGPT chat has no reuse**: the `chatgpt-use` backend cannot
-  continue a conversation (`ask` opens a new one every time). A stored
-  conversation is named when a run finds one — the entry stays, because the
-  browser path still reopens it — and a request that names a conversation is
-  refused with `rejected`.
-- The **browser path of chatgpt** — `image`, `research`, `login`,
-  `history` — still implements the three continuation actions:
-  `newChat`, `contextWindowFull` and `continueInNewChat` (the new chat starts
-  with a summary of the old one).
+  continue a conversation (`ask` opens a new one every time). The stored
+  conversations of an older version are left on the disk, but they are neither
+  read nor written any more.
 
 ### Image output
 
-- The plain `ask` returns text; the `image` command generates images of the
-  answer through the browser path of the ChatGPT provider.
+- The plain `ask` returns text. The `image` command of the old version is
+  gone: `chatgpt-use` uploads images, it does not generate them.
 
 ## The mapping to the backend contract
 
-The row of ChatGPT is the backend that serves its plain chat
-(`CHATGPT_USE_CAPABILITIES` in `src/backend/chatgpt-use.ts`); the browser
-capabilities of the same provider — image output, streaming, the continuation
-of an exhausted chat — belong to the commands that still use the browser and
-are not promised by the backend.
-
-| Capability of the contract | chatgpt (`chat`) | chatgpt (browser) |
-| -------------------------- | ---------------- | ---------------- |
-| `attachments`              | yes     | yes    |
-| `streaming`                | no      | yes    |
-| `cancellation`             | **yes** | no     |
-| `conversationReuse`        | no      | yes    |
-| `modelSelection`           | yes     | yes    |
-| `imageOutput`              | no      | yes    |
+The row of ChatGPT is the backend that serves its chat
+(`CHATGPT_USE_CAPABILITIES` in `src/backend/chatgpt-use.ts`).
 
 A backend that promises `streaming: true` writes every piece of the answer
-into the `onChunk` of the request — the same convention the browser providers
-use today. The final answer of the response stays the whole text.
+into the `onChunk` of the request. The final answer of the response stays the
+whole text.
 
 A backend that produces images saves them itself: the request carries the
 target directory in `saveDir` — the `images/` directory of the session, unless

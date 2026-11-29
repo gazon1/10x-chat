@@ -1,146 +1,75 @@
-# Everyday setup: proxy, models, headless, conversation reuse
+# Everyday setup: login, models, sessions, timeouts
 
 This is the practical guide for a repeated local setup. The enforced rules for
 the configuration file are in [config-contract.md](config-contract.md); the
-secrets store is in [secrets.md](secrets.md).
+secrets store is in [secrets.md](secrets.md); the external CLIs and their
+versions are in [external-clis.md](external-clis.md).
 
-## Proxy
+## The login
 
-The proxy comes from the config file, from the environment, or from nowhere —
-in that order:
-
-```text
-config file  >  environment  >  no proxy
-```
-
-The three states of the config file are different:
-
-| Config file | The proxy |
-|---|---|
-| no `proxy` section | the proxy of the environment |
-| `proxy.enabled: false` | **no proxy at all** — the environment is not used as a fallback |
-| `proxy.enabled: true` | the proxy of the config file — the environment is ignored |
+There is no API key to configure: 10x-chat drives the **logged-in Chrome** of
+the user.
 
 ```bash
-# persist a proxy (overrides the environment); omit --bypass to keep none
-10x-chat config proxy set http://127.0.0.1:3128 --bypass localhost,127.0.0.1,::1
-
-# disable without losing the settings (suppresses the environment fallback)
-10x-chat config proxy disable
-
-# remove the proxy section (back to the environment proxy, if any)
-10x-chat config proxy clear
+10x-chat login            # chatgpt-use init — writes ~/.chatgpt-use/auth.json
+10x-chat login --status   # which Chrome profile is signed in to ChatGPT
 ```
 
-```json5
-// ~/.10x-chat/config.json (equivalent)
-{
-  proxy: {
-    enabled: true,
-    server: 'http://127.0.0.1:3128',
-    bypass: ['localhost', '127.0.0.1', '::1'],
-  },
-}
-```
+- `login` runs the one-time setup of `chatgpt-use`: it writes the auth token
+  to `~/.chatgpt-use/auth.json` and prints the next steps.
+- `login --status` asks `chrome-use browsers --who chatgpt.com`, which prints
+  the profile, the cookies it holds and whether session cookies are present.
+  The verdict is **not** read from that text: the CLI explains its own columns
+  in a legend that always names "signed in" and "session cookies present", so
+  a text that is read as a proof proves nothing. The proof is the adapter
+  `chrome-use --browser <profile> site chatgpt/me`, which answers whether the
+  profile is signed in and names the **account** behind it: a signed-in profile
+  does not say which account receives the requests. The command exits 1 when no
+  profile is signed in, and also when the status could not be established at
+  all (a check that failed, a profile that could not be read). "No profile is
+  signed in" is a verdict about **every** connected profile: one profile that is
+  signed out does not settle the other ones, so a profile that could not be read
+  keeps the whole status unknown. A listing that names a connected profile
+  without its name is such an unreadable listing: the profile cannot be asked.
 
-- `server` is the proxy URL **without** credentials. A URL that carries them
-  (`http://user:pass@host:port`) is rejected — the credentials belong in the
-  secrets store.
-- `bypass` is the list of hosts that must not go through the proxy. It replaces
-  `NO_PROXY` while the config file names a proxy.
-- **Migrating from environment-only proxy:** keep no `proxy` section and the
-  environment variables keep working (backward compatible). To persist them
-  once, run `config proxy set <server>` (and store credentials as secrets) so
-  later invocations no longer depend on the shell environment.
-
-Without a `proxy` section the environment decides. The first variable with a
-value wins:
-
-```text
-HTTPS_PROXY > https_proxy > HTTP_PROXY > http_proxy > ALL_PROXY > all_proxy
-```
-
-`NO_PROXY` / `no_proxy` becomes the bypass list.
-
-### Proxy credentials
+The browser belongs to `chrome-use`: 10x-chat never opens a window of its own,
+never keeps a profile of its own and never drives the page. A Cloudflare
+challenge is solved by the user in the window of Chrome that is already open.
 
 ```bash
-10x-chat secrets set proxy.username   # asks for the value, input hidden
-10x-chat secrets set proxy.password
+10x-chat doctor            # the state of every external CLI, in one run
 ```
-
-The values live in the system keyring (the Secret Service of the desktop
-session) or, as a fallback, in `~/.10x-chat/secrets.json` (`0600`). They never
-reach the config file, the command line, the browser process or the logs. The
-browser only sees the bare proxy URL; Playwright answers the authentication
-challenge.
-
-Supported: `http://` and `https://` with or without Basic auth, `socks4://` /
-`socks5://` without credentials. SOCKS with credentials is rejected: Chromium
-could only authenticate through the URL of `--proxy-server`, which puts the
-password into the process table.
-
-The shared browser daemon is started with one proxy. A changed proxy restarts
-an **idle** daemon; a daemon that still serves another session is not stopped —
-the run fails with an error instead. In the isolated or named profile mode
-every run launches its own browser and always uses the current proxy.
 
 ## Models
 
 The model is chosen in this order:
 
 ```text
---model  >  defaultModel of the config file  >  the default of the provider
+--model  >  defaultModel of the config file  >  the default of the backend (Pro)
 ```
-
-`defaultModel` belongs to the chat commands (`chat`, `delegate`). `research`
-selects a model only when it is asked to (`--model`), and `image` has no model
-selection at all.
 
 ```bash
 10x-chat config set model Pro
 10x-chat chat -p '…' --provider chatgpt --model Instant
 ```
 
-ChatGPT's current UI — including the free plan — does not render a model
-picker. The CLI probes the page briefly and then keeps the account's current
-model. The `Selecting model: …` line is a no-op in that case and no longer
-costs the old 25-second picker wait. On a provider whose picker still exists,
-`--model` and `defaultModel` work as before.
+The model is passed to `chatgpt-use ask --model`. The CLI never opens the
+picker of ChatGPT: the page belongs to `chatgpt-use`.
 
-## Headless and displays
+## The proxy
 
-The provider decides the default mode. ChatGPT follows the config key
-(headless by default). Use `--headless` to force a windowless browser:
+The proxy of 10x-chat is **gone** — the browser runtime that carried it was
+removed ([external-clis.md](external-clis.md)). The proxy of each integration is
+configured where that integration lives:
 
-```bash
-10x-chat chat -p 'Review this' --provider chatgpt --headless
-```
+| Integration | The proxy |
+|---|---|
+| ChatGPT | the setting of Chrome (or the policy of the network) — `chrome-use` drives that Chrome |
+| NotebookLM | the environment of the `notebooklm` CLI: `HTTPS_PROXY` / `HTTP_PROXY` / `NO_PROXY` |
 
-> The plain ChatGPT chat does not use this browser at all: `chat --provider
-> chatgpt` drives the `chatgpt-use` CLI, which owns its own window. Passing
-> `--headless`, `--headed`, `--profile` or `--isolated-profile` asks for the
-> browser path explicitly (`docs/capability-matrix.md`).
-
-A Cloudflare challenge cannot be solved in a headless window. If the provider
-shows one, run once with a visible browser (or `10x-chat login <provider>`) to
-refresh the clearance cookie; the next headless run reuses it.
-
-If you need a headed browser that does not open on your desktop, run it under
-Xvfb. On Fedora:
-
-```bash
-sudo dnf install xorg-x11-server-Xvfb
-xvfb-run -a -s "-screen 0 1280x900x24" env -u WAYLAND_DISPLAY \
-  10x-chat chat -p '…' --provider chatgpt
-```
-
-`env -u WAYLAND_DISPLAY` makes Chromium use the virtual X display instead of
-the Wayland session. A convenient alias:
-
-```bash
-alias gpt='10x-chat chat --provider chatgpt --headless --timeout 180000'
-```
+A `proxy` section in `~/.10x-chat/config.json` of an older version is **read,
+validated and dropped** — the file is migrated and the proxy is not used any
+more. A URL that carries credentials in it is still an error.
 
 ## ChatGPT Project destination
 
@@ -159,106 +88,81 @@ identity.
 - The name is resolved against `~/.chatgpt-use/projects.json` before the CLI
   runs. An unknown name fails explicitly; 10x-chat never passes an unknown name
   through, because the CLI would create a project for it.
-- After a successful answer, 10x-chat verifies that the conversation is in the
-  project's Chats list after a reload — the primary signal from
-  [docs/chatgpt-projects.md](chatgpt-projects.md). A conversation not found in
-  that list is a failure, not a success.
-- The setting is ChatGPT-only. Other providers ignore it. A backend that cannot
-  file a conversation into a project rejects the request instead of creating a
-  chat outside the project.
+- The filing belongs to the CLI. 10x-chat does **not** verify the membership
+  at runtime; the filing is observable in the URL of the tab of the session
+  (see [chatgpt-projects.md](chatgpt-projects.md)).
+- The setting is ChatGPT-only. A backend that cannot file a conversation into a
+  project rejects the request instead of creating a chat outside the project.
 - With nothing configured, behaviour is unchanged. An unconfigured `review`
   still follows the `chatgpt-use` CLI default (today the CLI's own
   `chatgpt-use` project); 10x-chat does not change that by accident.
-- Existing conversations and conversation cache semantics are unchanged. The
-  project is a destination for new chats, not a new cache key (repo + branch +
-  provider).
 
-## Timeouts, retries and cut-off answers
+## Timeouts and cut-off answers
 
 The prompt is sent **once**. What the run does afterwards depends on what the
-provider does — a prompt that may have run already is never sent a second
-time:
+backend does — a prompt that may have run already is never sent a second time:
 
 | Situation | What the run does |
 |---|---|
-| The answer was cut off by the timeout | The same turn is captured again (a grace window of 5 minutes). The prompt is **not** sent again. If the answer is still incomplete, the cut-off answer is returned and marked as truncated. |
-| The provider reported an error and produced nothing | The question is asked once more — nothing was executed yet. |
-| The provider reported an error after a part of the answer | The run fails with the error of the provider. The task of the prompt may have run already, so the prompt is not sent again. |
-| The context window of the chat ran out | The conversation is continued in a new chat with a summary and the question is asked there. |
+| The answer was cut off by the timeout | The answer is returned and marked as truncated. The request is **not** sent again — the receipt of `chatgpt-use` says what happened to it. |
+| The CLI refused the request as busy | The run fails with `busy` — nothing was sent. |
+| The request may have reached ChatGPT | The run fails with `unknown_submission` — look the request up (`chatgpt-use status <id>`) or resume it, never send it again. |
+
+The timeout of a plain chat is the chain `--timeout` → `defaultTimeoutMs` of
+the config file → 30 minutes (`CHATGPT_DEFAULT_TIMEOUT_MS`). Pro and Thinking
+need minutes, not seconds: a full PR review takes ~11 minutes, and a shorter
+budget cuts the answer off mid-answer.
+
+```bash
+10x-chat chat -p '…' --timeout 1800000
+```
+
+## The sessions
+
+A **session** is a named group of tabs in the Chrome of the user. It
+isolates two chats from each other — and nothing more:
+
+- the **review** gives every stage of one run the same session: the name is
+  `10x-review-<runId>-i<issue>` (the run id is hashed when it is not a plain
+  name), so two Issues are two groups of tabs. A session is tabs, not a
+conversation: every stage of a run starts its own chat. The name is
+  in the record of the run (`review.json`).
+- `--chatgpt-session <name>` overrides the name of a run.
+- a run **without an Issue** has no session of its own and uses the shared
+  `chatgpt-web` session of the CLI.
+- the sessions are visible to the user: `chrome-use session list`.
+
+The **concurrency of ChatGPT stays 1**: the sessions isolate, they do not
+parallelize. The backend serializes the requests of one account
+(`maxConcurrentRequests: 1`), and the CLI refuses a second one (`--busy fail`).
+That refusal is **account-wide**: the lock of `chatgpt-use` is on the window of
+ChatGPT, so a second process is refused even when it uses a session of its own
+— the message names the pid of the process that holds the window.
 
 ## Conversation reuse
 
-A browser chat stores the provider conversation of the current git repository
-and branch in `~/.10x-chat/conversations.json`. The next `chat` run in the same
-repository and branch opens that conversation and appends the prompt. This
-works for every provider that exposes a stable conversation URL **except
-ChatGPT**, whose plain chat is served by the `chatgpt-use` backend and cannot
-continue a conversation:
+There is none: the `chatgpt-use` backend has no "continue this conversation",
+so every run starts a new chat.
 
-| Provider | Conversation URL | Reused by `chat` |
-|---|---|---|
-| ChatGPT | `https://chatgpt.com/c/…` | **no** — the backend starts a new chat every run |
+- `--new-chat` is kept as an accepted no-op — the backend always starts a new
+  chat.
+- The conversations of an older version stay in `~/.10x-chat/conversations.json`.
+  They are **neither read nor written** any more: the file is left on the disk,
+  and it is not migrated.
 
-```bash
-cd ~/src/my-project          # branch: feature/login
-10x-chat chat -p 'Implement the login form' --provider chatgpt
-10x-chat chat -p 'Now add validation'       --provider chatgpt   # same chat
-10x-chat chat -p 'Start over'               --provider chatgpt --new-chat
-```
+## What is not a setting any more
 
-- **ChatGPT is the exception.** Every `10x-chat chat --provider chatgpt` run is
-  a new conversation: the `chatgpt-use` CLI has no "continue this chat". A run
-  that finds a stored ChatGPT conversation says that it cannot continue it
-  and starts a new one; the entry stays in the cache, because the browser path
-  (`--headed`) still reopens that conversation.
-- The key is the **repository**, the checked-out branch and the provider. The
-  repository is identified by its origin URL, so another worktree or another
-  clone of the same repository finds the same chat; without a remote the git
-  common directory is used. A detached HEAD uses the short commit; outside git
-  the working directory is used.
-- The providers' capture logic is baselined before the prompt, so the answer
-  of the new turn is captured even in a conversation that already has turns.
-- A conversation the provider no longer serves (deleted, expired, or a redirect
-  to the landing page / a new chat) is dropped automatically and the run starts
-  a new one. A redirect to a login page is left to the login check — the
-  conversation is kept for after `10x-chat login`.
-- `--new-chat` forces a fresh conversation and replaces the stored entry. For
-  ChatGPT it changes nothing: a backend run always starts a new chat.
-- **An exhausted context window does not end the work.** When the provider reports
-  that the context window of the conversation is full (ChatGPT shows a banner
-  with a "Continue in a new chat" button), the run continues in a **new chat with
-  an automatic summary** of the old one — the native mechanism of the app, not a
-  paraphrase. The new chat becomes the stored conversation of the repository and
-  the branch, so the next run appends to it, until its own context window runs
-  out too. The check happens before the prompt and again before every retry, so
-  a context that runs out while the answer is being generated also lands in the
-  new chat. This is a property of the **browser path**: the `chatgpt-use`
-  backend of the plain ChatGPT chat has no such continuation.
-- `delegate` keeps its own long-lived browser session.
-
-The cache contains only conversation URLs — no cookies and no credentials. It
-is written atomically and guarded by a cross-process lock, so parallel runs do
-not lose each other's entries. A broken cache file is treated as empty and
-replaced on the next save.
-
-## Web login and the ChatGPT session
-
-The ChatGPT backend of the plain chat runs against the **logged-in ChatGPT
-session** — there is no API key to configure any more:
-
-- **Web chat** (the browser path) uses the login session in
-  `~/.10x-chat/profiles/default/storage-state.json`. Log in with
-  `10x-chat login chatgpt`; `10x-chat login --status` checks the state.
-- **The plain ChatGPT chat** (the default) uses the same logged-in session
-  through the `chatgpt-use` backend.
+The settings of the browser runtime are **refused** with an explanation, not
+ignored:
 
 ```bash
-10x-chat login chatgpt
+10x-chat config set headless true        # → "headless is gone: …"
+10x-chat config set profile-mode named    # → "profilemode is gone: …"
+10x-chat config set proxy http://…        # → "proxy is gone: …"
 ```
 
-The proxy credentials, when a proxy is configured, are stored as the secrets
-`proxy.username` and `proxy.password` (see [secrets.md](secrets.md)).
+The commands of the browser runtime are gone as well: `daemon`, `delegate`,
+`history`, `image`, `research` and `migrate`.
 
-A run that needs a capability the backend has not is refused with an error; it
-never falls back to the browser behind your back. See
-[chatgpt-use-backend.md](chatgpt-use-backend.md).
+See [external-clis.md](external-clis.md) for the decision per consumer, and
+[chatgpt-use-backend.md](chatgpt-use-backend.md) for the backend itself.

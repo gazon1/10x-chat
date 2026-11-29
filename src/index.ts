@@ -20,8 +20,17 @@ export {
   registerBackend,
   resetBackends,
 } from './backend/index.js';
-export { type BrowserSession, launchBrowser } from './browser/index.js';
-export { loadConfig, resolveEffectiveProxy, saveConfig } from './config.js';
+export { loadConfig, saveConfig } from './config.js';
+export {
+  type DoctorCheck,
+  type DoctorOptions,
+  type DoctorReport,
+  type DoctorStatus,
+  isVersionSupported,
+  runDoctor,
+  TESTED_VERSIONS,
+  type TestedVersion,
+} from './core/doctor.js';
 export {
   buildBundle,
   type ChatDeps,
@@ -130,7 +139,13 @@ export type {
   StepStatus,
 } from './pipeline/types.js';
 export { REVIEW_ROLES } from './pipeline/types.js';
-export { getProvider, isValidProvider, listProviders } from './providers/index.js';
+export {
+  isLegacyProviderName,
+  isValidProvider,
+  LEGACY_PROVIDER_NAMES,
+  listProviders,
+  SUPPORTED_PROVIDER,
+} from './provider-name.js';
 export {
   getSecretStore,
   getSecretsPath,
@@ -145,13 +160,8 @@ export {
 } from './session/index.js';
 export type {
   AppConfig,
-  CapturedResponse,
   ChatOptions,
   CredentialStorage,
-  ProfileMode,
-  Provider,
-  ProviderActions,
-  ProviderConfig,
   ProviderName,
   SessionMeta,
   SessionResult,

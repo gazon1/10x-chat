@@ -16,32 +16,22 @@ describe('cli flows', () => {
     for (const command of [
       'login',
       'chat',
-      'delegate',
-      'history',
-      'image',
-      'research',
+      'doctor',
+      'knowledge',
+      'review',
+      'workflow',
       'status',
       'session',
       'config',
       'secrets',
       'skill',
-      'migrate',
-      'daemon',
     ]) {
       expect(result.output).toContain(command);
     }
-  });
-
-  it('reports the state of the browser daemon', async () => {
-    await withTempHome(async (home) => {
-      const status = await runCli(['daemon', 'status'], { TEN_X_CHAT_HOME: home });
-      expect(status.code).toBe(0);
-      expect(status.output).toContain('not running');
-
-      const stop = await runCli(['daemon', 'stop'], { TEN_X_CHAT_HOME: home });
-      expect(stop.code).toBe(0);
-      expect(stop.output).toContain('not running');
-    });
+    // The commands of the browser runtime are gone with it.
+    for (const command of ['delegate', 'history', 'image', 'research', 'migrate', 'daemon']) {
+      expect(result.output).not.toContain(command);
+    }
   });
 
   it('bundles prompt and files with --dry-run', async () => {
@@ -94,13 +84,6 @@ describe('cli flows', () => {
       const session = await runCli(['session', 'does-not-exist'], { TEN_X_CHAT_HOME: home });
       expect(session.code).toBe(1);
       expect(session.output.toLowerCase()).toContain('not found');
-    });
-  });
-
-  it('previews the profile migration without touching anything', async () => {
-    await withTempHome(async (home) => {
-      const result = await runCli(['migrate', '--dry-run'], { TEN_X_CHAT_HOME: home });
-      expect(result.code).toBe(0);
     });
   });
 
@@ -168,8 +151,56 @@ describe('cli flows', () => {
       expect(show.code).toBe(0);
       expect(show.output).not.toContain('providerKeys');
 
-      const history = await runCli(['history'], { TEN_X_CHAT_HOME: home });
-      expect(history.code).toBe(0);
+      // The migration is persisted: the file of the run no longer holds the
+      // key of the browser runtime.
+      const written = JSON.parse(await readFile(path.join(home, 'config.json'), 'utf-8'));
+      expect(written.providerKeys).toBeUndefined();
+    });
+  });
+
+  it('drops the proxy of a previous version but refuses a broken one', async () => {
+    await withTempHome(async (home) => {
+      const { mkdir, writeFile } = await import('node:fs/promises');
+      const path = await import('node:path');
+      await mkdir(home, { recursive: true });
+      await writeFile(
+        path.join(home, 'config.json'),
+        JSON.stringify({
+          defaultProvider: 'chatgpt',
+          proxy: { enabled: true, server: 'http://proxy.example:3128', bypass: ['localhost'] },
+        }),
+      );
+
+      // The section is dropped — no run proxies anything any more — but the
+      // config still loads.
+      const show = await runCli(['config', 'show'], { TEN_X_CHAT_HOME: home });
+      expect(show.code).toBe(0);
+      expect(show.output).not.toContain('proxy.example');
+
+      // A proxy URL with credentials in it is still an error: a config file
+      // that hides a credential must not load silently.
+      await writeFile(
+        path.join(home, 'config.json'),
+        JSON.stringify({
+          defaultProvider: 'chatgpt',
+          proxy: { enabled: true, server: 'http://user:pass@proxy.example:3128' },
+        }),
+      );
+      const broken = await runCli(['config', 'show'], { TEN_X_CHAT_HOME: home });
+      expect(broken.code).toBe(1);
+      expect(broken.output).toMatch(/must not contain credentials/i);
+      expect(broken.output).not.toContain('user:pass');
+    });
+  });
+
+  it('refuses a setting that no run consumes any more', async () => {
+    await withTempHome(async (home) => {
+      const env = { TEN_X_CHAT_HOME: home };
+      for (const key of ['headless', 'profile-mode', 'proxy']) {
+        const result = await runCli(['config', 'set', key, 'true'], env);
+        expect(result.code).toBe(1);
+        expect(result.output).toContain('is gone');
+      }
     });
   });
 
@@ -259,51 +290,12 @@ describe('cli flows', () => {
   });
 });
 
-it('configures proxy and shows effective state via CLI', async () => {
-  await withTempHome(async (home) => {
-    const env = { TEN_X_CHAT_HOME: home, TEN_X_CHAT_CREDENTIAL_STORAGE: 'file' };
-
-    let res = await runCli(
-      ['config', 'proxy', 'set', 'http://proxy.example:3128', '--bypass', 'localhost'],
-      env,
-    );
-    expect(res.code).toBe(0);
-    res = await runCli(['config', 'proxy', 'disable'], env);
-    expect(res.code).toBe(0);
-    res = await runCli(['config', 'proxy', 'clear'], env);
-    expect(res.code).toBe(0);
-
-    const secretValue = 'sk-e2e-do-not-print';
-    res = await runCli(['secrets', 'set', 'proxy.username'], env, secretValue);
-    expect(res.code).toBe(0);
-
-    const show = await runCli(['config', 'show'], env);
-    expect(show.code).toBe(0);
-    expect(show.output).toContain('username');
-    expect(show.output).toContain('configured');
-    expect(show.output).not.toContain(secretValue);
-  });
-});
-
 it('refuses an unknown backend of the chat command', async () => {
   await withTempHome(async (home) => {
     const env = { TEN_X_CHAT_HOME: home };
     const result = await runCli(['chat', '-p', 'hi', '--backend', 'nope'], env);
     expect(result.code).toBe(1);
     expect(result.output).toContain('Unknown backend');
-  });
-});
-
-it('rejects proxy URL with embedded credentials via CLI', async () => {
-  await withTempHome(async (home) => {
-    const env = { TEN_X_CHAT_HOME: home, TEN_X_CHAT_CREDENTIAL_STORAGE: 'file' };
-    const res = await runCli(
-      ['config', 'proxy', 'set', 'http://user:pass@proxy.example:3128'],
-      env,
-    );
-    expect(res.code).toBe(1);
-    expect(res.output).toMatch(/must not contain credentials|credentials/i);
-    expect(res.output).not.toContain('user:pass');
   });
 });
 
@@ -366,6 +358,11 @@ const prompt = sepAt >= 0 ? args.slice(sepAt + 1).join(' ') : '';
 // the prompt the backend was asked with.
 if (process.env.FAKE_CHATGPT_USE_LOG) {
   require('fs').appendFileSync(process.env.FAKE_CHATGPT_USE_LOG, prompt + '\\n---\\n');
+}
+// The arguments are logged when a test asks for it: the session of the run
+// reaches the CLI as an argument, and the test has to see it there.
+if (process.env.FAKE_CHATGPT_USE_ARGS_LOG) {
+  require('fs').appendFileSync(process.env.FAKE_CHATGPT_USE_ARGS_LOG, args.join(' ') + '\\n');
 }
 let text;
 if (prompt.indexOf('# Follow-up improvements') >= 0) {
@@ -463,6 +460,186 @@ case "$1 $2" in
   ;;
 esac
 `;
+
+/**
+ * A `chatgpt-use` whose request never answers.
+ *
+ * The `ask` waits for the process that asked it to leave, and the `cancel`
+ * takes a moment: the scenario interrupts a review and watches the request of
+ * the external CLI being cancelled — and it watches the cancel being over
+ * before the process leaves, because a cancel that is still running leaves the
+ * request of the CLI alive.
+ */
+const FAKE_CHATGPT_USE_HANGING = `#!/usr/bin/env node
+const fs = require('fs');
+const args = process.argv.slice(2);
+if (process.env.FAKE_CHATGPT_USE_ARGS_LOG) {
+  fs.appendFileSync(process.env.FAKE_CHATGPT_USE_ARGS_LOG, args.join(' ') + '\\n');
+}
+if (args[0] === 'cancel') {
+  // The cancel is slow on purpose: a process that leaves before it is over
+  // leaves the request of the CLI alive.
+  setTimeout(() => {
+    if (process.env.FAKE_CHATGPT_USE_CANCELLED) {
+      fs.writeFileSync(process.env.FAKE_CHATGPT_USE_CANCELLED, 'cancelled');
+    }
+    process.stdout.write(JSON.stringify({ status: 'cancelled', request_id: args[1] || '' }));
+    process.exit(0);
+  }, 300);
+  return;
+}
+// The request is running: the marker tells the test that it may interrupt
+// the run now.
+if (process.env.FAKE_CHATGPT_USE_ASKED) {
+  fs.writeFileSync(process.env.FAKE_CHATGPT_USE_ASKED, 'asked');
+}
+const parent = process.ppid;
+const timer = setInterval(() => {
+  // The CLI left: this request must not keep the account of ChatGPT.
+  if (process.ppid !== parent) process.exit(0);
+}, 50);
+setTimeout(() => process.exit(0), 60000);
+`;
+
+it('cancels the request of the backend when the review is interrupted', async () => {
+  await withTempHome(async (home) => {
+    const repo = await createReviewRepo();
+    await gitIn(repo, 'remote', 'add', 'origin', 'https://github.com/owner/name.git');
+    const bin = path.join(home, 'bin');
+    const argsLog = path.join(home, 'args.log');
+    const asked = path.join(home, 'asked');
+    const cancelled = path.join(home, 'cancelled');
+    try {
+      await mkdir(bin, { recursive: true });
+      await writeFile(path.join(bin, 'chatgpt-use'), FAKE_CHATGPT_USE_HANGING, 'utf-8');
+      await chmod(path.join(bin, 'chatgpt-use'), 0o755);
+      await writeFile(path.join(bin, 'gh'), FAKE_GH, 'utf-8');
+      await chmod(path.join(bin, 'gh'), 0o755);
+      const env = {
+        TEN_X_CHAT_HOME: home,
+        TEN_X_CHAT_CREDENTIAL_STORAGE: 'file',
+        PATH: `${bin}:${process.env.PATH ?? ''}`,
+        FAKE_CHATGPT_USE_ARGS_LOG: argsLog,
+        FAKE_CHATGPT_USE_ASKED: asked,
+        FAKE_CHATGPT_USE_CANCELLED: cancelled,
+      };
+
+      const result = await runCli(['review', '--pr', '42', '--issue', '7'], env, undefined, {
+        cwd: repo,
+        interruptWhenFile: asked,
+      });
+
+      // The interrupt leaves the process with the code of the signal.
+      expect(result.code).toBe(130);
+      // The cancel of the request was over before the process left: a cancel
+      // that is still running when the process leaves would leave the request
+      // of the external CLI alive — it holds the account of ChatGPT against
+      // every other run.
+      expect(await readFile(cancelled, 'utf-8').catch(() => '')).toBe('cancelled');
+      // And the request of the external CLI was cancelled: the line of the
+      // `cancel` is the command itself — the prompt of a request mentions the
+      // word.
+      const deadline = Date.now() + 10_000;
+      let logged = '';
+      while (Date.now() < deadline) {
+        logged = await readFile(argsLog, 'utf-8').catch(() => '');
+        if (/^cancel /m.test(logged)) break;
+        await new Promise((resolve) => setTimeout(resolve, 50));
+      }
+      expect(logged).toMatch(/^cancel /m);
+    } finally {
+      await rm(repo, { recursive: true, force: true });
+    }
+  });
+});
+
+it('passes the session of the command line to the backend and to the record', async () => {
+  await withTempHome(async (home) => {
+    const repo = await createReviewRepo();
+    await gitIn(repo, 'remote', 'add', 'origin', 'https://github.com/owner/name.git');
+    const bin = path.join(home, 'bin');
+    const argsLog = path.join(home, 'args.log');
+    try {
+      await mkdir(bin, { recursive: true });
+      await writeFile(path.join(bin, 'chatgpt-use'), FAKE_CHATGPT_USE, 'utf-8');
+      await chmod(path.join(bin, 'chatgpt-use'), 0o755);
+      await writeFile(path.join(bin, 'gh'), FAKE_GH, 'utf-8');
+      await chmod(path.join(bin, 'gh'), 0o755);
+      const env = {
+        TEN_X_CHAT_HOME: home,
+        TEN_X_CHAT_CREDENTIAL_STORAGE: 'file',
+        PATH: `${bin}:${process.env.PATH ?? ''}`,
+        FAKE_CHATGPT_USE_ARGS_LOG: argsLog,
+      };
+
+      const result = await runCli(
+        ['review', '--pr', '42', '--issue', '7', '--chatgpt-session', 'e2e-session'],
+        { ...env, FAKE_REVIEW_FINDINGS: 'none' },
+        undefined,
+        { cwd: repo },
+      );
+
+      expect(result.code).toBe(0);
+      // The session of the command line reaches the CLI as its argument.
+      const logged = await readFile(argsLog, 'utf-8');
+      expect(logged).toContain('--session e2e-session');
+      // And it is kept in the record of the run.
+      const id = /Run: ([0-9a-f-]{36})/.exec(result.output)?.[1];
+      expect(id).toBeTruthy();
+      const record = JSON.parse(
+        await readFile(path.join(home, 'reviews', id as string, 'review.json'), 'utf-8'),
+      ) as { chatgptSession?: string };
+      expect(record.chatgptSession).toBe('e2e-session');
+    } finally {
+      await rm(repo, { recursive: true, force: true });
+    }
+  });
+});
+
+it('gives a run its own session when the command line names none', async () => {
+  await withTempHome(async (home) => {
+    const repo = await createReviewRepo();
+    await gitIn(repo, 'remote', 'add', 'origin', 'https://github.com/owner/name.git');
+    const bin = path.join(home, 'bin');
+    const argsLog = path.join(home, 'args.log');
+    try {
+      await mkdir(bin, { recursive: true });
+      await writeFile(path.join(bin, 'chatgpt-use'), FAKE_CHATGPT_USE, 'utf-8');
+      await chmod(path.join(bin, 'chatgpt-use'), 0o755);
+      await writeFile(path.join(bin, 'gh'), FAKE_GH, 'utf-8');
+      await chmod(path.join(bin, 'gh'), 0o755);
+      const env = {
+        TEN_X_CHAT_HOME: home,
+        TEN_X_CHAT_CREDENTIAL_STORAGE: 'file',
+        PATH: `${bin}:${process.env.PATH ?? ''}`,
+        FAKE_CHATGPT_USE_ARGS_LOG: argsLog,
+      };
+
+      const result = await runCli(
+        ['review', '--pr', '42', '--issue', '7'],
+        { ...env, FAKE_REVIEW_FINDINGS: 'none' },
+        undefined,
+        { cwd: repo },
+      );
+
+      expect(result.code).toBe(0);
+      // The session that the run builds itself reaches the CLI through the
+      // whole path — the command line, the pipeline and the backend — and it
+      // is the session of this Issue, not the shared default one.
+      const logged = await readFile(argsLog, 'utf-8');
+      expect(logged).toMatch(/--session 10x-review-[^\s]+-i7\b/);
+      // And the record of the run carries the same name.
+      const id = /Run: ([0-9a-f-]{36})/.exec(result.output)?.[1];
+      expect(id).toBeTruthy();
+      const record = JSON.parse(
+        await readFile(path.join(home, 'reviews', id as string, 'review.json'), 'utf-8'),
+      ) as { chatgptSession?: string };
+      expect(record.chatgptSession).toMatch(/^10x-review-[^\s]+-i7$/);
+    } finally {
+      await rm(repo, { recursive: true, force: true });
+    }
+  });
+});
 
 it('reviews a pull request against the requirements of its issue', async () => {
   await withTempHome(async (home) => {
@@ -842,13 +1019,15 @@ it('explains the cost and coverage of every profile in the help', async () => {
       expect(help.output).toContain(profile);
     }
     // The help wraps to the width of the terminal, so the phrases are checked
-    // in the words that survive a line break rather than as whole sentences.
-    expect(help.output).toContain('cost/coverage profile');
-    expect(help.output).toContain('verification, no advisory assessment');
-    expect(help.output).toContain('never');
-    expect(help.output).toContain('every unverified finding asks for changes');
-    expect(help.output).toContain('--issue is required');
-    expect(help.output).toContain('default: standard');
+    // in a text whose line breaks are collapsed — a phrase that survives a
+    // line break must be found whatever the width of the terminal is.
+    const flat = help.output.replace(/\s+/g, ' ');
+    expect(flat).toContain('cost/coverage profile');
+    expect(flat).toContain('verification, no advisory assessment');
+    expect(flat).toContain('never');
+    expect(flat).toContain('every unverified finding asks for changes');
+    expect(flat).toContain('--issue is required');
+    expect(flat).toContain('default: standard');
   });
 });
 

@@ -1,4 +1,5 @@
 import { spawn } from 'node:child_process';
+import { StringDecoder } from 'node:string_decoder';
 
 /** The result of a process of the runner. */
 export interface ProcessResult {
@@ -12,6 +13,16 @@ export interface ProcessResult {
   timedOut: boolean;
   /** The process was cancelled by an AbortSignal. */
   cancelled?: boolean;
+  /**
+   * The stdout was cut off: the process wrote more than the limit.
+   *
+   * A cut stdout is not a valid answer — the caller reads it as an unusable
+   * output, not as a partial one. The stderr is a diagnostic: a cut stderr
+   * says nothing about the answer, so it has its own flag.
+   */
+  truncated?: boolean;
+  /** The stderr was cut off: the process wrote more than the limit. */
+  stderrTruncated?: boolean;
 }
 
 /** How the adapter starts a process — the seam the unit tests replace. */
@@ -25,6 +36,79 @@ export interface ProcessRunner {
 
 /** The grace period between SIGTERM and SIGKILL. */
 const KILL_GRACE_MS = 2_000;
+
+/**
+ * How much output of a process is kept.
+ *
+ * The output of an external CLI is data from the outside: a program that
+ * writes without end must not eat the memory of the run. The limit is far
+ * above a real answer of a model.
+ */
+export const MAX_CAPTURE_BYTES = 8 * 1024 * 1024;
+
+/**
+ * The shapes of a secret that an external CLI may print.
+ *
+ * Only the diagnostics of the CLI are redacted — its stdout is the payload of
+ * the answer, and a redacted answer is a wrong answer. A secret that a CLI
+ * prints on stdout is not copied anywhere by 10x-chat either.
+ */
+const SECRET_PATTERNS: ReadonlyArray<readonly [RegExp, string]> = [
+  [/\bsk-[A-Za-z0-9_-]{16,}/g, 'sk-***'],
+  [/\bBearer\s+[A-Za-z0-9._~+/=-]{16,}/gi, 'Bearer ***'],
+  [
+    /((?:api[_-]?key|access[_-]?token|auth[_-]?token|token|password|secret|cookie)["']?\s*[:=]\s*["']?)([^\s"',;]{8,})/gi,
+    '$1***',
+  ],
+];
+
+/** Remove the secrets of a diagnostic text. */
+export function redactSecrets(text: string): string {
+  let result = text;
+  for (const [pattern, replacement] of SECRET_PATTERNS) {
+    result = result.replace(pattern, replacement);
+  }
+  return result;
+}
+
+/**
+ * The captured output of one stream — its text and how many bytes it holds.
+ *
+ * The limit is a limit of memory, so it is counted in bytes of UTF-8: a
+ * character of two or three bytes uses more memory than a character of one.
+ */
+interface Capture {
+  /** The text that was kept. */
+  text: string;
+  /** How many bytes of UTF-8 the text holds. */
+  bytes: number;
+}
+
+/**
+ * Append to a captured output — up to the limit of bytes, never beyond it.
+ *
+ * The cut never splits a character: a multibyte character that does not fit
+ * is dropped as a whole, so the answer never holds a replacement character
+ * that the CLI did not write.
+ */
+function append(capture: Capture, chunk: string): Capture {
+  if (capture.bytes >= MAX_CAPTURE_BYTES) return capture;
+  const room = MAX_CAPTURE_BYTES - capture.bytes;
+  const buffer = Buffer.from(chunk, 'utf8');
+  if (buffer.length <= room) {
+    return { text: capture.text + chunk, bytes: capture.bytes + buffer.length };
+  }
+  let end = room;
+  // The byte at `end` is the first one that does not fit: when it is the rest
+  // of a character, the character is dropped as a whole.
+  while (end > 0 && end < buffer.length && ((buffer[end] as number) & 0xc0) === 0x80) {
+    end -= 1;
+  }
+  return {
+    text: capture.text + buffer.subarray(0, end).toString('utf8'),
+    bytes: capture.bytes + end,
+  };
+}
 
 /**
  * The runner of the real processes.
@@ -42,10 +126,21 @@ export const nodeProcessRunner: ProcessRunner = {
       const child = spawn(command, args, {
         stdio: [options.input === undefined ? 'ignore' : 'pipe', 'pipe', 'pipe'],
       });
-      let stdout = '';
-      let stderr = '';
+      let stdout: Capture = { text: '', bytes: 0 };
+      let stderr: Capture = { text: '', bytes: 0 };
+      // One decoder per stream: the incomplete character of a chunk is kept
+      // until its rest arrives.
+      const stdoutDecoder = new StringDecoder('utf8');
+      const stderrDecoder = new StringDecoder('utf8');
       let timedOut = false;
       let cancelled = false;
+      let stdoutTruncated = false;
+      let stderrTruncated = false;
+      // The bytes the process wrote, counted on the wire: the decoder holds
+      // the incomplete character of a chunk, and those bytes are bytes the
+      // process wrote — the capture of the text would not count them.
+      let stdoutBytes = 0;
+      let stderrBytes = 0;
       let killTimer: NodeJS.Timeout | undefined;
       const onAbort = (): void => {
         cancelled = true;
@@ -92,11 +187,19 @@ export const nodeProcessRunner: ProcessRunner = {
             }, KILL_GRACE_MS);
           }, options.timeoutMs)
         : undefined;
-      child.stdout?.on('data', (chunk) => {
-        stdout += String(chunk);
+      child.stdout?.on('data', (chunk: Buffer) => {
+        // A chunk ends where the kernel ended it: a multibyte character can
+        // straddle the boundary. The decoder holds the incomplete sequence
+        // until its rest arrives — `String(chunk)` would put a replacement
+        // character in the answer and could break the JSON of it.
+        stdoutBytes += chunk.length;
+        if (stdoutBytes > MAX_CAPTURE_BYTES) stdoutTruncated = true;
+        stdout = append(stdout, stdoutDecoder.write(chunk));
       });
-      child.stderr?.on('data', (chunk) => {
-        stderr += String(chunk);
+      child.stderr?.on('data', (chunk: Buffer) => {
+        stderrBytes += chunk.length;
+        if (stderrBytes > MAX_CAPTURE_BYTES) stderrTruncated = true;
+        stderr = append(stderr, stderrDecoder.write(chunk));
       });
       child.on('error', (error) => {
         if (timer) clearTimeout(timer);
@@ -108,7 +211,21 @@ export const nodeProcessRunner: ProcessRunner = {
         if (timer) clearTimeout(timer);
         if (killTimer) clearTimeout(killTimer);
         if (options.signal) options.signal.removeEventListener('abort', onAbort);
-        resolve({ code, stdout, stderr, timedOut, ...(cancelled ? { cancelled: true } : {}) });
+        // The end of the stream flushes the decoder: a character that never
+        // arrived whole is a replacement character, not a silent loss.
+        stdout = append(stdout, stdoutDecoder.end());
+        stderr = append(stderr, stderrDecoder.end());
+        // The diagnostics of the CLI may hold a secret: they are redacted
+        // before they leave the runner.
+        resolve({
+          code,
+          stdout: stdout.text,
+          stderr: redactSecrets(stderr.text),
+          timedOut,
+          ...(cancelled ? { cancelled: true } : {}),
+          ...(stdoutTruncated ? { truncated: true } : {}),
+          ...(stderrTruncated ? { stderrTruncated: true } : {}),
+        });
       });
     });
   },

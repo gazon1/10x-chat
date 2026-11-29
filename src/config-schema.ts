@@ -1,17 +1,10 @@
-import { validateProxyServer } from './browser/proxy.js';
 import {
   isLegacyProviderName,
   isValidProvider,
   listProviders,
   SUPPORTED_PROVIDER,
-} from './providers/index.js';
-import type {
-  AppConfig,
-  CredentialStorage,
-  ProfileMode,
-  ProviderName,
-  ProxyConfig,
-} from './types.js';
+} from './provider-name.js';
+import type { AppConfig, CredentialStorage, ProviderName } from './types.js';
 
 /**
  * The schema of the config file.
@@ -23,10 +16,12 @@ import type {
 
 /**
  * The keys of the config file. Every other key is an error — a typo like
- * `profile_mod` would otherwise be silently ignored. `providerKeys` is kept
- * as an accepted key only so that a config of a previous version — which
- * named the API key of a removed provider — is migrated instead of refused;
- * the migration drops it, because no supported provider consumes an API key.
+ * `profile_mod` would otherwise be silently ignored.
+ *
+ * `providerKeys`, `headless`, `profileMode` and `proxy` are accepted keys of
+ * a config of a previous version: they are checked for their shape and then
+ * dropped, so an old config file keeps loading after the upgrade instead of
+ * failing on a setting that no run consumes any more.
  */
 export const CONFIG_KEYS = [
   'defaultProvider',
@@ -40,13 +35,24 @@ export const CONFIG_KEYS = [
   'chatgptProject',
 ] as const;
 
-/** The keys of the proxy section of the config file. */
-const PROXY_KEYS = ['enabled', 'server', 'bypass'] as const;
+/**
+ * The keys of a previous version that this build accepts and drops.
+ *
+ * They belong to the browser runtime that was removed: the headless mode, the
+ * profile mode and the proxy of the browser are gone with it.
+ */
+const LEGACY_KEYS = ['providerKeys', 'headless', 'profileMode', 'proxy'] as const;
 
-const PROFILE_MODES: readonly ProfileMode[] = ['shared', 'isolated'];
+const PROFILE_MODES: readonly string[] = ['shared', 'isolated'];
 
 /** The values of the `credentialStorage` setting. */
 export const CREDENTIAL_STORAGE_VALUES: readonly CredentialStorage[] = ['auto', 'keyring', 'file'];
+
+/** The schemes a proxy URL may have. */
+const SUPPORTED_PROXY_SCHEMES = ['http', 'https', 'socks4', 'socks5'] as const;
+
+/** The keys of the proxy section of a config of a previous version. */
+const LEGACY_PROXY_KEYS = ['enabled', 'server', 'bypass'] as const;
 
 function message(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
@@ -77,58 +83,60 @@ export function parseCredentialStorage(
 }
 
 /**
- * Validate the proxy section of the config file.
+ * Check the proxy section of a config of a previous version.
  *
- * The credentials are not part of the config file — they live in the secrets
- * store. A server URL that carries them is rejected: the error names the
- * problem, never the URL (the URL can carry the password).
+ * The section itself is dropped — the browser that used it is gone — but a
+ * broken value is still an error: a config file that names a proxy with a
+ * password in it must not load silently.
  */
-function validateProxyConfig(raw: unknown, configPath: string): ProxyConfig {
+function checkLegacyProxy(raw: unknown, configPath: string): void {
   if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) {
     throw configError(configPath, '"proxy" must be an object');
   }
-
   const parsed = raw as Record<string, unknown>;
   for (const key of Object.keys(parsed)) {
-    if (!(PROXY_KEYS as readonly string[]).includes(key)) {
-      throw configError(
-        configPath,
-        `unknown key "proxy.${key}" (known keys: ${PROXY_KEYS.map((key) => `proxy.${key}`).join(', ')})`,
-      );
+    if (!(LEGACY_PROXY_KEYS as readonly string[]).includes(key)) {
+      throw configError(configPath, `unknown key "proxy.${key}"`);
     }
   }
-
   if (typeof parsed.enabled !== 'boolean') {
     throw configError(configPath, '"proxy.enabled" must be true or false');
   }
-
-  const config: ProxyConfig = { enabled: parsed.enabled };
-
+  if (parsed.enabled === true && parsed.server === undefined) {
+    throw configError(configPath, '"proxy.server" is required when the proxy is enabled');
+  }
+  if (parsed.bypass !== undefined) {
+    const bypass = parsed.bypass;
+    if (!Array.isArray(bypass) || bypass.some((host) => typeof host !== 'string')) {
+      throw configError(configPath, '"proxy.bypass" must be an array of strings');
+    }
+  }
   if (parsed.server !== undefined) {
     if (typeof parsed.server !== 'string' || !parsed.server.trim()) {
       throw configError(configPath, '"proxy.server" must be a non-empty string');
     }
-    config.server = parsed.server.trim();
-    // The server is checked whenever it is present, not only when the proxy is
-    // enabled: `enabled` decides whether the proxy is used, the credentials of a
-    // disabled proxy are still credentials in a plaintext config file.
-    try {
-      validateProxyServer(config.server);
-    } catch (error) {
-      throw configError(configPath, `"proxy.server" is invalid — ${message(error)}`);
+    const server = parsed.server.trim();
+    if (!server.includes('://')) {
+      throw configError(
+        configPath,
+        `"proxy.server" is invalid — the proxy URL must have a scheme (${SUPPORTED_PROXY_SCHEMES.join(', ')})`,
+      );
     }
-  } else if (config.enabled) {
-    throw configError(configPath, '"proxy.server" is required when "proxy.enabled" is true');
-  }
-
-  if (parsed.bypass !== undefined) {
-    if (!Array.isArray(parsed.bypass) || parsed.bypass.some((host) => typeof host !== 'string')) {
-      throw configError(configPath, '"proxy.bypass" must be an array of strings');
+    const scheme = server.slice(0, server.indexOf('://')).toLowerCase();
+    if (!(SUPPORTED_PROXY_SCHEMES as readonly string[]).includes(scheme)) {
+      throw configError(
+        configPath,
+        `"proxy.server" is invalid — unsupported proxy scheme "${scheme}" ` +
+          `(supported schemes: ${SUPPORTED_PROXY_SCHEMES.join(', ')})`,
+      );
     }
-    config.bypass = parsed.bypass.map((host) => host.trim()).filter(Boolean);
+    if (server.includes('@')) {
+      throw configError(
+        configPath,
+        '"proxy.server" is invalid — the proxy URL must not contain credentials',
+      );
+    }
   }
-
-  return config;
 }
 
 /**
@@ -211,28 +219,39 @@ export function validateConfig(raw: unknown, configPath: string): Partial<AppCon
     config.defaultTimeoutMs = timeout;
   }
 
-  if (parsed.headless !== undefined) {
-    if (typeof parsed.headless !== 'boolean') {
-      throw configError(
-        configPath,
-        `"headless" must be true or false (got ${JSON.stringify(parsed.headless)})`,
-      );
+  if (parsed.credentialStorage !== undefined) {
+    try {
+      config.credentialStorage = parseCredentialStorage(parsed.credentialStorage);
+    } catch (error) {
+      throw configError(configPath, message(error));
     }
-    config.headless = parsed.headless;
   }
 
-  if (parsed.profileMode !== undefined) {
-    if (
-      typeof parsed.profileMode !== 'string' ||
-      !PROFILE_MODES.includes(parsed.profileMode as ProfileMode)
-    ) {
+  if (parsed.chatgptProject !== undefined) {
+    if (typeof parsed.chatgptProject !== 'string' || !parsed.chatgptProject.trim()) {
       throw configError(
         configPath,
-        `"profileMode" must be one of: ${PROFILE_MODES.join(', ')} ` +
-          `(got ${JSON.stringify(parsed.profileMode)})`,
+        '"chatgptProject" must be the name of an existing ChatGPT Project (a non-empty string)',
       );
     }
-    config.profileMode = parsed.profileMode as ProfileMode;
+    config.chatgptProject = parsed.chatgptProject.trim();
+  }
+
+  // ── The keys of a previous version ────────────────────────────
+  // They are checked and dropped: no run consumes them any more.
+  if (parsed.headless !== undefined && typeof parsed.headless !== 'boolean') {
+    throw configError(configPath, '"headless" must be true or false');
+  }
+
+  if (
+    parsed.profileMode !== undefined &&
+    (typeof parsed.profileMode !== 'string' || !PROFILE_MODES.includes(parsed.profileMode))
+  ) {
+    throw configError(
+      configPath,
+      `"profileMode" must be one of: ${PROFILE_MODES.join(', ')} ` +
+        `(got ${JSON.stringify(parsed.profileMode)})`,
+    );
   }
 
   if (parsed.providerKeys !== undefined) {
@@ -259,48 +278,27 @@ export function validateConfig(raw: unknown, configPath: string): Partial<AppCon
   }
 
   if (parsed.proxy !== undefined) {
-    config.proxy = validateProxyConfig(parsed.proxy, configPath);
-  }
-
-  if (parsed.credentialStorage !== undefined) {
-    try {
-      config.credentialStorage = parseCredentialStorage(parsed.credentialStorage);
-    } catch (error) {
-      throw configError(configPath, message(error));
-    }
-  }
-
-  if (parsed.chatgptProject !== undefined) {
-    if (typeof parsed.chatgptProject !== 'string' || !parsed.chatgptProject.trim()) {
-      throw configError(
-        configPath,
-        '"chatgptProject" must be the name of an existing ChatGPT Project (a non-empty string)',
-      );
-    }
-    config.chatgptProject = parsed.chatgptProject.trim();
+    checkLegacyProxy(parsed.proxy, configPath);
   }
 
   return config;
 }
 
 /**
- * Did the parsed config carry a provider that this build removed?
+ * Did the parsed config carry a value that this build does not use any more?
  *
- * Such a config is migrated on load — the removed default becomes the
- * supported provider and the obsolete provider keys are dropped — so a config
- * of a previous version keeps working after the upgrade instead of failing.
+ * Such a config is migrated on load — the removed provider becomes the
+ * supported one, the obsolete keys are dropped — so a config of a previous
+ * version keeps working after the upgrade instead of failing.
  */
-export function hasLegacyProviderValue(parsed: unknown): boolean {
+export function hasLegacyValues(parsed: unknown): boolean {
   if (typeof parsed !== 'object' || parsed === null) return false;
   const raw = parsed as Record<string, unknown>;
   if (typeof raw.defaultProvider === 'string' && isLegacyProviderName(raw.defaultProvider)) {
     return true;
   }
-  const keys = raw.providerKeys;
-  if (typeof keys === 'object' && keys !== null && !Array.isArray(keys)) {
-    // A config that still holds provider-key references is a config of a
-    // previous version: the migration drops them.
-    return true;
+  for (const key of LEGACY_KEYS) {
+    if (raw[key] !== undefined) return true;
   }
   return false;
 }
