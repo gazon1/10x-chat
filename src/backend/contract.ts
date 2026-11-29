@@ -341,7 +341,11 @@ export function withQueueWait<T extends { queueWaitMs?: number; activeSlots?: nu
   return outcome.ok
     ? {
         ok: true,
-        value: { ...outcome.value, queueWaitMs: wait, ...(slots !== undefined ? { activeSlots: slots } : {}) },
+        value: {
+          ...outcome.value,
+          queueWaitMs: wait,
+          ...(slots !== undefined ? { activeSlots: slots } : {}),
+        },
       }
     : {
         ok: false,

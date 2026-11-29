@@ -405,7 +405,13 @@ describe('chrome-use Perplexity backend (POC)', () => {
           }
           return await new Promise<ProcessResult>((resolve) => {
             const onAbort = () => {
-              resolve({ code: null, stdout: '', stderr: 'aborted', timedOut: false, cancelled: true });
+              resolve({
+                code: null,
+                stdout: '',
+                stderr: 'aborted',
+                timedOut: false,
+                cancelled: true,
+              });
             };
             opts?.signal?.addEventListener('abort', onAbort, { once: true });
             void openHeld.then(() => {
@@ -440,7 +446,9 @@ describe('chrome-use Perplexity backend (POC)', () => {
 
     // Slot released: next request should be able to start.
     const before = calls.length;
-    await backend.ask({ requestId: 'r-after-abort', prompt: 'hi', timeoutMs: 100 }).catch(() => undefined);
+    await backend
+      .ask({ requestId: 'r-after-abort', prompt: 'hi', timeoutMs: 100 })
+      .catch(() => undefined);
     expect(calls.length).toBeGreaterThan(before);
   });
 
@@ -449,7 +457,13 @@ describe('chrome-use Perplexity backend (POC)', () => {
     const runner: ProcessRunner = {
       run: async (_cmd, args, opts) => {
         const sub = args[2] ?? '';
-        if (sub === 'open' || sub === 'wait' || sub === 'fill' || sub === 'click' || sub === 'done') {
+        if (
+          sub === 'open' ||
+          sub === 'wait' ||
+          sub === 'fill' ||
+          sub === 'click' ||
+          sub === 'done'
+        ) {
           return ok(sub === 'open' ? { url: 'https://www.perplexity.ai' } : {});
         }
         if (sub === 'eval') {
@@ -458,10 +472,18 @@ describe('chrome-use Perplexity backend (POC)', () => {
           if (script.includes('return { count:n')) {
             polls += 1;
             if (opts?.signal?.aborted) {
-              return { code: null, stdout: '', stderr: 'aborted', timedOut: false, cancelled: true };
+              return {
+                code: null,
+                stdout: '',
+                stderr: 'aborted',
+                timedOut: false,
+                cancelled: true,
+              };
             }
             // Keep changing so the answer never becomes stable before abort.
-            return ok({ result: { count: 1, text: `partial ${polls}`, html: `<p>partial ${polls}</p>` } });
+            return ok({
+              result: { count: 1, text: `partial ${polls}`, html: `<p>partial ${polls}</p>` },
+            });
           }
           return ok({ result: 0 });
         }
@@ -491,7 +513,9 @@ describe('chrome-use Perplexity backend (POC)', () => {
 
     // Slot released: a subsequent request should be able to start on the same backend.
     const callsAfter = polls;
-    await backend.ask({ requestId: 'r-after-poll', prompt: 'hi', timeoutMs: 100 }).catch(() => undefined);
+    await backend
+      .ask({ requestId: 'r-after-poll', prompt: 'hi', timeoutMs: 100 })
+      .catch(() => undefined);
     expect(polls).toBeGreaterThan(callsAfter);
   });
 
@@ -567,9 +591,24 @@ describe('chrome-use Perplexity backend (POC)', () => {
     const c4 = new AbortController();
 
     const first = backend.ask({ requestId: 'r1', prompt: 'one', timeoutMs: 5_000 });
-    const second = backend.ask({ requestId: 'r2', prompt: 'two', timeoutMs: 5_000, signal: c2.signal });
-    const third = backend.ask({ requestId: 'r3', prompt: 'three', timeoutMs: 5_000, signal: c3.signal });
-    const fourth = backend.ask({ requestId: 'r4', prompt: 'four', timeoutMs: 5_000, signal: c4.signal });
+    const second = backend.ask({
+      requestId: 'r2',
+      prompt: 'two',
+      timeoutMs: 5_000,
+      signal: c2.signal,
+    });
+    const third = backend.ask({
+      requestId: 'r3',
+      prompt: 'three',
+      timeoutMs: 5_000,
+      signal: c3.signal,
+    });
+    const fourth = backend.ask({
+      requestId: 'r4',
+      prompt: 'four',
+      timeoutMs: 5_000,
+      signal: c4.signal,
+    });
     await new Promise((r) => setTimeout(r, 10));
     c2.abort();
     c3.abort();
@@ -656,7 +695,13 @@ describe('chrome-use Perplexity backend (POC)', () => {
           }
           return await new Promise<ProcessResult>((resolve) => {
             const onAbort = () => {
-              resolve({ code: null, stdout: '', stderr: 'aborted', timedOut: false, cancelled: true });
+              resolve({
+                code: null,
+                stdout: '',
+                stderr: 'aborted',
+                timedOut: false,
+                cancelled: true,
+              });
             };
             opts?.signal?.addEventListener('abort', onAbort, { once: true });
             void clickHeld.then(() => {

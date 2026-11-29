@@ -8,7 +8,6 @@
  */
 
 import { mkdir, writeFile } from 'node:fs/promises';
-import os from 'node:os';
 import path from 'node:path';
 import { getAppDir } from '../paths.js';
 
@@ -105,7 +104,15 @@ export const ASSESSMENT_OUTPUT_SCHEMA = {
       items: {
         type: 'object',
         additionalProperties: false,
-        required: ['title', 'rationale', 'evidence', 'benefit', 'scope', 'priority', 'separateWork'],
+        required: [
+          'title',
+          'rationale',
+          'evidence',
+          'benefit',
+          'scope',
+          'priority',
+          'separateWork',
+        ],
         properties: {
           title: { type: 'string', minLength: 1 },
           rationale: { type: 'string', minLength: 1 },

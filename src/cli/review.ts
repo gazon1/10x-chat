@@ -165,9 +165,7 @@ export function createReviewCommand(): Command {
         const config = await loadConfig();
         const chatgptProject = provider === 'chatgpt' ? config.chatgptProject : undefined;
         const chatgptSession =
-          options.chatgptSession === undefined
-            ? undefined
-            : String(options.chatgptSession).trim();
+          options.chatgptSession === undefined ? undefined : String(options.chatgptSession).trim();
         if (chatgptSession !== undefined && chatgptSession === '') {
           console.error(chalk.red('Invalid --chatgpt-session value: expected a non-empty string'));
           process.exit(1);

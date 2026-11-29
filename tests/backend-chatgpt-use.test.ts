@@ -15,8 +15,8 @@ import {
   readChatgptUseProjects,
   resolveChatgptProject,
 } from '../src/backend/chatgpt-use.js';
-import { providerOfBackend } from '../src/backend/registry.js';
 import { createRequestQueue, resetSharedRequestQueues } from '../src/backend/queue.js';
+import { providerOfBackend } from '../src/backend/registry.js';
 
 interface Call {
   command: string;
@@ -284,7 +284,12 @@ describe('the ChatGPT backend of chatgpt-use', () => {
 
   it('passes --session and --output-schema on resume', async () => {
     const { runner, calls } = fakeRunner([
-      { code: 0, stdout: helpFor('resume', ['--session', '--output-schema']), stderr: '', timedOut: false },
+      {
+        code: 0,
+        stdout: helpFor('resume', ['--session', '--output-schema']),
+        stderr: '',
+        timedOut: false,
+      },
       { code: 0, stdout: 'chatgpt-use 0.1.0\n', stderr: '', timedOut: false },
       { code: 0, stdout: completedStructured({ ok: true }), stderr: '', timedOut: false },
     ]);
@@ -320,7 +325,12 @@ describe('the ChatGPT backend of chatgpt-use', () => {
 
   it('passes --session and --output-schema as argv and returns structured result', async () => {
     const { runner, calls } = fakeRunner([
-      { code: 0, stdout: helpFor('ask', ['--session', '--output-schema', '--json']), stderr: '', timedOut: false },
+      {
+        code: 0,
+        stdout: helpFor('ask', ['--session', '--output-schema', '--json']),
+        stderr: '',
+        timedOut: false,
+      },
       { code: 0, stdout: 'chatgpt-use 0.1.0\n', stderr: '', timedOut: false },
       {
         code: 0,
@@ -349,7 +359,12 @@ describe('the ChatGPT backend of chatgpt-use', () => {
 
   it('accepts validated output-schema value in result.text (chatgpt-use 0.1.0 envelope)', async () => {
     const { runner } = fakeRunner([
-      { code: 0, stdout: helpFor('ask', ['--session', '--output-schema', '--json']), stderr: '', timedOut: false },
+      {
+        code: 0,
+        stdout: helpFor('ask', ['--session', '--output-schema', '--json']),
+        stderr: '',
+        timedOut: false,
+      },
       { code: 0, stdout: 'chatgpt-use 0.1.0\n', stderr: '', timedOut: false },
       {
         code: 0,
@@ -389,7 +404,12 @@ describe('the ChatGPT backend of chatgpt-use', () => {
 
   it('reports actionable compatibility diagnostics when output-schema flag is missing', async () => {
     const { runner, calls } = fakeRunner([
-      { code: 0, stdout: 'Usage: chatgpt-use ask [OPTIONS]\n  --json <BOOL>\n', stderr: '', timedOut: false },
+      {
+        code: 0,
+        stdout: 'Usage: chatgpt-use ask [OPTIONS]\n  --json <BOOL>\n',
+        stderr: '',
+        timedOut: false,
+      },
     ]);
     const backend = createChatgptUseBackend({ runner });
 
@@ -405,7 +425,12 @@ describe('the ChatGPT backend of chatgpt-use', () => {
 
   it('rejects clearly unsupported chatgpt-use version when schema flags are used', async () => {
     const { runner, calls } = fakeRunner([
-      { code: 0, stdout: helpFor('ask', ['--output-schema', '--session']), stderr: '', timedOut: false },
+      {
+        code: 0,
+        stdout: helpFor('ask', ['--output-schema', '--session']),
+        stderr: '',
+        timedOut: false,
+      },
       { code: 0, stdout: 'chatgpt-use 0.0.9\n', stderr: '', timedOut: false },
     ]);
     const backend = createChatgptUseBackend({ runner });

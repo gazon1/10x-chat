@@ -145,11 +145,7 @@ const FAILURE_KIND_OF: Record<string, BackendFailureKind> = {
 };
 
 /** Upstream kinds that mean the schema contract was not satisfied. */
-const SCHEMA_FAILURE_KINDS = new Set([
-  'schema_violation',
-  'schema_error',
-  'unparseable',
-]);
+const SCHEMA_FAILURE_KINDS = new Set(['schema_violation', 'schema_error', 'unparseable']);
 
 /** The state a failure of a kind claims. */
 const SUBMISSION_OF_KIND: Record<BackendFailureKind, BackendSubmission> = {
@@ -501,9 +497,7 @@ export function createChatgptUseBackend(options: ChatgptUseBackendOptions = {}):
 
     const text = result?.text;
     const hasText = typeof text === 'string' && text.trim() !== '';
-    const structured = hasResultRecord
-      ? (result as Record<string, unknown>).structured
-      : undefined;
+    const structured = hasResultRecord ? (result as Record<string, unknown>).structured : undefined;
     const hasStructured = structured !== undefined;
     if (!hasText) {
       // Upstream may return structured output even when no schema was asked

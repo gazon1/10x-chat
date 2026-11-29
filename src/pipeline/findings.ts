@@ -678,7 +678,10 @@ export function parseReviewerFindingsFromValue(value: unknown, role: ReviewRole)
     return { findings: [], invalid: ['the structured answer carries no findings field'] };
   }
   if (!Array.isArray(record.findings)) {
-    return { findings: [], invalid: ['the structured answer carries a findings field that is not a list of findings'] };
+    return {
+      findings: [],
+      invalid: ['the structured answer carries a findings field that is not a list of findings'],
+    };
   }
   return parseFindingEntries(record.findings, role);
 }
@@ -1065,7 +1068,10 @@ export function parseVerdictsFromValue(value: unknown): ParsedVerdicts {
   }
   const record = value as Record<string, unknown>;
   if (!Array.isArray(record.verdicts)) {
-    return { verdicts: [], invalid: ['the structured answer carries a verdicts field that is not a list of verdicts'] };
+    return {
+      verdicts: [],
+      invalid: ['the structured answer carries a verdicts field that is not a list of verdicts'],
+    };
   }
   return parseVerdictEntries(record.verdicts);
 }

@@ -200,8 +200,7 @@ export function createChromeUsePerplexityBackend(
   const queued = (
     request: BackendRequest,
     task: () => Promise<BackendOutcome<BackendResponse>>,
-  ): Promise<BackendOutcome<BackendResponse>> =>
-    queue.enqueue(request, task);
+  ): Promise<BackendOutcome<BackendResponse>> => queue.enqueue(request, task);
 
   const run = async (
     args: string[],
@@ -210,7 +209,11 @@ export function createChromeUsePerplexityBackend(
     signal?: AbortSignal,
   ): Promise<{ result?: ProcessResult; started: boolean; startError?: string }> => {
     try {
-      const result = await runner.run(command, args, { timeoutMs, input, ...(signal ? { signal } : {}) });
+      const result = await runner.run(command, args, {
+        timeoutMs,
+        input,
+        ...(signal ? { signal } : {}),
+      });
       return { result, started: true };
     } catch (error) {
       return {
@@ -576,7 +579,10 @@ export function createChromeUsePerplexityBackend(
       );
       if (!fillRes.ok) {
         if (fillRes.outcome.failure.kind === 'cancelled') {
-          known.set(request.requestId, { submission: fillRes.outcome.failure.submission, cancelled: true });
+          known.set(request.requestId, {
+            submission: fillRes.outcome.failure.submission,
+            cancelled: true,
+          });
           return fillRes.outcome;
         }
         const script = `(() => { const el = document.querySelector(${JSON.stringify(COMPOSER)}); if (!el) return false; el.focus(); const t = ${JSON.stringify(request.prompt)}; el.innerText = t; el.dispatchEvent(new Event('input',{bubbles:true})); el.dispatchEvent(new Event('change',{bubbles:true})); return (el.innerText||'').trim().length > 0; })()`;

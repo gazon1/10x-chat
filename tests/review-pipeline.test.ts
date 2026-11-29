@@ -245,7 +245,9 @@ describe('the review pipeline', () => {
 
     const session = run.chatgptSession;
     expect(session).toMatch(/^10x-review-run-125-i125-[a-f0-9]{16}$/);
-    const reviewRequests = requests.filter((r) => /# Role:|# Verification|# Follow-up improvements/.test(r.prompt));
+    const reviewRequests = requests.filter((r) =>
+      /# Role:|# Verification|# Follow-up improvements/.test(r.prompt),
+    );
     expect(reviewRequests.length).toBeGreaterThanOrEqual(5);
     for (const req of reviewRequests) {
       expect(req.chatgptSession).toBe(session);
@@ -262,7 +264,13 @@ describe('the review pipeline', () => {
 
     const requests: any[] = [];
     const base = createFakeBackend();
-    const backend = { ...base, ask: async (r: any) => { requests.push(r); return base.ask(r); } };
+    const backend = {
+      ...base,
+      ask: async (r: any) => {
+        requests.push(r);
+        return base.ask(r);
+      },
+    };
     const run = await runReviewPipeline({
       backend,
       target: { cwd: repo, issue: 125 },

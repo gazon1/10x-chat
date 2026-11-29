@@ -27,11 +27,11 @@ import {
   parseVerdicts,
   parseVerdictsFromValue,
 } from './findings.js';
-import { schemaPathFor } from './schemas.js';
 import { DEFAULT_REVIEW_PROFILE, gateOf, resolveCatalogProfile } from './profiles.js';
 import { composeStagePrompt, contextBlock, requirementsBlock } from './prompts.js';
 import { renderReviewReport, verdictOf } from './report.js';
 import { advanceBaseline, checkFreshness } from './requirements.js';
+import { schemaPathFor } from './schemas.js';
 import { buildDefinitionSnapshot, type ReviewDefinitionSnapshot } from './snapshot.js';
 import {
   type ResolvedAssessmentStage,
@@ -780,9 +780,10 @@ async function verifyCandidates(options: {
     // reviewers got: a claim about the requirements of the change is settled
     // against the Issue, the same as a claim about the code.
     prompt: composeStagePrompt('verification', {
-      context: [options.requirements ? requirementsBlock(options.requirements) : '', ...material].filter(
-        (part) => part !== '',
-      ),
+      context: [
+        options.requirements ? requirementsBlock(options.requirements) : '',
+        ...material,
+      ].filter((part) => part !== ''),
     }),
     ...(options.model ? { model: options.model } : {}),
     ...(options.timeoutMs !== undefined ? { timeoutMs: options.timeoutMs } : {}),
@@ -1523,11 +1524,7 @@ export async function runReviewPipeline(options: ReviewPipelineOptions): Promise
   const assignedChatgptSession =
     options.chatgptSession?.trim() ||
     (context?.requirements
-      ? reviewIssueSessionId(
-          runId,
-          context.requirements.repository,
-          context.requirements.number,
-        )
+      ? reviewIssueSessionId(runId, context.requirements.repository, context.requirements.number)
       : undefined);
 
   // ── the stages of the run ──────────────────────────────────────
@@ -1796,7 +1793,11 @@ async function assessImprovements(options: {
       : outcome.value.text.startsWith('Fake answer for: # Follow-up improvements')
         ? { recommendations: [], invalid: [], missing: false }
         : outcome.value.text.trim() === ''
-          ? { recommendations: [], invalid: ['the assessment answered with nothing'], missing: true }
+          ? {
+              recommendations: [],
+              invalid: ['the assessment answered with nothing'],
+              missing: true,
+            }
           : parseImprovementRecommendations(outcome.value.text);
   if (parsed.missing) {
     return timed({
