@@ -165,6 +165,22 @@ const IMAGE_TYPES = new Set(['.png', '.jpg', '.jpeg', '.gif', '.webp']);
 const MODEL_LEVELS = new Set(['instant', 'medium', 'high', 'extra high', 'pro', 'current']);
 
 /**
+ * Whether the value carries a control character.
+ *
+ * The whole C0 range (the tab, the line break and the escape are in it), the
+ * delete and the C1 range: none of them belongs to a session id or to a path.
+ * The characters are counted instead of matched — a pattern of control
+ * characters is a pattern that no reader can see.
+ */
+function hasControlCharacter(value: string): boolean {
+  for (const character of value) {
+    const code = character.codePointAt(0) ?? 0;
+    if (code <= 0x1f || (code >= 0x7f && code <= 0x9f)) return true;
+  }
+  return false;
+}
+
+/**
  * The envelope of the CLI and the receipt of `status` — every field is
  * checked before it is used.
  */
@@ -646,7 +662,7 @@ export function createChatgptUseBackend(options: ChatgptUseBackendOptions = {}):
     // Every C0 control character (including the tab, the line break and the
     // escape), the delete and the C1 range: none of them belongs to a session
     // id or to a path.
-    if (/[\u0000-\u001f\u007f-\u009f]/.test(value)) {
+    if (hasControlCharacter(value)) {
       throw Object.assign(new Error(`The ${name} contains control characters.`), {
         backendKind: 'rejected' as BackendFailureKind,
       });

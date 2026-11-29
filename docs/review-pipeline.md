@@ -621,8 +621,10 @@ answer of the model against it, and the pipeline reads the validated value.
   pipeline ([src/pipeline/types.ts](../src/pipeline/types.ts)).
 - A stage that asks for a schema **never** extracts JSON from free-form text:
   there is no fence-stripping, no repair of malformed JSON and no second
-  extraction pipeline. The text parsing stays only as the fallback for a
-  backend that answers without a structured result.
+  extraction pipeline. A backend that answers a schema-requesting stage
+  without the validated structured result fails the step — the text parsers
+  stay a public helper of the package, but they are not a second way for a
+  structured stage to succeed.
 - A schema failure upstream is an explicit failure of the step: the run says
   which stage failed and why, and the request is never sent again.
 

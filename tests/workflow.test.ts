@@ -82,15 +82,17 @@ function recordingBackend(): { backend: AiBackend; prompts: string[] } {
     testDouble: true,
     async ask(request) {
       prompts.push(request.prompt);
-      const answer = request.prompt.startsWith('# Verification')
-        ? JSON.stringify({ verdicts: [] })
-        : JSON.stringify({ findings: [], decisions: [] });
+      const structured = request.prompt.startsWith('# Verification')
+        ? { verdicts: [] }
+        : { findings: [], decisions: [] };
+      const answer = JSON.stringify(structured);
       return {
         ok: true,
         value: {
           requestId: request.requestId,
           text: answer,
           markdown: answer,
+          structured,
           truncated: false,
           submission: 'submitted',
         },

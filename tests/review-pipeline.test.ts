@@ -293,6 +293,50 @@ describe('the review pipeline', () => {
     expect(requests.some((r) => r.chatgptSession === 'explicit-session')).toBe(true);
   });
 
+  it('gives two runs of two Issues their own generated session', async () => {
+    // The helper alone does not prove it: the requests of the two runs must
+    // carry the two sessions, and every request of one run the session of
+    // that run.
+    const requests: any[] = [];
+    const base = createFakeBackend();
+    const backend = {
+      ...base,
+      ask: async (r: any) => {
+        requests.push(r);
+        return base.ask(r);
+      },
+    };
+    const requirementsOf = (number: number) => ({
+      requirements: {
+        repository: 'owner/name',
+        number,
+        url: `https://github.com/owner/name/issues/${number}`,
+        title: 't',
+        body: 'b',
+        hash: 'h',
+        status: 'initial',
+        observedAt: new Date().toISOString(),
+      },
+    });
+
+    const first = await runReviewPipeline({
+      backend,
+      target: { cwd: repo, issue: 125 },
+      collect: async () => contextOf(requirementsOf(125)),
+      runId: 'run-1',
+    });
+    const second = await runReviewPipeline({
+      backend,
+      target: { cwd: repo, issue: 126 },
+      collect: async () => contextOf(requirementsOf(126)),
+      runId: 'run-2',
+    });
+
+    expect(first.chatgptSession).not.toBe(second.chatgptSession);
+    const sessions = new Set(requests.map((r) => r.chatgptSession));
+    expect(sessions).toEqual(new Set([first.chatgptSession, second.chatgptSession]));
+  });
+
   it('runs against the fake backend and reports every step', async () => {
     const backend = createFakeBackend([
       { prompt: '# Role: correctness', answer: answerWith([FINDING]) },
@@ -779,28 +823,19 @@ describe('the review pipeline', () => {
     expect(run.decisions).toHaveLength(0);
   });
 
-  it('reports a broken decisions list even when another payload answers', async () => {
-    // The answer carries a payload that answers and a payload that breaks the
-    // key: the broken one is reported, and the decision of the other survives.
-    const backend = createFakeBackend([
-      { prompt: '# Role: correctness', answer: answerWith([]) },
-      {
-        prompt: '# Role: architecture',
-        answer: `${answerWithDecisions([DECISION])}\n${JSON.stringify({ findings: [], decisions: 'none' })}`,
-      },
-      { prompt: '# Role: tests', answer: answerWith([]) },
-    ]);
+  it('reports a broken decisions list even when another payload answers', () => {
+    // The free-form answer carries a payload that answers and a payload that
+    // breaks the key: the broken one is reported, and the decision of the
+    // other survives. The structured stages read the validated envelope, so
+    // the rule of the several payloads belongs to the parser of a free-form
+    // answer — the pipeline itself never scans the text of an answer.
+    const parsed = parseReviewerDecisions(
+      `${answerWithDecisions([DECISION])}\n${JSON.stringify({ findings: [], decisions: 'none' })}`,
+      'architecture',
+    );
 
-    const run = await runReviewPipeline({
-      backend,
-      target: { cwd: repo },
-      collect: async () => contextOf(),
-    });
-
-    expect(run.decisions).toHaveLength(1);
-    const step = run.steps.find((candidate) => candidate.id === 'review-architecture');
-    expect(step?.status).toBe('failed');
-    expect(step?.detail).toContain('the property is not an array');
+    expect(parsed.decisions).toHaveLength(1);
+    expect(parsed.invalid.join(' ')).toContain('the property is not an array');
   });
 
   it('accepts a kind that the reviewer wrote in the words of the report', async () => {
@@ -1035,6 +1070,9 @@ describe('the review pipeline', () => {
   });
 
   it('rejects a malformed answer instead of turning it into a finding', async () => {
+    // A backend that answers with prose has not answered the request: the
+    // stage asked for a schema, so the text is not scanned for JSON. The
+    // step fails and nothing becomes a finding.
     const backend = createFakeBackend([
       { prompt: '# Role: correctness', answer: 'I found a bug in the input handling.' },
       { prompt: '# Role: architecture', answer: answerWith([]) },
@@ -1049,9 +1087,34 @@ describe('the review pipeline', () => {
 
     const step = run.steps.find((candidate) => candidate.id === 'review-correctness');
     expect(step?.status).toBe('failed');
-    expect(step?.detail).toContain('no JSON payload');
+    expect(step?.detail).toContain('without the validated structured result');
     expect(run.findings).toHaveLength(0);
     expect(run.report).toContain('| review-correctness |');
+  });
+
+  it('does not read the JSON of a free-form answer of a structured stage', async () => {
+    // The stage asked for a schema, so the answer is the validated envelope.
+    // The JSON in the prose of the answer is not the answer: nothing becomes a
+    // finding, and the step fails.
+    const backend = createFakeBackend([
+      {
+        prompt: '# Role: correctness',
+        answer: `Here is what I found:\n${answerWith([FINDING])}`,
+      },
+      { prompt: '# Role: architecture', answer: answerWith([]) },
+      { prompt: '# Role: tests', answer: answerWith([]) },
+    ]);
+
+    const run = await runReviewPipeline({
+      backend,
+      target: { cwd: repo },
+      collect: async () => contextOf(),
+    });
+
+    const step = run.steps.find((candidate) => candidate.id === 'review-correctness');
+    expect(step?.status).toBe('failed');
+    expect(step?.detail).toContain('without the validated structured result');
+    expect(run.findings).toHaveLength(0);
   });
 
   it('marks an entry that does not pass the schema as invalid', async () => {

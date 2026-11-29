@@ -494,6 +494,30 @@ describe('the ChatGPT backend of chatgpt-use', () => {
     expect(outcome.failure.submission).toBe('not_submitted');
   });
 
+  it('maps unparseable to invalid_output with upstreamKind and submitted state', async () => {
+    const { runner } = fakeRunner([
+      { code: 0, stdout: helpFor('ask', ['--output-schema']), stderr: '', timedOut: false },
+      { code: 0, stdout: 'chatgpt-use 0.1.0\n', stderr: '', timedOut: false },
+      {
+        code: 1,
+        stdout: JSON.stringify({
+          status: 'unparseable',
+          request_id: 'req-1',
+          error: { kind: 'unparseable', message: 'the answer is not JSON', submitted: 'yes' },
+        }),
+        stderr: '',
+        timedOut: false,
+      },
+    ]);
+    const backend = createChatgptUseBackend({ runner });
+    const outcome = await backend.ask({ ...request, outputSchema: '/tmp/schema.json' });
+    expect(outcome.ok).toBe(false);
+    if (outcome.ok) return;
+    expect(outcome.failure.kind).toBe('invalid_output');
+    expect(outcome.failure.upstreamKind).toBe('unparseable');
+    expect(outcome.failure.submission).toBe('submitted');
+  });
+
   it('passes --project and verifies membership for a configured project', async () => {
     const dir = await mkdtemp(path.join(os.tmpdir(), 'ten-x-chat-projects-'));
     const projectsPath = path.join(dir, 'projects.json');
@@ -755,6 +779,44 @@ describe('the ChatGPT backend of chatgpt-use', () => {
 
     expect(maxActive).toBe(1);
     expect(events.indexOf('start:req-2')).toBeGreaterThan(events.indexOf('end:req-1'));
+  });
+
+  it('runs one ask at a time even when the requests name different sessions', async () => {
+    // The sessions are tab isolation, not a throughput pool: two asks of one
+    // account share one slot, whatever session they name.
+    let running = 0;
+    let peak = 0;
+    const sessions: string[] = [];
+    const runner: ProcessRunner = {
+      run: async (_command, args) => {
+        running += 1;
+        peak = Math.max(peak, running);
+        // The compatibility probe of the CLI runs before the request: only the
+        // call that carries the session is a turn.
+        if (args.includes('--session')) {
+          sessions.push(args[args.indexOf('--session') + 1] ?? 'none');
+        }
+        await new Promise((resolve) => setTimeout(resolve, 5));
+        running -= 1;
+        if (args.includes('--help')) {
+          return { code: 0, stdout: helpFor('ask', ['--session']), stderr: '', timedOut: false };
+        }
+        if (args.includes('--version')) {
+          return { code: 0, stdout: 'chatgpt-use 0.1.0\n', stderr: '', timedOut: false };
+        }
+        return { code: 0, stdout: completed('ok'), stderr: '', timedOut: false };
+      },
+    };
+    const backend = createChatgptUseBackend({ runner });
+
+    await Promise.all([
+      backend.ask({ ...request, chatgptSession: 'session-a' }),
+      backend.ask({ ...request, requestId: 'req-2', chatgptSession: 'session-b' }),
+    ]);
+
+    expect(peak).toBe(1);
+    // The sessions travel to the CLI, and they do not open a second slot.
+    expect(sessions.sort()).toEqual(['session-a', 'session-b']);
   });
 
   it('reports how long an ask waited for the queue', async () => {

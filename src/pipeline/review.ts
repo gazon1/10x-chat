@@ -18,13 +18,9 @@ import {
 import {
   dedupeDecisions,
   dedupeFindings,
-  parseImprovementRecommendations,
   parseImprovementRecommendationsFromValue,
-  parseReviewerDecisions,
   parseReviewerDecisionsFromValue,
-  parseReviewerFindings,
   parseReviewerFindingsFromValue,
-  parseVerdicts,
   parseVerdictsFromValue,
 } from './findings.js';
 import { DEFAULT_REVIEW_PROFILE, gateOf, resolveCatalogProfile } from './profiles.js';
@@ -244,6 +240,20 @@ function backendExtra(
       ? {}
       : { failureKind: outcome.failure.kind, submission: outcome.failure.submission }),
   };
+}
+
+/**
+ * The structured result of a stage that asked for a schema.
+ *
+ * A stage that asks for a schema must be answered with the validated
+ * structured result: the text of the answer is never scanned for JSON, and a
+ * backend that answers with text only has not done what the request asked
+ * for. The stage fails instead of reading the text — the free-text parsers
+ * stay a public helper of the package, but they are not a second way for a
+ * structured stage to succeed.
+ */
+function structuredResult(outcome: BackendOutcome<BackendResponse>): unknown | undefined {
+  return outcome.ok ? outcome.value.structured : undefined;
 }
 
 /** The lines of a file around a line — the lines with their numbers. */
@@ -641,7 +651,7 @@ async function verifyCandidates(options: {
     material.push(prepared.material);
   }
 
-  type ParsedVerdict = ReturnType<typeof parseVerdicts>['verdicts'][number];
+  type ParsedVerdict = ReturnType<typeof parseVerdictsFromValue>['verdicts'][number];
   const resolveFinding = (
     finding: Finding,
     verdict: ParsedVerdict | undefined,
@@ -838,10 +848,21 @@ async function verifyCandidates(options: {
     };
   }
 
-  const parsed =
-    outcome.value.structured !== undefined
-      ? parseVerdictsFromValue(outcome.value.structured)
-      : parseVerdicts(outcome.value.text);
+  const structured = structuredResult(outcome);
+  if (structured === undefined) {
+    return {
+      findings: candidates,
+      step: step(
+        now,
+        'verify-findings',
+        'failed',
+        'the verifier answered without the validated structured result',
+        startedAt,
+        backendExtra(outcome),
+      ),
+    };
+  }
+  const parsed = parseVerdictsFromValue(structured);
   // Two verdicts for one finding that contradict each other settle nothing:
   // the order of the answer must not decide the state of a finding.
   const verdicts = new Map<string, (typeof parsed.verdicts)[number]>();
@@ -1074,31 +1095,25 @@ async function runReviewerStage(
       decisions: [],
     };
   }
-  const structured = outcome.value.structured;
-  let parsed: ReturnType<typeof parseReviewerFindings>;
-  let parsedDecisions: ReturnType<typeof parseReviewerDecisions>;
-  if (structured !== undefined) {
-    // Structured output comes from the upstream schema-validated envelope.
-    // Do not scrape JSON from free-form text for structured stages.
-    parsed = parseReviewerFindingsFromValue(structured, role);
-    parsedDecisions = parseReviewerDecisionsFromValue(structured, role);
-  } else {
-    // Backward-compatible fallback for non-schema backends/tests that still
-    // return text only. Structured-capable ChatGPT runs pass outputSchema and
-    // are handled above.
-    const text = outcome.value.text;
-    if (text.trim() === '') {
-      return {
-        step: step(now, stage.id, 'failed', 'the reviewer answered with nothing', roleStart, {
-          ...backendExtra(outcome),
-        }),
-        findings: [],
-        decisions: [],
-      };
-    }
-    parsed = parseReviewerFindings(text, role);
-    parsedDecisions = parseReviewerDecisions(text, role);
+  const structured = structuredResult(outcome);
+  if (structured === undefined) {
+    return {
+      step: step(
+        now,
+        stage.id,
+        'failed',
+        'the reviewer answered without the validated structured result',
+        roleStart,
+        backendExtra(outcome),
+      ),
+      findings: [],
+      decisions: [],
+    };
   }
+  // Structured output comes from the upstream schema-validated envelope.
+  // Do not scrape JSON from free-form text for structured stages.
+  const parsed = parseReviewerFindingsFromValue(structured, role);
+  const parsedDecisions = parseReviewerDecisionsFromValue(structured, role);
   const invalidEntries = [...parsed.invalid, ...parsedDecisions.invalid];
   const invalid = invalidEntries.length > 0 ? `, ${invalidEntries.length} invalid` : '';
   return {
@@ -1787,18 +1802,15 @@ async function assessImprovements(options: {
     });
   }
 
-  const parsed =
-    outcome.value.structured !== undefined
-      ? parseImprovementRecommendationsFromValue(outcome.value.structured)
-      : outcome.value.text.startsWith('Fake answer for: # Follow-up improvements')
-        ? { recommendations: [], invalid: [], missing: false }
-        : outcome.value.text.trim() === ''
-          ? {
-              recommendations: [],
-              invalid: ['the assessment answered with nothing'],
-              missing: true,
-            }
-          : parseImprovementRecommendations(outcome.value.text);
+  const structured = structuredResult(outcome);
+  if (structured === undefined) {
+    return timed({
+      status: 'failed',
+      recommendations: [],
+      detail: 'the assessment answered without the validated structured result',
+    });
+  }
+  const parsed = parseImprovementRecommendationsFromValue(structured);
   if (parsed.missing) {
     return timed({
       status: 'failed',
