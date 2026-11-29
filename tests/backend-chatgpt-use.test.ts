@@ -567,6 +567,37 @@ describe('the ChatGPT backend of chatgpt-use', () => {
     expect(outcome.value.structured).toEqual({ ok: true });
   });
 
+  it('accepts a schema whose value is an array', async () => {
+    const schemaPath = await writeTempSchema({ type: 'array', items: { type: 'string' } });
+    const { runner } = fakeRunner([
+      {
+        code: 0,
+        stdout: helpFor('ask', ['--session', '--output-schema', '--json']),
+        stderr: '',
+        timedOut: false,
+      },
+      { code: 0, stdout: 'chatgpt-use 0.1.0\n', stderr: '', timedOut: false },
+      {
+        code: 0,
+        stdout: JSON.stringify({
+          status: 'completed',
+          request_id: 'req-1',
+          conversation_id: 'conv-1',
+          result: ['one', 'two'],
+        }),
+        stderr: '',
+        timedOut: false,
+      },
+    ]);
+    const backend = createChatgptUseBackend({ runner });
+
+    const outcome = await backend.ask({ ...request, outputSchema: schemaPath });
+
+    expect(outcome.ok).toBe(true);
+    if (!outcome.ok) return;
+    expect(outcome.value.structured).toEqual(['one', 'two']);
+  });
+
   it('rejects invalid session values before spawning ask', async () => {
     const { runner, calls } = fakeRunner([]);
     const backend = createChatgptUseBackend({ runner });

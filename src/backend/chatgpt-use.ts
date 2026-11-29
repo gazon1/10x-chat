@@ -508,7 +508,7 @@ export function createChatgptUseBackend(options: ChatgptUseBackendOptions = {}):
     // structured data; do not scrape/repair free-form markdown or prose.
     if (request.outputSchema) {
       const required = await requiredKeysOfSchema(request.outputSchema);
-      const raw = hasResultRecord ? validatedValueOf(result, required) : undefined;
+      const raw = validatedValueOf(envelope.result, required);
       if (raw === undefined) {
         return {
           ok: false,
@@ -1384,10 +1384,11 @@ async function requiredKeysOfSchema(schemaPath: string): Promise<string[] | unde
  * every required key of the schema is the value itself. A record that holds
  * only wrapper keys is the wrapper — the value is read out of it.
  */
-function validatedValueOf(
-  result: Record<string, unknown>,
-  required: string[] | undefined,
-): unknown {
+function validatedValueOf(value: unknown, required: string[] | undefined): unknown {
+  // A schema may describe an array — the value is then the array itself.
+  if (Array.isArray(value)) return value;
+  if (!isRecord(value)) return undefined;
+  const result = value;
   const keys = Object.keys(result);
   if (keys.length === 0) return undefined;
   const holdsValue =
