@@ -342,6 +342,139 @@ describe('Fake backend', () => {
     await rm(dir, { recursive: true, force: true });
   });
 
+  it('answers a conjunction with a value that fits every part of it', async () => {
+    // Every part of `allOf` holds at the same time: the answer carries the
+    // required keys of the root and of every part.
+    const dir = await mkdtemp(path.join(os.tmpdir(), 'ten-x-chat-fake-conjunction-'));
+    const schemaPath = path.join(dir, 'schema.json');
+    await writeFile(
+      schemaPath,
+      JSON.stringify({
+        type: 'object',
+        required: ['id'],
+        properties: { id: { type: 'string' } },
+        allOf: [
+          {
+            type: 'object',
+            required: ['name'],
+            properties: { name: { type: 'string', minLength: 2 } },
+          },
+        ],
+      }),
+    );
+    const backend = createFakeBackend();
+
+    const outcome = await backend.ask({
+      requestId: 'req-1',
+      prompt: 'a prompt no rule matches',
+      outputSchemaPath: schemaPath,
+    });
+
+    expect(outcome.ok).toBe(true);
+    if (!outcome.ok) return;
+    expect(outcome.value.structured).toEqual({ id: '', name: 'xx' });
+    await rm(dir, { recursive: true, force: true });
+  });
+
+  it('answers an alternative with a value that fits the root and the branch', async () => {
+    // The constraints of the root and of the branch hold at the same time: the
+    // answer carries the required keys of both.
+    const dir = await mkdtemp(path.join(os.tmpdir(), 'ten-x-chat-fake-alternative-'));
+    const schemaPath = path.join(dir, 'schema.json');
+    await writeFile(
+      schemaPath,
+      JSON.stringify({
+        type: 'object',
+        required: ['kind'],
+        properties: { kind: { type: 'string' } },
+        oneOf: [
+          {
+            type: 'object',
+            required: ['payload'],
+            properties: {
+              payload: {
+                type: 'object',
+                required: ['ok'],
+                properties: { ok: { type: 'boolean' } },
+              },
+            },
+          },
+        ],
+      }),
+    );
+    const backend = createFakeBackend();
+
+    const outcome = await backend.ask({
+      requestId: 'req-1',
+      prompt: 'a prompt no rule matches',
+      outputSchemaPath: schemaPath,
+    });
+
+    expect(outcome.ok).toBe(true);
+    if (!outcome.ok) return;
+    expect(outcome.value.structured).toEqual({ kind: '', payload: { ok: false } });
+    await rm(dir, { recursive: true, force: true });
+  });
+
+  it('answers a schema with the numbers it constrains', async () => {
+    // The bounds of a number hold: an integer is an integer, and a number
+    // that has to be a multiple of another one is one.
+    const dir = await mkdtemp(path.join(os.tmpdir(), 'ten-x-chat-fake-numbers-'));
+    const schemaPath = path.join(dir, 'schema.json');
+    await writeFile(
+      schemaPath,
+      JSON.stringify({
+        type: 'object',
+        required: ['count', 'ratio'],
+        properties: {
+          count: { type: 'integer', minimum: 2.5 },
+          ratio: { type: 'number', minimum: 1, multipleOf: 0.5 },
+        },
+      }),
+    );
+    const backend = createFakeBackend();
+
+    const outcome = await backend.ask({
+      requestId: 'req-1',
+      prompt: 'a prompt no rule matches',
+      outputSchemaPath: schemaPath,
+    });
+
+    expect(outcome.ok).toBe(true);
+    if (!outcome.ok) return;
+    expect(outcome.value.structured).toEqual({ count: 3, ratio: 1 });
+    await rm(dir, { recursive: true, force: true });
+  });
+
+  it('answers a schema with a constant and with a tuple', async () => {
+    // A constant is the value, and a tuple holds a value for every position.
+    const dir = await mkdtemp(path.join(os.tmpdir(), 'ten-x-chat-fake-const-'));
+    const schemaPath = path.join(dir, 'schema.json');
+    await writeFile(
+      schemaPath,
+      JSON.stringify({
+        type: 'object',
+        required: ['kind', 'pair'],
+        properties: {
+          kind: { const: 'fixed' },
+          pair: { type: 'array', items: [{ type: 'string' }, { type: 'integer' }] },
+        },
+      }),
+    );
+    const backend = createFakeBackend();
+
+    const outcome = await backend.ask({
+      requestId: 'req-1',
+      prompt: 'a prompt no rule matches',
+      outputSchemaPath: schemaPath,
+    });
+
+    expect(outcome.ok).toBe(true);
+    if (!outcome.ok) return;
+    expect(outcome.value.structured).toEqual({ kind: 'fixed', pair: ['', 0] });
+    await rm(dir, { recursive: true, force: true });
+  });
+
   it('leaves an optional property of a schema out of the answer', async () => {
     // A property the schema does not require is optional: the answer does not
     // have to carry it, and the parsers of a stage read the keys they need.

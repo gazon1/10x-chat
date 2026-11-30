@@ -1412,6 +1412,13 @@ interface SchemaVariant {
   properties: string[];
   /** The declared type of every declared key — a list, because a schema may allow several. */
   types: Record<string, string[]>;
+  /**
+   * Whether the value has to carry at least one of the declared properties.
+   *
+   * A schema that requires nothing describes the value with its properties: a
+   * value that carries none of them is something else — a wrapper of a value.
+   */
+  atLeastOneProperty: boolean;
 }
 
 /**
@@ -1429,14 +1436,23 @@ interface SchemaVariant {
  * declares: both constraints hold at the same time, so the kinds of a value
  * are in the root *and* in one of the alternatives — the union of the two
  * would accept a kind that the schema refuses.
+ *
+ * The same holds for the shape: the constraints of the root and the
+ * constraints of the alternative hold at the same time. The root and the
+ * alternatives are not neighbours of one another — a value that carries the
+ * root alone does not carry the schema when the schema offers alternatives.
  */
 interface SchemaContract {
-  /** The alternatives of the schema. */
-  variants: SchemaVariant[];
+  /** The shape of the root of the schema — undefined when the root describes none. */
+  root?: SchemaVariant;
+  /** The alternatives of the schema — the value has to carry one of them. */
+  alternatives: SchemaVariant[];
+  /** The parts of a conjunction (`allOf`) — every one of them holds at the same time. */
+  conjunction: SchemaVariant[];
   /** The types the root of the schema declares for the value itself — empty means it declares none. */
   types: string[];
   /** The types every alternative declares — one list per alternative. */
-  alternatives: string[][];
+  alternativeTypes: string[][];
 }
 
 /**
@@ -1465,7 +1481,7 @@ function schemaVariantOf(schema: Record<string, unknown>): SchemaVariant | undef
       types[key] = type.filter((entry): entry is string => typeof entry === 'string');
     }
   }
-  return { required, properties: keys, types };
+  return { required, properties: keys, types, atLeastOneProperty: required.length === 0 };
 }
 
 /**
@@ -1488,11 +1504,10 @@ async function schemaContractOf(schemaPath: string): Promise<SchemaContract | un
   try {
     const parsed: unknown = JSON.parse(await readFile(schemaPath, 'utf8'));
     if (!isRecord(parsed)) return undefined;
-    const variants: SchemaVariant[] = [];
     const types = declaredTypesOf(parsed);
-    const alternatives: string[][] = [];
-    const shape = schemaVariantOf(parsed);
-    if (shape) variants.push(shape);
+    const alternativeTypes: string[][] = [];
+    const alternatives: SchemaVariant[] = [];
+    const root = schemaVariantOf(parsed);
     // A schema that offers alternatives describes the value with any of them.
     // The kinds of an alternative are kept apart from the kinds of the root:
     // both constraints hold at the same time.
@@ -1502,13 +1517,27 @@ async function schemaContractOf(schemaPath: string): Promise<SchemaContract | un
       for (const branch of branches) {
         if (!isRecord(branch)) continue;
         const variant = schemaVariantOf(branch);
-        if (variant) variants.push(variant);
-        alternatives.push(declaredTypesOf(branch));
+        if (variant) alternatives.push(variant);
+        alternativeTypes.push(declaredTypesOf(branch));
+      }
+    }
+    // Every part of a conjunction holds at the same time: a value that breaks
+    // one of them does not carry the schema.
+    const conjunction: SchemaVariant[] = [];
+    const parts = parsed.allOf;
+    if (Array.isArray(parts)) {
+      for (const part of parts) {
+        if (!isRecord(part)) continue;
+        const variant = schemaVariantOf(part);
+        // A part of a conjunction does not describe the value on its own: it
+        // adds its constraints to the value, so the rule of the shape belongs
+        // to the schema as a whole.
+        if (variant) conjunction.push({ ...variant, atLeastOneProperty: false });
       }
     }
     // A schema that describes a primitive or an empty object has no shape of
     // keys — the contract still holds, because it holds the types.
-    return { variants, types: [...new Set(types)], alternatives };
+    return { ...(root ? { root } : {}), alternatives, conjunction, types, alternativeTypes };
   } catch {
     return undefined;
   }
@@ -1542,26 +1571,55 @@ function fitsType(value: unknown, types: string[] | undefined): boolean {
 /**
  * Whether a record carries the value of a schema.
  *
- * A record carries it when it carries one of the alternatives of the schema:
- * every required key of the alternative is there, with the type the schema
- * declares. A property that the schema does not require is optional — a
- * record that leaves it out still carries the schema.
+ * The constraints of the root of the schema and the constraints of one of its
+ * alternatives hold at the same time: a value carries the schema when it
+ * carries the root *and* one of the alternatives. The root and the
+ * alternatives are not neighbours of one another — a record that carries the
+ * root alone is a wrapper of the value, not the value.
  *
- * A schema that requires nothing describes the value with its properties: the
+ * A record carries a shape when every required key of the shape is there,
+ * with the type the schema declares. A property that the schema does not
+ * require is optional — a record that leaves it out still carries the shape.
+ *
+ * A shape that requires nothing describes the value with its properties: the
  * record has to carry at least one of them, or it is not the value of that
  * schema — it is something else that wraps a value.
  */
 function carriesSchema(record: Record<string, unknown>, contract: SchemaContract): boolean {
-  return contract.variants.some((variant) => {
-    const carriesRequired = variant.required.every(
-      (key) => key in record && fitsType(record[key], variant.types[key]),
-    );
-    if (!carriesRequired) return false;
-    if (variant.required.length > 0) return true;
-    return variant.properties.some(
-      (key) => key in record && fitsType(record[key], variant.types[key]),
-    );
-  });
+  // The root holds for every value of the schema.
+  if (contract.root && !carriesRequiredKeys(record, contract.root)) return false;
+  // Every part of a conjunction holds at the same time.
+  for (const part of contract.conjunction) {
+    if (!carriesRequiredKeys(record, part)) return false;
+  }
+  if (contract.alternatives.length === 0) {
+    // A schema without alternatives describes the value with its own shape.
+    const root = contract.root;
+    if (!root) return false;
+    return root.atLeastOneProperty ? carriesOneProperty(record, root) : true;
+  }
+  // The shape of the value is the shape of the alternative it carries: the
+  // rule of the root — a value that carries one of the properties of the root
+  // — would refuse a value that the schema accepts.
+  return contract.alternatives.some(
+    (variant) =>
+      carriesRequiredKeys(record, variant) &&
+      (!variant.atLeastOneProperty || carriesOneProperty(record, variant)),
+  );
+}
+
+/** Whether a record carries every required key of a shape, with its type. */
+function carriesRequiredKeys(record: Record<string, unknown>, variant: SchemaVariant): boolean {
+  return variant.required.every(
+    (key) => key in record && fitsType(record[key], variant.types[key]),
+  );
+}
+
+/** Whether a record carries at least one of the properties of a shape. */
+function carriesOneProperty(record: Record<string, unknown>, variant: SchemaVariant): boolean {
+  return variant.properties.some(
+    (key) => key in record && fitsType(record[key], variant.types[key]),
+  );
 }
 
 /**
@@ -1668,8 +1726,8 @@ function jsonTypeOf(value: unknown): string {
 function allowsKind(contract: SchemaContract | undefined, kind: string): boolean {
   if (contract === undefined) return true;
   if (!acceptsDeclared(contract.types, kind)) return false;
-  if (contract.alternatives.length === 0) return true;
-  return contract.alternatives.some((declared) => acceptsDeclared(declared, kind));
+  if (contract.alternativeTypes.length === 0) return true;
+  return contract.alternativeTypes.some((declared) => acceptsDeclared(declared, kind));
 }
 
 /** Whether a list of declared types allows a kind of a value. */
@@ -1689,7 +1747,7 @@ function acceptsDeclared(declared: string[], kind: string): boolean {
 function declaresString(contract: SchemaContract | undefined): boolean {
   if (contract === undefined) return false;
   if (contract.types.includes('string')) return true;
-  return contract.alternatives.some((declared) => declared.includes('string'));
+  return contract.alternativeTypes.some((declared) => declared.includes('string'));
 }
 
 /** The last line of the stderr of the CLI — the diagnostic of a failure. */

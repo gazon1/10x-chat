@@ -476,6 +476,7 @@ describe('the review pipeline', () => {
     // The generated session of an Issue is a session like any other: the run
     // is refused before the first stage is asked, not in the middle of it.
     const requests: any[] = [];
+    let collected = 0;
     const base = createFakeBackend();
     const backend = {
       ...base,
@@ -489,8 +490,9 @@ describe('the review pipeline', () => {
       runReviewPipeline({
         backend,
         target: { cwd: repo, issue: 125 },
-        collect: async () =>
-          contextOf({
+        collect: async () => {
+          collected += 1;
+          return contextOf({
             requirements: {
               repository: 'owner/name',
               number: 125,
@@ -501,10 +503,14 @@ describe('the review pipeline', () => {
               status: 'initial',
               observedAt: new Date().toISOString(),
             },
-          }),
+          });
+        },
       }),
     ).rejects.toThrow(/does not honour the session/);
     expect(requests).toHaveLength(0);
+    // The refusal is a preflight: the repository is not read for a run that
+    // cannot run on this backend at all.
+    expect(collected).toBe(0);
   });
 
   it('uses the session as it was given, without trimming it', async () => {
@@ -5312,6 +5318,28 @@ describe('the advisory follow-up improvements', () => {
     expect(run.improvements).toMatchObject({ status: 'completed', recommendations: [] });
     expect(run.report).toContain('## Follow-up improvements');
     expect(run.report).toContain('No follow-up improvements recommended.');
+  });
+
+  it('names the request of an assessment that answered', async () => {
+    // The assessment is a request to the backend like every other stage: the
+    // id of the request that ran is named in the record, so a successful
+    // assessment can be looked up like a failed one.
+    const backend = createFakeBackend([
+      { prompt: '# Role: correctness', answer: answerWith([]) },
+      { prompt: '# Role: architecture', answer: answerWith([]) },
+      { prompt: '# Role: tests', answer: answerWith([]) },
+      { prompt: '# Follow-up improvements', answer: improvementsAnswer([RECOMMENDATIONS[0]]) },
+    ]);
+
+    const run = await runReviewPipeline({
+      backend,
+      target: { cwd: repo },
+      collect: async () => contextOf(),
+    });
+
+    expect(run.improvements?.status).toBe('completed');
+    expect(run.improvements?.requestId).toBeTruthy();
+    expect(run.improvements?.requestId).toContain('-improvements');
   });
 
   it('keeps the verdict when the advisory assessment fails', async () => {

@@ -111,42 +111,45 @@ function defaultStructuredFor(schemaPath: string): unknown {
 }
 
 /**
+ * The depth of the schemas the fake follows.
+ *
+ * A schema that refers to itself — directly or through its properties — has
+ * no last value: the fake stops at this depth and answers with the fallback
+ * of the stage instead of running forever.
+ */
+const MAX_SCHEMA_DEPTH = 32;
+
+/**
  * A value the schema accepts.
  *
  * `undefined` means that the schema describes a value the fake cannot build.
  */
-function valueForSchema(schema: Record<string, unknown>): unknown {
+function valueForSchema(schema: Record<string, unknown>, depth = 0): unknown {
+  if (depth > MAX_SCHEMA_DEPTH) return undefined;
+  // A constant: the value is the constant, and nothing else.
+  if ('const' in schema) return schema.const;
   // An enumeration: its first value is a value the schema accepts.
   if (Array.isArray(schema.enum) && schema.enum.length > 0) return schema.enum[0];
   // Every part of a conjunction holds at the same time: the parts are merged
   // into one schema, and the value has to fit all of them.
   if (Array.isArray(schema.allOf) && schema.allOf.length > 0) {
-    const merged: Record<string, unknown> = { ...schema };
-    const required: string[] = [];
-    const properties: Record<string, unknown> = {};
-    for (const part of schema.allOf) {
-      if (!isRecord(part)) continue;
-      required.push(...requiredKeysOf(part));
-      const partProperties = isRecord(part.properties) ? part.properties : {};
-      for (const [key, value] of Object.entries(partProperties)) properties[key] = value;
-    }
-    merged.required = [...new Set([...requiredKeysOf(schema), ...required])];
-    merged.properties = properties;
-    return valueForSchema(merged);
+    return valueForSchema(mergedConjunction(schema), depth + 1);
   }
-  // An alternative: the first branch of it describes a value of its own.
+  // An alternative: the first branch of it describes a value of its own — and
+  // the constraints of the root hold at the same time, so the branch is built
+  // with them.
   for (const key of ['oneOf', 'anyOf'] as const) {
     const branches = schema[key];
     if (!Array.isArray(branches)) continue;
     for (const branch of branches) {
       if (!isRecord(branch)) continue;
-      const value = valueForSchema(branch);
+      const value = valueForSchema(mergedWithRoot(schema, branch), depth + 1);
       if (value !== undefined) return value;
     }
   }
   const types = declaredTypesOf(schema);
   for (const type of types) {
-    const value = emptyValueOfType(type, schema);
+    const value = emptyValueOfType(type, schema, depth);
     if (value !== undefined) return value;
   }
   // A schema that names no type but describes an object: the required keys.
@@ -157,12 +160,64 @@ function valueForSchema(schema: Record<string, unknown>): unknown {
       const value: Record<string, unknown> = {};
       for (const key of required) {
         const property = isRecord(properties[key]) ? properties[key] : {};
-        value[key] = valueForSchema(property) ?? emptyValueOfType(undefined, property);
+        value[key] =
+          valueForSchema(property, depth + 1) ?? emptyValueOfType(undefined, property, depth + 1);
       }
       return value;
     }
   }
   return undefined;
+}
+
+/**
+ * The schema of a conjunction — the parts of `allOf` merged into the schema
+ * that holds them.
+ *
+ * The merged schema does not keep the `allOf` of the schema it comes from: a
+ * schema that holds its own conjunction describes itself forever.
+ */
+function mergedConjunction(schema: Record<string, unknown>): Record<string, unknown> {
+  const merged: Record<string, unknown> = { ...schema };
+  delete merged.allOf;
+  const properties = isRecord(schema.properties) ? { ...schema.properties } : {};
+  const required = [...requiredKeysOf(schema)];
+  const parts = schema.allOf;
+  if (!Array.isArray(parts)) return merged;
+  for (const part of parts) {
+    if (!isRecord(part)) continue;
+    required.push(...requiredKeysOf(part));
+    const partProperties = isRecord(part.properties) ? part.properties : {};
+    for (const [key, value] of Object.entries(partProperties)) properties[key] = value;
+  }
+  merged.required = [...new Set(required)];
+  merged.properties = properties;
+  return merged;
+}
+
+/**
+ * The branch of an alternative with the constraints of the root.
+ *
+ * The root and the branch hold at the same time: a value of the branch has
+ * to carry the required keys of the root as well, and the properties of the
+ * root are the properties of the value.
+ */
+function mergedWithRoot(
+  root: Record<string, unknown>,
+  branch: Record<string, unknown>,
+): Record<string, unknown> {
+  const merged: Record<string, unknown> = { ...branch };
+  const rootProperties = isRecord(root.properties) ? root.properties : {};
+  const branchProperties = isRecord(branch.properties) ? branch.properties : {};
+  merged.properties = { ...rootProperties, ...branchProperties };
+  merged.required = [...new Set([...requiredKeysOf(root), ...requiredKeysOf(branch)])];
+  // The kind of the root holds at the same time as the kind of the branch: a
+  // branch that names no kind of its own does not widen the root.
+  if (declaredTypesOf(branch).length === 0 && declaredTypesOf(root).length > 0) {
+    merged.type = root.type;
+  }
+  // The same holds for the enumeration of the root.
+  if (!Array.isArray(merged.enum) && Array.isArray(root.enum)) merged.enum = root.enum;
+  return merged;
 }
 
 /** The types a schema declares for a value — one type or several. */
@@ -186,13 +241,14 @@ function requiredKeysOf(schema: Record<string, unknown>): string[] {
  *
  * The constraints of the schema are honoured as far as the fake understands
  * them: a string that has to be longer than nothing is longer, a number that
- * has to be at least a bound is that bound, and an array that has to hold
- * items holds them.
+ * has to be at least a bound is that bound, a number that has to be a multiple
+ * of another one is the first multiple that fits, and an array that has to
+ * hold items holds them.
  *
  * An object is built from its own schema: the required keys hold a value of
  * the type the schema declares for them.
  */
-function emptyValueOfType(type: unknown, schema: Record<string, unknown> = {}): unknown {
+function emptyValueOfType(type: unknown, schema: Record<string, unknown> = {}, depth = 0): unknown {
   switch (type) {
     case 'string': {
       const minLength = numberConstraint(schema.minLength) ?? 0;
@@ -201,10 +257,18 @@ function emptyValueOfType(type: unknown, schema: Record<string, unknown> = {}): 
     case 'number':
     case 'integer': {
       const minimum = numberConstraint(schema.minimum);
-      if (minimum !== undefined) return minimum;
       const exclusive = numberConstraint(schema.exclusiveMinimum);
-      if (exclusive !== undefined) return exclusive + (type === 'integer' ? 1 : 0.5);
-      return 0;
+      let value = 0;
+      if (minimum !== undefined) value = minimum;
+      else if (exclusive !== undefined) value = exclusive + (type === 'integer' ? 1 : 0.5);
+      // An integer is an integer: a bound of 2.5 asks for 3.
+      if (type === 'integer') value = Math.ceil(value);
+      const multiple = numberConstraint(schema.multipleOf);
+      if (multiple !== undefined && multiple > 0) {
+        value = Math.ceil(value / multiple) * multiple;
+        if (type === 'integer') value = Math.round(value);
+      }
+      return value;
     }
     case 'boolean':
       return false;
@@ -216,15 +280,27 @@ function emptyValueOfType(type: unknown, schema: Record<string, unknown> = {}): 
       const value: Record<string, unknown> = {};
       for (const key of required) {
         const property = isRecord(properties[key]) ? properties[key] : {};
-        value[key] = valueForSchema(property) ?? emptyValueOfType(undefined, property);
+        value[key] =
+          valueForSchema(property, depth + 1) ?? emptyValueOfType(undefined, property, depth + 1);
       }
       return value;
     }
     case 'array': {
+      const items = schema.items;
+      // A tuple: every position has a schema of its own.
+      if (Array.isArray(items)) {
+        const value = items.map((item) =>
+          isRecord(item)
+            ? (valueForSchema(item, depth + 1) ?? emptyValueOfType(undefined, item, depth + 1))
+            : null,
+        );
+        const minItems = numberConstraint(schema.minItems) ?? value.length;
+        while (value.length < minItems) value.push(null);
+        return value;
+      }
       const minItems = numberConstraint(schema.minItems) ?? 0;
       if (minItems <= 0) return [];
-      const items = isRecord(schema.items) ? schema.items : {};
-      const item = valueForSchema(items);
+      const item = isRecord(items) ? valueForSchema(items, depth + 1) : undefined;
       if (item === undefined) return [];
       return Array.from({ length: minItems }, () => item);
     }

@@ -938,6 +938,139 @@ describe('the ChatGPT backend of chatgpt-use', () => {
     expect(outcome.failure.kind).toBe('invalid_output');
   });
 
+  it('carries the root of the schema and one of its alternatives at the same time', async () => {
+    // The constraints of the root and the constraints of the alternative hold
+    // at the same time: a record that carries the root alone is a wrapper of
+    // the value, not the value.
+    const schemaPath = await writeTempSchema({
+      type: 'object',
+      required: ['kind'],
+      properties: { kind: { type: 'string' } },
+      anyOf: [
+        {
+          type: 'object',
+          required: ['payload'],
+          properties: { payload: { type: 'object' } },
+        },
+      ],
+    });
+    const { runner } = fakeRunner([
+      {
+        code: 0,
+        stdout: helpFor('ask', ['--session', '--output-schema', '--json']),
+        stderr: '',
+        timedOut: false,
+      },
+      { code: 0, stdout: 'chatgpt-use 0.1.0\n', stderr: '', timedOut: false },
+      {
+        code: 0,
+        stdout: JSON.stringify({
+          status: 'completed',
+          request_id: 'req-1',
+          conversation_id: 'conv-1',
+          // The CLI wrapped the value: the root of the schema is carried by
+          // the wrapper, the alternative is not.
+          result: { kind: 'wrapper', value: { payload: { ok: true } } },
+        }),
+        stderr: '',
+        timedOut: false,
+      },
+    ]);
+    const backend = createChatgptUseBackend({ runner });
+
+    const outcome = await backend.ask({ ...request, outputSchemaPath: schemaPath });
+
+    expect(outcome.ok).toBe(true);
+    if (!outcome.ok) return;
+    expect(outcome.value.structured).toEqual({ payload: { ok: true } });
+  });
+
+  it('keeps a value that carries the root of the schema and one of its alternatives', async () => {
+    const schemaPath = await writeTempSchema({
+      type: 'object',
+      required: ['kind'],
+      properties: { kind: { type: 'string' } },
+      anyOf: [
+        {
+          type: 'object',
+          required: ['payload'],
+          properties: { payload: { type: 'object' } },
+        },
+      ],
+    });
+    const { runner } = fakeRunner([
+      {
+        code: 0,
+        stdout: helpFor('ask', ['--session', '--output-schema', '--json']),
+        stderr: '',
+        timedOut: false,
+      },
+      { code: 0, stdout: 'chatgpt-use 0.1.0\n', stderr: '', timedOut: false },
+      {
+        code: 0,
+        stdout: JSON.stringify({
+          status: 'completed',
+          request_id: 'req-1',
+          conversation_id: 'conv-1',
+          result: { kind: 'answer', payload: { ok: true } },
+        }),
+        stderr: '',
+        timedOut: false,
+      },
+    ]);
+    const backend = createChatgptUseBackend({ runner });
+
+    const outcome = await backend.ask({ ...request, outputSchemaPath: schemaPath });
+
+    expect(outcome.ok).toBe(true);
+    if (!outcome.ok) return;
+    expect(outcome.value.structured).toEqual({ kind: 'answer', payload: { ok: true } });
+  });
+
+  it('holds every part of a conjunction at the same time', async () => {
+    // A part of `allOf` holds at the same time as the root: a record that
+    // carries the root alone is a wrapper of the value.
+    const schemaPath = await writeTempSchema({
+      type: 'object',
+      required: ['kind'],
+      properties: { kind: { type: 'string' } },
+      allOf: [
+        {
+          type: 'object',
+          required: ['payload'],
+          properties: { payload: { type: 'object' } },
+        },
+      ],
+    });
+    const { runner } = fakeRunner([
+      {
+        code: 0,
+        stdout: helpFor('ask', ['--session', '--output-schema', '--json']),
+        stderr: '',
+        timedOut: false,
+      },
+      { code: 0, stdout: 'chatgpt-use 0.1.0\n', stderr: '', timedOut: false },
+      {
+        code: 0,
+        stdout: JSON.stringify({
+          status: 'completed',
+          request_id: 'req-1',
+          conversation_id: 'conv-1',
+          result: { kind: 'wrapper', value: { payload: { ok: true } } },
+        }),
+        stderr: '',
+        timedOut: false,
+      },
+    ]);
+    const backend = createChatgptUseBackend({ runner });
+
+    const outcome = await backend.ask({ ...request, outputSchemaPath: schemaPath });
+
+    expect(outcome.ok).toBe(true);
+    if (!outcome.ok) return;
+    expect(outcome.value.structured).toEqual({ payload: { ok: true } });
+  });
+
   it('accepts the kind an alternative of the schema declares', async () => {
     // A schema that offers alternatives and names no type of its own: the
     // kinds of the alternatives are the kinds of the value.

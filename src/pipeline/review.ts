@@ -1740,6 +1740,13 @@ export async function runReviewPipeline(options: ReviewPipelineOptions): Promise
     );
   };
   requireSession(options.chatgptSession);
+  // A run that judges an Issue asks in the generated session of that Issue:
+  // the session is derived from the Issue, so the capability is required
+  // before the context is collected. A backend that cannot honour a session
+  // is refused before the repository is read, not after it.
+  if (target.issue !== undefined) {
+    requireSession(`issue-${target.issue}`);
+  }
   const runId = options.runId ?? randomUUID();
   // The session of the run: one session per Issue, so the conversations of
   // two Issues never share a tab. An explicit session of the caller wins, and
@@ -2194,6 +2201,9 @@ async function assessImprovements(options: {
       detail: `${outcome.failure.kind}: ${outcome.failure.message}`,
     });
   }
+  // The assessment answered: the request that ran is named, so the record of
+  // the assessment can be correlated with the request of the backend.
+  requestId = assessmentRequestId;
   if (outcome.value.truncated) {
     return timed({
       status: 'failed',
