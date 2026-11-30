@@ -2883,21 +2883,39 @@ describe('the ChatGPT backend of chatgpt-use', () => {
         return { code: 0, stdout: completed('ok', id), stderr: '', timedOut: false };
       },
     };
-    const a = createChatgptUseBackend({ runner, command: 'chatgpt-use' });
-    const b = createChatgptUseBackend({ runner, command: '/usr/local/bin/chatgpt-use' });
+    // Two real files: the program of the CLI is opened and its contents are
+    // pinned, so a command that resolves to no file is refused before the
+    // queue is reached — and the test would prove nothing about the queue.
+    const dir = await mkdtemp(path.join(os.tmpdir(), 'ten-x-chat-account-'));
+    const programA = path.join(dir, 'chatgpt-use');
+    const programB = path.join(dir, 'chatgpt-use-copy');
+    await writeFile(programA, '#!/bin/sh\necho "chatgpt-use 0.1.0"\n');
+    await writeFile(programB, '#!/bin/sh\necho "chatgpt-use 0.1.0"\n');
+    const a = createChatgptUseBackend({ runner, command: programA });
+    const b = createChatgptUseBackend({ runner, command: programB });
     const account = getSharedRequestQueue(CHATGPT_USE_ACCOUNT_KEY);
 
-    const first = a.ask(request);
-    const second = b.ask({ ...request, requestId: 'req-2' });
-    await firstStarted;
-    // The second turn waits for the slot of the account.
-    await until(() => account.waiting === 1);
-    release?.();
-    const [one, two] = await Promise.all([first, second]);
+    try {
+      const first = a.ask(request);
+      const second = b.ask({ ...request, requestId: 'req-2' });
+      await firstStarted;
+      // The second turn had its own turn to start, and it did not: the slot of
+      // the account is held by the first one.
+      expect(maxActive).toBe(1);
+      // The second turn waits for the slot of the account.
+      await until(() => account.waiting === 1);
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      expect(maxActive).toBe(1);
+      release?.();
+      const [one, two] = await Promise.all([first, second]);
 
-    expect(one.ok).toBe(true);
-    expect(two.ok).toBe(true);
-    expect(maxActive).toBe(1);
+      expect(one.ok).toBe(true);
+      expect(two.ok).toBe(true);
+      expect(maxActive).toBe(1);
+    } finally {
+      release?.();
+      await rm(dir, { recursive: true, force: true });
+    }
   });
 
   it('keeps the concurrency of one account at one across two default backends that name different sessions', async () => {
@@ -4437,7 +4455,10 @@ describe('the round 21 fixes of the ChatGPT backend', () => {
     expect(outcome.ok).toBe(false);
     if (outcome.ok) return;
     expect(outcome.failure.kind).toBe('invalid_output');
-    expect(outcome.failure.submission).toBe('submitted');
+    // The run started, but whether its request reached ChatGPT is not
+    // something the adapter can read from a program it does not trust: the
+    // submission is `unknown`, and a caller must not resubmit it.
+    expect(outcome.failure.submission).toBe('unknown');
     await rm(dir, { recursive: true, force: true });
   });
 
@@ -4532,5 +4553,261 @@ describe('the round 21 fixes of the ChatGPT backend', () => {
     const outcome = await backend.ask({ ...request, outputSchemaPath: schemaPath });
 
     expect(outcome.ok).toBe(true);
+  });
+});
+
+describe('the round 23 fixes of the ChatGPT backend', () => {
+  afterEach(() => {
+    resetSharedRequestQueues();
+  });
+
+  /** A real program of the CLI in a private directory. */
+  async function programIn(dir: string, name = 'chatgpt-use'): Promise<string> {
+    const file = path.join(dir, name);
+    await writeFile(file, '#!/bin/sh\necho "chatgpt-use 0.1.0"\n');
+    return file;
+  }
+
+  it('refuses a program of the CLI that is not there', async () => {
+    // A program that is not there is not run by its path: a file that appears
+    // at that path afterwards would be started without ever being inspected.
+    const dir = await mkdtemp(path.join(os.tmpdir(), 'ten-x-chat-missing-'));
+    const file = path.join(dir, 'chatgpt-use');
+    let started = 0;
+    const runner: ProcessRunner = {
+      run: async () => {
+        started += 1;
+        return { code: 0, stdout: '', stderr: '', timedOut: false };
+      },
+    };
+    const backend = createChatgptUseBackend({ runner, command: file });
+
+    try {
+      const outcome = await backend.ask(request);
+
+      expect(outcome.ok).toBe(false);
+      if (outcome.ok) return;
+      expect(outcome.failure.kind).toBe('unavailable');
+      expect(outcome.failure.submission).toBe('not_submitted');
+      // Nothing was started against a program nobody inspected.
+      expect(started).toBe(0);
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('refuses a resume from a program of the CLI that is not there', async () => {
+    // The refusal of the program is the refusal of every operation, not of
+    // `ask` alone: a resume is a read of a reply, and it is still a read from
+    // a program that has to be the one that was inspected.
+    const dir = await mkdtemp(path.join(os.tmpdir(), 'ten-x-chat-missing-'));
+    const file = path.join(dir, 'chatgpt-use');
+    let started = 0;
+    const runner: ProcessRunner = {
+      run: async () => {
+        started += 1;
+        return { code: 0, stdout: '', stderr: '', timedOut: false };
+      },
+    };
+    const backend = createChatgptUseBackend({ runner, command: file });
+
+    try {
+      const outcome = await backend.resume({ ...request, chatgptSession: 'session-a' });
+
+      expect(outcome.ok).toBe(false);
+      if (outcome.ok) return;
+      expect(outcome.failure.kind).toBe('unavailable');
+      expect(outcome.failure.submission).toBe('not_submitted');
+      expect(started).toBe(0);
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('does not trust a resume from a program that was changed while it answered', async () => {
+    // The rule of the round is one rule for every operation: a program that
+    // was changed while it answered does not answer the question the caller
+    // asked, and a resume is no exception.
+    const dir = await mkdtemp(path.join(os.tmpdir(), 'ten-x-chat-resume-'));
+    const file = await programIn(dir);
+    const runner: ProcessRunner = {
+      run: async (_command, args) => {
+        if (isProbe(args)) return probeAnswer(args);
+        // The program is written in place while the resume waits for the
+        // reply: the inode stays the same, and only its contents change.
+        await writeFile(file, '#!/bin/sh\necho "chatgpt-use 0.1.0 changed"\n');
+        return { code: 0, stdout: completed('the answer'), stderr: '', timedOut: false };
+      },
+    };
+    const backend = createChatgptUseBackend({ runner, command: file });
+
+    try {
+      const outcome = await backend.resume({ ...request, chatgptSession: 'session-a' });
+
+      expect(outcome.ok).toBe(false);
+      if (outcome.ok) return;
+      expect(outcome.failure.kind).toBe('invalid_output');
+      expect(outcome.failure.submission).toBe('unknown');
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('does not read a receipt from a program that was changed while it answered', async () => {
+    // A receipt read by a program that changed under the read says nothing
+    // about the request: the state of the request is unknown, never submitted.
+    const dir = await mkdtemp(path.join(os.tmpdir(), 'ten-x-chat-status-'));
+    const file = await programIn(dir);
+    const runner: ProcessRunner = {
+      run: async (_command, args) => {
+        if (isProbe(args)) return probeAnswer(args);
+        // Written in place: the inode stays, the contents change.
+        await writeFile(file, '#!/bin/sh\necho "chatgpt-use 0.1.0 changed"\n');
+        return {
+          code: 0,
+          stdout: JSON.stringify({ request_id: 'req-1', submitted: 'yes', state: 'completed' }),
+          stderr: '',
+          timedOut: false,
+        };
+      },
+    };
+    const backend = createChatgptUseBackend({ runner, command: file });
+
+    try {
+      const receipt = await backend.status('req-1');
+
+      expect(receipt.submission).toBe('unknown');
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('does not trust a cancel from a program that was changed while it answered', async () => {
+    // A cancel that a changed program reports is a cancel nobody established.
+    const dir = await mkdtemp(path.join(os.tmpdir(), 'ten-x-chat-cancel-'));
+    const file = await programIn(dir);
+    const runner: ProcessRunner = {
+      run: async (_command, args) => {
+        if (isProbe(args)) return probeAnswer(args);
+        // Written in place: the inode stays, the contents change.
+        await writeFile(file, '#!/bin/sh\necho "chatgpt-use 0.1.0 changed"\n');
+        return { code: 0, stdout: '', stderr: '', timedOut: false };
+      },
+    };
+    const backend = createChatgptUseBackend({ runner, command: file });
+
+    try {
+      const outcome = await backend.cancel('req-1', { chatgptSession: 'session-a' });
+
+      expect(outcome.ok).toBe(false);
+      if (outcome.ok) return;
+      expect(outcome.failure.kind).toBe('invalid_output');
+      expect(outcome.failure.submission).toBe('unknown');
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('says that an emergency cancel was not established', async () => {
+    // The emergency cancel is best-effort, but it is not silent: when the
+    // cancel cannot be established, the failure of the cancelled request says
+    // so instead of reporting a cancel that did not happen.
+    const dir = await mkdtemp(path.join(os.tmpdir(), 'ten-x-chat-emergency-'));
+    const file = await programIn(dir);
+    let cancelled = false;
+    let askStarted: (() => void) | undefined;
+    const started = new Promise<void>((resolve) => {
+      askStarted = resolve;
+    });
+    const runner: ProcessRunner = {
+      run: async (_command, args, options) => {
+        if (isProbe(args)) return probeAnswer(args);
+        if (args[0] === 'cancel') {
+          // The program is written in place while the cancel answers: the
+          // inode stays, and the cancel is not established.
+          cancelled = true;
+          await writeFile(file, '#!/bin/sh\necho "chatgpt-use 0.1.0 changed"\n');
+          return { code: 0, stdout: '', stderr: '', timedOut: false };
+        }
+        askStarted?.();
+        // The turn of the model runs until the abort of the request — the
+        // runner of the process kills it, and this fake runner reports it.
+        return new Promise<ProcessResult>((_resolve, reject) => {
+          options?.signal?.addEventListener(
+            'abort',
+            () => reject(new Error('the request was aborted')),
+            { once: true },
+          );
+        });
+      },
+    };
+    const backend = createChatgptUseBackend({ runner, command: file });
+    const controller = new AbortController();
+    const pending = backend.ask({
+      ...request,
+      chatgptSession: 'session-a',
+      signal: controller.signal,
+      timeoutMs: 60_000,
+    });
+    await started;
+    controller.abort();
+
+    try {
+      const outcome = await pending;
+
+      expect(outcome.ok).toBe(false);
+      if (outcome.ok) return;
+      expect(outcome.failure.kind).toBe('cancelled');
+      expect(outcome.failure.message).toContain('was not established');
+      // The cancel itself was attempted; its answer is what is not trusted.
+      expect(cancelled).toBe(true);
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('refuses a schema that forbids every value inside a nested composition', async () => {
+    // The rule holds through the branch of the interpreter that does not read
+    // a nested composition: such a schema has no shape, and a schema nobody
+    // can satisfy is still a schema nobody can satisfy.
+    const schemaPath = await writeTempSchema({
+      allOf: [{ oneOf: [{ type: 'object' }, { type: 'string' }] }],
+      required: ['ok'],
+      properties: { ok: { oneOf: [] } },
+    });
+    const { runner, calls } = fakeRunner([
+      { code: 0, stdout: completedValue({ ok: true }), stderr: '', timedOut: false },
+    ]);
+    const backend = createChatgptUseBackend({ runner });
+
+    const outcome = await backend.ask({ ...request, outputSchemaPath: schemaPath });
+
+    expect(outcome.ok).toBe(false);
+    if (outcome.ok) return;
+    expect(outcome.failure.kind).toBe('rejected');
+    expect(outcome.failure.submission).toBe('not_submitted');
+    expect(calls.filter((call) => call.args[0] === 'ask')).toHaveLength(0);
+  });
+
+  it('passes the schema of an accepted request and keeps its structured value', async () => {
+    // The positive control of the impossible-schema rule: a schema an answer
+    // can carry is sent, and the validated value is the value of the answer.
+    const schemaPath = await writeTempSchema({
+      type: 'object',
+      properties: { ok: { type: 'boolean' }, note: { oneOf: [] } },
+    });
+    const { runner, calls } = fakeRunner([
+      { code: 0, stdout: completedValue({ ok: true }), stderr: '', timedOut: false },
+    ]);
+    const backend = createChatgptUseBackend({ runner });
+
+    const outcome = await backend.ask({ ...request, outputSchemaPath: schemaPath });
+
+    expect(outcome.ok).toBe(true);
+    if (!outcome.ok) return;
+    expect(outcome.value.structured).toEqual({ ok: true });
+    const asks = calls.filter((call) => call.args[0] === 'ask');
+    expect(asks).toHaveLength(1);
+    expect(asks[0]?.args[asks[0].args.indexOf('--output-schema') + 1]).toBe(schemaPath);
   });
 });

@@ -85,11 +85,15 @@ Linux the child inherits the descriptor and starts the file it holds
 (`/proc/self/fd/3`), so a binary that is replaced at its path between the
 inspection and the start cannot run a request under a version nobody
 checked. The descriptor pins the inode, not the contents: the identity of the
-program carries the hash of the file as well, and the file is hashed again
-before and after every run — a binary that was written in place is not run,
-and the answer of a binary that changed while it answered is not trusted. A
-binary that exists but cannot be opened is refused instead of being started by
-its path. The check of the version and the run of an operation share one
+program carries the hash of the file as well, and the file is hashed around
+every run — a binary that was written in place is not run, and the answer of a
+binary that changed while it answered is not trusted (the submission is then
+`unknown`, never `submitted`). The hash is detection, not pinning: the window
+between the hash and the start of the child stays open, and closing it would
+need an immutable snapshot of the binary. A binary that is missing ('ENOENT')
+and a binary that exists but cannot be opened are both refused instead of being
+started by their path: the file that answers has to be the file that was
+inspected. The check of the version and the run of an operation share one
 program, so the binary that answers is the binary that was checked. The help
 of the CLI is remembered per program as well — a replaced CLI is asked about
 its flags again.

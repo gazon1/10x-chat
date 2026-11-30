@@ -1201,3 +1201,75 @@ Two behaviors of the adapter changed with this round, and both are recorded in
 
 The findings of the round are the ones of the roles A, B and C of the round; the
 decisions the roles named are not defects and are kept apart from them.
+
+## 17. Round 20 — the descriptor, the branch `false` and the home of the program of the CLI
+
+Round 20 read the head `d064a19` against the base `a7a57f7` with three roles. The
+round closed one **BLOCKING**, three **MAJOR**, two **MINOR** and one **INFO**
+finding: the program is opened and the child starts `/proc/self/fd/3`, the caches
+of the version and of the help are keyed by the identity of the program, and the
+name of the project is validated like every other value of an option.
+
+| Item | State | Notes |
+|---|---|---|
+| A binary replaced at its path (BLOCKING) | **verified (unit)** | the program is opened and the child inherits the descriptor; a replacement that keeps the name answers nothing |
+| The caches of the version and of the help (MAJOR) | **verified (unit)** | a replaced CLI is probed again and advertises its own flags |
+| The branch `false` of a composition (MAJOR) | **verified (unit)** | `false` is a branch no value carries; a group that holds a satisfiable branch beside it is still satisfiable |
+| The name of the project (MAJOR) | **verified (unit)** | a name that starts with a dash is refused before any process starts |
+| The concurrency of the account (MINOR) | **verified (unit)** | two requests of two sessions of one account never run at the same time |
+| The tests of the round | **verified (unit)** | eight new regression tests, six of them fail on the head of the previous round |
+
+The check set of this round: typecheck, lint (0 errors), knip, test (56 files /
+**1250 tests**), e2e (34 CLI scenarios, 10 live scenarios skipped) and build — all
+pass.
+
+## 18. Round 21 — the contents of the program, one program per operation and the schemas that forbid every value
+
+Round 21 read the head `8c371f2` against the base `a7a57f7` with three roles. The
+round closed one **BLOCKING**, four **MAJOR**, eight **MINOR** findings and one
+**INFO**. The guarantee "the file that answers is the file that was inspected"
+grew the contents of the file, every operation holds one program for its check and
+its run, a program that exists but cannot be opened is refused, and a schema that
+forbids every value is refused before the request is submitted.
+
+| Item | State | Notes |
+|---|---|---|
+| The contents of the program (BLOCKING) | **verified (unit)** | the identity carries the SHA-256 of the file; a program written in place is not run (`rejected`, `not_submitted`) and the answer of a program that changed while it answered is not trusted |
+| One program per operation (MAJOR) | **verified (unit)** | `status`, the explicit cancel and the emergency cancel hold one program for their check and their run |
+| A program that cannot be opened (MAJOR) | **verified (unit)** | `unavailable`, `not_submitted`, before any process starts |
+| The schemas that forbid every value (MINOR) | **verified (unit)** | a group without a satisfiable branch, a part of a conjunction that forbids every value and a required property whose schema forbids every value are refused before submission; an optional property that carries one is still sent |
+| The tests of the round | **verified (unit)** | seven new tests; six of them fail on the head of the previous round |
+
+The check set of this round: typecheck, lint (0 errors), knip, test (56 files /
+**1257 tests**), e2e (34 CLI scenarios, 10 live scenarios skipped) and build — all
+pass.
+
+## 19. Round 22 — the answer of a changed program, the emergency cancel and the honest guarantee
+
+Round 22 read the head `85f6148` against the base `a7a57f7` with three roles
+(correctness, architecture, tests), each of them a separate run of `chatgpt-use
+ask --session session-issue-125`. The roles found four **MAJOR**, twelve **MINOR**
+and one **INFO** finding. All of them are closed in this round.
+
+| Item | State | Notes |
+|---|---|---|
+| `resume` accepted the answer of a changed program (MAJOR, roles A and C) | **verified (unit)** | `resume` reads `mutated` like every other operation: `invalid_output`, `unknown` |
+| The submission of a changed answer (MAJOR, role A) | **verified (unit)** | a program that changed **while** it answered is `invalid_output` with the submission `unknown`, never `submitted`: the request may have reached the model and nobody established that it did, so a caller must not resubmit it |
+| The emergency cancel ignored its own result (MAJOR, roles A and C) | **verified (unit)** | the note of a cancel that was not established is carried into the failure of the cancelled request: the queue waits for the cancel and appends the note to the message |
+| The guarantee was stronger than the code (MAJOR, role B) | **verified (docs)** | the hash detects a changed program, it does not pin its contents: the window between the last hash and the `execve` of the child stays open, and closing it would need an immutable snapshot. The code, `AGENTS.md`, `docs/chatgpt-use-backend.md` and `docs/external-clis.md` say so now |
+| A missing program was started by its path (MINOR, roles A and C) | **verified (unit)** | `ENOENT` is refused like a program that cannot be opened: `unavailable`, `not_submitted` |
+| The block of `ask` was duplicated (MINOR, role B) | **verified (code)** | one `mutatedFailure()` for the four operations |
+| The failure travelled inside the handle (MINOR, role B) | **verified (code)** | `ProgramHandle` is a union of `opened` and `refused`: `run()` takes only an opened program, so an operation cannot run a program nobody inspected |
+| The hash read the file three times per request (MINOR, role B) | **verified (code)** | the check of a run is the check of the run that follows it: only the first run of a handle reads the file before it starts |
+| The tests of the round (MINOR, role C) | **verified (unit)** | eight new tests of the round: a missing program, a resume of a missing program, a changed resume, a changed receipt, a changed cancel, a cancel that was not established, an impossible schema behind a nested composition and the positive control of the schema that is sent |
+
+The check set of this round: typecheck, lint (0 errors), knip, test (56 files /
+**1265 tests**), e2e (34 CLI scenarios, 10 live scenarios skipped) and build — all
+pass. The regression coverage of the round was proved by reverting the sources to
+the head of the round: four of the eight new tests fail on it, and three of the
+rest are the positive controls of the rules they cover.
+
+The findings of the round are the ones of the roles A, B and C of the round; the
+decisions the roles named are not defects and are kept apart from them. The three
+roles agreed on the substance: the guarantee of the program had to be stated as
+what it is, and every operation had to apply the same rule.
