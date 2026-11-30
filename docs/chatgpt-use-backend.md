@@ -96,6 +96,10 @@ chatgpt-use ask --json --request-id <id> --busy fail [--session <name>] \
 
 - The process is started **without a shell**, so a prompt or a path is never
   interpolated into a command line.
+- **The cleanup of a run takes the process tree**: the process is started as the
+  leader of a process group of its own, so a timeout or a cancellation signals
+  the group and takes down the subprocesses the CLI spawned — the browser of a
+  session — with it, and no one else; the forced kill follows the grace period.
 - **stdout is machine-readable**: it carries exactly one JSON envelope. The
   diagnostics of the CLI come from stderr and are only used in the message of
   a failure.

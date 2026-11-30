@@ -123,8 +123,14 @@ export const nodeProcessRunner: ProcessRunner = {
         resolve({ code: null, stdout: '', stderr: 'aborted', timedOut: false, cancelled: true });
         return;
       }
+      // The child leads a process group of its own (a session of its own on
+      // POSIX): the group is the unit of the cleanup of the invocation, so a
+      // termination takes the subprocesses the CLI spawned — the browser of a
+      // session — and no one else with it.
+      const detached = process.platform !== 'win32';
       const child = spawn(command, args, {
         stdio: [options.input === undefined ? 'ignore' : 'pipe', 'pipe', 'pipe'],
+        detached,
       });
       let stdout: Capture = { text: '', bytes: 0 };
       let stderr: Capture = { text: '', bytes: 0 };
@@ -142,20 +148,43 @@ export const nodeProcessRunner: ProcessRunner = {
       let stdoutBytes = 0;
       let stderrBytes = 0;
       let killTimer: NodeJS.Timeout | undefined;
+      /**
+       * Signal the whole tree of the invocation, then escalate to SIGKILL.
+       *
+       * The child leads a group of its own, so signalling the group takes down
+       * every subprocess the CLI spawned (the browser of a session) with it —
+       * and no one else. The grace period between the two signals is kept: a
+       * process that ignores the first one must not keep the run pending.
+       */
+      const killTree = (signal: NodeJS.Signals): void => {
+        const pid = child.pid;
+        if (pid === undefined) return;
+        const kill = (sig: NodeJS.Signals): void => {
+          if (detached) {
+            // The group of the child is the invocation: it holds every
+            // descendant the CLI spawned and no one else, so it is the unit of
+            // the cleanup.
+            try {
+              process.kill(-pid, sig);
+              return;
+            } catch {
+              // The group may be already gone: the child is then the last of it.
+            }
+          }
+          try {
+            child.kill(sig);
+          } catch {
+            // The process may already be gone.
+          }
+        };
+        kill(signal);
+        killTimer ??= setTimeout(() => {
+          kill('SIGKILL');
+        }, KILL_GRACE_MS);
+      };
       const onAbort = (): void => {
         cancelled = true;
-        try {
-          child.kill('SIGTERM');
-        } catch {
-          // process may already be gone
-        }
-        killTimer ??= setTimeout(() => {
-          try {
-            child.kill('SIGKILL');
-          } catch {
-            // ignore
-          }
-        }, KILL_GRACE_MS);
+        killTree('SIGTERM');
       };
       if (options.signal) {
         options.signal.addEventListener('abort', onAbort, { once: true });
@@ -171,20 +200,7 @@ export const nodeProcessRunner: ProcessRunner = {
       const timer = options.timeoutMs
         ? setTimeout(() => {
             timedOut = true;
-            try {
-              child.kill('SIGTERM');
-            } catch {
-              // ignore
-            }
-            // A process that ignores SIGTERM must not keep the run pending
-            // forever: it is killed after the grace period.
-            killTimer ??= setTimeout(() => {
-              try {
-                child.kill('SIGKILL');
-              } catch {
-                // ignore
-              }
-            }, KILL_GRACE_MS);
+            killTree('SIGTERM');
           }, options.timeoutMs)
         : undefined;
       child.stdout?.on('data', (chunk: Buffer) => {

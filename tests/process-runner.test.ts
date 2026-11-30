@@ -1,9 +1,70 @@
+import { spawn } from 'node:child_process';
+import { mkdtemp, readFile, rm } from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
 import { describe, expect, it } from 'vitest';
 import {
   MAX_CAPTURE_BYTES,
   nodeProcessRunner,
   redactSecrets,
 } from '../src/backend/process-runner.js';
+
+/**
+ * The script of a process that spawns a child which keeps running — the shape
+ * of the invocation of a turn: the CLI owns the browser, so the invocation owns
+ * the tree of the processes it spawns. The child writes its pid where the
+ * argument of the script says, and keeps running.
+ */
+const HANGING_TREE_SCRIPT = `
+const { spawn } = require('child_process');
+const child = spawn(process.execPath, [
+  '-e',
+  "const { writeFileSync } = require('fs'); writeFileSync(process.argv[1], String(process.pid)); setInterval(() => {}, 1000);",
+  process.argv[1],
+]);
+setInterval(() => {}, 1000);
+`;
+
+/** Wait until the predicate is true — the child processes work on their own. */
+async function waitFor(predicate: () => Promise<boolean>, timeoutMs = 10_000): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (await predicate()) return;
+    await new Promise((resolve) => setTimeout(resolve, 25));
+  }
+  throw new Error('Timed out while waiting for the child process');
+}
+
+/** True while the process is alive — the signal 0 finds a process. */
+async function isAlive(pid: number): Promise<boolean> {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/** True when the process is gone. */
+const isGone = (pid: number): Promise<boolean> => isAlive(pid).then((alive) => !alive);
+
+/**
+ * Wait until the child of the invocation wrote its pid — the child is started
+ * by the script of the invocation, and the cancellation has to come after it.
+ */
+async function waitForPidFile(pidFile: string, timeoutMs = 10_000): Promise<number> {
+  const deadline = Date.now() + timeoutMs;
+  for (;;) {
+    try {
+      const pid = Number(await readFile(pidFile, 'utf8'));
+      if (pid > 0) return pid;
+    } catch {
+      // The child has not written its pid yet.
+    }
+    if (Date.now() > deadline) throw new Error('Timed out while waiting for the child process');
+    await new Promise((resolve) => setTimeout(resolve, 25));
+  }
+}
 
 describe('the secrets of a diagnostic text', () => {
   it('removes the shapes of a secret', () => {
@@ -169,6 +230,55 @@ describe('the runner of the processes', () => {
     const result = await running;
 
     expect(result.cancelled).toBe(true);
+  });
+
+  it('kills the subprocesses the process spawned before the timeout', async () => {
+    // The invocation of a turn owns the subprocesses it spawns: the CLI of
+    // ChatGPT spawns the browser of a session, and a timeout has to take the
+    // whole tree down, not only the CLI itself.
+    const shared = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)']);
+    const sharedPid = shared.pid;
+    if (!sharedPid) throw new Error('The sibling process was not started.');
+    const dir = await mkdtemp(path.join(os.tmpdir(), 'ten-x-chat-process-'));
+    const pidFile = path.join(dir, 'child.pid');
+    const result = await nodeProcessRunner.run(
+      process.execPath,
+      ['-e', HANGING_TREE_SCRIPT, pidFile],
+      {
+        timeoutMs: 1_000,
+      },
+    );
+
+    expect(result.timedOut).toBe(true);
+    const childPid = Number(await readFile(pidFile, 'utf8'));
+    expect(childPid).toBeGreaterThan(0);
+    await waitFor(() => isGone(childPid));
+    // The cleanup took the tree of this invocation: no orphan is left behind,
+    // and the browser of another session — not in the group of this
+    // invocation — is left alone.
+    expect(await isAlive(sharedPid)).toBe(true);
+    shared.kill('SIGKILL');
+    await new Promise((resolve) => shared.once('exit', () => resolve()));
+    await rm(dir, { recursive: true, force: true });
+  });
+
+  it('cancels the subprocesses the process spawned through the signal', async () => {
+    const controller = new AbortController();
+    const dir = await mkdtemp(path.join(os.tmpdir(), 'ten-x-chat-process-'));
+    const pidFile = path.join(dir, 'child.pid');
+    const running = nodeProcessRunner.run(process.execPath, ['-e', HANGING_TREE_SCRIPT, pidFile], {
+      timeoutMs: 30_000,
+      signal: controller.signal,
+    });
+    const childPid = await waitForPidFile(pidFile);
+    setTimeout(() => controller.abort(), 250);
+
+    const result = await running;
+
+    expect(result.cancelled).toBe(true);
+    expect(childPid).toBeGreaterThan(0);
+    await waitFor(() => isGone(childPid));
+    await rm(dir, { recursive: true, force: true });
   });
 
   it('closes the stdin of the process after the input', async () => {
