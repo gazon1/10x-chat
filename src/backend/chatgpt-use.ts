@@ -2195,6 +2195,17 @@ function declaredTypesOf(schema: Record<string, unknown>): string[] {
  * A schema nobody can satisfy is refused before the request is submitted: the
  * turn of the model is not spent on an answer no value can carry.
  */
+/**
+ * Whether a schema declares no constraint at all.
+ *
+ * A schema that names no keyword is carried by every value — the boolean `true`
+ * written as an object. Two such branches of one `oneOf` are carried by every
+ * value together, so no value carries exactly one of them.
+ */
+function declaresNothing(schema: unknown): boolean {
+  return isRecord(schema) && Object.keys(schema).length === 0;
+}
+
 function forbidsEveryValue(schema: unknown): boolean {
   // The boolean schema of JSON Schema: `false` accepts nothing.
   if (schema === false) return true;
@@ -2205,8 +2216,18 @@ function forbidsEveryValue(schema: unknown): boolean {
     // A branch that is `true` forbids nothing, and a branch that is `false`
     // forbids every value: the group is impossible when no branch is left that
     // a value can carry.
-    const satisfiable = branches.some((branch) => branch !== false && !forbidsEveryValue(branch));
-    if (!satisfiable) return true;
+    const satisfiable = branches.filter((branch) => branch !== false && !forbidsEveryValue(branch));
+    if (satisfiable.length === 0) return true;
+    // `oneOf` demands **exactly one** matching branch, `anyOf` at least one.
+    // Two branches that forbid nothing are carried by every value at once, so
+    // no value carries exactly one of them: such a `oneOf` forbids every
+    // value. The rule is read only where it cannot be wrong — a branch that
+    // forbids nothing is the one case the count is known without knowing the
+    // value.
+    if (key === 'oneOf' && satisfiable.length > 1) {
+      const open = satisfiable.filter((branch) => branch === true || declaresNothing(branch));
+      if (open.length > 1) return true;
+    }
   }
   // Every part of a conjunction holds at the same time: a part that forbids
   // every value forbids every value of the whole schema.

@@ -5598,3 +5598,65 @@ describe('the round 45 fixes of the ChatGPT backend', () => {
     }
   });
 });
+
+describe('the round 47 fixes of the ChatGPT backend', () => {
+  afterEach(() => {
+    resetSharedRequestQueues();
+  });
+
+  it('refuses a oneOf whose branches all forbid nothing', async () => {
+    // `oneOf` demands exactly one matching branch. Two branches that forbid
+    // nothing are carried by every value together, so no value carries exactly
+    // one of them: the schema forbids every value, and the request is refused
+    // before a turn of the model is spent.
+    const schemaPath = await writeTempSchema({ type: 'object', oneOf: [true, true] });
+    const { runner, calls } = fakeRunner([
+      { code: 0, stdout: completedValue({ ok: true }), stderr: '', timedOut: false },
+    ]);
+    const backend = createChatgptUseBackend({ runner, command: await programFile() });
+
+    const outcome = await backend.ask({ ...request, outputSchemaPath: schemaPath });
+
+    expect(outcome.ok).toBe(false);
+    if (outcome.ok) return;
+    expect(outcome.failure.kind).toBe('rejected');
+    expect(outcome.failure.submission).toBe('not_submitted');
+    expect(calls.filter((call) => call.args[0] === 'ask')).toHaveLength(0);
+  });
+
+  it('still sends an anyOf whose branches all forbid nothing', async () => {
+    // `anyOf` demands at least one matching branch: a value carries such a
+    // group, and the request is sent. It is the control of the rule above.
+    const schemaPath = await writeTempSchema({ type: 'object', anyOf: [true, true] });
+    const { runner, calls } = fakeRunner([
+      { code: 0, stdout: completedValue({ ok: true }), stderr: '', timedOut: false },
+    ]);
+    const backend = createChatgptUseBackend({ runner, command: await programFile() });
+
+    const outcome = await backend.ask({ ...request, outputSchemaPath: schemaPath });
+
+    expect(outcome.ok).toBe(true);
+    expect(calls.filter((call) => call.args[0] === 'ask')).toHaveLength(1);
+  });
+
+  it('still sends a oneOf whose branches are shaped', async () => {
+    // The exactly-one rule is read only where it cannot be wrong: two shaped
+    // branches may still be disjoint, so the schema is sent.
+    const schemaPath = await writeTempSchema({
+      type: 'object',
+      oneOf: [
+        { type: 'object', required: ['ok'], properties: { ok: { type: 'boolean' } } },
+        { type: 'object', required: ['note'], properties: { note: { type: 'string' } } },
+      ],
+    });
+    const { runner, calls } = fakeRunner([
+      { code: 0, stdout: completedValue({ ok: true }), stderr: '', timedOut: false },
+    ]);
+    const backend = createChatgptUseBackend({ runner, command: await programFile() });
+
+    const outcome = await backend.ask({ ...request, outputSchemaPath: schemaPath });
+
+    expect(outcome.ok).toBe(true);
+    expect(calls.filter((call) => call.args[0] === 'ask')).toHaveLength(1);
+  });
+});

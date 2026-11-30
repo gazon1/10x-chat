@@ -1499,3 +1499,29 @@ compatibility answer of the previous contents.
 The check set: typecheck, lint (0 errors), knip, test (56 files / **1285 tests**),
 e2e (34 CLI scenarios, 10 live scenarios skipped) and build — all pass, and the
 unit suite passes with `~/.local/bin` removed from `PATH`.
+
+## 33. Round 46–47 — the change is approved again, and the `oneOf` count
+
+Round 46 read the head `b6e0a42` with three roles, each of them a separate run of
+`chatgpt-use ask --session session-issue-125`. **All three roles approved the
+change**: role A with one **MINOR**, role B with two **MINOR** and role C with two
+**MINOR**. No role found a BLOCKING or a MAJOR finding, and every MAJOR of the
+previous rounds is confirmed closed:
+
+- the unreadable program on the path-based platform is refused (round A: "the
+  round 44 changes correctly resolve the unreadable-program fallback problem");
+- the caches of the version and of the help are bound to the contents on that
+  platform (round A: "the round 45 changes correctly bind path-based cache
+  identity to executable contents");
+- the residual windows are read as an acceptable, honestly documented limit
+  (round A: "I do not consider an immutable snapshot necessary to satisfy
+  Issue #125").
+
+| Item | State | Notes |
+|---|---|---|
+| A `oneOf` with two branches that forbid nothing forbids every value (MINOR, role A) | **verified (unit)** | `oneOf` demands **exactly one** matching branch, `anyOf` at least one. Two branches that forbid nothing are carried by every value together, so no value carries exactly one of them such a schema is refused before submission. The rule is read only where it cannot be wrong — a branch that forbids nothing is the one case the count is known without knowing the value; two shaped branches are still sent, and so is the `anyOf` |
+| The test precision and the portability of the tests (MINOR, role C) | **recorded** | a cleanup of the tests, not a defect of the change |
+| The maintainability of the module (MINOR, role B) | **recorded** | the extraction of the program lifecycle is the follow-up both architecture reviews named |
+
+The check set: typecheck, lint (0 errors), knip, test (56 files / **1288 tests**),
+e2e (34 CLI scenarios, 10 live scenarios skipped) and build — all pass.
