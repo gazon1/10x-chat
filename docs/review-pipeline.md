@@ -650,6 +650,14 @@ stage whose answer the backend could not use still answered in a conversation,
 and the failure carries it (`BackendFailure.conversationId`), so the audit sees
 that stage too.
 
+The conversation of a failure means something only when the request reached the
+model: a request that was never submitted has no answer and no conversation,
+and a failure that names one anyway does not put it into the audit. A stage
+that reached the model and answered in a conversation that nobody named is not
+a stage without an answer — it is a stage whose answer is unknown, and the
+audit says that it could not be checked instead of passing a check it did not
+carry out.
+
 ## The structured answers of the stages
 
 The reviewer, verification and assessment stages ask for a **structured

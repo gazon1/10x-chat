@@ -264,19 +264,46 @@ function backendExtra(
 > {
   const queueWaitMs = outcome.ok ? outcome.value.queueWaitMs : outcome.failure.queueWaitMs;
   const activeSlots = outcome.ok ? outcome.value.activeSlots : outcome.failure.activeSlots;
-  // A failure is not an empty answer: the request may have reached the model
-  // and come back with an answer the backend could not use. The conversation
-  // names that answer, so the stage keeps its place in the audit of the
-  // isolation.
-  const conversationId = outcome.ok ? outcome.value.conversationId : outcome.failure.conversationId;
+  const answer = answerState(outcome);
   return {
     ...(queueWaitMs !== undefined ? { queueWaitMs } : {}),
     ...(activeSlots !== undefined ? { activeSlots } : {}),
-    ...(conversationId ? { conversationId } : {}),
-    ...(outcome.ok || conversationId ? { answered: true } : {}),
+    ...(answer.conversationId ? { conversationId: answer.conversationId } : {}),
+    ...(answer.answered ? { answered: true } : {}),
     ...(outcome.ok
       ? {}
       : { failureKind: outcome.failure.kind, submission: outcome.failure.submission }),
+  };
+}
+
+/**
+ * What an outcome of a request says about the answer it got.
+ *
+ * A request that reached the model answered, even when the answer was not
+ * usable — the failure carries the conversation of that answer, and the stage
+ * keeps its place in the audit of the isolation. A request that was never
+ * submitted has no answer at all: nothing answered, and there is no
+ * conversation to name.
+ *
+ * A stage that answered in a conversation nobody named is not a stage without
+ * an answer: it is a stage whose answer is unknown, and the audit of the
+ * isolation must say that it could not be checked instead of passing a check
+ * it did not carry out.
+ */
+function answerState(outcome: BackendOutcome<BackendResponse>): {
+  answered?: boolean;
+  conversationId?: string;
+} {
+  if (outcome.ok) {
+    return {
+      answered: true,
+      ...(outcome.value.conversationId ? { conversationId: outcome.value.conversationId } : {}),
+    };
+  }
+  if (outcome.failure.submission === 'not_submitted') return {};
+  return {
+    answered: true,
+    ...(outcome.failure.conversationId ? { conversationId: outcome.failure.conversationId } : {}),
   };
 }
 
@@ -2010,8 +2037,12 @@ async function assessImprovements(options: {
   activeSlots = outcome.ok ? outcome.value.activeSlots : outcome.failure.activeSlots;
   // The assessment answered in a conversation like every other request of the
   // run: it is named in the record, and the audit of the isolation sees it.
-  answered = outcome.ok ? true : undefined;
-  conversationId = outcome.ok ? outcome.value.conversationId : undefined;
+  // A failure is not an empty answer either — an assessment that reached the
+  // model and came back with an answer the backend could not use still
+  // answered in a conversation, and that conversation belongs to the audit.
+  const answer = answerState(outcome);
+  answered = answer.answered;
+  conversationId = answer.conversationId;
   if (!outcome.ok) {
     return timed({
       status:

@@ -522,7 +522,10 @@ export function createChatgptUseBackend(options: ChatgptUseBackendOptions = {}):
       message,
       submission,
       ...(kind ? { upstreamKind: kind } : {}),
-      ...(conversationId ? { conversationId } : {}),
+      // The conversation of a failure is the conversation of its answer: it
+      // means something only when the request reached the model. A request
+      // that was never submitted has no answer and no conversation.
+      ...(submission !== 'not_submitted' && conversationId ? { conversationId } : {}),
     };
   };
 
@@ -601,7 +604,7 @@ export function createChatgptUseBackend(options: ChatgptUseBackendOptions = {}):
     const hasStructured = structured !== undefined;
     if (!hasText) {
       // Upstream may return structured output even when no schema was asked
-      // for (future-proofing). Keep it usable, but don't invent text.
+      // for (future-proofing). Keep it usable as text, but do not invent text.
       if (hasStructured) {
         const rendered =
           typeof structured === 'string' ? structured : JSON.stringify(structured, null, 2);
@@ -615,7 +618,6 @@ export function createChatgptUseBackend(options: ChatgptUseBackendOptions = {}):
             ...(request.model ? { model: request.model } : {}),
             truncated: false,
             submission: 'submitted',
-            structured,
           },
         };
       }
@@ -639,7 +641,6 @@ export function createChatgptUseBackend(options: ChatgptUseBackendOptions = {}):
         ...(request.model ? { model: request.model } : {}),
         truncated: false,
         submission: 'submitted',
-        ...(hasStructured ? { structured } : {}),
       },
     };
   };

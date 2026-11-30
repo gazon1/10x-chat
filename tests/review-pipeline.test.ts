@@ -6021,6 +6021,97 @@ describe('the review profiles', () => {
       expect(run.verdict).toBe('REQUEST CHANGES');
     });
 
+    it('does not pass a check of the isolation it could not carry out', async () => {
+      // A stage that reached the model and came back with an answer nobody
+      // named answered in a conversation the record does not know. The stage is
+      // not a stage without an answer: the isolation of the run could not be
+      // checked, and the step says so instead of passing a check it did not
+      // carry out.
+      const backend = createFakeBackend([
+        { prompt: '# Role: correctness', failure: 'invalid_output' },
+        { prompt: '# Role: architecture', answer: answerWith([]) },
+        { prompt: '# Role: tests', answer: answerWith([]) },
+      ]);
+      const silent: typeof backend = {
+        ...backend,
+        ask: async (request) => {
+          const outcome = await backend.ask(request);
+          if (outcome.ok) return outcome;
+          const { conversationId: _ignored, ...failure } = outcome.failure;
+          return { ...outcome, failure };
+        },
+      };
+
+      const run = await runReviewPipeline({
+        backend: silent,
+        target: { cwd: repo },
+        collect: async () => contextOf(),
+      });
+
+      const correctness = run.steps.find((step) => step.id === 'review-correctness');
+      expect(correctness?.answered).toBe(true);
+      expect(correctness?.conversationId).toBeUndefined();
+      const isolation = run.steps.find((step) => step.id === 'check-isolation');
+      expect(isolation?.status).toBe('passed');
+      expect(isolation?.unverified).toBe(true);
+      expect(isolation?.detail).toContain('could not be checked');
+      // The verdict of the run is the verdict of the change: the stage that
+      // failed is the reviewer itself, and the check that could not be carried
+      // out does not add a verdict of its own.
+      expect(run.verdict).toBe('REQUEST CHANGES');
+      expect(run.report).toContain('UNAVAILABLE');
+    });
+
+    it('audits the advisory assessment that failed in a conversation of a stage', async () => {
+      // The assessment reached the model and came back with an answer the
+      // backend could not use. That answer lived in a conversation, and it
+      // belongs to the audit — the audit of the assessment never gated the
+      // verdict, and it does not gate it now.
+      const backend = createFakeBackend([
+        { prompt: '# Role: correctness', answer: answerWith([]) },
+        { prompt: '# Role: architecture', answer: answerWith([]) },
+        { prompt: '# Role: tests', answer: answerWith([]) },
+        { prompt: '# Follow-up improvements', failure: 'invalid_output' },
+      ]);
+      const shared: typeof backend = {
+        ...backend,
+        ask: async (request) => {
+          const outcome = await backend.ask(request);
+          // Only the assessment and one reviewer share a conversation: the
+          // roles of the run keep their own.
+          const sharedConversation =
+            request.requestId.endsWith('-improvements') ||
+            request.requestId.endsWith('-correctness');
+          if (!outcome.ok) {
+            return sharedConversation
+              ? {
+                  ...outcome,
+                  failure: { ...outcome.failure, conversationId: 'reviewer-conversation' },
+                }
+              : outcome;
+          }
+          return sharedConversation
+            ? { ...outcome, value: { ...outcome.value, conversationId: 'reviewer-conversation' } }
+            : outcome;
+        },
+      };
+
+      const run = await runReviewPipeline({
+        backend: shared,
+        target: { cwd: repo },
+        collect: async () => contextOf(),
+      });
+
+      expect(run.improvements?.status).toBe('failed');
+      expect(run.improvements?.conversationId).toBe('reviewer-conversation');
+      expect(run.improvements?.answered).toBe(true);
+      const isolation = run.steps.find((step) => step.id === 'check-isolation');
+      expect(isolation?.status).toBe('passed');
+      expect(isolation?.detail).toContain('advisory assessment');
+      expect(isolation?.detail).toContain('review-correctness');
+      expect(run.verdict).toBe('APPROVE');
+    });
+
     it('records an explicit skip reason when verification model work is redundant', async () => {
       // A finding that points at a line outside the file is mechanically
       // rejected from validated revision input. Asking a model cannot change

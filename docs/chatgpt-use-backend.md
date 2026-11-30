@@ -148,6 +148,10 @@ Two request fields of the contract reach the CLI as flags of the request:
   document under that key is the value it holds. A schema that cannot be read
   leaves the question open — the wrapper keys alone decide. 10x-chat never
   scrapes JSON out of Markdown or free text for such a request.
+  `BackendResponse.structured` is present **only** when the request asked for a
+  schema: a value that nobody validated against a contract is not a validated
+  structured result. A plain `--json` request that gets a structured value
+  upstream keeps it as the text of the answer and claims nothing more.
 - **The compatibility of the CLI is checked, not assumed.** Before a request
   that needs `--session` or `--output-schema` starts, the adapter reads
   `chatgpt-use <subcommand> --help` and `chatgpt-use --version`: a flag the
@@ -175,7 +179,10 @@ Two request fields of the contract reach the CLI as flags of the request:
   answer: when the envelope names a `conversation_id`, the failure carries it in
   `BackendFailure.conversationId`. A caller that audits the isolation of the
   stages of a run sees the stage whose answer was unusable — otherwise the
-  audit would look at the successful stages only.
+  audit would look at the successful stages only. The conversation of a failure
+  means something only when the request reached the model: a request that was
+  never submitted has no answer and no conversation, and a failure that names
+  one anyway does not carry it.
 
 ## The envelope
 

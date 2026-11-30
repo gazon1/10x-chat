@@ -1,4 +1,4 @@
-import { mkdtemp, readdir, readFile, rm } from 'node:fs/promises';
+import { chmod, mkdir, mkdtemp, readdir, readFile, rm, stat } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
@@ -70,5 +70,26 @@ describe('the stage schemas of the review', () => {
     expect(() => JSON.parse(written)).not.toThrow();
     const entries = await readdir(path.join(home, 'review-schemas'));
     expect(entries).toEqual(['reviewer.schema.json']);
+  });
+
+  it('keeps the schema and its directory private to the owner', async () => {
+    // The schemas of the run live in the app dir of the owner, like the record
+    // of the run: the file is not readable by the others of the machine.
+    if (process.platform === 'win32') return;
+    const file = await schemaPathFor('reviewer');
+    expect((await stat(file)).mode & 0o777).toBe(0o600);
+    expect((await stat(path.dirname(file))).mode & 0o777).toBe(0o700);
+  });
+
+  it('narrows the mode of a schema that was written before', async () => {
+    // A directory of an older version may be readable by the others: the
+    // write of the schema brings it back to the mode of the owner.
+    if (process.platform === 'win32') return;
+    const dir = path.join(home, 'review-schemas');
+    await mkdir(dir, { recursive: true });
+    await chmod(dir, 0o755);
+    const file = await schemaPathFor('reviewer');
+    expect((await stat(dir)).mode & 0o777).toBe(0o700);
+    expect((await stat(file)).mode & 0o777).toBe(0o600);
   });
 });

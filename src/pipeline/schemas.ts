@@ -8,7 +8,7 @@
  */
 
 import { createHash, randomUUID } from 'node:crypto';
-import { mkdir, rename, rm, writeFile } from 'node:fs/promises';
+import { chmod, mkdir, rename, rm, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { getAppDir } from '../paths.js';
 
@@ -161,10 +161,17 @@ export async function schemaPathFor(stage: StructuredStage): Promise<string> {
   if (cached) return cached;
   const dir = schemaDir();
   await mkdir(dir, { recursive: true, mode: 0o700 });
+  // The mode of a directory is set at its creation and masked by the umask of
+  // the shell, and it is not changed at all when the directory already exists:
+  // the schemas of the run live in a directory of the owner alone, like the
+  // record of the run and the store of the requirements.
+  if (process.platform !== 'win32') await chmod(dir, 0o700);
   const file = path.join(dir, `${stage}.schema.json`);
   const temp = path.join(dir, `.${stage}.schema.json.${randomUUID()}.tmp`);
   try {
-    await writeFile(temp, JSON.stringify(SCHEMAS[stage]), 'utf8');
+    await writeFile(temp, JSON.stringify(SCHEMAS[stage]), { encoding: 'utf-8', mode: 0o600 });
+    // The mode of the file can be narrowed by the umask of the shell.
+    if (process.platform !== 'win32') await chmod(temp, 0o600);
     await rename(temp, file);
   } catch (error) {
     await rm(temp, { force: true }).catch(() => undefined);

@@ -156,6 +156,62 @@ describe('the ChatGPT backend of chatgpt-use', () => {
     expect(outcome.failure.submission).toBe('not_submitted');
   });
 
+  it('keeps no conversation for a request that never reached the model', async () => {
+    // The conversation of a failure is the conversation of its answer: a
+    // request that was never submitted has no answer and no conversation. A
+    // failure that named one anyway must not put it into the audit of the
+    // isolation — the stage never answered.
+    const { runner } = fakeRunner([
+      {
+        code: 7,
+        stdout: JSON.stringify({
+          status: 'busy',
+          request_id: 'req-1',
+          conversation_id: 'conv-9',
+          error: { kind: 'busy', message: 'busy', submitted: 'no' },
+        }),
+        stderr: '',
+        timedOut: false,
+      },
+    ]);
+    const backend = createChatgptUseBackend({ runner });
+
+    const outcome = await backend.ask(request);
+
+    expect(outcome.ok).toBe(false);
+    if (outcome.ok) return;
+    expect(outcome.failure.submission).toBe('not_submitted');
+    expect(outcome.failure.conversationId).toBeUndefined();
+  });
+
+  it('names the conversation of a failure that reached the model', async () => {
+    // The opposite case: the request reached the model and came back with an
+    // answer the backend could not use. That answer lived in a conversation,
+    // and the audit of the isolation has to see it.
+    const { runner } = fakeRunner([
+      {
+        code: 5,
+        stdout: JSON.stringify({
+          status: 'incomplete',
+          request_id: 'req-1',
+          conversation_id: 'conv-9',
+          error: { kind: 'incomplete', message: 'cut off', submitted: 'yes' },
+        }),
+        stderr: '',
+        timedOut: false,
+      },
+    ]);
+    const backend = createChatgptUseBackend({ runner });
+
+    const outcome = await backend.ask(request);
+
+    expect(outcome.ok).toBe(false);
+    if (outcome.ok) return;
+    expect(outcome.failure.kind).toBe('timeout');
+    expect(outcome.failure.submission).toBe('submitted');
+    expect(outcome.failure.conversationId).toBe('conv-9');
+  });
+
   it('maps an unavailable answer to an unavailable failure', async () => {
     const { runner } = fakeRunner([
       { code: 1, stdout: failed('login_required', 'no'), stderr: '', timedOut: false },
@@ -416,6 +472,24 @@ describe('the ChatGPT backend of chatgpt-use', () => {
     expect(askCall?.args).toContain('--session');
     expect(askCall?.args[askCall!.args.indexOf('--session') + 1]).toBe('s1');
     expect(askCall?.args).not.toContain('--output-schema');
+  });
+
+  it('keeps a structured value of a request without a schema out of the contract', async () => {
+    // The contract of the response carries `structured` only when the request
+    // asked for a schema: a value that nobody validated against a contract is
+    // not a validated structured result. The value stays usable as the text of
+    // the answer.
+    const { runner } = fakeRunner([
+      { code: 0, stdout: completedStructured({ verdict: 'ok' }), stderr: '', timedOut: false },
+    ]);
+    const backend = createChatgptUseBackend({ runner });
+
+    const outcome = await backend.ask(request);
+
+    expect(outcome.ok).toBe(true);
+    if (!outcome.ok) return;
+    expect(outcome.value.structured).toBeUndefined();
+    expect(outcome.value.text).toContain('ok');
   });
 
   it('passes --output-schema alone, without a session', async () => {
