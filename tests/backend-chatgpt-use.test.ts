@@ -5540,3 +5540,61 @@ describe('the round 44 fixes of the ChatGPT backend', () => {
     }
   });
 });
+
+describe('the round 45 fixes of the ChatGPT backend', () => {
+  afterEach(async () => {
+    resetSharedRequestQueues();
+  });
+
+  it('keys the version cache by the contents on the path-based platform', async () => {
+    // The caches of the version and of the help are keyed by the identity of
+    // the program. On the platform without a descriptor the identity carries
+    // the hash of the contents, so a program written in place — same inode,
+    // same size, same moment — is a different program: the compatibility
+    // answer of the old contents is never reused for the new ones.
+    const dir = await mkdtemp(path.join(os.tmpdir(), 'ten-x-chat-path-cache-'));
+    const file = path.join(dir, 'chatgpt-use');
+    await writeFile(file, '#!/bin/sh\necho "chatgpt-use 0.1.0"\n');
+    const moment = new Date(1_700_000_000_000);
+    await utimes(file, moment, moment);
+    let versionProbes = 0;
+    let asked = 0;
+    const runner: ProcessRunner = {
+      run: async (_command, args) => {
+        if (args[0] === '--version') {
+          versionProbes += 1;
+          return { code: 0, stdout: 'chatgpt-use 0.1.0\n', stderr: '', timedOut: false };
+        }
+        if (isProbe(args)) return probeAnswer(args);
+        asked += 1;
+        const id = args[args.indexOf('--request-id') + 1] ?? 'req-1';
+        return { code: 0, stdout: completed('the answer', id), stderr: '', timedOut: false };
+      },
+    };
+    const backend = createChatgptUseBackend({
+      runner,
+      command: file,
+      descriptorExecution: false,
+    });
+
+    try {
+      expect((await backend.ask(request)).ok).toBe(true);
+      const probesOfTheFirstProgram = versionProbes;
+
+      // Between the two requests the program is written in place: the same
+      // inode, the same size, and the moment is put back — the metadata alone
+      // would call it the same program.
+      await writeFile(file, '#!/bin/sh\necho "chatgpt-use 0.0.9"\n');
+      await utimes(file, moment, moment);
+
+      // The second request is a request of a program whose contents were never
+      // probed: it is probed again, and the answer of the old contents is not
+      // reused.
+      expect((await backend.ask({ ...request, requestId: 'req-2' })).ok).toBe(true);
+      expect(versionProbes).toBeGreaterThan(probesOfTheFirstProgram);
+      expect(asked).toBe(2);
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+});

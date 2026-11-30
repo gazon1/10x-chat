@@ -1481,3 +1481,21 @@ findings about the integrity of the program.
 
 The check set: typecheck, lint (0 errors), knip, test (56 files / **1284 tests**),
 e2e (34 CLI scenarios, 10 live scenarios skipped) and build — all pass.
+
+## 32. Round 43–45 — the identity of the path-based program carries its contents
+
+The round 43 role C found one **MAJOR** in the path-based platform: the identity
+of the program was the **metadata** of the path, and the caches of the version
+and of the help are keyed by that identity. A program written in place between
+two operations kept its metadata, so the second operation reused the
+compatibility answer of the previous contents.
+
+| Item | State | Notes |
+|---|---|---|
+| The version and help caches of the path-based platform (MAJOR, role C) | **verified (unit)** | the identity of a path-based program is `${metadata}:${hash of the contents}`. A program written in place between two operations is a different program, so it is probed again and the answer of the old contents is never reused. The test writes the program in place with the same inode, size and moment and asserts a second version probe — it fails when the hash is taken out of the identity |
+| An unreadable program fell back to the metadata (MAJOR, roles A and B) | **verified (unit)** | closed by the previous round: a file that cannot be read is refused (`unavailable`, `not_submitted`) instead of being checked by its metadata |
+| A write in place during the run, restored before the check (MAJOR, role A) | **stated as a limit** | the post-run check compares two snapshots; a change made and undone between them is invisible to it. The docs say so, next to the window before the run |
+
+The check set: typecheck, lint (0 errors), knip, test (56 files / **1285 tests**),
+e2e (34 CLI scenarios, 10 live scenarios skipped) and build — all pass, and the
+unit suite passes with `~/.local/bin` removed from `PATH`.
