@@ -324,8 +324,50 @@ interface ProgramHandle {
    * the run would lose the file it is bound to.
    */
   file?: FileHandle;
+  /**
+   * The hash of the contents of the file when it was opened.
+   *
+   * The descriptor pins the inode of the file, not its contents: a program
+   * that is written in place keeps its inode. The hash is what tells the
+   * contents that were inspected from the contents that answer.
+   */
+  contentHash?: string;
+  /**
+   * Whether the file still holds the contents it held when it was opened.
+   *
+   * A program that was changed in place is not the program that was checked,
+   * and the run is refused before it starts.
+   */
+  unchanged: () => Promise<boolean>;
+  /**
+   * The program could not be opened — the operation is refused.
+   *
+   * The failure is carried by the program instead of thrown: the operation
+   * reads it and refuses itself, before any process of the CLI starts.
+   */
+  failure?: BackendFailure;
   /** Release the descriptor of the program. */
   close: () => Promise<void>;
+}
+
+/**
+ * The hash of the contents of an open file.
+ *
+ * The file is read by its descriptor and by its position, so the handle keeps
+ * the place it was at — the hash of the file is the same before and after the
+ * run.
+ */
+async function contentHashOf(file: FileHandle): Promise<string> {
+  const hash = createHash('sha256');
+  const buffer = Buffer.alloc(1 << 20);
+  let position = 0;
+  for (;;) {
+    const { bytesRead } = await file.read(buffer, 0, buffer.length, position);
+    if (bytesRead === 0) break;
+    hash.update(buffer.subarray(0, bytesRead));
+    position += bytesRead;
+  }
+  return hash.digest('hex');
 }
 
 /**
@@ -369,19 +411,20 @@ export function createChatgptUseBackend(options: ChatgptUseBackendOptions = {}):
         // model keeps the account of ChatGPT against every other run. The
         // check costs one probe of the version, and the version is
         // remembered per program.
-        const compat = await withProgram(async (program) =>
-          ensureSupportedVersion(program, 'cancel'),
-        );
-        if (compat) return;
-        // Best-effort: chatgpt-use supports cancellation; the running CLI may
-        // also observe it. We never blindly retry unknown submissions. The
-        // session of the request is kept — the conversation lives there.
-        // The promise is returned: the queue waits for the cancel before it
-        // reports the outcome, so the process may not leave while the cancel
-        // of the external CLI is still running.
+        // The check and the cancel share one program: the file that cancels
+        // the request is the file whose version was checked.
         const session = sessionOf(request);
-        await withProgram(async (program) =>
-          run(
+        await withProgram(async (program) => {
+          if (program.failure) return;
+          const compat = await ensureSupportedVersion(program, 'cancel');
+          if (compat) return;
+          // Best-effort: chatgpt-use supports cancellation; the running CLI may
+          // also observe it. We never blindly retry unknown submissions. The
+          // session of the request is kept — the conversation lives there.
+          // The promise is returned: the queue waits for the cancel before it
+          // reports the outcome, so the process may not leave while the cancel
+          // of the external CLI is still running.
+          await run(
             program,
             [
               'cancel',
@@ -394,8 +437,8 @@ export function createChatgptUseBackend(options: ChatgptUseBackendOptions = {}):
               ...(session ? ['--session', session] : []),
             ],
             { timeoutMs: CHATGPT_CANCEL_TIMEOUT_MS },
-          ).catch(() => undefined),
-        );
+          ).catch(() => undefined);
+        });
       },
     });
 
@@ -428,7 +471,22 @@ export function createChatgptUseBackend(options: ChatgptUseBackendOptions = {}):
     truncated?: boolean;
     /** The group of the CLI was still alive when the run ended. */
     orphaned?: boolean;
+    /** The program was changed while it was inspected. */
+    mutated?: boolean;
   }> => {
+    // The file that was inspected must still hold the contents it held: a
+    // program that was written in place is not the program that was checked,
+    // and nothing is run against it.
+    if (!(await program.unchanged())) {
+      return {
+        stdout: '',
+        stderr: 'the program of chatgpt-use was changed while it was inspected',
+        timedOut: false,
+        exitCode: null,
+        started: false,
+        mutated: true,
+      };
+    }
     try {
       // The program is the file the backend opened — the same file whose
       // version was checked. The name the caller gave is never handed to the
@@ -442,6 +500,9 @@ export function createChatgptUseBackend(options: ChatgptUseBackendOptions = {}):
         ...(options.signal ? { signal: options.signal } : {}),
         ...(program.fd !== undefined ? { execFd: program.fd } : {}),
       });
+      // The program is checked once more: a file that was changed while the
+      // run was going answers a question nobody asked.
+      const mutated = !(await program.unchanged());
       return {
         stdout: result.stdout,
         stderr: result.stderr,
@@ -451,6 +512,7 @@ export function createChatgptUseBackend(options: ChatgptUseBackendOptions = {}):
         ...(result.cancelled ? { cancelled: true } : {}),
         ...(result.truncated ? { truncated: true } : {}),
         ...(result.orphaned ? { orphaned: true } : {}),
+        ...(mutated ? { mutated: true } : {}),
       };
     } catch (error) {
       return {
@@ -485,7 +547,13 @@ export function createChatgptUseBackend(options: ChatgptUseBackendOptions = {}):
     exitCode: number | null;
     timedOut: boolean;
     cancelled?: boolean;
-  }): boolean => result.started && result.exitCode === 0 && !result.timedOut && !result.cancelled;
+    mutated?: boolean;
+  }): boolean =>
+    result.started &&
+    result.exitCode === 0 &&
+    !result.timedOut &&
+    !result.cancelled &&
+    !result.mutated;
 
   /**
    * The program the adapter runs.
@@ -561,23 +629,64 @@ export function createChatgptUseBackend(options: ChatgptUseBackendOptions = {}):
   const openProgram = async (): Promise<ProgramHandle> => {
     const program = await resolveProgram();
     const pathIdentity = await identityOfPath(program);
-    if (!supportsFdExec) {
-      return { path: program, identity: pathIdentity, close: async () => {} };
+    const byPath = (): ProgramHandle => ({
+      path: program,
+      identity: pathIdentity,
+      unchanged: async () => true,
+      close: async () => {},
+    });
+    if (!supportsFdExec) return byPath();
+    let handle: FileHandle;
+    try {
+      handle = await open(program, 'r');
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code;
+      // A program that is not there cannot answer: the run of the CLI fails on
+      // its own, and there is nothing to protect.
+      if (code === 'ENOENT') return byPath();
+      // The program is there and cannot be read: it would be started by its
+      // path, and the file that answers is not the file that was inspected.
+      // The operation is refused instead of being run against a program
+      // nobody checked.
+      return {
+        ...byPath(),
+        failure: {
+          kind: 'unavailable',
+          message: `The program of chatgpt-use ('${program}') cannot be opened: ${code ?? 'unknown error'}.`,
+          submission: 'not_submitted',
+        },
+      };
     }
     try {
-      const handle = await open(program, 'r');
       const info = await handle.stat();
+      const contentHash = await contentHashOf(handle);
       return {
         path: program,
-        identity: `${program}:${info.dev}:${info.ino}:${info.mtimeMs}:${info.size}`,
+        // The identity carries the contents of the file as well: a program
+        // that was written in place keeps its inode, its size and even its
+        // modification time — the hash is what tells it from the file that was
+        // inspected, and the program is probed again.
+        identity: `${program}:${info.dev}:${info.ino}:${info.mtimeMs}:${info.size}:${contentHash}`,
         fd: handle.fd,
         file: handle,
+        contentHash,
+        unchanged: async () => (await contentHashOf(handle)) === contentHash,
         close: async () => {
           await handle.close();
         },
       };
-    } catch {
-      return { path: program, identity: pathIdentity, close: async () => {} };
+    } catch (error) {
+      await handle.close().catch(() => undefined);
+      const code = (error as NodeJS.ErrnoException).code;
+      if (code === 'ENOENT') return byPath();
+      return {
+        ...byPath(),
+        failure: {
+          kind: 'unavailable',
+          message: `The program of chatgpt-use ('${program}') cannot be inspected: ${code ?? 'unknown error'}.`,
+          submission: 'not_submitted',
+        },
+      };
     }
   };
 
@@ -1085,6 +1194,10 @@ export function createChatgptUseBackend(options: ChatgptUseBackendOptions = {}):
     request: BackendRequest,
     program: ProgramHandle,
   ): Promise<BackendOutcome<BackendResponse>> => {
+    // The program of the CLI could not be opened: the request is refused
+    // before any process starts — a program that is run by its path is not the
+    // program that was inspected.
+    if (program.failure) return { ok: false, failure: program.failure };
     // A conversation the CLI cannot continue is refused: `ask` always opens a
     // new chat, so answering here would silently drop the conversation the
     // caller asked for.
@@ -1231,6 +1344,46 @@ export function createChatgptUseBackend(options: ChatgptUseBackendOptions = {}):
       ...(throughStdin ? { input: request.prompt } : {}),
       ...(request.signal ? { signal: request.signal } : {}),
     });
+    if (result.mutated) {
+      // The program was changed while it was inspected: the answer that came
+      // is the answer of a program nobody checked.
+      return {
+        ok: false,
+        failure: result.started
+          ? {
+              kind: 'invalid_output',
+              message:
+                'The program of chatgpt-use was changed while it answered — its answer is not trusted.',
+              submission: 'submitted',
+            }
+          : {
+              kind: 'rejected',
+              message:
+                'The program of chatgpt-use was changed while it was inspected — the request was not submitted.',
+              submission: 'not_submitted',
+            },
+      };
+    }
+    if (result.mutated) {
+      // The program was changed while it was inspected: the answer that came
+      // is the answer of a program nobody checked.
+      return {
+        ok: false,
+        failure: result.started
+          ? {
+              kind: 'invalid_output',
+              message:
+                'The program of chatgpt-use was changed while it answered — its answer is not trusted.',
+              submission: 'submitted',
+            }
+          : {
+              kind: 'rejected',
+              message:
+                'The program of chatgpt-use was changed while it was inspected — the request was not submitted.',
+              submission: 'not_submitted',
+            },
+      };
+    }
     if (!result.started) {
       return { ok: false, failure: { ...UNAVAILABLE, message: result.stderr } };
     }
@@ -1285,6 +1438,9 @@ export function createChatgptUseBackend(options: ChatgptUseBackendOptions = {}):
     request: BackendRequest,
     program: ProgramHandle,
   ): Promise<BackendOutcome<BackendResponse>> => {
+    // The program of the CLI could not be opened: the request is refused
+    // before any process starts.
+    if (program.failure) return { ok: false, failure: program.failure };
     const id = effectiveId(request.requestId);
     // A resume waits for the reply of the request in the session it was sent
     // in: the session and the schema of the request are kept.
@@ -1438,13 +1594,23 @@ export function createChatgptUseBackend(options: ChatgptUseBackendOptions = {}):
       // version that is not supported is a receipt whose fields cannot be
       // read, and the state of the request is unknown then — never
       // `submitted`.
-      const compat = await withProgram(async (program) =>
-        ensureSupportedVersion(program, 'status'),
-      );
-      if (compat) return { requestId, submission: 'unknown' };
-      const result = await withProgram(async (program) =>
-        run(program, ['status', id], { timeoutMs: CHATGPT_STATUS_TIMEOUT_MS }),
-      );
+      // The check and the read share one program: the file that answers is
+      // the file whose version was checked — a program that was replaced in
+      // between is not run at all.
+      const checked = await withProgram(async (program) => {
+        if (program.failure) return { failure: program.failure, result: undefined };
+        const compat = await ensureSupportedVersion(program, 'status');
+        if (compat) return { failure: compat, result: undefined };
+        const result = await run(program, ['status', id], {
+          timeoutMs: CHATGPT_STATUS_TIMEOUT_MS,
+        });
+        return { failure: undefined, result };
+      });
+      if (checked.failure) return { requestId, submission: 'unknown' };
+      const result = checked.result;
+      // A program that was changed while it answered says nothing about the
+      // request.
+      if (result.mutated) return { requestId, submission: 'unknown' };
       if (!result.started) return { requestId, submission: 'unknown' };
       // A cut receipt is not a whole receipt: what it says is unknown.
       if (result.truncated) return { requestId, submission: 'unknown' };
@@ -1487,12 +1653,13 @@ export function createChatgptUseBackend(options: ChatgptUseBackendOptions = {}):
       // The version of the CLI is checked for every operation: the cancel
       // reads the envelope of the CLI like every other operation, and a
       // cancel that is sent to an unknown program cancels nothing.
-      const compat = await withProgram(async (program) =>
-        ensureFlagsSupported(program, 'cancel', session ? ['--session'] : []),
-      );
-      if (compat) return { ok: false, failure: compat };
-      const result = await withProgram(async (program) =>
-        run(
+      // The check and the cancel share one program: the file that cancels
+      // the request is the file whose version was checked.
+      const checked = await withProgram(async (program) => {
+        if (program.failure) return { failure: program.failure, result: undefined };
+        const compat = await ensureFlagsSupported(program, 'cancel', session ? ['--session'] : []);
+        if (compat) return { failure: compat, result: undefined };
+        const result = await run(
           program,
           [
             'cancel',
@@ -1504,8 +1671,22 @@ export function createChatgptUseBackend(options: ChatgptUseBackendOptions = {}):
             ...(session ? ['--session', session] : []),
           ],
           { timeoutMs: CHATGPT_CANCEL_TIMEOUT_MS },
-        ),
-      );
+        );
+        return { failure: undefined, result };
+      });
+      if (checked.failure) return { ok: false, failure: checked.failure };
+      const result = checked.result;
+      if (result.mutated) {
+        return {
+          ok: false,
+          failure: {
+            kind: 'invalid_output',
+            message:
+              'The program of chatgpt-use was changed while it answered — its answer is not trusted.',
+            submission: 'unknown',
+          },
+        };
+      }
       if (!result.started) {
         return { ok: false, failure: { ...UNAVAILABLE, message: result.stderr } };
       }
@@ -1848,6 +2029,11 @@ function describesShape(contract: SchemaContract): boolean {
 }
 
 /**
+ * The reason a schema that forbids every value is refused.
+ */
+const IMPOSSIBLE_SCHEMA = 'the schema forbids every value — no answer can carry it';
+
+/**
  * The types a schema declares for the value itself.
  *
  * A schema names one type (`"type": "string"`) or several (`"type": ["string",
@@ -1863,16 +2049,73 @@ function declaredTypesOf(schema: Record<string, unknown>): string[] {
   return [];
 }
 
+/**
+ * Whether a schema forbids every value.
+ *
+ * A group of alternatives without a branch a value can carry forbids every
+ * record, and so does a part of a conjunction that forbids every value. The
+ * check reads the compositions inside the compositions and the schemas of the
+ * **required** properties: a property that the schema does not require may be
+ * left out, and a schema that forbids it is not a schema nobody can satisfy.
+ *
+ * A schema nobody can satisfy is refused before the request is submitted: the
+ * turn of the model is not spent on an answer no value can carry.
+ */
+function forbidsEveryValue(schema: unknown): boolean {
+  // The boolean schema of JSON Schema: `false` accepts nothing.
+  if (schema === false) return true;
+  if (!isRecord(schema)) return false;
+  for (const key of ['oneOf', 'anyOf'] as const) {
+    const branches = schema[key];
+    if (!Array.isArray(branches)) continue;
+    // A branch that is `true` forbids nothing, and a branch that is `false`
+    // forbids every value: the group is impossible when no branch is left that
+    // a value can carry.
+    const satisfiable = branches.some((branch) => branch !== false && !forbidsEveryValue(branch));
+    if (!satisfiable) return true;
+  }
+  // Every part of a conjunction holds at the same time: a part that forbids
+  // every value forbids every value of the whole schema.
+  const parts = schema.allOf;
+  if (Array.isArray(parts)) {
+    for (const part of parts) {
+      if (forbidsEveryValue(part)) return true;
+    }
+  }
+  // A required property has to be there: a property whose schema forbids
+  // every value makes the whole schema impossible.
+  const properties = schema.properties;
+  const required = schema.required;
+  if (isRecord(properties) && Array.isArray(required)) {
+    for (const name of required) {
+      if (typeof name !== 'string') continue;
+      const property = properties[name];
+      if (property === undefined) continue;
+      if (forbidsEveryValue(property)) return true;
+    }
+  }
+  return false;
+}
+
 async function schemaContractOf(schemaPath: string): Promise<SchemaContract | undefined> {
   try {
     const parsed: unknown = JSON.parse(await readFile(schemaPath, 'utf8'));
     if (!isRecord(parsed)) return undefined;
     const types = declaredTypesOf(parsed);
+    // A schema that forbids every value is refused before the request is
+    // submitted: no answer can carry it.
+    const impossible = forbidsEveryValue(parsed);
     // A composition inside a composition is not read by the interpreter: a
     // schema whose shape is only half read has no shape at all, and its value
     // is the record of the envelope — never a wrapper read out of it.
     if (holdsNestedComposition(parsed)) {
-      return { groups: [], conjunction: [], types, conjunctionTypes: [] };
+      return {
+        groups: [],
+        conjunction: [],
+        types,
+        conjunctionTypes: [],
+        ...(impossible ? { invalid: IMPOSSIBLE_SCHEMA } : {}),
+      };
     }
     // A schema that offers alternatives describes the value with any of them.
     // The kinds of an alternative are kept apart from the kinds of the root:
@@ -1935,7 +2178,9 @@ async function schemaContractOf(schemaPath: string): Promise<SchemaContract | un
     const emptyGroup = groups.find((group) => group.branches.length === 0);
     const invalid = emptyGroup
       ? 'a composition of the schema holds no branch it can satisfy'
-      : undefined;
+      : impossible
+        ? IMPOSSIBLE_SCHEMA
+        : undefined;
     return {
       ...(root ? { root } : {}),
       groups,

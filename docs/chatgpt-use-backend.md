@@ -312,7 +312,20 @@ Two request fields of the contract reach the CLI as flags of the request:
   weaker one there. The **help** of the CLI belongs to the program it was
   read from as well: the cache of the help is keyed by the identity of the
   program and by the subcommand, so a replaced CLI is asked about its flags
-  again. A command that resolves to no file is not remembered: the
+  again.
+  The descriptor pins the **inode** of the file, not its contents: a program
+  that is written in place keeps its inode, its size and even its modification
+  time. The contents are what tell the two apart, so the identity of the
+  program carries the hash of the file as well, and the file is hashed again
+  before and after every run of the operation. A program whose contents changed
+  while it was inspected is not run at all (`rejected`, `not_submitted`), and
+  the answer of a program that changed while it answered is not trusted
+  (`invalid_output`). A program of the CLI that exists but cannot be opened is
+  refused as well (`unavailable`, `not_submitted`): it would be started by its
+  path, and the file that answers would not be the file that was inspected.
+  The check and the run of an operation share **one** program — `ask`,
+  `resume`, `status`, `cancel` and the emergency cancel of an aborted request
+  alike — so the file that answers is the file whose version was checked. A command that resolves to no file is not remembered: the
   runner reports that the CLI could not be started, and a CLI that is installed
   later is found then. The check covers `status` and `cancel` as well: a receipt read in
   the envelope of an unsupported CLI is a receipt whose fields cannot be

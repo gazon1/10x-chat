@@ -84,8 +84,15 @@ request are one program. The file is **opened** and the run is bound to it: on
 Linux the child inherits the descriptor and starts the file it holds
 (`/proc/self/fd/3`), so a binary that is replaced at its path between the
 inspection and the start cannot run a request under a version nobody
-checked. The help of the CLI is remembered per program as well — a replaced
-CLI is asked about its flags again.
+checked. The descriptor pins the inode, not the contents: the identity of the
+program carries the hash of the file as well, and the file is hashed again
+before and after every run — a binary that was written in place is not run,
+and the answer of a binary that changed while it answered is not trusted. A
+binary that exists but cannot be opened is refused instead of being started by
+its path. The check of the version and the run of an operation share one
+program, so the binary that answers is the binary that was checked. The help
+of the CLI is remembered per program as well — a replaced CLI is asked about
+its flags again.
 
 ### `chrome-use`
 
