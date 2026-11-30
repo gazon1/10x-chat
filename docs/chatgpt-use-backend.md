@@ -100,6 +100,8 @@ chatgpt-use ask --json --request-id <id> --busy fail [--session <name>] \
   leader of a process group of its own, so a timeout or a cancellation signals
   the group and takes down the subprocesses the CLI spawned — the browser of a
   session — with it, and no one else; the forced kill follows the grace period.
+  The reach of the cleanup is the group: a descendant that leaves it — a session
+  of its own — is out of reach.
   The group outlives its leader: the escalation follows the group and not the
   leader, and the run is over only when the group is gone — the next invocation
   never starts next to a live subprocess of the previous one. A group that
