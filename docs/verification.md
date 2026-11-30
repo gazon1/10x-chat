@@ -1451,3 +1451,20 @@ instead of the answer the fake runner was written to give.
 
 The check set: typecheck, lint (0 errors), knip, test (56 files / **1282 tests**),
 e2e (34 CLI scenarios, 10 live scenarios skipped) and build — all pass.
+
+## 30. Round 39–42 — the path-based platform hashes too
+
+Round 39 read the head `2745b03` with three roles. Role A found one **MAJOR**:
+on the platform without `/proc/self/fd` the check of the program compared the
+**metadata** of the path, so a write in place that kept the inode, the size and
+the modification time went undetected. Roles B and C approved the change.
+
+| Item | State | Notes |
+|---|---|---|
+| The path-based platform checked metadata, not contents (MAJOR, role A) | **verified (unit)** | the platform has no descriptor to **start**, but the file can still be **read**: the check hashes the file where it lives (`contentHashOfPath`), so a write in place that keeps the inode, the size and the moment is caught. What stays weaker is the start of the program, which is the name and not the file — and the code says exactly that. The test writes the file in place, puts the modification time back and asserts `rejected` / `not_submitted` with no ask |
+| The metadata fallback | **kept** | a file that cannot be read has no hash: the check falls back to the identity of the path, and the code path says so |
+
+The check set: typecheck, lint (0 errors), knip, test (56 files / **1283 tests**),
+e2e (34 CLI scenarios, 10 live scenarios skipped) and build — all pass. The unit
+suite passes with `~/.local/bin` removed from `PATH` as well — the condition CI
+runs in.

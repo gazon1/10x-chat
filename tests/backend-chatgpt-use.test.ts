@@ -5446,3 +5446,54 @@ describe('the round 38 fixes of the ChatGPT backend', () => {
     }
   });
 });
+
+describe('the round 42 fixes of the ChatGPT backend', () => {
+  afterEach(() => {
+    resetSharedRequestQueues();
+  });
+
+  it('refuses a path-based program written in place with the same size and moment', async () => {
+    // The platform without a descriptor starts the program by its name, but the
+    // check of its contents is still the hash of the file: a write in place
+    // that keeps the inode, the size and even the modification time is what the
+    // hash catches and the metadata does not.
+    const dir = await mkdtemp(path.join(os.tmpdir(), 'ten-x-chat-path-inplace-'));
+    const file = path.join(dir, 'chatgpt-use');
+    const original = '#!/bin/sh\necho "chatgpt-use 0.1.0"\n';
+    await writeFile(file, original);
+    const moment = new Date(1_700_000_000_000);
+    await utimes(file, moment, moment);
+    let asked = 0;
+    const runner: ProcessRunner = {
+      run: async (_command, args) => {
+        if (args[0] === '--version') {
+          // The program is written in place: same inode, same size, and the
+          // modification time is put back to what it was.
+          await writeFile(file, '#!/bin/sh\necho "chatgpt-use 0.0.9"\n');
+          await utimes(file, moment, moment);
+          return { code: 0, stdout: 'chatgpt-use 0.1.0\n', stderr: '', timedOut: false };
+        }
+        if (isProbe(args)) return probeAnswer(args);
+        asked += 1;
+        return { code: 0, stdout: completed('the answer'), stderr: '', timedOut: false };
+      },
+    };
+    const backend = createChatgptUseBackend({
+      runner,
+      command: file,
+      descriptorExecution: false,
+    });
+
+    try {
+      const outcome = await backend.ask(request);
+
+      expect(asked).toBe(0);
+      expect(outcome.ok).toBe(false);
+      if (outcome.ok) return;
+      expect(outcome.failure.kind).toBe('rejected');
+      expect(outcome.failure.submission).toBe('not_submitted');
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+});

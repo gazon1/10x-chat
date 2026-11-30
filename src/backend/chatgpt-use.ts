@@ -384,6 +384,19 @@ async function contentHashOf(file: FileHandle): Promise<string> {
 }
 
 /**
+ * The hash of the contents of a file, read through its path.
+ *
+ * The platform without `/proc` has no descriptor to hand to the child, so the
+ * check reads the file where it lives. A file that cannot be read has no hash:
+ * the caller falls back to the identity of the path.
+ */
+async function contentHashOfPath(filePath: string): Promise<string> {
+  return createHash('sha256')
+    .update(await readFile(filePath))
+    .digest('hex');
+}
+
+/**
  * Whether a program can be started through a descriptor.
  *
  * On Linux the child inherits the descriptor and starts the file it holds
@@ -727,17 +740,30 @@ export function createChatgptUseBackend(options: ChatgptUseBackendOptions = {}):
           `The program of chatgpt-use ('${program}') is not there — install a supported chatgpt-use 0.1.x release and re-run.`,
         );
       }
+      // There is no descriptor to **start**, but the file can still be read:
+      // the check of the contents is the same rule as on the platform with a
+      // descriptor — the hash of the file, not its metadata. A write in place
+      // that keeps the inode, the size and even the modification time is what
+      // the hash catches and the metadata does not. What stays weaker is the
+      // **start** of the program, which is the name and not the file.
+      let contents: string | undefined;
+      try {
+        contents = await contentHashOfPath(program);
+      } catch {
+        contents = undefined;
+      }
       return {
         opened: true,
         path: program,
         identity: present,
-        // There is no descriptor to read here, so the check is the identity of
-        // the path — the same rule as the descriptor, read from the path. It
-        // is the weaker guarantee (a file replaced between the check and the
-        // start still answers), and it is the strongest one the platform
-        // allows: a program that changed in the meantime is reported as such
-        // instead of being trusted.
-        unchanged: async () => (await identityOfPath(program)) === present,
+        unchanged: async () => {
+          if (contents === undefined) return (await identityOfPath(program)) === present;
+          try {
+            return (await contentHashOfPath(program)) === contents;
+          } catch {
+            return false;
+          }
+        },
         close: async () => {},
       };
     }

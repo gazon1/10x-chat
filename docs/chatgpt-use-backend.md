@@ -319,12 +319,13 @@ Two request fields of the contract reach the CLI as flags of the request:
   of an unknown version into the request. The identity is read from the open
   file, not from the path, so it describes the file that runs. A platform
   without `/proc` starts the program by its path, and the guarantee is the
-  weaker one there: there is no descriptor to hold, so the check of the
-  contents reads the **identity of the path** (device, inode, modification
-  time, size). A program that was replaced in the meantime is reported
-  (`rejected`, `not_submitted`), and a replacement between the check and the
-  start still answers — the check is the strongest one the platform allows,
-  never "no check". The **help** of the CLI belongs to the program it was
+  weaker one there, and what is weaker is the **start** of the program, not
+  its check: there is no descriptor to hand to the child, so it is started by
+  its path. The check of the contents is the same rule as everywhere — the
+  hash of the file, read where it lives — so a write in place that keeps the
+  inode, the size and even the modification time is still caught
+  (`rejected`, `not_submitted`). A replacement between the check and the start
+  answers, and the code says so. The **help** of the CLI belongs to the program it was
   read from as well: the cache of the help is keyed by the identity of the
   program and by the subcommand, so a replaced CLI is asked about its flags
   again.
