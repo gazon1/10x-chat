@@ -5,7 +5,7 @@ import {
   mkdirSync,
   mkdtempSync,
   readSync,
-  rmSync,
+  renameSync,
   statSync,
   symlinkSync,
   writeFileSync,
@@ -586,8 +586,14 @@ instructions: ${'a'.repeat(300 * 1024)}
     const home = homeWith({ 'prompts/replaced.yaml': USER_PROMPT });
     const file = path.join(home, 'review', 'prompts', 'replaced.yaml');
     const beforeRead = (): void => {
-      rmSync(file);
-      writeFileSync(file, USER_PROMPT);
+      // The replacement is a rename and not a removal and a new file: the
+      // new file gets its identity while the old one still holds its own,
+      // and the loader can tell the two apart. A removal frees the identity
+      // first, and a filesystem that hands the same number back would hide
+      // the replacement from the loader.
+      const replacement = `${file}.new`;
+      writeFileSync(replacement, USER_PROMPT);
+      renameSync(replacement, file);
     };
     expect(() => loadReviewCatalog({ home, beforeRead })).toThrow(/was replaced/);
   });
