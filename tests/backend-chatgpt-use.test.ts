@@ -5153,3 +5153,90 @@ describe('the round 31 fixes of the ChatGPT backend', () => {
     }
   });
 });
+
+describe('the round 33 fixes of the ChatGPT backend', () => {
+  afterEach(() => {
+    resetSharedRequestQueues();
+  });
+
+  it('never reports a resumed run as one that never ran when its program cannot be checked', async () => {
+    // The two phases of a run hold for `resume` as well: the reply was read
+    // from a program whose contents cannot be checked, so it is not trusted,
+    // and the request is `unknown` — never `not_submitted`, which would invite
+    // a caller to send the request again.
+    const dir = await mkdtemp(path.join(os.tmpdir(), 'ten-x-chat-resume-threw-'));
+    const file = path.join(dir, 'chatgpt-use');
+    await writeFile(file, '#!/bin/sh\necho "chatgpt-use 0.1.0"\n');
+    let afterTheResume = false;
+    const runner: ProcessRunner = {
+      run: async (_command, args) => {
+        if (isProbe(args)) return probeAnswer(args);
+        afterTheResume = true;
+        return { code: 0, stdout: completed('the answer'), stderr: '', timedOut: false };
+      },
+    };
+    const backend = createChatgptUseBackend({
+      runner,
+      command: file,
+      checkProgram: async () => {
+        if (afterTheResume) throw new Error('the descriptor of the program could not be read');
+        return true;
+      },
+    });
+
+    try {
+      const outcome = await backend.resume({ ...request, chatgptSession: 'session-a' });
+
+      expect(outcome.ok).toBe(false);
+      if (outcome.ok) return;
+      expect(outcome.failure.kind).toBe('invalid_output');
+      expect(outcome.failure.submission).toBe('unknown');
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('sends the request of the started run once and with the flags of the request', async () => {
+    // The test of the two phases asserts the outcome; this one asserts the
+    // argv of the run it made, so a regression that dropped the session or the
+    // schema of the request would not pass unnoticed.
+    const schemaPath = await writeTempSchema({
+      type: 'object',
+      required: ['ok'],
+      properties: { ok: { type: 'boolean' } },
+    });
+    const dir = await mkdtemp(path.join(os.tmpdir(), 'ten-x-chat-argv-'));
+    const file = path.join(dir, 'chatgpt-use');
+    await writeFile(file, '#!/bin/sh\necho "chatgpt-use 0.1.0"\n');
+    const asks: string[][] = [];
+    const runner: ProcessRunner = {
+      run: async (_command, args) => {
+        if (isProbe(args)) return probeAnswer(args);
+        asks.push([...args]);
+        return { code: 0, stdout: completedValue({ ok: true }), stderr: '', timedOut: false };
+      },
+    };
+    const backend = createChatgptUseBackend({
+      runner,
+      command: file,
+      checkProgram: async () => true,
+    });
+
+    try {
+      const outcome = await backend.ask({
+        ...request,
+        chatgptSession: 'session-a',
+        outputSchemaPath: schemaPath,
+      });
+
+      expect(outcome.ok).toBe(true);
+      expect(asks).toHaveLength(1);
+      const argv = asks[0] ?? [];
+      expect(argv[argv.indexOf('--session') + 1]).toBe('session-a');
+      expect(argv[argv.indexOf('--output-schema') + 1]).toBe(schemaPath);
+      expect(argv[argv.indexOf('--request-id') + 1]).toBe('req-1');
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+});

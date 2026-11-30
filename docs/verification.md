@@ -1378,3 +1378,25 @@ e2e (34 CLI scenarios, 10 live scenarios skipped) and build — all pass.
 
 The round converged: two of the three roles approved the change, and the third
 approved the code and asked for the proof of its fix, which this round adds.
+
+## 26. Round 32 — the change is approved
+
+Round 32 read the head `85bb3ef` with three roles, each of them a separate run of
+`chatgpt-use ask --session session-issue-125`. **All three roles approved the
+change**: role A with two **MINOR**, role B with **no** finding above MINOR, and
+role C with five **MINOR** test-coverage notes. No role found a BLOCKING or a
+MAJOR finding, and no role asked for a code change: the remaining notes are
+test-coverage and resource-cleanup improvements.
+
+| Item | State | Notes |
+|---|---|---|
+| The two phases of a run are approved | **verified (unit + review)** | role A: "no BLOCKING or MAJOR correctness or safety defects remain"; role C: "the critical two-phase execution regression is now protected by a targeted test" |
+| The residual window between the hash and `execve` | **accepted** | role A and role B read the documented limit and accepted it for this change: it is stated in `AGENTS.md`, `docs/chatgpt-use-backend.md` and `docs/external-clis.md`, and closing it needs an immutable snapshot of the program |
+| A resume whose check cannot be made (MINOR, role C) | **verified (unit)** | the two phases hold for `resume` as well: the reply of a program whose contents cannot be checked is not trusted, and the state is `unknown` |
+| The argv of the run (MINOR, role C) | **verified (unit)** | the test asserts the session, the schema and the request id of the one run it made |
+| Mutation tests for status, cancel and the emergency cancel (MINOR, role C) | **already covered** | three tests of round 23 exercise them; role C's checklist missed them |
+| The cleanup of the temporary resources of the tests (MINOR, role C) | **recorded** | a leftover directory after a failed assertion, not a defect of the change |
+| The separation of the program lifecycle into its own module (MINOR, role B) | **recorded** | a follow-up, explicitly not a reason to block the change |
+
+The check set: typecheck, lint (0 errors), knip, test (56 files / **1277 tests**),
+e2e (34 CLI scenarios, 10 live scenarios skipped) and build — all pass.
