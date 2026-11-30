@@ -1358,3 +1358,23 @@ findings and role C six **MINOR** test gaps; roles B and C gave the change
 
 The check set: typecheck, lint (0 errors), knip, test (56 files / **1274 tests**),
 e2e (34 CLI scenarios, 10 live scenarios skipped) and build — all pass.
+
+## 25. Round 30 — the regression test of the two phases of a run
+
+Round 30 read the head `b86a0a1` with three roles. Role A found **no** BLOCKING,
+MAJOR or MINOR defect and gave the change **APPROVE**; role B gave it **APPROVE**
+with four **MINOR** maintainability findings; role C found one **MAJOR** that is
+a *test* finding: the fix of the previous round had no regression test.
+
+| Item | State | Notes |
+|---|---|---|
+| A run that started was reported as `not_submitted` when its check could not be made (MAJOR, role C) | **verified (unit)** | the check of the program is injectable (`checkProgram` of the backend options), so the test makes the post-run check throw after the child has answered. The outcome is `invalid_output` with `unknown`, the child started exactly once and the request is not sent again. The test fails with `unavailable` / `not_submitted` on the previous structure — it guards the fix |
+| The interpreter treats every alternative group as satisfiable on its own (MINOR, role B) | **recorded** | the interpreter is deliberately a subset; the CLI is the validator |
+| The module has grown large (MINOR, role B) | **recorded** | the extraction of the program lifecycle into its own module is a follow-up, not a defect of the change |
+| The validation of the values of the options is repeated in `ask` and `resume` (MINOR, role B) | **recorded** | a follow-up |
+
+The check set: typecheck, lint (0 errors), knip, test (56 files / **1275 tests**),
+e2e (34 CLI scenarios, 10 live scenarios skipped) and build — all pass.
+
+The round converged: two of the three roles approved the change, and the third
+approved the code and asked for the proof of its fix, which this round adds.

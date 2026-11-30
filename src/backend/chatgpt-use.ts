@@ -190,6 +190,15 @@ export interface ChatgptUseBackendOptions {
    * a second slot. Two accounts are two keys.
    */
   accountKey?: string;
+  /**
+   * How the contents of the program are checked around a run.
+   *
+   * The real implementation reads the file through its descriptor and hashes
+   * it again. Tests inject this to make the check itself fail: the failure of
+   * the check after a started run is the state this backend has to classify
+   * without ever reporting the request as one that never ran.
+   */
+  checkProgram?: (program: OpenedProgram) => Promise<boolean>;
 }
 
 /** The name of the backend in the registry. */
@@ -386,6 +395,10 @@ const supportsFdExec = process.platform === 'linux' && existsSync('/proc/self/fd
 export function createChatgptUseBackend(options: ChatgptUseBackendOptions = {}): AiBackend {
   const command = options.command ?? CHATGPT_USE_BACKEND_NAME;
   const runner = options.runner ?? nodeProcessRunner;
+  // The check of the contents of the program that runs. The real one reads the
+  // file again; a test injects its own to make the check fail.
+  const checkProgram =
+    options.checkProgram ?? ((program: OpenedProgram): Promise<boolean> => program.unchanged());
   const projectsPath = options.projectsPath ?? chatgptUseProjectsPath();
   const capacity = CHATGPT_USE_CAPABILITIES.maxConcurrentRequests ?? 1;
   // Session boundary: the ChatGPT account, not the command. The account runs
@@ -505,7 +518,7 @@ export function createChatgptUseBackend(options: ChatgptUseBackendOptions = {}):
     // and nothing is run against it. The check sits as close to the start of
     // the child as the adapter can put it — the window it leaves open is the
     // `execve` itself, and it is never widened to save a read.
-    if (!(await program.unchanged())) {
+    if (!(await checkProgram(program))) {
       return {
         stdout: '',
         stderr: 'the program of chatgpt-use was changed while it was inspected',
@@ -549,7 +562,7 @@ export function createChatgptUseBackend(options: ChatgptUseBackendOptions = {}):
     // the run is still a run that started.
     let mutated = false;
     try {
-      mutated = !(await program.unchanged());
+      mutated = !(await checkProgram(program));
     } catch {
       mutated = true;
     }

@@ -5100,3 +5100,56 @@ describe('the round 28 fixes of the ChatGPT backend', () => {
     }
   });
 });
+
+describe('the round 31 fixes of the ChatGPT backend', () => {
+  afterEach(() => {
+    resetSharedRequestQueues();
+  });
+
+  it('never reports a started run as not submitted when its program cannot be checked', async () => {
+    // The child started and answered. The check of its contents that follows
+    // the run throws — an I/O error on the descriptor. The answer is not
+    // trusted, but the request may have reached the model: the state is
+    // `unknown`, and never `not_submitted`, which would invite a caller to
+    // send the same request a second time.
+    const dir = await mkdtemp(path.join(os.tmpdir(), 'ten-x-chat-check-threw-'));
+    const file = path.join(dir, 'chatgpt-use');
+    await writeFile(file, '#!/bin/sh\necho "chatgpt-use 0.1.0"\n');
+    let asked = 0;
+    // Set when the actual request has run — the probes run the same way, and
+    // the check has to fail only after the request itself.
+    let afterTheAsk = false;
+    const runner: ProcessRunner = {
+      run: async (_command, args) => {
+        if (isProbe(args)) return probeAnswer(args);
+        asked += 1;
+        afterTheAsk = true;
+        return { code: 0, stdout: completed('the answer'), stderr: '', timedOut: false };
+      },
+    };
+    const backend = createChatgptUseBackend({
+      runner,
+      command: file,
+      checkProgram: async () => {
+        // The check before the run passes, so the child starts. The check
+        // after it cannot be made at all.
+        if (afterTheAsk) throw new Error('the descriptor of the program could not be read');
+        return true;
+      },
+    });
+
+    try {
+      const outcome = await backend.ask(request);
+
+      expect(asked).toBe(1);
+      expect(outcome.ok).toBe(false);
+      if (outcome.ok) return;
+      expect(outcome.failure.kind).toBe('invalid_output');
+      expect(outcome.failure.submission).toBe('unknown');
+      // The request was not sent a second time.
+      expect(asked).toBe(1);
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+});
