@@ -146,3 +146,51 @@ describe('the names of the stages', () => {
     expect(isStructuredStage(42)).toBe(false);
   });
 });
+
+describe('the texts of the stage schemas', () => {
+  it('asks for a text that is not only whitespace', () => {
+    // `minLength: 1` accepts a single space, and the parser of the pipeline
+    // refuses it: the schema asked the model for a value that its own parser
+    // then rejected. The pattern closes that gap before the answer is sent.
+    const reviewer = REVIEWER_OUTPUT_SCHEMA.properties.findings as {
+      items: { properties: Record<string, { pattern?: string }> };
+    };
+    expect(reviewer.items.properties.title?.pattern).toBe('\\S');
+    expect(reviewer.items.properties.problem?.pattern).toBe('\\S');
+    expect(reviewer.items.properties.impact?.pattern).toBe('\\S');
+
+    const decisions = REVIEWER_OUTPUT_SCHEMA.properties.decisions as {
+      items: { properties: Record<string, { pattern?: string }> };
+    };
+    for (const field of ['decision', 'previous', 'rationale', 'consequence', 'risk']) {
+      expect(decisions.items.properties[field]?.pattern, field).toBe('\\S');
+    }
+
+    const verdicts = VERIFICATION_OUTPUT_SCHEMA.properties.verdicts as {
+      items: { properties: Record<string, { pattern?: string }> };
+    };
+    expect(verdicts.items.properties.id?.pattern).toBe('\\S');
+
+    const recommendations = ASSESSMENT_OUTPUT_SCHEMA.properties.recommendations as {
+      items: { properties: Record<string, { pattern?: string }> };
+    };
+    for (const field of ['title', 'rationale', 'benefit', 'scope']) {
+      expect(recommendations.items.properties[field]?.pattern, field).toBe('\\S');
+    }
+    // The evidence of a recommendation is a list of texts: every one of them
+    // is a text the parser reads, and a list of spaces is no evidence at all.
+    expect(recommendations.items.properties.evidence?.items?.pattern).toBe('\\S');
+  });
+
+  it('writes the pattern of the texts into the file of the schema', async () => {
+    const file = await schemaPathFor('assessment');
+    const written = JSON.parse(await readFile(file, 'utf8')) as {
+      properties: {
+        recommendations: {
+          items: { properties: { evidence: { items: { pattern?: string } } } };
+        };
+      };
+    };
+    expect(written.properties.recommendations.items.properties.evidence.items.pattern).toBe('\\S');
+  });
+});

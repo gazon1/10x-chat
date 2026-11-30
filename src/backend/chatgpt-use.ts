@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 import { constants } from 'node:fs';
-import { access, readFile } from 'node:fs/promises';
+import { access, readFile, stat } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import type {
@@ -326,7 +326,14 @@ export function createChatgptUseBackend(options: ChatgptUseBackendOptions = {}):
     task: () => Promise<BackendOutcome<BackendResponse>>,
   ): Promise<BackendOutcome<BackendResponse>> =>
     queue.enqueue(request, task, {
-      onActiveAbort: () => {
+      onActiveAbort: async () => {
+        // The version of the CLI is checked here as well: a cancel that is
+        // sent to an unknown program cancels nothing, and the turn of the
+        // model keeps the account of ChatGPT against every other run. The
+        // check costs one probe of the version, and the version is
+        // remembered per program.
+        const compat = await ensureSupportedVersion('cancel');
+        if (compat) return;
         // Best-effort: chatgpt-use supports cancellation; the running CLI may
         // also observe it. We never blindly retry unknown submissions. The
         // session of the request is kept — the conversation lives there.
@@ -334,7 +341,7 @@ export function createChatgptUseBackend(options: ChatgptUseBackendOptions = {}):
         // reports the outcome, so the process may not leave while the cancel
         // of the external CLI is still running.
         const session = sessionOf(request);
-        return run(
+        await run(
           [
             'cancel',
             effectiveId(request.requestId),
@@ -346,9 +353,7 @@ export function createChatgptUseBackend(options: ChatgptUseBackendOptions = {}):
             ...(session ? ['--session', session] : []),
           ],
           { timeoutMs: CHATGPT_CANCEL_TIMEOUT_MS },
-        )
-          .then(() => undefined)
-          .catch(() => undefined);
+        ).catch(() => undefined);
       },
     });
 
@@ -432,20 +437,63 @@ export function createChatgptUseBackend(options: ChatgptUseBackendOptions = {}):
     cancelled?: boolean;
   }): boolean => result.started && result.exitCode === 0 && !result.timedOut && !result.cancelled;
 
-  const versionCache: { promise?: Promise<string | null> } = {};
+  /**
+   * The identity of the program the adapter runs.
+   *
+   * The command is usually a name: the file it names in `PATH` is the program
+   * that answers. The file is looked up once per backend — the lookup of
+   * `PATH` does not change while the process lives — and the identity of the
+   * file is read every time: the version of the CLI is remembered for that
+   * file, and a CLI that was replaced in the meantime is a different program.
+   */
+  let resolvedExecutable: string | undefined;
+  const executableIdentity = async (): Promise<string> => {
+    if (resolvedExecutable === undefined) {
+      const candidates = command.includes(path.sep)
+        ? [command]
+        : (process.env.PATH ?? '')
+            .split(path.delimiter)
+            .filter((dir) => dir !== '')
+            .map((dir) => path.join(dir, command));
+      resolvedExecutable = candidates[0] ?? command;
+      for (const candidate of candidates) {
+        try {
+          const info = await stat(candidate);
+          if (info.isFile()) {
+            resolvedExecutable = candidate;
+            break;
+          }
+        } catch {
+          // The next candidate of `PATH` may be the program.
+        }
+      }
+    }
+    try {
+      const info = await stat(resolvedExecutable);
+      return `${resolvedExecutable}:${info.mtimeMs}:${info.size}`;
+    } catch {
+      return resolvedExecutable;
+    }
+  };
+
+  const versionCache = new Map<string, Promise<string | null>>();
   const versionText = async (): Promise<string | null> => {
-    if (versionCache.promise) return versionCache.promise;
+    const identity = await executableIdentity();
+    const cached = versionCache.get(identity);
+    if (cached) return cached;
     const pending = (async () => {
       const result = await run(['--version'], { timeoutMs: 15_000 });
       if (!inspected(result)) return null;
       const text = `${result.stdout}\n${result.stderr}`.trim();
       return text === '' ? null : text;
     })();
-    versionCache.promise = pending;
+    versionCache.set(identity, pending);
     const version = await pending;
     // Only a successful inspection is remembered: a probe that failed is
-    // probed again, so a CLI that was fixed in the meantime is seen.
-    if (version === null) versionCache.promise = undefined;
+    // probed again, so a CLI that was fixed in the meantime is seen. The
+    // version belongs to the program that was inspected: a CLI that was
+    // replaced in the meantime is a different program, and it is probed again.
+    if (version === null) versionCache.delete(identity);
     return version;
   };
 
@@ -454,7 +502,7 @@ export function createChatgptUseBackend(options: ChatgptUseBackendOptions = {}):
   // envelope including schema statuses and validated structured result).
   const SUPPORTED_VERSION = /^chatgpt-use\s+0\.1\.\d+(?:[+-].*)?$/i;
   const ensureSupportedVersion = async (
-    subcommand: 'ask' | 'resume' | 'cancel',
+    subcommand: 'ask' | 'resume' | 'cancel' | 'status',
   ): Promise<BackendFailure | undefined> => {
     const version = await versionText();
     const firstLine = version?.split('\n')[0]?.trim() ?? '';
@@ -927,6 +975,20 @@ export function createChatgptUseBackend(options: ChatgptUseBackendOptions = {}):
           },
         };
       }
+      // The schema is read before the turn as well: a schema that is not a
+      // schema — a composition without a branch — is refused here instead of
+      // being sent to a CLI that would refuse it in its own words.
+      const contract = await schemaContractOf(schema);
+      if (contract?.invalid) {
+        return {
+          ok: false,
+          failure: {
+            kind: 'rejected',
+            message: `The JSON Schema '${schema}' is not a schema the CLI can validate: ${contract.invalid}.`,
+            submission: 'not_submitted',
+          },
+        };
+      }
     }
     let project: ResolvedChatgptProject | undefined;
     if (request.chatgptProject) {
@@ -1070,6 +1132,17 @@ export function createChatgptUseBackend(options: ChatgptUseBackendOptions = {}):
           },
         };
       }
+      const contract = await schemaContractOf(schema);
+      if (contract?.invalid) {
+        return {
+          ok: false,
+          failure: {
+            kind: 'rejected',
+            message: `The JSON Schema '${schema}' is not a schema the CLI can validate: ${contract.invalid}.`,
+            submission: 'not_submitted',
+          },
+        };
+      }
     }
     const resumeFlags = [...(session ? ['--session'] : []), ...(schema ? ['--output-schema'] : [])];
     const compat = await ensureFlagsSupported('resume', resumeFlags);
@@ -1164,6 +1237,12 @@ export function createChatgptUseBackend(options: ChatgptUseBackendOptions = {}):
 
     status: async (requestId: string): Promise<BackendStatus> => {
       const id = effectiveId(requestId);
+      // The receipt of the CLI is read with the envelope of the CLI: a
+      // version that is not supported is a receipt whose fields cannot be
+      // read, and the state of the request is unknown then — never
+      // `submitted`.
+      const compat = await ensureSupportedVersion('status');
+      if (compat) return { requestId, submission: 'unknown' };
       const result = await run(['status', id], { timeoutMs: CHATGPT_STATUS_TIMEOUT_MS });
       if (!result.started) return { requestId, submission: 'unknown' };
       // A cut receipt is not a whole receipt: what it says is unknown.
@@ -1204,10 +1283,11 @@ export function createChatgptUseBackend(options: ChatgptUseBackendOptions = {}):
       // The cancel looks for the conversation of the request: it needs the
       // session the request was sent in.
       const session = request ? sessionOf(request) : undefined;
-      if (session) {
-        const compat = await ensureFlagsSupported('cancel', ['--session']);
-        if (compat) return { ok: false, failure: compat };
-      }
+      // The version of the CLI is checked for every operation: the cancel
+      // reads the envelope of the CLI like every other operation, and a
+      // cancel that is sent to an unknown program cancels nothing.
+      const compat = await ensureFlagsSupported('cancel', session ? ['--session'] : []);
+      if (compat) return { ok: false, failure: compat };
       const result = await run(
         [
           'cancel',
@@ -1429,6 +1509,30 @@ interface SchemaVariant {
   properties: string[];
   /** The declared type of every declared key — a list, because a schema may allow several. */
   types: Record<string, string[]>;
+  /**
+   * The schema forbids the keys it does not declare (`additionalProperties:
+   * false`).
+   *
+   * A record that carries a key the schema never named is not a value of that
+   * schema — the key is the marker of the wrapper around it. The keyword is
+   * read because it decides that question; every other keyword of JSON Schema
+   * is left to the CLI, which validates the answer.
+   */
+  closed: boolean;
+}
+
+/**
+ * One branch of a group of alternatives.
+ *
+ * A branch that names keys describes a shape; a branch that names only a kind
+ * describes nothing about the keys of the value — it is carried by every
+ * record of that kind.
+ */
+interface AlternativeBranch {
+  /** The shape of the branch — undefined when the branch names no key. */
+  variant?: SchemaVariant;
+  /** The kinds the branch declares. */
+  types: string[];
 }
 
 /**
@@ -1441,10 +1545,8 @@ interface SchemaVariant {
  * schema that demands a branch of `oneOf` as well.
  */
 interface AlternativeGroup {
-  /** The shapes of the branches — the value has to carry one of them. */
-  variants: SchemaVariant[];
-  /** The types every branch declares — one list per branch. */
-  types: string[][];
+  /** The branches of the group — the value has to carry one of them. */
+  branches: AlternativeBranch[];
 }
 
 /**
@@ -1483,6 +1585,14 @@ interface SchemaContract {
   types: string[];
   /** The types every part of the conjunction declares — one list per part. */
   conjunctionTypes: string[][];
+  /**
+   * The schema is no schema the CLI can validate — the reason it is refused.
+   *
+   * A composition without a branch is a constraint nothing satisfies: the
+   * schema is invalid, and a request that names it is refused before it is
+   * submitted rather than sent to a CLI that would refuse it in its own words.
+   */
+  invalid?: string;
 }
 
 /**
@@ -1499,7 +1609,10 @@ function schemaVariantOf(schema: Record<string, unknown>): SchemaVariant | undef
     : [];
   const properties = isRecord(schema.properties) ? schema.properties : {};
   const keys = Object.keys(properties);
-  if (keys.length === 0 && required.length === 0) return undefined;
+  // A schema that forbids the keys it does not declare describes a shape even
+  // when it names no key: the empty record is the only value it allows.
+  const closed = schema.additionalProperties === false;
+  if (keys.length === 0 && required.length === 0 && !closed) return undefined;
   const types: Record<string, string[]> = {};
   for (const key of keys) {
     const property = isRecord(properties[key]) ? properties[key] : undefined;
@@ -1509,7 +1622,7 @@ function schemaVariantOf(schema: Record<string, unknown>): SchemaVariant | undef
       types[key] = type.filter((entry): entry is string => typeof entry === 'string');
     }
   }
-  return { required, properties: keys, types };
+  return { required, properties: keys, types, closed };
 }
 
 /**
@@ -1521,7 +1634,11 @@ function schemaVariantOf(schema: Record<string, unknown>): SchemaVariant | undef
 function describesShape(contract: SchemaContract): boolean {
   if (contract.root !== undefined) return true;
   if (contract.conjunction.length > 0) return true;
-  return contract.groups.some((group) => group.variants.length > 0);
+  // A branch that names only a kind describes no key of the value: it does
+  // not make the schema a schema of keys.
+  return contract.groups.some((group) =>
+    group.branches.some((branch) => branch.variant !== undefined),
+  );
 }
 
 /**
@@ -1561,15 +1678,15 @@ async function schemaContractOf(schemaPath: string): Promise<SchemaContract | un
     for (const key of ['oneOf', 'anyOf'] as const) {
       const branches = parsed[key];
       if (!Array.isArray(branches)) continue;
-      const variants: SchemaVariant[] = [];
-      const branchTypes: string[][] = [];
+      const list: AlternativeBranch[] = [];
       for (const branch of branches) {
         if (!isRecord(branch)) continue;
         const variant = schemaVariantOf(branch);
-        if (variant) variants.push(variant);
-        branchTypes.push(declaredTypesOf(branch));
+        // A branch that names no key still names a kind — and a branch that
+        // names neither is carried by every value.
+        list.push({ ...(variant ? { variant } : {}), types: declaredTypesOf(branch) });
       }
-      groups.push({ variants, types: branchTypes });
+      groups.push({ branches: list });
     }
     // Every part of a conjunction holds at the same time: a value that breaks
     // one of them does not carry the schema. A part that declares no key still
@@ -1589,12 +1706,17 @@ async function schemaContractOf(schemaPath: string): Promise<SchemaContract | un
     }
     // A schema that describes a primitive or an empty object has no shape of
     // keys — the contract still holds, because it holds the types.
+    // A composition without a branch is a constraint nothing satisfies: the
+    // schema is invalid, and a request that names it is refused before it is
+    // submitted.
+    const emptyGroup = groups.find((group) => group.branches.length === 0);
     return {
       ...(root ? { root } : {}),
       groups,
       conjunction,
       types,
       conjunctionTypes,
+      ...(emptyGroup ? { invalid: 'a composition of the schema holds no branch at all' } : {}),
     };
   } catch {
     return undefined;
@@ -1682,10 +1804,11 @@ function carriesSchema(record: Record<string, unknown>, contract: SchemaContract
     if (!carriesShape(record, part)) return false;
   }
   // Every group of alternatives holds at the same time: the value carries one
-  // branch of each of them.
+  // branch of each of them. A group without a branch is a constraint nothing
+  // satisfies — the schema forbids every record.
   for (const group of contract.groups) {
-    if (group.variants.length === 0) continue;
-    if (!group.variants.some((variant) => carriesShape(record, variant))) return false;
+    if (group.branches.length === 0) return false;
+    if (!group.branches.some((branch) => carriesBranch(record, branch))) return false;
   }
   // A schema that describes no shape of keys at all describes the value with
   // its kind alone — there is no shape to carry.
@@ -1693,9 +1816,37 @@ function carriesSchema(record: Record<string, unknown>, contract: SchemaContract
   return true;
 }
 
+/**
+ * Whether a record carries a branch of a group of alternatives.
+ *
+ * A branch that names keys is carried when the record carries that shape. A
+ * branch that names only a kind is carried by every record of that kind: it
+ * says nothing about the keys of the value, and it forbids nothing either.
+ */
+function carriesBranch(record: Record<string, unknown>, branch: AlternativeBranch): boolean {
+  if (branch.variant !== undefined && !carriesShape(record, branch.variant)) return false;
+  return acceptsDeclared(branch.types, jsonTypeOf(record));
+}
+
 /** Whether a record carries a shape: its required keys, and the kinds of the properties it carries. */
 function carriesShape(record: Record<string, unknown>, variant: SchemaVariant): boolean {
-  return carriesRequiredKeys(record, variant) && carriesDeclaredTypes(record, variant);
+  return (
+    carriesRequiredKeys(record, variant) &&
+    carriesDeclaredTypes(record, variant) &&
+    carriesNoExtraKeys(record, variant)
+  );
+}
+
+/**
+ * Whether the record carries no key the shape does not declare.
+ *
+ * A schema that forbids the keys it does not declare (`additionalProperties:
+ * false`) forbids a record that carries one: the key is then the marker of
+ * the wrapper around the value, and the record is not the value itself.
+ */
+function carriesNoExtraKeys(record: Record<string, unknown>, variant: SchemaVariant): boolean {
+  if (!variant.closed) return true;
+  return Object.keys(record).every((key) => variant.properties.includes(key));
 }
 
 /**
@@ -1850,8 +2001,8 @@ function allowsKind(contract: SchemaContract | undefined, kind: string): boolean
     if (!acceptsDeclared(declared, kind)) return false;
   }
   for (const group of contract.groups) {
-    if (group.types.length === 0) continue;
-    if (!group.types.some((declared) => acceptsDeclared(declared, kind))) return false;
+    if (group.branches.length === 0) continue;
+    if (!group.branches.some((branch) => acceptsDeclared(branch.types, kind))) return false;
   }
   return true;
 }
@@ -1875,7 +2026,7 @@ function declaresString(contract: SchemaContract | undefined): boolean {
   if (contract.types.includes('string')) return true;
   if (contract.conjunctionTypes.some((declared) => declared.includes('string'))) return true;
   return contract.groups.some((group) =>
-    group.types.some((declared) => declared.includes('string')),
+    group.branches.some((branch) => branch.types.includes('string')),
   );
 }
 

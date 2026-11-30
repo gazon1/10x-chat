@@ -164,6 +164,33 @@ describe('the recovery of a review run', () => {
     // The request that continues another one keeps its own id.
     expect(resumeCall?.[1]).toBe('run-recovery-correctness');
 
+    // The first asks of the run carry the session of the run and the schema of
+    // their stage: the record of the run is not the only place the recovery
+    // reads the session from — the argv of the request says it too.
+    const asks = calls.filter((args) => args[0] === 'ask' && !args.includes('--help'));
+    expect(asks.length).toBeGreaterThan(0);
+    const stageSchemas = [
+      await schemaPathFor('reviewer'),
+      await schemaPathFor('verification'),
+      await schemaPathFor('assessment'),
+    ];
+    for (const ask of asks) {
+      expect(ask[ask.indexOf('--session') + 1]).toBe('session-issue-125');
+      expect(stageSchemas).toContain(ask[ask.indexOf('--output-schema') + 1]);
+    }
+    // The ask of the stage of the record carries the schema of that stage.
+    const reviewerAsk = asks.find(
+      (ask) => ask[ask.indexOf('--request-id') + 1] === 'run-recovery-correctness',
+    );
+    expect(reviewerAsk?.[reviewerAsk!.indexOf('--output-schema') + 1]).toBe(
+      await schemaPathFor('reviewer'),
+    );
+    // Every ask of the run names its own request: the receipt of a stage is
+    // the id of that stage.
+    const ids = asks.map((ask) => ask[ask.indexOf('--request-id') + 1]);
+    expect(new Set(ids).size).toBe(ids.length);
+    expect(ids).toContain('run-recovery-correctness');
+
     // The cancellation of the same run carries the session of the record too.
     const cancelled = await backend.cancel(recovery!.requestId, {
       chatgptSession: recovery!.chatgptSession,

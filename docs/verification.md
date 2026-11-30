@@ -1135,3 +1135,30 @@ three external CLIs, their tested versions and the upgrade procedure are in
 The check set of this round: typecheck, lint, knip, test (50 files /
 **1053 tests**), e2e (**33 CLI scenarios**, 10 live scenarios skipped) and build —
 all pass.
+
+## 15. Round 18 — the schema of a request, the version of the CLI and the texts of the stages
+
+The review of [#125](https://github.com/gazon1/10x-chat/issues/125) went on as a loop of
+review and development. Round 18 read the head `c9c94d1` against the base `e7749eb`
+(the tip of `main` of the moment) with three roles, each of them a separate run of
+`chatgpt-use ask --session session-issue-125`. The roles found eight findings: one
+**MAJOR** and seven **MINOR**. All of them are closed in this round, and every finding
+of the round has a regression test.
+
+| Item | State | Notes |
+|---|---|---|
+| The closed schema (`additionalProperties: false`) | **verified (unit)** | `tests/backend-chatgpt-use.test.ts` — a schema that forbids the keys it does not declare forbids a record that carries one: the extra key is the marker of the wrapper around the value, and the record is not the value itself (`SchemaVariant.closed`, `carriesNoExtraKeys()`) |
+| The branch that names only a kind | **verified (unit)** | a branch of a group without `required` and without `properties` is a branch — it is carried by every record of that kind (`AlternativeBranch`, `carriesBranch()`) |
+| The group without a branch | **verified (unit)** | a constraint nothing satisfies is no schema the CLI can validate: the request is refused **before** it is submitted (`rejected`, `not_submitted`) — the turn of the model is not spent on a request no answer can satisfy |
+| The version of the CLI, per operation | **verified (unit)** | `ask`, `resume`, `cancel`, `status` and the emergency cancel of an aborted request check the version: a `status` of an unsupported CLI is `unknown`, never `submitted`; a `cancel` without a session checks it too |
+| The version and the program | **verified (unit)** | the command is resolved in `PATH` once per backend, the identity of the file (path, modification time, size) is read before every operation — a CLI that was replaced in the meantime is probed again, and a failed probe is not remembered |
+| The texts of the stage schemas | **verified (unit)** | `tests/pipeline-schemas.test.ts` — the schemas ask for a text that is not only whitespace (`pattern: "\\S"`): the parsers of the pipeline trim the text, so a value of spaces is no text at all, and `minLength: 1` does not say that |
+| The propagation of the session and the schema to the CLI | **verified (unit)** | `tests/review-recovery.test.ts` — every initial `ask` of a recovered run carries `--session session-issue-125`, the schema of its own stage and its own `--request-id` |
+| The exclusivity of `oneOf` | **not read, documented** | the adapter does not count the branches a record carries, so a record that carries two branches of one `oneOf` is read as carrying the group. The exclusivity does not change what the adapter decides — whether the record of the envelope is the value or the wrapper around it — and the CLI validates the answer itself. The limitation is stated in [docs/chatgpt-use-backend.md](chatgpt-use-backend.md) instead of being paid for with a second reading of the same schema |
+| The barrier of the tests | **verified (unit)** | the wait of the tests is a **time**, not a count of turns of the event loop: the identity of the program of the CLI is read before every operation, and how many turns a file round trip needs depends on the load of the machine |
+
+The check set of this round: typecheck, lint (0 errors), knip, test (56 files /
+**1227 tests**), e2e (**33 CLI scenarios**, 10 live scenarios skipped) and build —
+all pass. The findings of the round are the ones of the roles A, B and C of the
+round; the decisions the roles named are not defects and are kept apart from them.
+

@@ -190,7 +190,11 @@ Two request fields of the contract reach the CLI as flags of the request:
   property the schema does not require is optional in its presence, never in
   its kind. A record the schema forbids and that carries no wrapper key holds
   no value at all: the answer is not usable (`invalid_output`), because there
-  is nothing to read the value out of. A schema that offers alternatives
+  is nothing to read the value out of. A schema that **forbids** the keys it
+  does not declare (`additionalProperties: false`) forbids a record that
+  carries one: the extra key is then the marker of the wrapper around the
+  value, and the record is not the value itself. A schema that offers
+  alternatives
   (`oneOf`, `anyOf`) is carried by any of them, and the kinds the
   alternatives declare hold at the same time as the kind the root declares:
   a value has to be allowed by the root **and** by one of the alternatives,
@@ -198,7 +202,14 @@ Two request fields of the contract reach the CLI as flags of the request:
   of its alternatives allows one. `oneOf` and `anyOf` are **independent**
   constraints: a schema that names both of them demands a branch of each of
   them, and a value that carries a branch of one of them only does not carry
-  the schema. A schema that describes the value only
+  the schema. A branch of a group that names **only a kind** — a branch
+  without `required` and without `properties` — is a branch: it is carried by
+  every record of that kind, and it forbids nothing about the keys of the
+  value. A group **without a branch** is a constraint nothing satisfies: the
+  schema is no schema the CLI can validate, and a request that names it is
+  refused before it is submitted (`rejected`, `not_submitted`) — the turn of
+  the model is not spent on a request no answer can satisfy. A schema that
+  describes the value only
   through a conjunction (`allOf`) has no root of its own: every part of it
   holds at the same time, so the shape of the value is the shape of the parts
   of it. A part of a conjunction that declares a kind and no key still holds:
@@ -215,15 +226,22 @@ Two request fields of the contract reach the CLI as flags of the request:
 - **The subset of JSON Schema the adapter reads.** The adapter reads the shape
   of the schema — it does not validate the answer, the CLI does that. It reads
   `type` (of the root, of a branch and of a property), `required`,
-  `properties` and the compositions of the **top level**: `allOf`, `oneOf` and
-  `anyOf`, whose branches are read as plain shapes. Every other keyword —
-  `enum`, `additionalProperties`, `not`, `$ref`, `if`/`then`/`else`,
+  `properties`, `additionalProperties: false` and the compositions of the
+  **top level**: `allOf`, `oneOf` and `anyOf`, whose branches are read as
+  plain shapes. Every other keyword —
+  `enum`, `not`, `$ref`, `if`/`then`/`else`,
   `patternProperties` and the rest — is ignored. A composition **inside** a
   composition is not read either, and such a schema says nothing about the
   shape of the value: the record of the envelope **is** the value, and no
   wrapper is read out of it. A shape that is only half read is no shape at
   all — the plain branch of a schema does not decide alone when another branch
-  holds a composition of its own.
+  holds a composition of its own. The **exclusivity** of `oneOf` is not read
+  either: the adapter does not count the branches a record carries, so a record
+  that carries two branches of one `oneOf` is read as carrying the group. The
+  exclusivity does not change what the adapter decides — whether the record of
+  the envelope is the value or the wrapper around it — and the CLI validates the
+  answer itself, so the limitation is stated here instead of being paid for with
+  a second reading of the same schema.
 - **The kind of the value is checked against the schema.** A schema that
   declares `"type": "object"` describes an object: an array is not the value of
   that schema, and the answer that carries one is not usable
@@ -251,7 +269,17 @@ Two request fields of the contract reach the CLI as flags of the request:
   A probe counts only when it answered: the process started, exited with the
   code `0`, did not time out and was not cancelled. The output of a probe that
   failed is never read as the help or the version of the CLI, and a failed
-  probe is not remembered — the next request probes again.
+  probe is not remembered — the next request probes again. The version
+  belongs to the **program** that was inspected: the command is resolved in
+  `PATH` once per backend, and the identity of the file (its path, its
+  modification time and its size) is read before every operation — a CLI that
+  was replaced in the meantime is a different program, and it is probed
+  again. The check covers `status` and `cancel` as well: a receipt read in
+  the envelope of an unsupported CLI is a receipt whose fields cannot be
+  read, so the state of the request is `unknown` — never `submitted`. The
+  emergency cancel of an aborted request checks the version too: a cancel
+  that is sent to an unknown program cancels nothing, and the turn of the
+  model keeps the account of ChatGPT against every other run.
 - **The supported version is the `0.1.x` line, not one patch release.** The
   adapter accepts every `0.1.y` of the CLI: the flag syntax and the envelope
   of the line are the contract this adapter is written against, and a patch

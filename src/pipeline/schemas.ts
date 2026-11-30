@@ -26,13 +26,24 @@ export function isStructuredStage(stage: unknown): stage is StructuredStage {
   return stage === 'reviewer' || stage === 'verification' || stage === 'assessment';
 }
 
+/**
+ * The pattern of a text that is not only whitespace.
+ *
+ * The parsers of the pipeline read a text with its ends trimmed: a value of
+ * spaces is no text at all. `minLength: 1` does not say that — a single space
+ * is a string of one character — so the schema asked the model for a value
+ * that its own parser then refused. The pattern closes that gap upstream: the
+ * CLI rejects the answer before it reaches the parser.
+ */
+const NON_EMPTY = '\\S';
+
 /** Finding schema shared by reviewer roles. */
 const FINDING_SCHEMA = {
   type: 'object',
   additionalProperties: false,
   required: ['title', 'severity', 'category', 'problem', 'impact'],
   properties: {
-    title: { type: 'string', minLength: 1 },
+    title: { type: 'string', minLength: 1, pattern: NON_EMPTY },
     severity: { type: 'string', enum: ['BLOCKING', 'MAJOR', 'MINOR', 'INFO'] },
     category: {
       type: 'string',
@@ -50,8 +61,8 @@ const FINDING_SCHEMA = {
     file: { type: 'string' },
     line: { type: 'integer', minimum: 1 },
     endLine: { type: 'integer', minimum: 1 },
-    problem: { type: 'string', minLength: 1 },
-    impact: { type: 'string', minLength: 1 },
+    problem: { type: 'string', minLength: 1, pattern: NON_EMPTY },
+    impact: { type: 'string', minLength: 1, pattern: NON_EMPTY },
     evidence: { type: 'array', items: { type: 'string' } },
     fix: { type: 'string' },
   },
@@ -62,12 +73,12 @@ const DECISION_SCHEMA = {
   additionalProperties: false,
   required: ['decision', 'kind', 'previous', 'rationale', 'consequence', 'risk', 'needsHuman'],
   properties: {
-    decision: { type: 'string', minLength: 1 },
+    decision: { type: 'string', minLength: 1, pattern: NON_EMPTY },
     kind: { type: 'string', enum: ['behavior_change', 'intended', 'implicit', 'assumption'] },
-    previous: { type: 'string', minLength: 1 },
-    rationale: { type: 'string', minLength: 1 },
-    consequence: { type: 'string', minLength: 1 },
-    risk: { type: 'string', minLength: 1 },
+    previous: { type: 'string', minLength: 1, pattern: NON_EMPTY },
+    rationale: { type: 'string', minLength: 1, pattern: NON_EMPTY },
+    consequence: { type: 'string', minLength: 1, pattern: NON_EMPTY },
+    risk: { type: 'string', minLength: 1, pattern: NON_EMPTY },
     needsHuman: { type: 'boolean' },
   },
 } as const;
@@ -96,7 +107,7 @@ export const VERIFICATION_OUTPUT_SCHEMA = {
         additionalProperties: false,
         required: ['id', 'verdict', 'evidence'],
         properties: {
-          id: { type: 'string', minLength: 1 },
+          id: { type: 'string', minLength: 1, pattern: NON_EMPTY },
           verdict: { type: 'string', enum: ['confirmed', 'rejected', 'unverified'] },
           evidence: { type: 'string' },
           note: { type: 'string' },
@@ -127,11 +138,11 @@ export const ASSESSMENT_OUTPUT_SCHEMA = {
           'separateWork',
         ],
         properties: {
-          title: { type: 'string', minLength: 1 },
-          rationale: { type: 'string', minLength: 1 },
-          evidence: { type: 'array', items: { type: 'string' }, minItems: 1 },
-          benefit: { type: 'string', minLength: 1 },
-          scope: { type: 'string', minLength: 1 },
+          title: { type: 'string', minLength: 1, pattern: NON_EMPTY },
+          rationale: { type: 'string', minLength: 1, pattern: NON_EMPTY },
+          evidence: { type: 'array', items: { type: 'string', pattern: NON_EMPTY }, minItems: 1 },
+          benefit: { type: 'string', minLength: 1, pattern: NON_EMPTY },
+          scope: { type: 'string', minLength: 1, pattern: NON_EMPTY },
           priority: { type: 'string', enum: ['RECOMMENDED', 'OPTIONAL'] },
           existingSolution: { type: 'string' },
           separateWork: { type: 'boolean' },

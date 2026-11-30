@@ -70,6 +70,15 @@ What it does **not** have:
 `~/.chatgpt-use/auth.json` and prints the next steps. That is the login of
 10x-chat now — the CLI no longer opens a browser of its own.
 
+The **version** of the CLI is read before every operation of the adapter
+(`ask`, `resume`, `cancel`, `status` and the emergency cancel of an aborted
+request): the envelope of the adapter is written against the `0.1.x` line, and
+a receipt read in the envelope of another line cannot be read at all. The
+version is bound to the **program** that was inspected — the command is
+resolved in `PATH` once per backend, and the identity of the file (path,
+modification time, size) is read before every check, so a CLI that was
+replaced in the meantime is probed again instead of being trusted.
+
 ### `chrome-use`
 
 | Capability | How | Notes |

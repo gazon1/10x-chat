@@ -710,6 +710,12 @@ answer of the model against it, and the pipeline reads the validated value.
   structured stage to succeed.
 - A schema failure upstream is an explicit failure of the step: the run says
   which stage failed and why, and the request is never sent again.
+- The schemas ask for a text that is **not only whitespace** (`pattern: "\\S"`):
+  the parsers of the pipeline read a text with its ends trimmed, so a value of
+  spaces is no text at all. `minLength: 1` does not say that — a single space is
+  a string of one character — and the schema asked the model for a value that
+  its own parser then refused. The pattern closes that gap upstream: the CLI
+  rejects the answer before it reaches the parser.
 - A backend that cannot answer with a validated structured result cannot
   serve a review at all: the pipeline refuses it **before** the context is
   collected and before the first request is issued, and the message names the
