@@ -338,14 +338,19 @@ Two request fields of the contract reach the CLI as flags of the request:
   a program that changed while it answered is not trusted (`invalid_output`,
   and the submission is `unknown` — the request may have reached the model,
   and nobody established that it did).
-  The hash is **detection, not pinning**: the hash before the run is separated
-  from the `execve` of the child by a window, so a program that is written in
-  place inside that window still answers. What the descriptor guarantees is the
-  **file** — an atomic replacement at the path cannot redirect the run to
-  another inode; what the hash guarantees is that a run whose program changed
-  is reported as such instead of being trusted. Closing the window itself would
-  need an immutable snapshot of the program (a sealed `memfd` of the verified
-  binary), which this adapter does not do.
+  The hash is **detection, not pinning**, and it is detection of a change that
+  is still there when it is checked — it does not pin the contents through the
+  run. Two windows follow from that, and both are limits of the check:
+  the hash before the run is separated from the `execve` of the child, so a
+  program written in place inside that window answers; and a program written in
+  place **during** the run and restored before the check leaves the same hash
+  on both sides, so the answer of that run is accepted. What the descriptor
+  guarantees is the **file** — an atomic replacement at the path cannot
+  redirect the run to another inode; what the hash guarantees is that a change
+  which persists is reported instead of being trusted. Closing the two windows
+  needs an immutable snapshot of the program (a sealed `memfd` of the verified
+  binary, so that what executes is a copy nobody else can write), which this
+  adapter does not do: it is a deliberate limit, not a claim of integrity.
   A program of the CLI that is missing (`ENOENT`) and a program that exists but
   cannot be opened are both refused (`unavailable`, `not_submitted`): each of
   them would be started by its path, and the file that answers would not be the

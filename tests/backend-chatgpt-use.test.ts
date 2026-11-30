@@ -5497,3 +5497,46 @@ describe('the round 42 fixes of the ChatGPT backend', () => {
     }
   });
 });
+
+describe('the round 44 fixes of the ChatGPT backend', () => {
+  afterEach(() => {
+    resetSharedRequestQueues();
+  });
+
+  it('refuses a path-based program whose contents cannot be read', async () => {
+    // The platform without a descriptor starts the program by its name, and the
+    // check of its contents is the hash of the file. A file that cannot be read
+    // has no hash, and a check that fell back to the metadata would compare the
+    // very fields a write in place keeps — it would say "unchanged" about a
+    // program nobody inspected. The operation is refused instead.
+    if (typeof process.getuid === 'function' && process.getuid() === 0) return;
+    const dir = await mkdtemp(path.join(os.tmpdir(), 'ten-x-chat-path-unreadable-'));
+    const file = path.join(dir, 'chatgpt-use');
+    await writeFile(file, '#!/bin/sh\necho "chatgpt-use 0.1.0"\n');
+    await chmod(file, 0o111);
+    let started = 0;
+    const runner: ProcessRunner = {
+      run: async () => {
+        started += 1;
+        return { code: 0, stdout: '', stderr: '', timedOut: false };
+      },
+    };
+    const backend = createChatgptUseBackend({
+      runner,
+      command: file,
+      descriptorExecution: false,
+    });
+
+    try {
+      const outcome = await backend.ask(request);
+
+      expect(started).toBe(0);
+      expect(outcome.ok).toBe(false);
+      if (outcome.ok) return;
+      expect(outcome.failure.kind).toBe('unavailable');
+      expect(outcome.failure.submission).toBe('not_submitted');
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+});

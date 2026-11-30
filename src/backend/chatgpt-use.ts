@@ -746,18 +746,26 @@ export function createChatgptUseBackend(options: ChatgptUseBackendOptions = {}):
       // that keeps the inode, the size and even the modification time is what
       // the hash catches and the metadata does not. What stays weaker is the
       // **start** of the program, which is the name and not the file.
-      let contents: string | undefined;
+      let contents: string;
       try {
         contents = await contentHashOfPath(program);
-      } catch {
-        contents = undefined;
+      } catch (error) {
+        // The file is there and cannot be read, so its contents cannot be
+        // hashed. A check that would fall back to the metadata would compare
+        // the very fields a write in place keeps — the check would say
+        // "unchanged" about a program nobody inspected. The operation is
+        // refused instead, on this platform exactly as on the one with a
+        // descriptor.
+        const code = (error as NodeJS.ErrnoException).code;
+        return refused(
+          `The program of chatgpt-use ('${program}') cannot be read: ${code ?? 'unknown error'}.`,
+        );
       }
       return {
         opened: true,
         path: program,
-        identity: present,
+        identity: `${present}:${contents}`,
         unchanged: async () => {
-          if (contents === undefined) return (await identityOfPath(program)) === present;
           try {
             return (await contentHashOfPath(program)) === contents;
           } catch {

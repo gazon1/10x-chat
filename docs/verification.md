@@ -1468,3 +1468,16 @@ The check set: typecheck, lint (0 errors), knip, test (56 files / **1283 tests**
 e2e (34 CLI scenarios, 10 live scenarios skipped) and build — all pass. The unit
 suite passes with `~/.local/bin` removed from `PATH` as well — the condition CI
 runs in.
+
+## 31. Round 43–44 — the check of the contents cannot fall back to the metadata
+
+Round 43 read the head `f72e532` with three roles and found two **MAJOR**
+findings about the integrity of the program.
+
+| Item | State | Notes |
+|---|---|---|
+| An unreadable program fell back to the metadata on the path-based platform (MAJOR, role A) | **verified (unit)** | a file that cannot be read has no hash, and the fallback compared the very fields a write in place keeps — it said "unchanged" about a program nobody inspected. Such a program is refused now (`unavailable`, `not_submitted`) on that platform, exactly as on the platform with a descriptor |
+| A write in place **during** the run, restored before the check (MAJOR, role A) | **stated as a limit** | the post-run hash compares two snapshots: a change made and undone between them leaves the same hash on both sides. Closing it needs an immutable snapshot of the program (a sealed `memfd`, so what executes is a copy nobody else can write), which this adapter does not build. The docs say so in the same words as the pre-run window — it is a limit of the check, not a claim of integrity |
+
+The check set: typecheck, lint (0 errors), knip, test (56 files / **1284 tests**),
+e2e (34 CLI scenarios, 10 live scenarios skipped) and build — all pass.
