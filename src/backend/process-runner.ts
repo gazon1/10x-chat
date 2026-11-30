@@ -149,6 +149,25 @@ export const nodeProcessRunner: ProcessRunner = {
       let stderrBytes = 0;
       let killTimer: NodeJS.Timeout | undefined;
       /**
+       * Whether the invocation is still alive.
+       *
+       * The group outlives its leader: a descendant that ignores the first
+       * signal keeps the group alive after the leader is gone. The group —
+       * not the leader — is therefore the unit of the check.
+       */
+      const invocationAlive = (): boolean => {
+        const pid = child.pid;
+        if (pid === undefined) return false;
+        if (!detached) return child.exitCode === null && child.signalCode === null;
+        try {
+          process.kill(-pid, 0);
+          return true;
+        } catch (error) {
+          // EPERM: the group is there, but this process may not signal it.
+          return (error as NodeJS.ErrnoException).code === 'EPERM';
+        }
+      };
+      /**
        * Signal the whole tree of the invocation, then escalate to SIGKILL.
        *
        * The child leads a group of its own, so signalling the group takes down
@@ -178,7 +197,11 @@ export const nodeProcessRunner: ProcessRunner = {
           }
         };
         kill(signal);
+        // The escalation follows the group, not the leader: the leader may
+        // exit while a descendant of the group is still running, and the
+        // descendant must not outlive the invocation.
         killTimer ??= setTimeout(() => {
+          if (!invocationAlive()) return;
           kill('SIGKILL');
         }, KILL_GRACE_MS);
       };
@@ -219,13 +242,18 @@ export const nodeProcessRunner: ProcessRunner = {
       });
       child.on('error', (error) => {
         if (timer) clearTimeout(timer);
-        if (killTimer) clearTimeout(killTimer);
         if (options.signal) options.signal.removeEventListener('abort', onAbort);
         reject(error);
       });
       child.on('close', (code) => {
         if (timer) clearTimeout(timer);
-        if (killTimer) clearTimeout(killTimer);
+        // The escalation of the group is not cancelled by the leader: a
+        // descendant that ignores the first signal keeps the group alive after
+        // the leader is gone, and it has to go down with the invocation.
+        if (killTimer && !invocationAlive()) {
+          clearTimeout(killTimer);
+          killTimer = undefined;
+        }
         if (options.signal) options.signal.removeEventListener('abort', onAbort);
         // The end of the stream flushes the decoder: a character that never
         // arrived whole is a replacement character, not a silent loss.

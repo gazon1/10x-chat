@@ -25,6 +25,27 @@ const child = spawn(process.execPath, [
 setInterval(() => {}, 1000);
 `;
 
+/**
+ * The script of an invocation whose leader dies on the SIGTERM of the group
+ * while a descendant ignores it and closes the stdio it inherited: the leader
+ * is gone, the descendant is not — the group of the invocation is still alive.
+ */
+const STUBBORN_TREE_SCRIPT = `
+const { spawn } = require('child_process');
+const child = spawn(process.execPath, [
+  '-e',
+  [
+    "const { writeFileSync, closeSync } = require('fs');",
+    "writeFileSync(process.argv[1], String(process.pid));",
+    "process.on('SIGTERM', () => {});",
+    "closeSync(1); closeSync(2);",
+    "setInterval(() => {}, 1000);",
+  ].join(' '),
+  process.argv[1],
+], { stdio: ['ignore', 'inherit', 'inherit'] });
+setInterval(() => {}, 1000);
+`;
+
 /** Wait until the predicate is true — the child processes work on their own. */
 async function waitFor(predicate: () => Promise<boolean>, timeoutMs = 10_000): Promise<void> {
   const deadline = Date.now() + timeoutMs;
@@ -280,6 +301,31 @@ describe('the runner of the processes', () => {
     await waitFor(() => isGone(childPid));
     await rm(dir, { recursive: true, force: true });
   });
+
+  it('kills a descendant that ignores SIGTERM after the leader is gone', async () => {
+    // The leader of the invocation may die on the first signal while a
+    // descendant of the group ignores it: the escalation follows the group,
+    // so the descendant goes down with the invocation instead of outliving
+    // it.
+    const dir = await mkdtemp(path.join(os.tmpdir(), 'ten-x-chat-process-'));
+    const pidFile = path.join(dir, 'child.pid');
+    const result = await nodeProcessRunner.run(
+      process.execPath,
+      ['-e', STUBBORN_TREE_SCRIPT, pidFile],
+      {
+        timeoutMs: 1_000,
+      },
+    );
+
+    expect(result.timedOut).toBe(true);
+    const childPid = Number(await readFile(pidFile, 'utf8'));
+    expect(childPid).toBeGreaterThan(0);
+    // The descendant ignored the SIGTERM of the group: it is still there when
+    // the leader is gone.
+    expect(await isAlive(childPid)).toBe(true);
+    await waitFor(() => isGone(childPid));
+    await rm(dir, { recursive: true, force: true });
+  }, 15_000);
 
   it('closes the stdin of the process after the input', async () => {
     const result = await nodeProcessRunner.run(
