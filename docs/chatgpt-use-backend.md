@@ -100,6 +100,11 @@ chatgpt-use ask --json --request-id <id> --busy fail [--session <name>] \
   leader of a process group of its own, so a timeout or a cancellation signals
   the group and takes down the subprocesses the CLI spawned — the browser of a
   session — with it, and no one else; the forced kill follows the grace period.
+  The group outlives its leader: the escalation follows the group and not the
+  leader, and the run is over only when the group is gone — the next invocation
+  never starts next to a live subprocess of the previous one. A group that
+  outlives the forced kill is reported as such (`orphaned`): the cleanup is not
+  confirmed.
 - **stdout is machine-readable**: it carries exactly one JSON envelope. The
   diagnostics of the CLI come from stderr and are only used in the message of
   a failure.

@@ -309,21 +309,30 @@ describe('the runner of the processes', () => {
     // it.
     const dir = await mkdtemp(path.join(os.tmpdir(), 'ten-x-chat-process-'));
     const pidFile = path.join(dir, 'child.pid');
-    const result = await nodeProcessRunner.run(
-      process.execPath,
-      ['-e', STUBBORN_TREE_SCRIPT, pidFile],
-      {
+    let settled = false;
+    const pending = nodeProcessRunner
+      .run(process.execPath, ['-e', STUBBORN_TREE_SCRIPT, pidFile], {
         timeoutMs: 1_000,
-      },
-    );
-
-    expect(result.timedOut).toBe(true);
-    const childPid = Number(await readFile(pidFile, 'utf8'));
+      })
+      .then((result) => {
+        settled = true;
+        return result;
+      });
+    const childPid = await waitForPidFile(pidFile);
     expect(childPid).toBeGreaterThan(0);
     // The descendant ignored the SIGTERM of the group: it is still there when
-    // the leader is gone.
+    // the leader is gone, and the run is not over while it runs — the caller
+    // must not start another invocation next to a live subprocess of this one.
+    await new Promise((resolve) => setTimeout(resolve, 1_500));
+    expect(settled).toBe(false);
     expect(await isAlive(childPid)).toBe(true);
-    await waitFor(() => isGone(childPid));
+
+    const result = await pending;
+
+    expect(result.timedOut).toBe(true);
+    // The group is gone: the cleanup is confirmed, not only signalled.
+    expect(result.orphaned).toBeUndefined();
+    expect(await isAlive(childPid)).toBe(false);
     await rm(dir, { recursive: true, force: true });
   }, 15_000);
 

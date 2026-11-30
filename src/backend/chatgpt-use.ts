@@ -327,6 +327,8 @@ export function createChatgptUseBackend(options: ChatgptUseBackendOptions = {}):
     cancelled?: boolean;
     /** The output of the CLI was cut off — it is not a whole answer. */
     truncated?: boolean;
+    /** The group of the CLI was still alive when the run ended. */
+    orphaned?: boolean;
   }> => {
     try {
       const result = await runner.run(command, args, {
@@ -341,6 +343,7 @@ export function createChatgptUseBackend(options: ChatgptUseBackendOptions = {}):
         started: true,
         ...(result.cancelled ? { cancelled: true } : {}),
         ...(result.truncated ? { truncated: true } : {}),
+        ...(result.orphaned ? { orphaned: true } : {}),
       };
     } catch (error) {
       return {
@@ -351,6 +354,15 @@ export function createChatgptUseBackend(options: ChatgptUseBackendOptions = {}):
       };
     }
   };
+
+  /**
+   * The note of a run whose cleanup is not confirmed.
+   *
+   * The group of the CLI outlived the SIGKILL: a subprocess of it may still be
+   * running, and the user has to know it.
+   */
+  const orphanNote = (orphaned: boolean | undefined): string =>
+    orphaned ? ' A subprocess of chatgpt-use may still be running.' : '';
 
   /** The state of a request the CLI reported. */
   const submissionOf = (value: unknown): BackendSubmission => {
@@ -604,7 +616,7 @@ export function createChatgptUseBackend(options: ChatgptUseBackendOptions = {}):
         ok: false,
         failure: {
           kind: 'cancelled',
-          message: `The request '${request.requestId}' was cancelled.`,
+          message: `The request '${request.requestId}' was cancelled.${orphanNote(result.orphaned)}`,
           submission: 'submitted',
         },
       };
@@ -614,7 +626,7 @@ export function createChatgptUseBackend(options: ChatgptUseBackendOptions = {}):
         ok: false,
         failure: {
           kind: 'unknown_submission',
-          message: 'chatgpt-use did not finish in time — the request may have reached ChatGPT.',
+          message: `chatgpt-use did not finish in time — the request may have reached ChatGPT.${orphanNote(result.orphaned)}`,
           submission: 'unknown',
         },
       };
@@ -689,7 +701,7 @@ export function createChatgptUseBackend(options: ChatgptUseBackendOptions = {}):
         ok: false,
         failure: {
           kind: 'cancelled',
-          message: `The request '${request.requestId}' was cancelled.`,
+          message: `The request '${request.requestId}' was cancelled.${orphanNote(result.orphaned)}`,
           submission: 'submitted',
         },
       };
@@ -699,7 +711,7 @@ export function createChatgptUseBackend(options: ChatgptUseBackendOptions = {}):
         ok: false,
         failure: {
           kind: 'unknown_submission',
-          message: 'chatgpt-use did not finish in time — the request may have reached ChatGPT.',
+          message: `chatgpt-use did not finish in time — the request may have reached ChatGPT.${orphanNote(result.orphaned)}`,
           submission: 'unknown',
         },
       };
