@@ -5306,3 +5306,121 @@ describe('the round 35 fixes of the ChatGPT backend', () => {
     }
   });
 });
+
+describe('the round 37 fixes of the ChatGPT backend', () => {
+  afterEach(() => {
+    resetSharedRequestQueues();
+  });
+
+  it('refuses a request whose program cannot be checked before it is started', async () => {
+    // The check before the run sits between the program and the child. A check
+    // that cannot be made did not pass: nothing runs against a program nobody
+    // inspected, and the request was never submitted — the state a caller may
+    // safely act on, instead of an unknown one that would leak into the queue.
+    const dir = await mkdtemp(path.join(os.tmpdir(), 'ten-x-chat-precheck-threw-'));
+    const file = path.join(dir, 'chatgpt-use');
+    await writeFile(file, '#!/bin/sh\necho "chatgpt-use 0.1.0"\n');
+    let started = 0;
+    const runner: ProcessRunner = {
+      run: async (_command, args) => {
+        if (isProbe(args)) return probeAnswer(args);
+        started += 1;
+        return { code: 0, stdout: completed('the answer'), stderr: '', timedOut: false };
+      },
+    };
+    let checks = 0;
+    const backend = createChatgptUseBackend({
+      runner,
+      command: file,
+      checkProgram: async () => {
+        checks += 1;
+        // The check around the request itself cannot be made. The probes run
+        // their own checks first, and they pass.
+        if (checks > 2) throw new Error('the descriptor of the program could not be read');
+        return true;
+      },
+    });
+
+    try {
+      const outcome = await backend.ask(request);
+
+      expect(started).toBe(0);
+      expect(outcome.ok).toBe(false);
+      if (outcome.ok) return;
+      expect(outcome.failure.kind).toBe('rejected');
+      expect(outcome.failure.submission).toBe('not_submitted');
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('the round 38 fixes of the ChatGPT backend', () => {
+  afterEach(() => {
+    resetSharedRequestQueues();
+  });
+
+  it('refuses a path-based program that was changed before it runs', async () => {
+    // Without a descriptor the check reads the identity of the path: a program
+    // that was replaced in the meantime is reported instead of being trusted.
+    // It is the weaker guarantee of the platform, and it is not "no check".
+    const dir = await mkdtemp(path.join(os.tmpdir(), 'ten-x-chat-path-changed-'));
+    const file = path.join(dir, 'chatgpt-use');
+    await writeFile(file, '#!/bin/sh\necho "chatgpt-use 0.1.0"\n');
+    let asked = 0;
+    const runner: ProcessRunner = {
+      run: async (_command, args) => {
+        if (args[0] === '--version') {
+          // The program is replaced while its version is checked.
+          await rm(file, { force: true });
+          await writeFile(file, '#!/bin/sh\necho "chatgpt-use 0.1.0 changed"\n');
+          return { code: 0, stdout: 'chatgpt-use 0.1.0\n', stderr: '', timedOut: false };
+        }
+        if (isProbe(args)) return probeAnswer(args);
+        asked += 1;
+        return { code: 0, stdout: completed('the answer'), stderr: '', timedOut: false };
+      },
+    };
+    const backend = createChatgptUseBackend({
+      runner,
+      command: file,
+      descriptorExecution: false,
+    });
+
+    try {
+      const outcome = await backend.ask(request);
+
+      expect(asked).toBe(0);
+      expect(outcome.ok).toBe(false);
+      if (outcome.ok) return;
+      expect(outcome.failure.kind).toBe('rejected');
+      expect(outcome.failure.submission).toBe('not_submitted');
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('runs a path-based program that did not change', async () => {
+    // The positive control: a program that is the one that was inspected runs.
+    const dir = await mkdtemp(path.join(os.tmpdir(), 'ten-x-chat-path-same-'));
+    const file = path.join(dir, 'chatgpt-use');
+    await writeFile(file, '#!/bin/sh\necho "chatgpt-use 0.1.0"\n');
+    const { runner, calls } = fakeRunner([
+      { code: 0, stdout: completed('the answer'), stderr: '', timedOut: false },
+    ]);
+    const backend = createChatgptUseBackend({
+      runner,
+      command: file,
+      descriptorExecution: false,
+    });
+
+    try {
+      const outcome = await backend.ask(request);
+
+      expect(outcome.ok).toBe(true);
+      expect(calls.filter((call) => call.args[0] === 'ask')).toHaveLength(1);
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+});

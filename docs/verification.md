@@ -1413,3 +1413,24 @@ found one **MAJOR** in the platform without descriptor execution.
 
 The check set: typecheck, lint (0 errors), knip, test (56 files / **1279 tests**),
 e2e (34 CLI scenarios, 10 live scenarios skipped) and build — all pass.
+
+## 28. Rounds 36–38 — the checks fail closed on every platform
+
+Round 36 read the head `aefe102`. Role A found one **MAJOR**: the check of the
+program before the run could throw out of the operation and be classified by the
+queue as an unknown submission instead of `not_submitted`. Role B found one
+**MAJOR**: the platform that starts the program by its path answered `true` to
+every check of the contents, so a program replaced in the meantime was trusted.
+
+| Item | State | Notes |
+|---|---|---|
+| The pre-run check could throw out of the operation (MAJOR, role A) | **verified (unit)** | a check that cannot be made did not pass: nothing runs against a program nobody inspected, and the failure is `rejected` with `not_submitted` — never an unknown submission leaked into the queue |
+| The path-based platform had no check at all (MAJOR, role B) | **verified (unit)** | without a descriptor the check reads the **identity of the path**: a program replaced in the meantime is reported (`rejected`, `not_submitted`) instead of being trusted. It is the weaker guarantee of the platform (a replacement between the check and the start still answers), and it is the strongest one the platform allows |
+| The version and help caches are keyed by the identity (role B, note) | **verified (code)** | the identity of the path carries the device, the inode, the modification time and the size, so a replaced program is probed again |
+
+Four tests of the rounds: the pre-run check that throws, the path-based program
+that changed, the path-based program that did not (the positive control), and
+the descriptor-platform pair from the previous round.
+
+The check set: typecheck, lint (0 errors), knip, test (56 files / **1282 tests**),
+e2e (34 CLI scenarios, 10 live scenarios skipped) and build — all pass.

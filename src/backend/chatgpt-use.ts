@@ -528,7 +528,16 @@ export function createChatgptUseBackend(options: ChatgptUseBackendOptions = {}):
     // and nothing is run against it. The check sits as close to the start of
     // the child as the adapter can put it — the window it leaves open is the
     // `execve` itself, and it is never widened to save a read.
-    if (!(await checkProgram(program))) {
+    // A check that cannot be made is a check that did not pass: nothing runs
+    // against a program nobody inspected, and the failure is the same as a
+    // program that was changed — the request was never submitted.
+    let intact: boolean;
+    try {
+      intact = await checkProgram(program);
+    } catch {
+      intact = false;
+    }
+    if (!intact) {
       return {
         stdout: '',
         stderr: 'the program of chatgpt-use was changed while it was inspected',
@@ -722,7 +731,13 @@ export function createChatgptUseBackend(options: ChatgptUseBackendOptions = {}):
         opened: true,
         path: program,
         identity: present,
-        unchanged: async () => true,
+        // There is no descriptor to read here, so the check is the identity of
+        // the path — the same rule as the descriptor, read from the path. It
+        // is the weaker guarantee (a file replaced between the check and the
+        // start still answers), and it is the strongest one the platform
+        // allows: a program that changed in the meantime is reported as such
+        // instead of being trusted.
+        unchanged: async () => (await identityOfPath(program)) === present,
         close: async () => {},
       };
     }
