@@ -746,6 +746,104 @@ describe('the ChatGPT backend of chatgpt-use', () => {
     expect(outcome.failure.kind).toBe('invalid_output');
   });
 
+  it('accepts an integer for a schema that declares an integer', async () => {
+    // An integer is a number of its own kind: a schema that declares an
+    // integer accepts it, and the answer is the value of that schema.
+    const schemaPath = await writeTempSchema({ type: 'integer' });
+    const { runner } = fakeRunner([
+      {
+        code: 0,
+        stdout: helpFor('ask', ['--session', '--output-schema', '--json']),
+        stderr: '',
+        timedOut: false,
+      },
+      { code: 0, stdout: 'chatgpt-use 0.1.0\n', stderr: '', timedOut: false },
+      {
+        code: 0,
+        stdout: JSON.stringify({
+          status: 'completed',
+          request_id: 'req-1',
+          conversation_id: 'conv-1',
+          result: 42,
+        }),
+        stderr: '',
+        timedOut: false,
+      },
+    ]);
+    const backend = createChatgptUseBackend({ runner });
+
+    const outcome = await backend.ask({ ...request, outputSchema: schemaPath });
+
+    expect(outcome.ok).toBe(true);
+    if (!outcome.ok) return;
+    expect(outcome.value.structured).toBe(42);
+  });
+
+  it('accepts an integer for a schema that declares a number', async () => {
+    // An integer is a number: a schema that declares a number accepts it.
+    const schemaPath = await writeTempSchema({ type: 'number' });
+    const { runner } = fakeRunner([
+      {
+        code: 0,
+        stdout: helpFor('ask', ['--session', '--output-schema', '--json']),
+        stderr: '',
+        timedOut: false,
+      },
+      { code: 0, stdout: 'chatgpt-use 0.1.0\n', stderr: '', timedOut: false },
+      {
+        code: 0,
+        stdout: JSON.stringify({
+          status: 'completed',
+          request_id: 'req-1',
+          conversation_id: 'conv-1',
+          result: 42,
+        }),
+        stderr: '',
+        timedOut: false,
+      },
+    ]);
+    const backend = createChatgptUseBackend({ runner });
+
+    const outcome = await backend.ask({ ...request, outputSchema: schemaPath });
+
+    expect(outcome.ok).toBe(true);
+    if (!outcome.ok) return;
+    expect(outcome.value.structured).toBe(42);
+  });
+
+  it('refuses a number that is not an integer for a schema that declares an integer', async () => {
+    // A number with a fraction is not an integer: a schema that declares an
+    // integer refuses it.
+    const schemaPath = await writeTempSchema({ type: 'integer' });
+    const { runner } = fakeRunner([
+      {
+        code: 0,
+        stdout: helpFor('ask', ['--session', '--output-schema', '--json']),
+        stderr: '',
+        timedOut: false,
+      },
+      { code: 0, stdout: 'chatgpt-use 0.1.0\n', stderr: '', timedOut: false },
+      {
+        code: 0,
+        stdout: JSON.stringify({
+          status: 'completed',
+          request_id: 'req-1',
+          conversation_id: 'conv-1',
+          result: 42.5,
+        }),
+        stderr: '',
+        timedOut: false,
+      },
+    ]);
+    const backend = createChatgptUseBackend({ runner });
+
+    const outcome = await backend.ask({ ...request, outputSchema: schemaPath });
+
+    expect(outcome.ok).toBe(false);
+    if (outcome.ok) return;
+    expect(outcome.failure.kind).toBe('invalid_output');
+  });
+
   it('keeps a string that the schema declares a string', async () => {
     // A string that holds a JSON document is the value of a schema that asks
     // for a string: it is never rewritten into a document.

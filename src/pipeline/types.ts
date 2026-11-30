@@ -200,13 +200,17 @@ export interface StepOutcome {
    */
   conversationId?: string;
   /**
-   * The request of this step reached the model.
+   * The request of this step was sent to the backend — and it may have
+   * reached the model.
    *
    * It does not say that an answer came back: the failure kind of the step
    * says that — `invalid_output` is a model that answered and a contract that
-   * refused the answer, `timeout` is an answer that never came back. The flag
-   * says that the request was sent, and a prompt that reached the model is a
-   * part of the history of the conversation whether it answered or not.
+   * refused the answer, `timeout` is an answer that never came back,
+   * `not_submitted` is a request that was never sent. A backend that throws
+   * instead of answering does not say either, and the record names the state of
+   * the request as `unknown` — the flag is then the conservative truth, and a
+   * prompt that reached the model is a part of the history of the conversation
+   * whether it answered or not.
    *
    * A step that never reached the model has no conversation and cannot share
    * one: it is not a part of the isolation of the run. A step that reached the
@@ -439,12 +443,18 @@ export interface ReviewImprovements {
   /** Backend slots active while the assessment ran, when reported. */
   activeSlots?: number;
   /**
-   * The request of the assessment reached the model.
+   * The request of the assessment was sent to the backend — and it may have
+   * reached the model.
    *
    * It does not say that an answer came back — the status of the assessment
    * says that. The assessment is not a step and never gates the verdict, but
    * it is a request to the backend like the others: it answers in a
    * conversation, and that conversation is a part of the isolation of the run.
+   *
+   * A backend that throws instead of answering leaves the state of the request
+   * unknown: the record of the assessment carries the flag and the status, and
+   * the assessment stays a part of the audit of the isolation — its history is
+   * unknown, and the audit says that it could not be checked.
    */
   answered?: boolean;
   /**

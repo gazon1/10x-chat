@@ -153,7 +153,9 @@ Two request fields of the contract reach the CLI as flags of the request:
   that schema, and the answer that carries one is not usable
   (`invalid_output`). The same check holds for the value under the wrapper key
   and for a primitive: a schema that declares a string answers with a string, a
-  schema that declares an array answers with an array. A schema that declares
+  schema that declares an array answers with an array. An integer is a number:
+  a schema that declares a number accepts it, and a schema that declares an
+  integer refuses a number that is not an integer. A schema that declares
   no type says nothing about the kind of the value, and a schema that cannot be
   read leaves the kind open too — the value of the CLI is taken as it is.
   `BackendResponse.structured` is present **only** when the request asked for a

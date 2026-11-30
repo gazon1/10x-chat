@@ -226,6 +226,89 @@ describe('Fake backend', () => {
     await rm(dir, { recursive: true, force: true });
   });
 
+  it('answers an enumeration with a value of the enumeration', async () => {
+    // An enumeration names the values it accepts: the empty string of a
+    // string is not one of them, and the answer has to be one.
+    const dir = await mkdtemp(path.join(os.tmpdir(), 'ten-x-chat-fake-enum-'));
+    const schemaPath = path.join(dir, 'schema.json');
+    await writeFile(
+      schemaPath,
+      JSON.stringify({
+        type: 'object',
+        required: ['kind'],
+        properties: { kind: { type: 'string', enum: ['first', 'second'] } },
+        additionalProperties: false,
+      }),
+    );
+    const backend = createFakeBackend();
+
+    const outcome = await backend.ask({
+      requestId: 'req-1',
+      prompt: 'a prompt no rule matches',
+      outputSchema: schemaPath,
+    });
+
+    expect(outcome.ok).toBe(true);
+    if (!outcome.ok) return;
+    expect(outcome.value.structured).toEqual({ kind: 'first' });
+    await rm(dir, { recursive: true, force: true });
+  });
+
+  it('answers a nested object with the value its schema asks for', async () => {
+    // A required key that holds an object needs a value of its own: the
+    // object it holds carries the required keys of that schema.
+    const dir = await mkdtemp(path.join(os.tmpdir(), 'ten-x-chat-fake-nested-'));
+    const schemaPath = path.join(dir, 'schema.json');
+    await writeFile(
+      schemaPath,
+      JSON.stringify({
+        type: 'object',
+        required: ['meta'],
+        properties: {
+          meta: {
+            type: 'object',
+            required: ['id'],
+            properties: { id: { type: 'string' } },
+            additionalProperties: false,
+          },
+        },
+        additionalProperties: false,
+      }),
+    );
+    const backend = createFakeBackend();
+
+    const outcome = await backend.ask({
+      requestId: 'req-1',
+      prompt: 'a prompt no rule matches',
+      outputSchema: schemaPath,
+    });
+
+    expect(outcome.ok).toBe(true);
+    if (!outcome.ok) return;
+    expect(outcome.value.structured).toEqual({ meta: { id: '' } });
+    await rm(dir, { recursive: true, force: true });
+  });
+
+  it('answers a schema of an array with an array', async () => {
+    // A schema may describe an array: the answer of such a schema is an
+    // array, and not an object with the keys of every stage of a review.
+    const dir = await mkdtemp(path.join(os.tmpdir(), 'ten-x-chat-fake-array-'));
+    const schemaPath = path.join(dir, 'schema.json');
+    await writeFile(schemaPath, JSON.stringify({ type: 'array', items: { type: 'string' } }));
+    const backend = createFakeBackend();
+
+    const outcome = await backend.ask({
+      requestId: 'req-1',
+      prompt: 'a prompt no rule matches',
+      outputSchema: schemaPath,
+    });
+
+    expect(outcome.ok).toBe(true);
+    if (!outcome.ok) return;
+    expect(outcome.value.structured).toEqual([]);
+    await rm(dir, { recursive: true, force: true });
+  });
+
   it('reports an unknown submission when it cannot resume a request', async () => {
     const backend = createFakeBackend();
     const outcome = await backend.resume({ requestId: 'nope', prompt: 'hello' });

@@ -83,48 +83,91 @@ interface KnownRequest {
  * The default answer of a request that asks for a schema: a value the schema
  * accepts.
  *
- * The keys are the ones the schema requires, and every key holds the empty
- * value of the type the schema declares for it. A backend that answers with a
- * value the schema refuses is not a backend with a structured answer — the
- * default of the fake has to fit the schema of the request, like the answer of
- * a real backend does.
+ * The value is built from the schema itself: the required keys hold a value of
+ * the type the schema declares for them, an enumeration answers with its first
+ * value, an alternative answers with its first branch. A backend that answers
+ * with a value the schema refuses is not a backend with a structured answer —
+ * the default of the fake has to fit the schema of the request, like the
+ * answer of a real backend does.
  *
- * A schema that cannot be read answers with the keys of every structured stage
- * of a review: the parsers pick the field they need.
+ * A schema that cannot be read — or one that describes a value the fake cannot
+ * build — answers with the keys of every structured stage of a review: the
+ * parsers pick the field they need.
  */
 function defaultStructuredFor(schemaPath: string): unknown {
   try {
     const parsed: unknown = JSON.parse(readFileSync(schemaPath, 'utf8'));
-    if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) {
-      return undefined;
-    }
-    const schema = parsed as Record<string, unknown>;
-    const properties =
-      typeof schema.properties === 'object' && schema.properties !== null
-        ? (schema.properties as Record<string, unknown>)
-        : {};
-    const required = Array.isArray(schema.required)
-      ? schema.required.filter((key): key is string => typeof key === 'string')
-      : [];
-    const keys = required.length > 0 ? required : Object.keys(properties);
-    if (keys.length === 0) return undefined;
-    const value: Record<string, unknown> = {};
-    for (const key of keys) {
-      const property = properties[key];
-      const type =
-        typeof property === 'object' && property !== null
-          ? (property as Record<string, unknown>).type
-          : undefined;
-      value[key] = emptyValueOfType(type);
-    }
-    return value;
+    if (!isRecord(parsed)) return undefined;
+    const value = valueForSchema(parsed);
+    if (value !== undefined) return value;
+    return undefined;
   } catch {
     return undefined;
   }
 }
 
-/** The empty value of a type — the value a schema of that type accepts. */
-function emptyValueOfType(type: unknown): unknown {
+/**
+ * A value the schema accepts.
+ *
+ * `undefined` means that the schema describes a value the fake cannot build.
+ */
+function valueForSchema(schema: Record<string, unknown>): unknown {
+  // An enumeration: its first value is a value the schema accepts.
+  if (Array.isArray(schema.enum) && schema.enum.length > 0) return schema.enum[0];
+  // An alternative: the first branch of it describes a value of its own.
+  for (const key of ['oneOf', 'anyOf'] as const) {
+    const branches = schema[key];
+    if (!Array.isArray(branches)) continue;
+    for (const branch of branches) {
+      if (!isRecord(branch)) continue;
+      const value = valueForSchema(branch);
+      if (value !== undefined) return value;
+    }
+  }
+  const types = declaredTypesOf(schema);
+  for (const type of types) {
+    const value = emptyValueOfType(type, schema);
+    if (value !== undefined) return value;
+  }
+  // A schema that names no type but describes an object: the required keys.
+  if (types.length === 0) {
+    const properties = isRecord(schema.properties) ? schema.properties : {};
+    const required = requiredKeysOf(schema);
+    if (required.length > 0 || Object.keys(properties).length > 0) {
+      const value: Record<string, unknown> = {};
+      for (const key of required) {
+        const property = isRecord(properties[key]) ? properties[key] : {};
+        value[key] = valueForSchema(property) ?? emptyValueOfType(undefined, property);
+      }
+      return value;
+    }
+  }
+  return undefined;
+}
+
+/** The types a schema declares for a value — one type or several. */
+function declaredTypesOf(schema: Record<string, unknown>): string[] {
+  const type = schema.type;
+  if (typeof type === 'string') return [type];
+  if (Array.isArray(type))
+    return type.filter((entry): entry is string => typeof entry === 'string');
+  return [];
+}
+
+/** The keys a schema requires. */
+function requiredKeysOf(schema: Record<string, unknown>): string[] {
+  return Array.isArray(schema.required)
+    ? schema.required.filter((key): key is string => typeof key === 'string')
+    : [];
+}
+
+/**
+ * The empty value of a type — the value a schema of that type accepts.
+ *
+ * An object is built from its own schema: the required keys hold a value of
+ * the type the schema declares for them.
+ */
+function emptyValueOfType(type: unknown, schema: Record<string, unknown> = {}): unknown {
   switch (type) {
     case 'string':
       return '';
@@ -133,11 +176,28 @@ function emptyValueOfType(type: unknown): unknown {
       return 0;
     case 'boolean':
       return false;
-    case 'object':
-      return {};
-    default:
+    case 'null':
+      return null;
+    case 'object': {
+      const properties = isRecord(schema.properties) ? schema.properties : {};
+      const required = requiredKeysOf(schema);
+      const value: Record<string, unknown> = {};
+      for (const key of required) {
+        const property = isRecord(properties[key]) ? properties[key] : {};
+        value[key] = valueForSchema(property) ?? emptyValueOfType(undefined, property);
+      }
+      return value;
+    }
+    case 'array':
       return [];
+    default:
+      return undefined;
   }
+}
+
+/** Whether a value is a record — an object that is not an array. */
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
 /**
@@ -170,12 +230,16 @@ export function createFakeBackend(rules: FakeBackendRule[] = []): AiBackend {
     if (request.outputSchema && structured === undefined && rule?.answer === undefined) {
       // Deterministic default for schema-driven tests that only stub the
       // prompts they care about: a value the schema of the request accepts.
-      structured = defaultStructuredFor(request.outputSchema) ?? {
-        findings: [],
-        decisions: [],
-        verdicts: [],
-        recommendations: [],
-      };
+      // A schema that cannot be read falls back to the union of the fields
+      // of the structured stages — the parsers pick the field they need.
+      structured =
+        defaultStructuredFor(request.outputSchema) ??
+        ({
+          findings: [],
+          decisions: [],
+          verdicts: [],
+          recommendations: [],
+        } as unknown);
     }
     const text =
       rule?.answer ??

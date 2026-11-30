@@ -301,12 +301,12 @@ function requestIdOf(
  * submitted has no answer at all: nothing answered, and there is no
  * conversation to name.
  *
- * The flag says that the request reached the model, not that an answer came
- * back: the failure kind of the step says that — `invalid_output` is a model
- * that answered and a contract that refused the answer, `timeout` is an answer
- * that never came back. A prompt that reached the model is a part of the
- * history of the conversation either way, and a stage that hides it would
- * hide a shared conversation.
+ * The flag says that the request was sent to the backend and that it may have
+ * reached the model, not that an answer came back: the failure kind of the
+ * step says that — `invalid_output` is a model that answered and a contract
+ * that refused the answer, `timeout` is an answer that never came back. A
+ * prompt that reached the model is a part of the history of the conversation
+ * either way, and a stage that hides it would hide a shared conversation.
  *
  * A stage that answered in a conversation nobody named is not a stage without
  * an answer: it is a stage whose answer is unknown, and the audit of the

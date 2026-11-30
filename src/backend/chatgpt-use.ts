@@ -1621,6 +1621,9 @@ function jsonTypeOf(value: unknown): string {
   if (value === null) return 'null';
   if (Array.isArray(value)) return 'array';
   if (isRecord(value)) return 'object';
+  // JSON Schema knows an integer apart from a number: a number without a
+  // fraction is an integer of its own kind.
+  if (typeof value === 'number' && Number.isInteger(value)) return 'integer';
   return typeof value;
 }
 
@@ -1630,10 +1633,15 @@ function jsonTypeOf(value: unknown): string {
  * A schema that declares no type allows every kind; a schema that cannot be
  * read says nothing about the value either, and the value of the CLI is taken
  * as it is.
+ *
+ * An integer is a number: a schema that declares `number` accepts it, and a
+ * schema that declares `integer` refuses a number that is not an integer.
  */
 function acceptsType(contract: SchemaContract | undefined, type: string): boolean {
   if (contract === undefined || contract.types.length === 0) return true;
-  return contract.types.includes(type);
+  return contract.types.some(
+    (declared) => declared === type || (declared === 'number' && type === 'integer'),
+  );
 }
 
 /**
