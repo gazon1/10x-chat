@@ -14,6 +14,9 @@ e2e-test.mjs
 # Camoufox spike artifacts
 spike/camoufox/.data/
 
+# ACP spike scratch workspaces
+spike/acp/.workdir*/
+
 # Local run artifacts (diagnostics logs, throw-away probes)
 build/
 .tmp/
