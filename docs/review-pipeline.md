@@ -686,9 +686,10 @@ its history is unknown, and the audit says that it could not be checked. The
 assessment is not a step — its request is not recovered by the recovery of a
 step — but its record is no poorer than the record of a step: it carries the
 kind of the failure, the state of the submission and the id of the request
-(`failureKind`, `submission`, `requestId`), so a failed assessment says what
-happened to it and names the request that ran. It stays a part of the audit
-in the same way.
+(`failureKind`, `submission`, `requestId`) — the id only when the request
+reached the backend, the same rule every step follows — so a failed
+assessment says what happened to it and names the request that ran. It stays a
+part of the audit in the same way.
 
 ## The structured answers of the stages
 

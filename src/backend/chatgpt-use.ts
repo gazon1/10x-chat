@@ -1485,6 +1485,43 @@ function schemaVariantOf(schema: Record<string, unknown>): SchemaVariant | undef
 }
 
 /**
+ * The shape of the parts of a conjunction, taken together.
+ *
+ * Every part of a conjunction holds at the same time, so the shape of the
+ * value is the shape of all of them: the keys they require and the keys they
+ * declare. The rule of the shape belongs to the schema as a whole — a schema
+ * that requires nothing describes the value with the properties it declares.
+ */
+function mergedShape(parts: SchemaVariant[]): SchemaVariant | undefined {
+  if (parts.length === 0) return undefined;
+  const required: string[] = [];
+  const properties: string[] = [];
+  const types: Record<string, string[]> = {};
+  for (const part of parts) {
+    for (const key of part.required) if (!required.includes(key)) required.push(key);
+    for (const key of part.properties) if (!properties.includes(key)) properties.push(key);
+    for (const [key, declared] of Object.entries(part.types)) {
+      types[key] = types[key] ? [...types[key], ...declared] : [...declared];
+    }
+  }
+  return { required, properties, types, atLeastOneProperty: required.length === 0 };
+}
+
+/**
+ * Whether a schema describes the value with a shape of keys at all.
+ *
+ * A schema that declares no key — neither required nor optional, neither in
+ * the root nor in a part of it — says nothing about the shape of the value.
+ */
+function describesShape(contract: SchemaContract): boolean {
+  return (
+    contract.root !== undefined ||
+    contract.conjunction.length > 0 ||
+    contract.alternatives.length > 0
+  );
+}
+
+/**
  * The types a schema declares for the value itself.
  *
  * A schema names one type (`"type": "string"`) or several (`"type": ["string",
@@ -1594,9 +1631,12 @@ function carriesSchema(record: Record<string, unknown>, contract: SchemaContract
   }
   if (contract.alternatives.length === 0) {
     // A schema without alternatives describes the value with its own shape.
-    const root = contract.root;
-    if (!root) return false;
-    return root.atLeastOneProperty ? carriesOneProperty(record, root) : true;
+    // A schema that describes the value only through a conjunction has no
+    // shape of its own: every part of it holds at the same time, so the shape
+    // of the value is the shape of the parts of it.
+    const shape = contract.root ?? mergedShape(contract.conjunction);
+    if (!shape) return false;
+    return shape.atLeastOneProperty ? carriesOneProperty(record, shape) : true;
   }
   // The shape of the value is the shape of the alternative it carries: the
   // rule of the root — a value that carries one of the properties of the root
@@ -1643,6 +1683,10 @@ function carriesOneProperty(record: Record<string, unknown>, variant: SchemaVari
  *   the value is read out of the wrapper key, and a JSON document under that
  *   key is the value it holds. A key the schema declares as a property of the
  *   value is not a wrapper key — the schema said what the value holds;
+ * - a schema that declares no key at all says nothing about the shape of the
+ *   value: the record the CLI validated is the value itself, and the keys it
+ *   carries are properties of that value — not a wrapper around it. Reading a
+ *   wrapper out of it would change the answer of the model without a word;
  * - a record without any wrapper key is the value.
  *
  * A schema that cannot be read leaves the question open: the wrapper keys
@@ -1669,6 +1713,12 @@ function validatedValueOf(value: unknown, contract: SchemaContract | undefined):
   const keys = Object.keys(result);
   const carriesValue = contract !== undefined && carriesSchema(result, contract);
   if (carriesValue) return result;
+  // A schema that declares no key describes the value with its type alone:
+  // the record the CLI validated is the value itself, and a key it carries is
+  // a property of that value — not a wrapper around it.
+  if (contract !== undefined && !describesShape(contract) && allowsKind(contract, 'object')) {
+    return result;
+  }
   // An empty record is the value of a schema that asks for an object without
   // required keys.
   if (keys.length === 0) {

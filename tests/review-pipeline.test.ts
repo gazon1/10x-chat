@@ -5365,6 +5365,29 @@ describe('the advisory follow-up improvements', () => {
     expect(run.report).toContain('verdict is unchanged');
   });
 
+  it('names no request of an assessment that was never submitted', async () => {
+    // The id of a request is recorded only when the request reached the
+    // backend: an assessment that was refused before it was sent has no
+    // answer and no request to look up — the same rule every step follows.
+    const backend = createFakeBackend([
+      { prompt: '# Role: correctness', answer: answerWith([]) },
+      { prompt: '# Role: architecture', answer: answerWith([]) },
+      { prompt: '# Role: tests', answer: answerWith([]) },
+      { prompt: '# Follow-up improvements', failure: 'unavailable' },
+    ]);
+
+    const run = await runReviewPipeline({
+      backend,
+      target: { cwd: repo },
+      collect: async () => contextOf(),
+    });
+
+    expect(run.improvements?.status).toBe('unavailable');
+    // `unavailable` was never submitted: the request did not reach the model.
+    expect(run.improvements?.submission).toBe('not_submitted');
+    expect(run.improvements?.requestId).toBeUndefined();
+  });
+
   it('keeps a REQUEST CHANGES verdict when the advisory assessment fails', async () => {
     const backend = createFakeBackend([
       { prompt: '# Role: correctness', answer: answerWith([FINDING]) },

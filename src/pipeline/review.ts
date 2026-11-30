@@ -2191,7 +2191,10 @@ async function assessImprovements(options: {
     // kind and the state of the request, like the record of a step does.
     failureKind = outcome.failure.kind;
     submission = outcome.failure.submission;
-    requestId = assessmentRequestId;
+    // The id of the request is recorded only when the request reached the
+    // backend — the same rule every step follows: a request that was never
+    // submitted has no answer and no request to look up.
+    if (answered) requestId = assessmentRequestId;
     return timed({
       status:
         outcome.failure.kind === 'timeout' || outcome.failure.kind === 'unavailable'

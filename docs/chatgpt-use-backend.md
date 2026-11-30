@@ -180,7 +180,14 @@ Two request fields of the contract reach the CLI as flags of the request:
   alternatives declare hold at the same time as the kind the root declares:
   a value has to be allowed by the root **and** by one of the alternatives,
   so a schema with a root of `type: "object"` refuses an array even when one
-  of its alternatives allows one. A record that does not carry the value of the schema
+  of its alternatives allows one. A schema that describes the value only
+  through a conjunction (`allOf`) has no root of its own: every part of it
+  holds at the same time, so the shape of the value is the shape of the parts
+  of it. A schema that declares no key at all — neither `required` nor
+  `properties`, neither in the root nor in a part of it — says nothing about
+  the shape of the value: the record the CLI validated **is** the value, and
+  the keys it carries are properties of that value, not a wrapper around it.
+  A record that does not carry the value of the schema
   is the wrapper of it: the value is read out of the wrapper key, and a JSON
   document under that key is the value it holds. A schema that cannot be read
   leaves the question open — the wrapper keys alone decide. 10x-chat never
