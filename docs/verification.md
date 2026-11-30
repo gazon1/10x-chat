@@ -1343,3 +1343,18 @@ and role C one **MINOR**; roles B and C gave the change **APPROVE**.
 
 The check set: typecheck, lint (0 errors), knip, test (56 files / **1274 tests**),
 e2e (34 CLI scenarios, 10 live scenarios skipped) and build — all pass.
+
+## 24. Round 28 — the two phases of a run
+
+Round 28 read the head `7bebd0b` with three roles. Role A found two **MAJOR**
+findings and role C six **MINOR** test gaps; roles B and C gave the change
+**APPROVE**.
+
+| Item | State | Notes |
+|---|---|---|
+| A failed check after a started run was reported as `not_submitted` (MAJOR) | **verified (code)** | the start of the child and the check that follows it are two phases now: a `runner.run()` that threw is `started: false`, and a check that failed after the run is `mutated` on a run that **did** start. Such a run is `invalid_output` with `unknown`, never `unavailable` with `not_submitted` — the second state invites a caller to send the request again |
+| The residual window between the check and `execve` (MAJOR, repeated) | **stated, not closed** | the same remaining risk as in round 26: the window is documented, and closing it needs an immutable snapshot of the program, which is out of the scope of the Issue |
+| The mutation classification of `status`, of the explicit `cancel` and of the emergency cancel (MINOR) | **verified (unit)** | three tests of the round 26 already cover them: a receipt, a cancel and an emergency cancel that answer from a program written in place |
+
+The check set: typecheck, lint (0 errors), knip, test (56 files / **1274 tests**),
+e2e (34 CLI scenarios, 10 live scenarios skipped) and build — all pass.

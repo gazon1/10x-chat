@@ -515,6 +515,12 @@ export function createChatgptUseBackend(options: ChatgptUseBackendOptions = {}):
         mutated: true,
       };
     }
+    // The two phases of a run are kept apart: the start of the child and the
+    // check that follows it. A child that started is a request that may have
+    // reached ChatGPT, and a failure of the check must never be reported as a
+    // run that never started — that state is `not_submitted`, and a caller
+    // would send the request a second time.
+    let started: ProcessResult;
     try {
       // The program is the file the backend opened — the same file whose
       // version was checked. The name the caller gave is never handed to the
@@ -522,26 +528,12 @@ export function createChatgptUseBackend(options: ChatgptUseBackendOptions = {}):
       // inspected are one program. The descriptor of the file is passed to
       // the runner, so the child starts the file it holds and not the name
       // that points at it.
-      const result = await runner.run(program.path, args, {
+      started = await runner.run(program.path, args, {
         ...(options.timeoutMs ? { timeoutMs: options.timeoutMs } : {}),
         ...(options.input !== undefined ? { input: options.input } : {}),
         ...(options.signal ? { signal: options.signal } : {}),
         ...(program.fd !== undefined ? { execFd: program.fd } : {}),
       });
-      // The program is checked once more: a file that was changed while the
-      // run was going answers a question nobody asked.
-      const mutated = !(await program.unchanged());
-      return {
-        stdout: result.stdout,
-        stderr: result.stderr,
-        timedOut: result.timedOut,
-        exitCode: result.code,
-        started: true,
-        ...(result.cancelled ? { cancelled: true } : {}),
-        ...(result.truncated ? { truncated: true } : {}),
-        ...(result.orphaned ? { orphaned: true } : {}),
-        ...(mutated ? { mutated: true } : {}),
-      };
     } catch (error) {
       return {
         stdout: '',
@@ -551,6 +543,27 @@ export function createChatgptUseBackend(options: ChatgptUseBackendOptions = {}):
         started: false,
       };
     }
+    // The program is checked once more: a file that was changed while the run
+    // was going answers a question nobody asked. A check that cannot be made
+    // answers the same question: the answer of the program is not trusted, and
+    // the run is still a run that started.
+    let mutated = false;
+    try {
+      mutated = !(await program.unchanged());
+    } catch {
+      mutated = true;
+    }
+    return {
+      stdout: started.stdout,
+      stderr: started.stderr,
+      timedOut: started.timedOut,
+      exitCode: started.code,
+      started: true,
+      ...(started.cancelled ? { cancelled: true } : {}),
+      ...(started.truncated ? { truncated: true } : {}),
+      ...(started.orphaned ? { orphaned: true } : {}),
+      ...(mutated ? { mutated: true } : {}),
+    };
   };
 
   /**
