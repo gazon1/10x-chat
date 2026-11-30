@@ -109,8 +109,7 @@ const MAX_SESSION_NAME_LENGTH = 64;
  * that is not a plain name is hashed, and a name that does not fit the
  * session name of the CLI is hashed too: the name has to fit.
  */
-export function sessionForIssue(runId: string, issue: number | undefined): string | undefined {
-  if (issue === undefined) return undefined;
+export function sessionForIssue(runId: string, issue: number): string {
   const digest = createHash('sha256').update(runId).digest('hex').slice(0, 16);
   const safe = /^[A-Za-z0-9-]{1,36}$/.test(runId) ? runId : digest;
   const name = `10x-review-${safe}-i${issue}`;
@@ -120,6 +119,24 @@ export function sessionForIssue(runId: string, issue: number | undefined): strin
   // for every Issue number.
   if (name.length <= MAX_SESSION_NAME_LENGTH) return name;
   return `10x-review-${digest}-i${issue}`;
+}
+
+/**
+ * The name of the ChatGPT session of a run without a governing Issue.
+ *
+ * A run without an Issue has no Issue to name its session after, but it
+ * still needs one of its own: two independent reviews must not share the
+ * tabs of the shared session of the CLI, and the name of a run is what keeps
+ * them apart. The name carries no Issue, so it never collides with the
+ * session of a run that judges one.
+ */
+export function sessionForRun(runId: string): string {
+  const digest = createHash('sha256').update(runId).digest('hex').slice(0, 16);
+  const safe = /^[A-Za-z0-9-]{1,36}$/.test(runId) ? runId : digest;
+  const name = `10x-review-${safe}`;
+  // The name has to fit the session name of the CLI, or the CLI refuses it.
+  if (name.length <= MAX_SESSION_NAME_LENGTH) return name;
+  return `10x-review-${digest}`;
 }
 
 /** What the pipeline needs to run a review. */
@@ -1871,6 +1888,9 @@ export async function runReviewPipeline(options: ReviewPipelineOptions): Promise
   // session per Issue. All independent roles/stages for the same Issue reuse
   // that session. Different Issues get different sessions; a new review run
   // gets a new session by default because the run ID changes.
+  // A run without a governing Issue gets a session of its own, named after
+  // the run: two independent reviews must not share the tabs of the shared
+  // session of the CLI.
   // An explicit user-supplied override wins and is not confused with review
   // profiles. This is context isolation, not a concurrency pool.
   // The value is used as it was given: a session is an identifier, and a
@@ -1882,7 +1902,9 @@ export async function runReviewPipeline(options: ReviewPipelineOptions): Promise
       ? explicitChatgptSession
       : context?.requirements
         ? reviewIssueSessionId(runId, context.requirements.repository, context.requirements.number)
-        : sessionForIssue(runId, target.issue);
+        : target.issue !== undefined
+          ? sessionForIssue(runId, target.issue)
+          : sessionForRun(runId);
   // The generated session is a session like any other: a backend that cannot
   // honour it cannot run a review whose stages must not share a history.
   requireSession(assignedChatgptSession);

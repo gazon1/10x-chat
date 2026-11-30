@@ -4,7 +4,7 @@ import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import type { BackendRequest } from '../src/backend/contract.js';
 import { createFakeBackend } from '../src/backend/index.js';
-import { reviewIssueSessionId, sessionForIssue } from '../src/pipeline/review.js';
+import { reviewIssueSessionId, sessionForIssue, sessionForRun } from '../src/pipeline/review.js';
 import type { ReviewContext } from '../src/pipeline/types.js';
 
 /**
@@ -61,8 +61,25 @@ describe('the name of the session of an Issue', () => {
     expect(sessionForIssue('run-1', 42)).not.toBe(sessionForIssue('run-2', 42));
   });
 
-  it('has no session without an Issue', () => {
-    expect(sessionForIssue('run-1', undefined)).toBeUndefined();
+  it('names a session of the run when the run has no Issue', () => {
+    // A run without a governing Issue still gets a session of its own: two
+    // independent reviews must not share the tabs of the shared session.
+    expect(sessionForRun('run-1')).toBe('10x-review-run-1');
+  });
+
+  it('gives two runs without an Issue two sessions', () => {
+    expect(sessionForRun('run-1')).not.toBe(sessionForRun('run-2'));
+  });
+
+  it('hashes the run id of a session without an Issue when it is not a plain name', () => {
+    const name = sessionForRun('run/1 with spaces');
+    expect(name).toMatch(/^10x-review-[0-9a-f]{16}$/);
+  });
+
+  it('keeps the session of a run without an Issue within what the CLI accepts', () => {
+    const name = sessionForRun('r'.repeat(80));
+    expect(name).toMatch(/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/);
+    expect(name.length).toBeLessThanOrEqual(64);
   });
 
   it('hashes a run id that is not a plain name', () => {
@@ -97,6 +114,14 @@ describe('the name of the session of an Issue', () => {
   it('gives two Issues of one run two generated sessions', () => {
     const first = reviewIssueSessionId('6df067c6-7508-4e42-86f0-bd4edfac4f6b', 'owner/name', 7);
     const second = reviewIssueSessionId('6df067c6-7508-4e42-86f0-bd4edfac4f6b', 'owner/name', 8);
+    expect(first).not.toBe(second);
+  });
+
+  it('gives two runs of one Issue two generated sessions', () => {
+    // Two reviews of one Issue are two runs, and they must not share the
+    // session: the run id is part of the name of the session.
+    const first = reviewIssueSessionId('run-1', 'owner/name', 125);
+    const second = reviewIssueSessionId('run-2', 'owner/name', 125);
     expect(first).not.toBe(second);
   });
 });
@@ -159,7 +184,7 @@ describe('the session of a review run', () => {
     expect(run.chatgptSession).toBe('my-session');
   });
 
-  it('has no session in a run without an Issue', async () => {
+  it('names a session of the run in a run without an Issue', async () => {
     const { backend, requests } = recordingBackend();
     const { runReviewPipeline } = await import('../src/pipeline/review.js');
 
@@ -170,9 +195,30 @@ describe('the session of a review run', () => {
       runId: 'run-1',
     });
 
+    // The run has no Issue to name the session after, but it still gets one
+    // of its own: the shared session of the CLI is not an isolation.
+    expect(requests.length).toBeGreaterThan(0);
     for (const request of requests) {
-      expect(request.chatgptSession).toBeUndefined();
+      expect(request.chatgptSession).toBe('10x-review-run-1');
     }
-    expect(run.chatgptSession).toBeUndefined();
+    expect(run.chatgptSession).toBe('10x-review-run-1');
+  });
+
+  it('gives two runs without an Issue two sessions', async () => {
+    const { runReviewPipeline } = await import('../src/pipeline/review.js');
+    const first = await runReviewPipeline({
+      backend: recordingBackend().backend,
+      target: { cwd: repo },
+      collect: async () => contextOf(),
+      runId: 'run-1',
+    });
+    const second = await runReviewPipeline({
+      backend: recordingBackend().backend,
+      target: { cwd: repo },
+      collect: async () => contextOf(),
+      runId: 'run-2',
+    });
+
+    expect(first.chatgptSession).not.toBe(second.chatgptSession);
   });
 });

@@ -23,6 +23,16 @@ async function stubCli(): Promise<string> {
     stub,
     [
       '#!/bin/sh',
+      // The compatibility probes of the CLI answer with the version and the
+      // help of it: the adapter checks them before every request.
+      'if [ "$1" = "--version" ]; then',
+      "  printf 'chatgpt-use 0.1.0\\n'",
+      '  exit 0',
+      'fi',
+      'if [ "$2" = "--help" ]; then',
+      '  printf \'Usage: chatgpt-use %s [OPTIONS]\\n\\nOptions:\\n  --session <VALUE>\\n  --output-schema <VALUE>\\n  --json <VALUE>\\n\' "$1"',
+      '  exit 0',
+      'fi',
       'id=""',
       'while [ $# -gt 0 ]; do',
       '  if [ "$1" = "--request-id" ]; then id="$2"; fi',
@@ -54,7 +64,20 @@ async function stubEnv(): Promise<Record<string, string>> {
 async function garbageEnv(): Promise<Record<string, string>> {
   const dir = await mkdtemp(path.join(os.tmpdir(), '10x-chat-garbage-cli-'));
   const stub = path.join(dir, 'chatgpt-use');
-  await writeFile(stub, ['#!/bin/sh', 'printf "not an envelope"', ''].join('\n'));
+  await writeFile(
+    stub,
+    [
+      '#!/bin/sh',
+      // The compatibility probe of the CLI answers with a supported version:
+      // the request itself is the one that answers with garbage.
+      'if [ "$1" = "--version" ]; then',
+      "  printf 'chatgpt-use 0.1.0\\n'",
+      '  exit 0',
+      'fi',
+      'printf "not an envelope"',
+      '',
+    ].join('\n'),
+  );
   await chmod(stub, 0o755);
   return {
     TEN_X_CHAT_HOME: await tempHome(),

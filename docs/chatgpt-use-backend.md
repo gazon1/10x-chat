@@ -74,10 +74,13 @@ the shared session `chatgpt-web`.
 - A **review** gives every stage of one run the same session: the name is
   `10x-review-<runId>-i<issue>` (the run id is hashed when it is not a plain
   name), so two Issues are two groups of tabs. A session is tabs, not a
-conversation: every stage of a run starts its own chat. The name is
+  conversation: every stage of a run starts its own chat. The name is
   in the record of the run (`review.json`), and `--chatgpt-session` overrides
   it.
-- A run **without an Issue** has no session of its own and uses the shared one.
+- A run **without an Issue** gets a session of its own, named after the run
+  (`10x-review-<runId>`): two independent reviews must not share the tabs of
+  the shared session of the CLI. The name carries no Issue, so it never
+  collides with the session of a run that judges one.
 - The sessions **isolate, they do not parallelize**: the concurrency of the
   ChatGPT account stays 1, and the sessions are visible to the user
   (`chrome-use session list`).
@@ -174,15 +177,22 @@ Two request fields of the contract reach the CLI as flags of the request:
   properties holds a JSON document. The schema forbids a record that leaves a
   `required` key out or that carries a declared property of another kind: a
   property the schema does not require is optional in its presence, never in
-  its kind. A schema that offers alternatives
+  its kind. A record the schema forbids and that carries no wrapper key holds
+  no value at all: the answer is not usable (`invalid_output`), because there
+  is nothing to read the value out of. A schema that offers alternatives
   (`oneOf`, `anyOf`) is carried by any of them, and the kinds the
   alternatives declare hold at the same time as the kind the root declares:
   a value has to be allowed by the root **and** by one of the alternatives,
   so a schema with a root of `type: "object"` refuses an array even when one
-  of its alternatives allows one. A schema that describes the value only
+  of its alternatives allows one. `oneOf` and `anyOf` are **independent**
+  constraints: a schema that names both of them demands a branch of each of
+  them, and a value that carries a branch of one of them only does not carry
+  the schema. A schema that describes the value only
   through a conjunction (`allOf`) has no root of its own: every part of it
   holds at the same time, so the shape of the value is the shape of the parts
-  of it. A schema that declares no key at all — neither `required` nor
+  of it. A part of a conjunction that declares a kind and no key still holds:
+  a schema whose parts demand a string does not accept a record. A schema that
+  declares no key at all — neither `required` nor
   `properties`, neither in the root nor in a part of it — says nothing about
   the shape of the value: the record the CLI validated **is** the value, and
   the keys it carries are properties of that value, not a wrapper around it.
@@ -218,11 +228,15 @@ Two request fields of the contract reach the CLI as flags of the request:
   structured result. A plain `--json` request that gets a structured value
   upstream keeps it as the text of the answer and claims nothing more.
 - **The compatibility of the CLI is checked, not assumed.** Before a request
-  that needs `--session` or `--output-schema` starts, the adapter reads
-  `chatgpt-use <subcommand> --help` and `chatgpt-use --version`: a flag the
-  installed CLI does not advertise, or a version outside the supported
-  `0.1.x` line, is a `rejected` failure that names the flag, the detected
+  starts, the adapter reads `chatgpt-use --version`: a version outside the
+  supported `0.1.x` line is a `rejected` failure that names the detected
   version and the command that upgrades the CLI. Nothing is sent in that case.
+  The version is checked for **every** operation — a request that names no flag
+  of the CLI still reads the envelope of it, and the envelope is written
+  against the line of the CLI. A request that needs `--session` or
+  `--output-schema` reads `chatgpt-use <subcommand> --help` as well: a flag
+  the installed CLI does not advertise is a `rejected` failure that names the
+  flag, the detected version and the command that upgrades the CLI.
   A probe counts only when it answered: the process started, exited with the
   code `0`, did not time out and was not cancelled. The output of a probe that
   failed is never read as the help or the version of the CLI, and a failed
@@ -235,11 +249,12 @@ Two request fields of the contract reach the CLI as flags of the request:
   the envelope needs a new adapter, and the check that refuses a version
   outside the line is the place where the new line is named.
 - **A schema failure is explicit and never retried.** The upstream statuses
-  `schema_violation`, `schema_error` and `unparseable` become the contract kind
+  `schema_violation` and `unparseable` become the contract kind
   `invalid_output` with the upstream kind kept in `BackendFailure.upstreamKind`;
-  `incomplete` stays a `timeout`. The request reached the model, so it is
-  never sent again — a retry is an explicit orchestration decision with a new
-  request id.
+  `schema_error` becomes a `rejected` request, because it happened before the
+  request was submitted; `incomplete` stays a `timeout`. A request that
+  reached the model is never sent again — a retry is an explicit orchestration
+  decision with a new request id.
 - **A failure keeps the conversation of its answer.** A failure is not an empty
   answer: when the envelope names a `conversation_id`, the failure carries it in
   `BackendFailure.conversationId`. A caller that audits the isolation of the
@@ -283,6 +298,8 @@ so a cut stderr says nothing about the answer and does not make it unusable
 | `unavailable`, `login_required`, `session_unavailable`, `page_blocked`, `rate_limited`, `not_submitted` | `unavailable` | `not_submitted` |
 | `cancelled`                                | `cancelled`                   | `submitted`       |
 | `incomplete` (the reply was cut off)      | `timeout`                     | `submitted`       |
+| `schema_error` (the schema was refused before the request ran) | `rejected` | `not_submitted` |
+| `schema_violation`, `unparseable`         | `invalid_output`              | `submitted`       |
 | `duplicate_request`                        | `invalid_output`              | as reported       |
 | `submit_unknown`, or a state that is unknown | `unknown_submission`        | `unknown`         |
 | everything else                            | `invalid_output`              | as reported       |

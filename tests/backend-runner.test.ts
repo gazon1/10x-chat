@@ -31,6 +31,21 @@ function fakeRunner(stdout: string): { runner: ProcessRunner; calls: string[][] 
   const calls: string[][] = [];
   const runner: ProcessRunner = {
     async run(_command, args) {
+      // The compatibility probes of the CLI are not the traffic of the request:
+      // they answer with the version and the help of the CLI, and they are not
+      // recorded among the calls of the request.
+      if (args.length === 1 && args[0] === '--version') {
+        return { code: 0, stdout: 'chatgpt-use 0.1.0\n', stderr: '', timedOut: false };
+      }
+      if (args.length === 2 && args[1] === '--help') {
+        return {
+          code: 0,
+          stdout:
+            'Usage: chatgpt-use ask [OPTIONS]\n\nOptions:\n  --session <VALUE>\n  --output-schema <VALUE>\n  --json <VALUE>\n',
+          stderr: '',
+          timedOut: false,
+        };
+      }
       calls.push(args);
       return { code: 0, stdout, stderr: '', timedOut: false };
     },
