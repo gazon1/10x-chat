@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { mkdtemp, readFile, rename, rm, stat, utimes, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
@@ -4124,6 +4124,218 @@ describe('the round 19 fixes of the ChatGPT backend', () => {
     // The cancel was not sent to a program that cannot cancel anything.
     expect(calls.some((args) => args[0] === 'cancel')).toBe(false);
 
+    await rm(dir, { recursive: true, force: true });
+  });
+});
+
+describe('the round 20 fixes of the ChatGPT backend', () => {
+  afterEach(() => {
+    resetSharedRequestQueues();
+  });
+
+  it('starts the program through the descriptor of the file it inspected', async () => {
+    // The program of the CLI is bound to the file that was opened: the runner
+    // receives the descriptor of that file, so the child starts the file it
+    // holds and not the name that points at it. A program that is replaced at
+    // its path between the inspection and the start does not run.
+    const dir = await mkdtemp(path.join(os.tmpdir(), 'ten-x-chat-program-'));
+    const file = path.join(dir, 'chatgpt-use');
+    await writeFile(file, 'the program of the CLI');
+    const descriptors: number[] = [];
+    // The descriptor lives as long as the operation, so the file it holds is
+    // read while the operation runs.
+    let held = '';
+    const runner: ProcessRunner = {
+      run: async (_command, args, options) => {
+        if (options?.execFd !== undefined) {
+          descriptors.push(options.execFd);
+          if (held === '') held = await readFile(`/proc/self/fd/${options.execFd}`, 'utf8');
+        }
+        if (isProbe(args)) return probeAnswer(args);
+        return { code: 0, stdout: completed('the answer'), stderr: '', timedOut: false };
+      },
+    };
+    const backend = createChatgptUseBackend({ runner, command: file });
+
+    const outcome = await backend.ask(request);
+
+    expect(outcome.ok).toBe(true);
+    expect(descriptors.length).toBeGreaterThan(0);
+    // The descriptor holds the file the backend inspected.
+    expect(held).toBe('the program of the CLI');
+    await rm(dir, { recursive: true, force: true });
+  });
+
+  it('accepts a schema whose branch accepts nothing beside a branch it can satisfy', async () => {
+    // `false` is a branch that no value carries: it is no branch of the group.
+    // It does not make the group impossible either — a group that holds a
+    // branch that can be satisfied beside it is still satisfiable, and such a
+    // schema is a schema the CLI can validate.
+    const schemaPath = await writeTempSchema({
+      anyOf: [false, { type: 'object', required: ['ok'], properties: { ok: { type: 'boolean' } } }],
+    });
+    const { runner, calls } = fakeRunner([
+      { code: 0, stdout: completedValue({ ok: true }), stderr: '', timedOut: false },
+    ]);
+    const backend = createChatgptUseBackend({ runner });
+
+    const outcome = await backend.ask({ ...request, outputSchemaPath: schemaPath });
+
+    expect(outcome.ok).toBe(true);
+    if (!outcome.ok) return;
+    expect(outcome.value.structured).toEqual({ ok: true });
+    expect(calls.some((call) => call.args[0] === 'ask')).toBe(true);
+  });
+
+  it('refuses a project name that the CLI would read as another option', async () => {
+    // The name of a project is a value of an option as well: it is read from
+    // the configuration of the CLI, and a name that starts with a dash would
+    // be read as another flag. It is refused before any process starts.
+    const dir = await mkdtemp(path.join(os.tmpdir(), 'ten-x-chat-projects-'));
+    const projectsPath = path.join(dir, 'projects.json');
+    await writeFile(projectsPath, JSON.stringify({ '-help': 'g-p-1' }));
+    const { runner, calls } = fakeRunner([]);
+    const backend = createChatgptUseBackend({ runner, projectsPath });
+
+    const outcome = await backend.ask({ ...request, chatgptProject: '-help' });
+
+    expect(outcome.ok).toBe(false);
+    if (outcome.ok) return;
+    expect(outcome.failure.kind).toBe('rejected');
+    expect(outcome.failure.submission).toBe('not_submitted');
+    expect(calls).toHaveLength(0);
+    await rm(dir, { recursive: true, force: true });
+  });
+
+  it('reads the help of the program that replaced the old one', async () => {
+    // The help belongs to the program it was read from: a CLI that was
+    // replaced advertises the flags of another CLI, and the cached help of
+    // the old one must not be used for it.
+    const dir = await mkdtemp(path.join(os.tmpdir(), 'ten-x-chat-program-'));
+    const file = path.join(dir, 'chatgpt-use');
+    await writeFile(file, 'the first program');
+    const helpCalls: string[] = [];
+    const runner: ProcessRunner = {
+      run: async (_command, args) => {
+        if (args[0] === '--version') {
+          return { code: 0, stdout: 'chatgpt-use 0.1.0\n', stderr: '', timedOut: false };
+        }
+        if (args[1] === '--help') {
+          helpCalls.push(args[0]);
+          return {
+            code: 0,
+            stdout: helpFor(args[0], ['--session', '--output-schema', '--json']),
+            stderr: '',
+            timedOut: false,
+          };
+        }
+        return { code: 0, stdout: completed('the answer'), stderr: '', timedOut: false };
+      },
+    };
+    const backend = createChatgptUseBackend({ runner, command: file });
+
+    // The request names a flag of the CLI, so the help is read.
+    await backend.ask({ ...request, chatgptSession: 'session-a' });
+    expect(helpCalls).toEqual(['ask']);
+
+    // The program is replaced by another file — a new inode behind the same
+    // path.
+    const other = path.join(dir, 'other');
+    await writeFile(other, 'the second program');
+    await rename(other, file);
+
+    await backend.ask({ ...request, requestId: 'req-2', chatgptSession: 'session-a' });
+    expect(helpCalls).toEqual(['ask', 'ask']);
+    await rm(dir, { recursive: true, force: true });
+  });
+
+  it('runs one turn of the account at a time, whatever the session names', async () => {
+    // The concurrency of ChatGPT is 1 for the account: two requests of two
+    // sessions of one backend must not run at the same time. The session
+    // isolates the tab, not the turn.
+    let active = 0;
+    let maxActive = 0;
+    let release: (() => void) | undefined;
+    const held = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const runner: ProcessRunner = {
+      run: async (_command, args) => {
+        if (isProbe(args)) return probeAnswer(args);
+        const id = args[args.indexOf('--request-id') + 1] ?? 'req-1';
+        active += 1;
+        maxActive = Math.max(maxActive, active);
+        if (id === 'req-1') await held;
+        active -= 1;
+        return { code: 0, stdout: completed('ok', id), stderr: '', timedOut: false };
+      },
+    };
+    const backend = createChatgptUseBackend({ runner });
+    const account = getSharedRequestQueue(CHATGPT_USE_ACCOUNT_KEY);
+
+    const first = backend.ask({ ...request, chatgptSession: 'session-a' });
+    const second = backend.ask({ ...request, requestId: 'req-2', chatgptSession: 'session-b' });
+    // The second turn waits for the slot of the account.
+    await until(() => account.waiting === 1);
+    release?.();
+    const [one, two] = await Promise.all([first, second]);
+
+    expect(one.ok).toBe(true);
+    expect(two.ok).toBe(true);
+    expect(maxActive).toBe(1);
+  });
+
+  it('sees the replacement of the program even when the file keeps its size and its time', async () => {
+    // The identity of the program is the file itself: the inode is what tells
+    // an atomic replacement from the file that was there before. A
+    // replacement that keeps the size and the modification time of the old
+    // file is still another file, and the CLI is probed again.
+    const dir = await mkdtemp(path.join(os.tmpdir(), 'ten-x-chat-program-'));
+    const file = path.join(dir, 'chatgpt-use');
+    await writeFile(file, 'the first program');
+    // A round moment: the replacement keeps it exactly.
+    const moment = new Date(1_700_000_000_000);
+    await utimes(file, moment, moment);
+    let version = 'chatgpt-use 0.1.0\n';
+    const runner: ProcessRunner = {
+      run: async (_command, args) => {
+        if (args[0] === '--version') {
+          return { code: 0, stdout: version, stderr: '', timedOut: false };
+        }
+        if (args[1] === '--help') {
+          return {
+            code: 0,
+            stdout: helpFor('ask', ['--session', '--output-schema', '--json']),
+            stderr: '',
+            timedOut: false,
+          };
+        }
+        return { code: 0, stdout: completed('ok'), stderr: '', timedOut: false };
+      },
+    };
+    const backend = createChatgptUseBackend({ runner, command: file });
+
+    expect((await backend.ask(request)).ok).toBe(true);
+
+    // Another file of the same size and of the same moment, put at the path
+    // of the program by an atomic rename.
+    const other = path.join(dir, 'other');
+    await writeFile(other, 'the first program');
+    await utimes(other, moment, moment);
+    const original = await stat(file);
+    const replacement = await stat(other);
+    expect(replacement.size).toBe(original.size);
+    expect(replacement.mtimeMs).toBe(original.mtimeMs);
+    expect(replacement.ino).not.toBe(original.ino);
+    await rename(other, file);
+    version = 'chatgpt-use 0.0.9\n';
+
+    const outcome = await backend.ask({ ...request, requestId: 'req-2' });
+
+    expect(outcome.ok).toBe(false);
+    if (outcome.ok) return;
+    expect(outcome.failure.kind).toBe('rejected');
+    expect(outcome.failure.message).toContain('0.0.9');
     await rm(dir, { recursive: true, force: true });
   });
 });

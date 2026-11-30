@@ -37,7 +37,22 @@ export interface ProcessRunner {
   run(
     command: string,
     args: string[],
-    options?: { timeoutMs?: number; input?: string; signal?: AbortSignal },
+    options?: {
+      timeoutMs?: number;
+      input?: string;
+      signal?: AbortSignal;
+      /**
+       * A descriptor of the program to start.
+       *
+       * The child inherits the descriptor as its fd 3 and starts the program
+       * through it (`/proc/self/fd/3`), so the file that runs is the file the
+       * descriptor holds — a program that is replaced at its path in the
+       * meantime does not replace the program of the run.
+       *
+       * The runner starts the program by its path when no descriptor is given.
+       */
+      execFd?: number;
+    },
   ): Promise<ProcessResult>;
 }
 
@@ -141,8 +156,20 @@ export const nodeProcessRunner: ProcessRunner = {
       // termination takes the subprocesses the CLI spawned — the browser of a
       // session — and no one else with it.
       const detached = process.platform !== 'win32';
-      const child = spawn(command, args, {
-        stdio: [options.input === undefined ? 'ignore' : 'pipe', 'pipe', 'pipe'],
+      // The program of a descriptor: the child inherits the descriptor as its
+      // fd 3 and starts the file it holds, so the file that answers is the
+      // file that was inspected. A platform without `/proc` starts the program
+      // by its path — the weaker guarantee, documented in the backend.
+      const execFd = options.execFd;
+      const throughDescriptor = execFd !== undefined && process.platform === 'linux';
+      const stdio: Array<'ignore' | 'pipe' | number> = [
+        options.input === undefined ? 'ignore' : 'pipe',
+        'pipe',
+        'pipe',
+      ];
+      if (throughDescriptor) stdio.push(execFd);
+      const child = spawn(throughDescriptor ? '/proc/self/fd/3' : command, args, {
+        stdio,
         detached,
       });
       let stdout: Capture = { text: '', bytes: 0 };

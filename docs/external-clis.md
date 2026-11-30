@@ -80,7 +80,12 @@ device, inode, modification time, size) is read before every check, so a CLI
 that was replaced in the meantime is probed again instead of being trusted.
 The program that answers is that file: the name is never handed to the runner
 again, so the program whose version was checked and the program that runs the
-request are one program.
+request are one program. The file is **opened** and the run is bound to it: on
+Linux the child inherits the descriptor and starts the file it holds
+(`/proc/self/fd/3`), so a binary that is replaced at its path between the
+inspection and the start cannot run a request under a version nobody
+checked. The help of the CLI is remembered per program as well — a replaced
+CLI is asked about its flags again.
 
 ### `chrome-use`
 

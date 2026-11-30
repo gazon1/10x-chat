@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
-import { constants } from 'node:fs';
-import { access, readFile, stat } from 'node:fs/promises';
+import { constants, existsSync } from 'node:fs';
+import { access, type FileHandle, open, readFile, stat } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import type {
@@ -303,6 +303,43 @@ interface Envelope {
 }
 
 /**
+ * The program the adapter runs — the file itself, not its name.
+ *
+ * The descriptor is what the child inherits and starts: the file that answers
+ * is the file that was opened, and a program that is replaced at its path in
+ * the meantime does not replace the program of the run.
+ */
+interface ProgramHandle {
+  /** The path the program was resolved to. */
+  path: string;
+  /** The identity of the file — its device, inode, time and size. */
+  identity: string;
+  /** The descriptor of the open file — undefined when the program is run by its path. */
+  fd?: number;
+  /**
+   * The handle of the open file.
+   *
+   * The handle is kept alive by this program: a `FileHandle` that is dropped
+   * closes its descriptor when the garbage collector comes, and the program of
+   * the run would lose the file it is bound to.
+   */
+  file?: FileHandle;
+  /** Release the descriptor of the program. */
+  close: () => Promise<void>;
+}
+
+/**
+ * Whether a program can be started through a descriptor.
+ *
+ * On Linux the child inherits the descriptor and starts the file it holds
+ * (`/proc/self/fd/3`), so the program that runs is the program that was
+ * inspected. Without `/proc` the program is started by its path, and the
+ * guarantee is the weaker one — the file at the path may be replaced between
+ * the inspection and the start.
+ */
+const supportsFdExec = process.platform === 'linux' && existsSync('/proc/self/fd');
+
+/**
  * Create the ChatGPT backend.
  *
  * The backend drives one ChatGPT session: the asks of one process run one
@@ -323,16 +360,18 @@ export function createChatgptUseBackend(options: ChatgptUseBackendOptions = {}):
 
   const queued = (
     request: BackendRequest,
-    task: () => Promise<BackendOutcome<BackendResponse>>,
+    task: (program: ProgramHandle) => Promise<BackendOutcome<BackendResponse>>,
   ): Promise<BackendOutcome<BackendResponse>> =>
-    queue.enqueue(request, task, {
+    queue.enqueue(request, () => withProgram(task), {
       onActiveAbort: async () => {
         // The version of the CLI is checked here as well: a cancel that is
         // sent to an unknown program cancels nothing, and the turn of the
         // model keeps the account of ChatGPT against every other run. The
         // check costs one probe of the version, and the version is
         // remembered per program.
-        const compat = await ensureSupportedVersion('cancel');
+        const compat = await withProgram(async (program) =>
+          ensureSupportedVersion(program, 'cancel'),
+        );
         if (compat) return;
         // Best-effort: chatgpt-use supports cancellation; the running CLI may
         // also observe it. We never blindly retry unknown submissions. The
@@ -341,19 +380,22 @@ export function createChatgptUseBackend(options: ChatgptUseBackendOptions = {}):
         // reports the outcome, so the process may not leave while the cancel
         // of the external CLI is still running.
         const session = sessionOf(request);
-        await run(
-          [
-            'cancel',
-            effectiveId(request.requestId),
-            // The cancel waits for the window instead of refusing it: the
-            // abort kills the process of the request first, and the cancel
-            // needs that window to stop the generation behind it.
-            '--busy',
-            'wait',
-            ...(session ? ['--session', session] : []),
-          ],
-          { timeoutMs: CHATGPT_CANCEL_TIMEOUT_MS },
-        ).catch(() => undefined);
+        await withProgram(async (program) =>
+          run(
+            program,
+            [
+              'cancel',
+              effectiveId(request.requestId),
+              // The cancel waits for the window instead of refusing it: the
+              // abort kills the process of the request first, and the cancel
+              // needs that window to stop the generation behind it.
+              '--busy',
+              'wait',
+              ...(session ? ['--session', session] : []),
+            ],
+            { timeoutMs: CHATGPT_CANCEL_TIMEOUT_MS },
+          ).catch(() => undefined),
+        );
       },
     });
 
@@ -367,6 +409,7 @@ export function createChatgptUseBackend(options: ChatgptUseBackendOptions = {}):
    * process when it is over.
    */
   const run = async (
+    program: ProgramHandle,
     args: string[],
     options: {
       /** The whole bound of the process. */
@@ -387,14 +430,17 @@ export function createChatgptUseBackend(options: ChatgptUseBackendOptions = {}):
     orphaned?: boolean;
   }> => {
     try {
-      // The program is the file the backend resolved — the same file whose
+      // The program is the file the backend opened — the same file whose
       // version was checked. The name the caller gave is never handed to the
       // runner again: the program that answers and the program that was
-      // inspected are one program.
-      const result = await runner.run(await resolveProgram(), args, {
+      // inspected are one program. The descriptor of the file is passed to
+      // the runner, so the child starts the file it holds and not the name
+      // that points at it.
+      const result = await runner.run(program.path, args, {
         ...(options.timeoutMs ? { timeoutMs: options.timeoutMs } : {}),
         ...(options.input !== undefined ? { input: options.input } : {}),
         ...(options.signal ? { signal: options.signal } : {}),
+        ...(program.fd !== undefined ? { execFd: program.fd } : {}),
       });
       return {
         stdout: result.stdout,
@@ -479,15 +525,14 @@ export function createChatgptUseBackend(options: ChatgptUseBackendOptions = {}):
   };
 
   /**
-   * The identity of the program the adapter runs.
+   * The identity of a program at a path — the file the path points at.
    *
    * The identity is the file itself: its path, the device and the inode it
    * lives on, its modification time and its size. The inode is what tells an
    * atomic replacement from the file that was there before — a program that
    * was replaced keeps neither its inode nor its modification time.
    */
-  const programIdentity = async (): Promise<string> => {
-    const program = await resolveProgram();
+  const identityOfPath = async (program: string): Promise<string> => {
     try {
       const info = await stat(program);
       return `${program}:${info.dev}:${info.ino}:${info.mtimeMs}:${info.size}`;
@@ -496,13 +541,68 @@ export function createChatgptUseBackend(options: ChatgptUseBackendOptions = {}):
     }
   };
 
+  /**
+   * The program the adapter runs — opened.
+   *
+   * The file is **opened**, and the descriptor is what the child inherits and
+   * starts: the file that answers is the file that was inspected, and a
+   * program that is replaced at its path afterwards does not replace the
+   * program of the run. The identity is read from the open file, so it
+   * describes the file that runs and not the name that points at it.
+   *
+   * The program is opened per operation and released with it: the handle of
+   * one operation is never the handle of another, and a descriptor is never
+   * closed while an operation still needs it.
+   *
+   * A program that cannot be opened is run by its path, and its identity is
+   * read from the path: the guarantee is then the weaker one, and the runner
+   * starts the program by its name.
+   */
+  const openProgram = async (): Promise<ProgramHandle> => {
+    const program = await resolveProgram();
+    const pathIdentity = await identityOfPath(program);
+    if (!supportsFdExec) {
+      return { path: program, identity: pathIdentity, close: async () => {} };
+    }
+    try {
+      const handle = await open(program, 'r');
+      const info = await handle.stat();
+      return {
+        path: program,
+        identity: `${program}:${info.dev}:${info.ino}:${info.mtimeMs}:${info.size}`,
+        fd: handle.fd,
+        file: handle,
+        close: async () => {
+          await handle.close();
+        },
+      };
+    } catch {
+      return { path: program, identity: pathIdentity, close: async () => {} };
+    }
+  };
+
+  /**
+   * Run a task with the program of the CLI open.
+   *
+   * The descriptor is held for the whole operation — every probe and every
+   * run of the operation start the file it holds — and released with it.
+   */
+  const withProgram = async <T>(task: (program: ProgramHandle) => Promise<T>): Promise<T> => {
+    const program = await openProgram();
+    try {
+      return await task(program);
+    } finally {
+      await program.close();
+    }
+  };
+
   const versionCache = new Map<string, Promise<string | null>>();
-  const versionText = async (): Promise<string | null> => {
-    const identity = await programIdentity();
+  const versionText = async (program: ProgramHandle): Promise<string | null> => {
+    const identity = program.identity;
     const cached = versionCache.get(identity);
     if (cached) return cached;
     const pending = (async () => {
-      const result = await run(['--version'], { timeoutMs: 15_000 });
+      const result = await run(program, ['--version'], { timeoutMs: 15_000 });
       if (!inspected(result)) return null;
       const text = `${result.stdout}\n${result.stderr}`.trim();
       return text === '' ? null : text;
@@ -522,9 +622,10 @@ export function createChatgptUseBackend(options: ChatgptUseBackendOptions = {}):
   // envelope including schema statuses and validated structured result).
   const SUPPORTED_VERSION = /^chatgpt-use\s+0\.1\.\d+(?:[+-].*)?$/i;
   const ensureSupportedVersion = async (
+    program: ProgramHandle,
     subcommand: 'ask' | 'resume' | 'cancel' | 'status',
   ): Promise<BackendFailure | undefined> => {
-    const version = await versionText();
+    const version = await versionText(program);
     const firstLine = version?.split('\n')[0]?.trim() ?? '';
     // The version is established, never assumed: a CLI that does not report
     // one is a CLI whose envelope was not verified, and a request that needs a
@@ -550,21 +651,33 @@ export function createChatgptUseBackend(options: ChatgptUseBackendOptions = {}):
     };
   };
 
+  /**
+   * The help of the CLI — remembered per program.
+   *
+   * The help belongs to the program it was read from: a CLI that was replaced
+   * advertises the flags of another CLI, and the help of the old one must not
+   * be used for it. The key of the cache is therefore the identity of the
+   * program and the subcommand.
+   */
   const helpCache = new Map<string, Promise<string | null>>();
-  const helpText = async (subcommand: 'ask' | 'resume' | 'cancel'): Promise<string | null> => {
-    const cached = helpCache.get(subcommand);
+  const helpText = async (
+    program: ProgramHandle,
+    subcommand: 'ask' | 'resume' | 'cancel',
+  ): Promise<string | null> => {
+    const key = `${program.identity}:${subcommand}`;
+    const cached = helpCache.get(key);
     if (cached) return cached;
     const pending = (async () => {
-      const result = await run([subcommand, '--help'], { timeoutMs: 15_000 });
+      const result = await run(program, [subcommand, '--help'], { timeoutMs: 15_000 });
       if (!inspected(result)) return null;
       const text = `${result.stdout}\n${result.stderr}`;
       return text.trim() === '' ? null : text;
     })();
-    helpCache.set(subcommand, pending);
+    helpCache.set(key, pending);
     const help = await pending;
     // Only a successful inspection is remembered: a probe that failed or that
     // timed out is probed again by the next request.
-    if (help === null) helpCache.delete(subcommand);
+    if (help === null) helpCache.delete(key);
     return help;
   };
 
@@ -603,13 +716,14 @@ export function createChatgptUseBackend(options: ChatgptUseBackendOptions = {}):
   };
 
   const ensureFlagsSupported = async (
+    program: ProgramHandle,
     subcommand: 'ask' | 'resume' | 'cancel',
     flags: string[],
   ): Promise<BackendFailure | undefined> => {
     // The version of the CLI is checked for every operation: the envelope of
     // the adapter is written against the line of the CLI, and a request that
     // names no flag of it still reads that envelope.
-    const help = flags.length > 0 ? await helpText(subcommand) : null;
+    const help = flags.length > 0 ? await helpText(program, subcommand) : null;
     if (help) {
       const missing = flags.filter((flag) => !advertisesFlag(help, flag));
       if (missing.length > 0) {
@@ -620,7 +734,7 @@ export function createChatgptUseBackend(options: ChatgptUseBackendOptions = {}):
     // 0.1.x line so we don't silently accept an incompatible JSON/schema
     // envelope. When version is undetermined and help was unavailable, report
     // the actionable "could not read help" diagnostic.
-    const versionFailure = await ensureSupportedVersion(subcommand);
+    const versionFailure = await ensureSupportedVersion(program, subcommand);
     if (versionFailure) return versionFailure;
     if (flags.length === 0) return undefined;
     if (!help) return compatibilityFailure(subcommand, flags, null);
@@ -967,7 +1081,10 @@ export function createChatgptUseBackend(options: ChatgptUseBackendOptions = {}):
     return args;
   };
 
-  const ask = async (request: BackendRequest): Promise<BackendOutcome<BackendResponse>> => {
+  const ask = async (
+    request: BackendRequest,
+    program: ProgramHandle,
+  ): Promise<BackendOutcome<BackendResponse>> => {
     // A conversation the CLI cannot continue is refused: `ask` always opens a
     // new chat, so answering here would silently drop the conversation the
     // caller asked for.
@@ -1048,14 +1165,24 @@ export function createChatgptUseBackend(options: ChatgptUseBackendOptions = {}):
     if (request.chatgptProject) {
       const resolved = await resolveChatgptProject(request.chatgptProject, projectsPath);
       if (!resolved.ok) return { ok: false, failure: resolved.failure };
-      project = resolved.value;
+      // The name of the project is a value of an option as well: it is read
+      // from the configuration of the CLI (`projects.json`), and a name that
+      // starts with a dash would be read as another flag. It is refused before
+      // any process starts, like every other value of an option.
+      try {
+        project = { ...resolved.value, name: safeCliValue('project', resolved.value.name) };
+      } catch (error) {
+        return rejected(error instanceof Error ? error.message : String(error));
+      }
     }
     const id = effectiveId(request.requestId);
     const requiredFlags = [
       ...(session ? ['--session'] : []),
       ...(schema ? ['--output-schema'] : []),
     ];
-    const compat = await ensureFlagsSupported('ask', requiredFlags);
+    // The program of the CLI is opened before the first process of the
+    // operation: every probe and the run itself start the file it holds.
+    const compat = await ensureFlagsSupported(program, 'ask', requiredFlags);
     if (compat) return { ok: false, failure: compat };
     // A prompt that does not fit into one argument of a process travels
     // through the stdin of the CLI: the kernel refuses a bigger argument
@@ -1099,7 +1226,7 @@ export function createChatgptUseBackend(options: ChatgptUseBackendOptions = {}):
       '--',
       throughStdin ? CONTEXT_PROMPT : request.prompt,
     ];
-    const result = await run(args, {
+    const result = await run(program, args, {
       timeoutMs: turnTimeout(request.timeoutMs),
       ...(throughStdin ? { input: request.prompt } : {}),
       ...(request.signal ? { signal: request.signal } : {}),
@@ -1154,7 +1281,10 @@ export function createChatgptUseBackend(options: ChatgptUseBackendOptions = {}):
     return outcome;
   };
 
-  const resume = async (request: BackendRequest): Promise<BackendOutcome<BackendResponse>> => {
+  const resume = async (
+    request: BackendRequest,
+    program: ProgramHandle,
+  ): Promise<BackendOutcome<BackendResponse>> => {
     const id = effectiveId(request.requestId);
     // A resume waits for the reply of the request in the session it was sent
     // in: the session and the schema of the request are kept.
@@ -1209,11 +1339,14 @@ export function createChatgptUseBackend(options: ChatgptUseBackendOptions = {}):
       }
     }
     const resumeFlags = [...(session ? ['--session'] : []), ...(schema ? ['--output-schema'] : [])];
-    const compat = await ensureFlagsSupported('resume', resumeFlags);
+    // The program of the CLI is opened before the first process of the
+    // operation: every probe and the run itself start the file it holds.
+    const compat = await ensureFlagsSupported(program, 'resume', resumeFlags);
     if (compat) return { ok: false, failure: compat };
     // `resume` waits for the reply of the request on the server — the prompt
     // is not sent again.
     const result = await run(
+      program,
       [
         'resume',
         id,
@@ -1295,9 +1428,9 @@ export function createChatgptUseBackend(options: ChatgptUseBackendOptions = {}):
     name: CHATGPT_USE_BACKEND_NAME,
     capabilities: CHATGPT_USE_CAPABILITIES,
 
-    ask: (request) => queued(request, () => ask(request)),
+    ask: (request) => queued(request, (program) => ask(request, program)),
 
-    resume: (request) => queued(request, () => resume(request)),
+    resume: (request) => queued(request, (program) => resume(request, program)),
 
     status: async (requestId: string): Promise<BackendStatus> => {
       const id = effectiveId(requestId);
@@ -1305,9 +1438,13 @@ export function createChatgptUseBackend(options: ChatgptUseBackendOptions = {}):
       // version that is not supported is a receipt whose fields cannot be
       // read, and the state of the request is unknown then — never
       // `submitted`.
-      const compat = await ensureSupportedVersion('status');
+      const compat = await withProgram(async (program) =>
+        ensureSupportedVersion(program, 'status'),
+      );
       if (compat) return { requestId, submission: 'unknown' };
-      const result = await run(['status', id], { timeoutMs: CHATGPT_STATUS_TIMEOUT_MS });
+      const result = await withProgram(async (program) =>
+        run(program, ['status', id], { timeoutMs: CHATGPT_STATUS_TIMEOUT_MS }),
+      );
       if (!result.started) return { requestId, submission: 'unknown' };
       // A cut receipt is not a whole receipt: what it says is unknown.
       if (result.truncated) return { requestId, submission: 'unknown' };
@@ -1350,19 +1487,24 @@ export function createChatgptUseBackend(options: ChatgptUseBackendOptions = {}):
       // The version of the CLI is checked for every operation: the cancel
       // reads the envelope of the CLI like every other operation, and a
       // cancel that is sent to an unknown program cancels nothing.
-      const compat = await ensureFlagsSupported('cancel', session ? ['--session'] : []);
+      const compat = await withProgram(async (program) =>
+        ensureFlagsSupported(program, 'cancel', session ? ['--session'] : []),
+      );
       if (compat) return { ok: false, failure: compat };
-      const result = await run(
-        [
-          'cancel',
-          id,
-          // The cancel waits for the window instead of refusing it: it needs
-          // that window to stop the generation behind the request.
-          '--busy',
-          'wait',
-          ...(session ? ['--session', session] : []),
-        ],
-        { timeoutMs: CHATGPT_CANCEL_TIMEOUT_MS },
+      const result = await withProgram(async (program) =>
+        run(
+          program,
+          [
+            'cancel',
+            id,
+            // The cancel waits for the window instead of refusing it: it needs
+            // that window to stop the generation behind the request.
+            '--busy',
+            'wait',
+            ...(session ? ['--session', session] : []),
+          ],
+          { timeoutMs: CHATGPT_CANCEL_TIMEOUT_MS },
+        ),
       );
       if (!result.started) {
         return { ok: false, failure: { ...UNAVAILABLE, message: result.stderr } };
@@ -1741,9 +1883,9 @@ async function schemaContractOf(schemaPath: string): Promise<SchemaContract | un
     const root = schemaVariantOf(parsed);
     // A boolean schema of JSON Schema: `true` forbids nothing and `false`
     // accepts nothing. A branch that is `true` is carried by every value, and a
-    // branch that is `false` is a constraint nothing satisfies — the schema
-    // is then no schema the CLI can validate.
-    let impossible = false;
+    // branch that is `false` is carried by no value at all — it is no branch
+    // of the group. It does not make the group impossible either: a group that
+    // holds a satisfiable branch beside it is still satisfiable.
     for (const key of ['oneOf', 'anyOf'] as const) {
       const branches = parsed[key];
       if (!Array.isArray(branches)) continue;
@@ -1756,7 +1898,9 @@ async function schemaContractOf(schemaPath: string): Promise<SchemaContract | un
           continue;
         }
         if (branch === false) {
-          impossible = true;
+          // A branch that accepts nothing is never carried by a value: it is
+          // no branch of the group. The group is impossible only when no
+          // satisfiable branch is left.
           continue;
         }
         if (!isRecord(branch)) continue;
@@ -1789,11 +1933,9 @@ async function schemaContractOf(schemaPath: string): Promise<SchemaContract | un
     // schema is invalid, and a request that names it is refused before it is
     // submitted.
     const emptyGroup = groups.find((group) => group.branches.length === 0);
-    const invalid = impossible
-      ? 'a composition of the schema holds a branch that accepts nothing'
-      : emptyGroup
-        ? 'a composition of the schema holds no branch at all'
-        : undefined;
+    const invalid = emptyGroup
+      ? 'a composition of the schema holds no branch it can satisfy'
+      : undefined;
     return {
       ...(root ? { root } : {}),
       groups,

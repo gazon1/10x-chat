@@ -161,7 +161,10 @@ Two request fields of the contract reach the CLI as flags of the request:
   and the attachments (`--file`, `--image`). A model that starts with a dash
   would be read as another flag of the CLI, and a path that starts with one is
   not a file — such a value is refused before any process starts, exactly as
-  the session and the schema are.
+  the session and the schema are. The name of the project (`--project`) is a
+  value of an option as well: it is read from the configuration of the CLI
+  (`~/.chatgpt-use/projects.json`), and a name that starts with a dash would
+  be read as another flag — it is refused before any process starts too.
 - **The session is a context boundary, not a concurrency pool.** Two requests
   with distinct sessions still run one turn at a time on one account: the
   in-process queue is keyed by the **ChatGPT account** and the CLI itself
@@ -216,8 +219,13 @@ Two request fields of the contract reach the CLI as flags of the request:
   the model is not spent on a request no answer can satisfy. The boolean
   schemas of JSON Schema are read as well: a branch that is `true` forbids
   nothing and is carried by every value, and a branch that is `false` accepts
-  nothing — a constraint no value satisfies, so such a schema is no schema
-  the CLI can validate and the request that names it is refused before it is
+  nothing — it is **no branch of the group**, because no value carries it. It
+  does not make the group impossible either: a group that holds a branch that
+  can be satisfied beside it is still satisfiable, and such a schema is a
+  schema the CLI can validate. Only a group that holds **no branch it can
+  satisfy** — every one of its branches is `false`, or it names none — is a
+  constraint nothing satisfies: such a schema is no schema the CLI can
+  validate, and the request that names it is refused before it is
   submitted. A schema that
   describes the value only
   through a conjunction (`allOf`) has no root of its own: every part of it
@@ -293,7 +301,18 @@ Two request fields of the contract reach the CLI as flags of the request:
   different program, and it is probed again. The program that answers is that
   file: the name the caller gave is never handed to the runner again, so the
   program whose version was checked and the program that runs the request are
-  one program. A command that resolves to no file is not remembered: the
+  one program. The file is **opened**, and the run is bound to the open file:
+  on Linux the child inherits the descriptor and starts the file it holds
+  (`/proc/self/fd/3`), so the program that runs is the program that was
+  inspected even when the file at the path is replaced between the inspection
+  and the start — an atomic replacement of the binary cannot slip a program
+  of an unknown version into the request. The identity is read from the open
+  file, not from the path, so it describes the file that runs. A platform
+  without `/proc` starts the program by its path, and the guarantee is the
+  weaker one there. The **help** of the CLI belongs to the program it was
+  read from as well: the cache of the help is keyed by the identity of the
+  program and by the subcommand, so a replaced CLI is asked about its flags
+  again. A command that resolves to no file is not remembered: the
   runner reports that the CLI could not be started, and a CLI that is installed
   later is found then. The check covers `status` and `cancel` as well: a receipt read in
   the envelope of an unsupported CLI is a receipt whose fields cannot be
