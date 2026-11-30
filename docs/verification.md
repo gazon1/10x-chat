@@ -1183,9 +1183,10 @@ round, and every finding of the round has a regression test.
 | The answer of the second probe (MINOR) | **verified (unit)** | the test of the replaced program proves that the answer of the **new** probe is the answer that counts: the replacement reports another version and the request is refused |
 | The version of `resume` (MINOR) | **verified (unit)** | a `resume` of an unsupported CLI is a `rejected` failure with `not_submitted` — nothing is resumed |
 | The emergency cancel of an interrupted request (MINOR) | **verified (unit)** | the cancel of an aborted request checks the version too: a program that is not supported any more cancels nothing |
+| The session and the profile together (MINOR) | **verified (e2e)** | `tests/e2e/cli.e2e.ts` — the session of the command line and the profile of the run are two independent options: neither of them consumes the other, and the profile of the run is the one the command line asked for |
 
 The check set of this round: typecheck, lint (0 errors), knip, test (56 files /
-**1242 tests**), e2e (**33 CLI scenarios**, 10 live scenarios skipped) and build —
+**1242 tests**), e2e (**34 CLI scenarios**, 10 live scenarios skipped) and build —
 all pass. The regression coverage of the round was proved by reverting the
 sources to the head of the round: the new tests of the round fail on it.
 

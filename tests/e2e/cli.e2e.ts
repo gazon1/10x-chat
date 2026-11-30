@@ -635,6 +635,65 @@ it('passes the session of the command line to the backend and to the record', as
   });
 });
 
+it('keeps the session of the command line and the profile of the review together', async () => {
+  // The profile of the run and the session of the command line are two
+  // independent options: neither of them may consume the other, and the
+  // session of the command line wins over the session the profile would name.
+  await withTempHome(async (home) => {
+    const repo = await createReviewRepo();
+    await gitIn(repo, 'remote', 'add', 'origin', 'https://github.com/owner/name.git');
+    const bin = path.join(home, 'bin');
+    const argsLog = path.join(home, 'args.log');
+    try {
+      await mkdir(bin, { recursive: true });
+      await writeFile(path.join(bin, 'chatgpt-use'), FAKE_CHATGPT_USE, 'utf-8');
+      await chmod(path.join(bin, 'chatgpt-use'), 0o755);
+      await writeFile(path.join(bin, 'gh'), FAKE_GH, 'utf-8');
+      await chmod(path.join(bin, 'gh'), 0o755);
+      const env = {
+        TEN_X_CHAT_HOME: home,
+        TEN_X_CHAT_CREDENTIAL_STORAGE: 'file',
+        PATH: `${bin}:${process.env.PATH ?? ''}`,
+        FAKE_CHATGPT_USE_ARGS_LOG: argsLog,
+      };
+
+      const result = await runCli(
+        [
+          'review',
+          '--pr',
+          '42',
+          '--issue',
+          '7',
+          '--chatgpt-session',
+          'e2e-session',
+          '--profile',
+          'quick',
+        ],
+        { ...env, FAKE_REVIEW_FINDINGS: 'none' },
+        undefined,
+        { cwd: repo },
+      );
+
+      // The profile of the run is the one the command line asked for — and it
+      // is a profile that verifies nothing, so the run is not an approval.
+      expect(result.code).toBe(1);
+      expect(result.output).toContain('Profile: quick');
+      // The session of the command line reaches the CLI as its argument.
+      const logged = await readFile(argsLog, 'utf-8');
+      expect(logged).toContain('--session e2e-session');
+      const id = /Run: ([0-9a-f-]{36})/.exec(result.output)?.[1];
+      expect(id).toBeTruthy();
+      const record = JSON.parse(
+        await readFile(path.join(home, 'reviews', id as string, 'review.json'), 'utf-8'),
+      ) as { chatgptSession?: string; profile?: string };
+      expect(record.chatgptSession).toBe('e2e-session');
+      expect(record.profile).toBe('quick');
+    } finally {
+      await rm(repo, { recursive: true, force: true });
+    }
+  });
+});
+
 it('gives a run its own session when the command line names none', async () => {
   await withTempHome(async (home) => {
     const repo = await createReviewRepo();
