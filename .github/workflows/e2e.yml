@@ -1,9 +1,10 @@
 name: E2E (live providers)
 
-# Opt-in. The live scenarios need a browser and a logged-in provider profile,
-# so they never run on a push: a human starts them from the Actions tab.
-# No repository secret is used — the logins live in the browser profile of the
-# runner, not in the repository.
+# Opt-in. The live scenarios need the external CLIs (`chatgpt-use`,
+# `chrome-use`, `notebooklm`) and a logged-in provider, so they never run on
+# a push: a human starts them from the Actions tab.
+# No repository secret is used — the logins live in the profiles of the CLIs
+# on the runner, not in the repository.
 on:
   workflow_dispatch:
     inputs:
@@ -14,10 +15,14 @@ on:
       chatgpt_use:
         description: 'Run the live scenario of the ChatGPT backend (1 = yes, needs chatgpt-use on the runner)'
         required: false
+      notebooklm:
+        description: 'Run the live scenario of the knowledge provider (1 = yes, needs notebooklm on the runner)'
+        required: false
 
 jobs:
   live:
-    # The runner holds the logged-in profiles (~/.10x-chat by default).
+    # The runner holds the logged-in profiles of the CLIs (~/.10x-chat and
+    # ~/.chatgpt-use by default).
     runs-on: [self-hosted, linux, 10x-chat-e2e]
     steps:
       - uses: actions/checkout@v4
@@ -43,4 +48,7 @@ jobs:
           # `1` runs the live scenario of the ChatGPT backend — the runner
           # needs the `chatgpt-use` CLI and a logged-in ChatGPT.
           TEN_X_CHAT_E2E_CHATGPT_USE: ${{ inputs.chatgpt_use }}
+          # `1` runs the live scenario of the knowledge provider — the runner
+          # needs the `notebooklm` CLI and a logged-in account.
+          TEN_X_CHAT_E2E_NOTEBOOKLM: ${{ inputs.notebooklm }}
         run: bun run test:e2e

@@ -157,6 +157,26 @@ export interface BackendRequest {
    */
   chatgptProject?: string;
   /**
+   * The named ChatGPT session the request runs in.
+   *
+   * A session is a named tab of the browser `chatgpt-use` drives: two
+   * sessions keep two conversations apart. It is ChatGPT-only — a backend
+   * without sessions ignores it.
+   *
+   * The name is a trust boundary: it reaches a command line, so the backend
+   * checks it before it is passed on.
+   */
+  chatgptSession?: string;
+  /**
+   * The path of a JSON Schema file the answer has to satisfy.
+   *
+   * The schema is the contract of the answer: the backend asks the provider
+   * for one JSON value and validates it, so the answer of a run is a value
+   * and never JSON scraped out of free text. A backend without structured
+   * output refuses the request.
+   */
+  outputSchemaPath?: string;
+  /**
    * Cancel the request before it starts or while it is waiting in a queue.
    *
    * A backend that queues must not start a request whose signal is already
@@ -274,8 +294,17 @@ export interface AiBackend {
   status(requestId: string): Promise<BackendStatus>;
   /** Continue a request that was cut off — the prompt is not sent again. */
   resume(request: BackendRequest): Promise<BackendOutcome<BackendResponse>>;
-  /** Stop a running request. */
-  cancel(requestId: string): Promise<BackendOutcome<{ cancelled: boolean }>>;
+  /**
+   * Stop a running request.
+   *
+   * The request is optional: a backend that needs the session (or the schema)
+   * of the request reads it there — the caller has it, and a cancel that
+   * loses the session would look for the conversation in the wrong place.
+   */
+  cancel(
+    requestId: string,
+    request?: BackendRequest,
+  ): Promise<BackendOutcome<{ cancelled: boolean }>>;
 }
 
 /** A failure of a backend, as an error. */

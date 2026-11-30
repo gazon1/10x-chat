@@ -1,6 +1,7 @@
 import { mkdir } from 'node:fs/promises';
 import path from 'node:path';
 import chalk from 'chalk';
+import { CHATGPT_DEFAULT_MODEL, CHATGPT_DEFAULT_TIMEOUT_MS } from '../backend/chatgpt-use.js';
 import {
   type AiBackend,
   BackendError,
@@ -15,14 +16,56 @@ import {
 import { plainChatBackend, providerOfBackend } from '../backend/registry.js';
 import { loadConfig } from '../config.js';
 import { getSessionDir } from '../paths.js';
-import { getProvider } from '../providers/index.js';
 import { createSession, saveBundle, saveResponse, updateSession } from '../session/index.js';
-import type { ChatOptions, ProviderName } from '../types.js';
+import type { ChatOptions, GeneratedImage, ProviderName } from '../types.js';
 import { buildBundle } from './bundle.js';
-import { getStoredConversation, resolveConversationContext } from './conversations.js';
 import { resolveAttachPaths } from './files.js';
+import { setInterruptHandler } from './interrupt.js';
 import { chatModel } from './model.js';
-import type { ChatResult } from './orchestrator.js';
+import { chatTimeoutMs } from './timeout.js';
+
+/** The answer of a chat run. */
+export interface ChatResult {
+  sessionId: string;
+  provider: ProviderName;
+  /** The backend that answered the run — a backend run is not a provider run. */
+  backend?: string;
+  response: string;
+  truncated: boolean;
+  durationMs: number;
+  /** Images generated in the response (with local paths if saved). */
+  images?: GeneratedImage[];
+  /** The provider conversation id, when the provider exposes one. */
+  conversationId?: string;
+}
+
+/**
+ * The dependencies of a chat run.
+ *
+ * The backend is the seam: a run without one uses the backend of the provider
+ * — there is no browser path any more.
+ */
+export interface ChatDeps {
+  /** The backend of the run — the one of the provider by default. */
+  backend?: AiBackend;
+}
+
+/**
+ * Run a chat through the backend of its provider.
+ *
+ * ChatGPT is served by the `chatgpt-use` backend: the CLI owns the window of
+ * ChatGPT and the session it runs in. There is no second implementation of the
+ * plain chat — a run that asks for another backend gets that one.
+ */
+export async function runChat(options: ChatOptions, deps: ChatDeps = {}): Promise<ChatResult> {
+  const config = await loadConfig();
+  const provider = options.provider ?? config.defaultProvider;
+  const backend = deps.backend ?? plainChatBackend(provider);
+  if (!backend) {
+    throw new Error(`There is no backend that serves the provider '${provider}'.`);
+  }
+  return runBackendChat(options, backend);
+}
 
 /**
  * Run a chat through the backend contract.
@@ -56,21 +99,6 @@ export async function runBackendChat(
   if (options.attach && options.attach.length > 0 && !backend.capabilities.attachments) {
     throw new Error(`The backend '${backend.name}' does not support attachments.`);
   }
-  // The directory is always created (it is the session's `images/`), so a
-  // caller that asked for images of a backend that produces none would be
-  // told nothing. Checked here, not only in the CLI: the programmatic entry
-  // point is a caller too.
-  if (options.saveImages && !backend.capabilities.imageOutput) {
-    throw new Error(`The backend '${backend.name}' does not support image output.`);
-  }
-  // The browser flags would be ignored by a backend run — a flag that does
-  // nothing is a lie about what the run does.
-  if (options.headed || options.headless || options.profile || options.isolatedProfile) {
-    throw new Error(
-      `The backend '${backend.name}' does not use a browser — ` +
-        'the browser flags (--headed, --headless, --profile, --isolated-profile) do not apply.',
-    );
-  }
   const attachments =
     options.attach && options.attach.length > 0 ? await resolveAttachPaths(options.attach) : [];
 
@@ -79,13 +107,18 @@ export async function runBackendChat(
   }
   // An inherited default model must not be forced onto a backend that has no
   // model selection — only an explicit --model is rejected above. The order is
-  // the one of the browser path (`chatModel`), so the same command line asks
-  // for the same model whichever path answers it: flag → config → provider.
+  // flag → config → the default of the provider.
   const model = backend.capabilities.modelSelection
-    ? chatModel(options.model, config.defaultModel, getProvider(provider).config.defaultModel)
+    ? chatModel(options.model, config.defaultModel, CHATGPT_DEFAULT_MODEL)
     : undefined;
 
-  const timeoutMs = options.timeoutMs ?? config.defaultTimeoutMs;
+  // The timeout of a chat: the flag of the command, then the config file, then
+  // the default of the provider.
+  const timeoutMs = chatTimeoutMs(
+    options.timeoutMs,
+    config.defaultTimeoutMs,
+    CHATGPT_DEFAULT_TIMEOUT_MS,
+  );
   // The ChatGPT Project destination is ChatGPT-only. Other providers ignore it.
   const chatgptProject = provider === 'chatgpt' ? config.chatgptProject : undefined;
   if (chatgptProject && backend.name !== 'chatgpt-use') {
@@ -96,10 +129,6 @@ export async function runBackendChat(
   }
 
   const bundle = await buildBundle({ prompt: options.prompt, files: options.file });
-  // A stored conversation the backend cannot continue is named and dropped:
-  // the run starts a new chat either way, but it says so instead of losing the
-  // conversation silently. It runs for `--provider` and `--backend` alike.
-  await announceUncontinuableConversation(options, provider, backend);
   // The backend answers the run — the session records it, so the history
   // does not claim that a provider answered.
   const session = await createSession(provider, options.prompt, model, backend.name);
@@ -112,9 +141,8 @@ export async function runBackendChat(
   }
 
   // The images of the answer are saved by the backend itself: the downloader
-  // of the browser path needs a page with the cookies. The directory is the
-  // one of the session, as it is without --save-images.
-  const saveDir = options.saveImages ?? path.join(getSessionDir(session.id), 'images');
+  // of the browser path needed a page with the cookies.
+  const saveDir = path.join(getSessionDir(session.id), 'images');
   try {
     await mkdir(saveDir, { recursive: true });
   } catch (error) {
@@ -138,7 +166,6 @@ export async function runBackendChat(
     ...(chatgptProject ? { chatgptProject } : {}),
     saveDir,
     // The timeout of a chat: the flag of the command, then the config file.
-    // The default of a provider does not apply — a backend has its own.
     ...(timeoutMs !== undefined ? { timeoutMs } : {}),
     // A streaming backend writes its answer while it is generated — the
     // same convention the browser providers use.
@@ -152,14 +179,17 @@ export async function runBackendChat(
   let outcome: BackendOutcome<BackendResponse>;
   // An interrupt must reach the backend, or the advertised `cancellation`
   // would only stop the local wait while the request keeps running. The
-  // listener is removed when the run ends for any reason.
-  const cancel = (): void => {
-    if (!backend.capabilities.cancellation) return;
+  // handler is removed when the run ends for any reason.
+  const cancel = async (): Promise<void> => {
     // The run is over anyway: a cancel that cannot reach the backend must not
     // turn an interrupt into a crash.
-    void backend.cancel(request.requestId).catch(() => undefined);
+    await backend.cancel(request.requestId, request).catch(() => undefined);
   };
-  process.once('SIGINT', cancel);
+  // A backend that cannot cancel has nothing to hand the interrupt to: the
+  // command line leaves the process at once.
+  const disposeInterrupt = backend.capabilities.cancellation
+    ? setInterruptHandler(cancel)
+    : () => {};
   try {
     outcome = await backend.ask(request);
   } catch (error) {
@@ -179,7 +209,7 @@ export async function runBackendChat(
     throw error;
   } finally {
     // The request is over: an interrupt now has nothing to cancel.
-    process.removeListener('SIGINT', cancel);
+    disposeInterrupt();
   }
   const durationMs = Date.now() - startTime;
 
@@ -247,40 +277,6 @@ export async function runBackendChat(
     ...(response.conversationId ? { conversationId: response.conversationId } : {}),
     ...(response.images && response.images.length > 0 ? { images: response.images } : {}),
   };
-}
-
-/**
- * Say that a stored conversation cannot be continued.
- *
- * A run without `--new-chat` asks for the conversation of this repository and
- * branch. The backend cannot continue one, so the run starts a new chat — the
- * loss is stated once instead of happening silently.
- *
- * The entry is **not** deleted: `conversations.json` belongs to the browser
- * path, and the same provider still reopens it there (`chat --headed`). A run
- * that cleaned up after itself would take that conversation away from the path
- * that can actually continue it.
- *
- * The cache is a convenience: an unreadable store never fails a chat.
- */
-async function announceUncontinuableConversation(
-  options: ChatOptions,
-  providerName: ProviderName,
-  backend: AiBackend,
-): Promise<void> {
-  if (options.newChat || backend.capabilities.conversationReuse) return;
-  // Only the backend that serves the provider's plain chat looks here. The
-  // browser path still continues the stored conversation of the provider.
-  if (plainChatBackend(providerName)?.name !== backend.name) return;
-  const context = await resolveConversationContext();
-  const stored = await getStoredConversation(context, providerName).catch(() => undefined);
-  if (!stored) return;
-  console.log(
-    chalk.dim(
-      `The backend '${backend.name}' cannot continue the chat ${stored.id} — starting a new one. ` +
-        'The browser path (--headed) still reuses it.',
-    ),
-  );
 }
 
 /**

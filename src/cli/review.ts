@@ -2,6 +2,7 @@ import chalk from 'chalk';
 import { Command } from 'commander';
 import { getBackend, listBackends, providerOfBackend } from '../backend/index.js';
 import { loadConfig } from '../config.js';
+import { interruptExitCode, setInterruptHandler } from '../core/interrupt.js';
 import { inspectReviewCatalog, ReviewCatalogError } from '../pipeline/catalog.js';
 import { DEFAULT_REVIEW_PROFILE, gateOf, resolveCatalogProfile } from '../pipeline/profiles.js';
 import { runReviewPipeline } from '../pipeline/review.js';
@@ -44,6 +45,10 @@ export function createReviewCommand(): Command {
         `(~/.10x-chat/review/profiles) — default: ${DEFAULT_REVIEW_PROFILE}`,
     )
     .option('--timeout <ms>', 'The timeout of a request, in milliseconds')
+    .option(
+      '--chatgpt-session <name>',
+      'The ChatGPT session of the run (default: one session of its own for the Issue)',
+    )
     .option('--out <file>', 'Write the report to a file as well')
     .action(async (options) => {
       const backendName = (options.backend as string | undefined) ?? 'chatgpt-use';
@@ -156,10 +161,24 @@ export function createReviewCommand(): Command {
         return value;
       })();
 
+      // A Ctrl+C must cancel the request of the backend: the external CLI
+      // would keep it running and hold the account of ChatGPT against every
+      // other run.
+      const interrupt = new AbortController();
+      // The end of the run: the interrupt waits for it, so the cancel of the
+      // request reaches the CLI before the process leaves. The backend waits
+      // for the cancel before it reports the outcome of the request — the
+      // run cannot end before the cancel is over.
+      let settled: Promise<void> = Promise.resolve();
+      const disposeInterrupt = setInterruptHandler(async () => {
+        interrupt.abort();
+        await settled;
+      });
+
       try {
         const config = await loadConfig();
         const chatgptProject = provider === 'chatgpt' ? config.chatgptProject : undefined;
-        const run = await runReviewPipeline({
+        const runPromise = runReviewPipeline({
           backend,
           target: {
             cwd: process.cwd(),
@@ -171,11 +190,18 @@ export function createReviewCommand(): Command {
           ...(options.model ? { model: options.model as string } : {}),
           ...(timeoutMs !== undefined ? { timeoutMs } : {}),
           ...(chatgptProject ? { chatgptProject } : {}),
+          ...(options.chatgptSession ? { chatgptSession: options.chatgptSession as string } : {}),
           ...(provider ? { provider } : {}),
           profile,
           catalog,
           backendLabel: provider ? `${backendName} (${provider})` : backendName,
+          signal: interrupt.signal,
         });
+        settled = runPromise.then(
+          () => undefined,
+          () => undefined,
+        );
+        const run = await runPromise;
 
         console.log(run.report);
         console.log(chalk.dim(`Run: ${run.id}`));
@@ -184,6 +210,14 @@ export function createReviewCommand(): Command {
           const { writeFile } = await import('node:fs/promises');
           await writeFile(options.out as string, run.report, 'utf-8');
           console.log(chalk.dim(`Report: ${options.out}`));
+        }
+
+        // An interrupted review leaves with the code of the signal: it was
+        // stopped, not judged. The cancel of the request is over by now — the
+        // backend waits for it before it reports the outcome.
+        if (interrupt.signal.aborted) {
+          console.error(chalk.red('The review was interrupted.'));
+          process.exit(interruptExitCode() ?? 130);
         }
 
         // A review that could not collect its context, or whose reviewer or
@@ -207,10 +241,16 @@ export function createReviewCommand(): Command {
           process.exit(1);
         }
       } catch (error) {
+        if (interrupt.signal.aborted) {
+          console.error(chalk.red('The review was interrupted.'));
+          process.exit(interruptExitCode() ?? 130);
+        }
         console.error(
           chalk.red(`Error: ${error instanceof Error ? error.message : String(error)}`),
         );
         process.exit(1);
+      } finally {
+        disposeInterrupt();
       }
     });
 

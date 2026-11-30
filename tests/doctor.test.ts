@@ -1,0 +1,383 @@
+import { mkdtemp, writeFile } from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
+import { beforeAll, describe, expect, it } from 'vitest';
+import type { ProcessRunner } from '../src/backend/process-runner.js';
+import { type DoctorCheck, isVersionSupported, runDoctor } from '../src/core/doctor.js';
+
+interface Call {
+  command: string;
+  args: string[];
+}
+
+/** The answer of a CLI: a text on stdout, nothing else. */
+function ok(
+  stdout: string,
+  stderr = '',
+  code = 0,
+): {
+  code: number;
+  stdout: string;
+  stderr: string;
+  timedOut: boolean;
+} {
+  return { code, stdout, stderr, timedOut: false };
+}
+
+/** The versions of the CLIs that 10x-chat was tested with. */
+const VERSIONS: Record<string, string> = {
+  'chatgpt-use': 'chatgpt-use 0.1.0',
+  'chrome-use': 'chrome-use 1.5.296\nreport bugs / rough edges: https://example.invalid',
+  notebooklm: 'NotebookLM CLI, version 0.8.6 (956400aa)',
+};
+
+/** The help of the commands of chatgpt-use that 10x-chat uses. */
+const CHATGPT_USE_HELP = `
+      --json
+      --request-id <ID>
+      --busy <BUSY>
+      --session <SESSION>
+      --output-schema <FILE>
+      --project <PROJECT>
+      --model <MODEL>
+      --timeout <TIMEOUT>
+      --stdin
+      --no-stdin
+      --file <FILES>
+      --image <IMAGES>
+`;
+
+/** The help of the commands of notebooklm that 10x-chat uses. */
+const NOTEBOOKLM_HELP = `
+      --json
+      --test
+      --passive
+`;
+
+/** The answer of the browser listing of chrome-use. */
+const BROWSERS = JSON.stringify({
+  data: { browsers: [{ name: 'Work', connected: true, default: true }] },
+  success: true,
+});
+
+/** The answer of the passive auth probe of notebooklm. */
+const AUTH_OK = JSON.stringify({ status: 'ok', profile: 'default' });
+
+/** The answer of a failed auth probe of notebooklm. */
+const AUTH_ERROR = JSON.stringify({
+  status: 'error',
+  details: { error: 'Token fetch failed: the account is not logged in.' },
+});
+
+interface FakeOptions {
+  /** The CLIs that are not installed. */
+  missing?: string[];
+  /** The version of a CLI — the tested one by default. */
+  versions?: Record<string, string>;
+  /** The help of a command — `command subcommand` is the key. */
+  help?: Record<string, string>;
+  /** The exit code of a help call that failed — `command subcommand` is the key. */
+  helpExit?: Record<string, number>;
+  /** The exit code of a `--version` call that failed — the command is the key. */
+  versionExit?: Record<string, number>;
+  /** The help calls that did not answer in time — `command subcommand` is the key. */
+  helpTimeout?: string[];
+  /** The answer of `chrome-use browsers --json`. */
+  browsers?: string;
+  /** The answer of the auth probe of notebooklm. */
+  auth?: string;
+}
+
+/** A runner that answers like the CLIs of a healthy machine. */
+function fakeRunner(options: FakeOptions = {}): { runner: ProcessRunner; calls: Call[] } {
+  const calls: Call[] = [];
+  const runner: ProcessRunner = {
+    run: async (command, args) => {
+      calls.push({ command, args });
+      if (options.missing?.includes(command)) {
+        const error = new Error(`spawn ${command} ENOENT`) as NodeJS.ErrnoException;
+        error.code = 'ENOENT';
+        error.syscall = `spawn ${command}`;
+        throw error;
+      }
+      if (args[0] === '--version') {
+        return ok(
+          options.versions?.[command] ?? VERSIONS[command] ?? '',
+          '',
+          options.versionExit?.[command] ?? 0,
+        );
+      }
+      if (args.at(-1) === '--help') {
+        const key = `${command} ${args[0]}`;
+        const help =
+          options.help?.[key] ?? (command === 'chatgpt-use' ? CHATGPT_USE_HELP : NOTEBOOKLM_HELP);
+        if (options.helpTimeout?.includes(key)) {
+          return { code: null, stdout: help, stderr: '', timedOut: true };
+        }
+        return ok(help, '', options.helpExit?.[key] ?? 0);
+      }
+      if (command === 'chrome-use' && args[0] === 'browsers') {
+        return ok(options.browsers ?? BROWSERS);
+      }
+      if (command === 'notebooklm' && args[0] === 'auth') {
+        return ok(options.auth ?? AUTH_OK);
+      }
+      throw new Error(`unexpected call: ${command} ${args.join(' ')}`);
+    },
+  };
+  return { runner, calls };
+}
+
+/** The check of an integration. */
+function checkOf(report: { checks: DoctorCheck[] }, id: string): DoctorCheck {
+  const check = report.checks.find((entry) => entry.id === id);
+  if (!check) throw new Error(`no check '${id}' in ${report.checks.map((c) => c.id).join(', ')}`);
+  return check;
+}
+
+/**
+ * The token file of `chatgpt-use`.
+ *
+ * The check of the token reads a file — a test points it at a file of its own,
+ * so the check does not depend on the machine it runs on.
+ */
+let tokenPath = '';
+let tokenDir = '';
+
+beforeAll(async () => {
+  tokenDir = await mkdtemp(path.join(os.tmpdir(), 'ten-x-chat-doctor-'));
+  tokenPath = path.join(tokenDir, 'auth.json');
+  await writeFile(tokenPath, JSON.stringify({ token: 'a-token', v: 1 }), { mode: 0o600 });
+});
+
+describe('the doctor of 10x-chat', () => {
+  it('passes on a healthy machine', async () => {
+    const { runner } = fakeRunner();
+
+    const report = await runDoctor({ runner, chatgptTokenPath: tokenPath });
+
+    expect(report.ok).toBe(true);
+    expect(report.checks.length).toBeGreaterThan(0);
+    expect(report.checks.every((check) => check.status === 'ok')).toBe(true);
+  });
+
+  it('never sends a prompt and never touches a notebook', async () => {
+    const { runner, calls } = fakeRunner();
+
+    await runDoctor({ runner, chatgptTokenPath: tokenPath });
+
+    // No turn of a model, no mutation of a notebook: the doctor only reads.
+    expect(
+      calls.some(
+        (call) =>
+          call.command === 'chatgpt-use' && call.args[0] === 'ask' && !call.args.includes('--help'),
+      ),
+    ).toBe(false);
+    expect(
+      calls.some(
+        (call) =>
+          call.command === 'notebooklm' &&
+          ['create', 'source'].includes(call.args[0] ?? '') &&
+          !call.args.includes('--help'),
+      ),
+    ).toBe(false);
+    // The login of notebooklm is probed passively — the probe writes nothing.
+    const auth = calls.find(
+      (call) => call.command === 'notebooklm' && call.args.includes('--passive'),
+    );
+    expect(auth?.args).toContain('--passive');
+  });
+
+  it('reports a token of chatgpt-use that is not there', async () => {
+    // The CLI is installed and Chrome is connected, but `chatgpt-use init`
+    // never ran: every request of the backend fails with a login error.
+    const { runner } = fakeRunner();
+
+    const report = await runDoctor({
+      runner,
+      chatgptTokenPath: path.join(tokenDir, 'nothing-here.json'),
+    });
+
+    const check = checkOf(report, 'chatgpt-use:auth');
+    expect(check.status).toBe('unauthenticated');
+    expect(check.hint).toContain('10x-chat login');
+    expect(report.ok).toBe(false);
+  });
+
+  it('reports a token file of chatgpt-use that cannot be read', async () => {
+    const broken = path.join(tokenDir, 'broken.json');
+    await writeFile(broken, 'not json at all');
+    const { runner } = fakeRunner();
+
+    const report = await runDoctor({ runner, chatgptTokenPath: broken });
+
+    expect(checkOf(report, 'chatgpt-use:auth').status).toBe('malformed');
+  });
+
+  it('reports a token file of chatgpt-use that holds no token', async () => {
+    const empty = path.join(tokenDir, 'empty.json');
+    await writeFile(empty, JSON.stringify({ v: 1 }));
+    const { runner } = fakeRunner();
+
+    const report = await runDoctor({ runner, chatgptTokenPath: empty });
+
+    expect(checkOf(report, 'chatgpt-use:auth').status).toBe('unauthenticated');
+  });
+
+  it('reports a missing executable', async () => {
+    const { runner } = fakeRunner({ missing: ['chatgpt-use'] });
+
+    const report = await runDoctor({ runner, chatgptTokenPath: tokenPath });
+
+    expect(report.ok).toBe(false);
+    const check = checkOf(report, 'chatgpt-use');
+    expect(check.status).toBe('missing');
+    expect(check.hint).toContain('chatgpt-use');
+  });
+
+  it('reports a version outside the supported range', async () => {
+    const { runner } = fakeRunner({ versions: { 'chatgpt-use': 'chatgpt-use 9.9.9' } });
+
+    const report = await runDoctor({ runner, chatgptTokenPath: tokenPath });
+
+    const check = checkOf(report, 'chatgpt-use');
+    expect(check.status).toBe('unsupported');
+    expect(check.version).toBe('9.9.9');
+  });
+
+  it('reports a version that cannot be read', async () => {
+    const { runner } = fakeRunner({ versions: { 'chatgpt-use': 'chatgpt-use (no version here)' } });
+
+    const report = await runDoctor({ runner, chatgptTokenPath: tokenPath });
+
+    expect(checkOf(report, 'chatgpt-use').status).toBe('malformed');
+  });
+
+  it('reports a version the CLI printed but then failed', async () => {
+    // A banner is not the health of an executable: the exit code is.
+    const { runner } = fakeRunner({ versionExit: { 'chatgpt-use': 1 } });
+
+    const report = await runDoctor({ runner, chatgptTokenPath: tokenPath });
+
+    const check = checkOf(report, 'chatgpt-use');
+    expect(check.status).toBe('malformed');
+    expect(check.detail).toContain('exit code 1');
+  });
+
+  it('reports a flag the CLI does not know any more', async () => {
+    const { runner } = fakeRunner({
+      help: { 'chatgpt-use ask': '--json\n--request-id <ID>\n--busy <BUSY>' },
+    });
+
+    const report = await runDoctor({ runner, chatgptTokenPath: tokenPath });
+
+    const check = checkOf(report, 'chatgpt-use:ask');
+    expect(check.status).toBe('unsupported');
+    expect(check.detail).toContain('--session');
+    expect(check.detail).toContain('--output-schema');
+  });
+
+  it('does not read the flag of another option as the flag itself', async () => {
+    // A flag is a whole option name: `--busy-timeout` does not promise
+    // `--busy`, and `--no-stdin` does not promise `--stdin`.
+    const { runner } = fakeRunner({
+      help: { 'chatgpt-use ask': '--json\n--no-stdin\n--busy-timeout <MS>\n' },
+    });
+
+    const report = await runDoctor({ runner, chatgptTokenPath: tokenPath });
+
+    const check = checkOf(report, 'chatgpt-use:ask');
+    expect(check.status).toBe('unsupported');
+    expect(check.detail).toContain('--stdin');
+    expect(check.detail).toContain('--busy');
+    // The option that is really there is not reported as missing.
+    expect(check.detail).not.toContain('--no-stdin');
+  });
+
+  it('reports a flag of the resume that the CLI does not know any more', async () => {
+    // The resume of 10x-chat carries the model and the bound of the turn of
+    // the request: a CLI that does not know them cannot run it.
+    const { runner } = fakeRunner({
+      help: { 'chatgpt-use resume': '--session <SESSION>\n--output-schema <FILE>\n--busy <BUSY>' },
+    });
+
+    const report = await runDoctor({ runner, chatgptTokenPath: tokenPath });
+
+    const check = checkOf(report, 'chatgpt-use:resume');
+    expect(check.status).toBe('unsupported');
+    expect(check.detail).toContain('--model');
+    expect(check.detail).toContain('--timeout');
+  });
+
+  it('reports a command whose help failed', async () => {
+    // The help was printed, but the command failed: the flags are not a
+    // contract the CLI keeps.
+    const { runner } = fakeRunner({ helpExit: { 'chatgpt-use ask': 2 } });
+
+    const report = await runDoctor({ runner, chatgptTokenPath: tokenPath });
+
+    const check = checkOf(report, 'chatgpt-use:ask');
+    expect(check.status).toBe('unsupported');
+    expect(check.detail).toContain('exit code 2');
+  });
+
+  it('reports a command whose help did not answer', async () => {
+    const { runner } = fakeRunner({ helpTimeout: ['chatgpt-use ask'] });
+
+    const report = await runDoctor({ runner, chatgptTokenPath: tokenPath });
+
+    const check = checkOf(report, 'chatgpt-use:ask');
+    expect(check.status).toBe('unreachable');
+  });
+
+  it('reports a notebooklm that is not logged in', async () => {
+    const { runner } = fakeRunner({ auth: AUTH_ERROR });
+
+    const report = await runDoctor({ runner, chatgptTokenPath: tokenPath });
+
+    const check = checkOf(report, 'notebooklm:auth');
+    expect(check.status).toBe('unauthenticated');
+    expect(check.detail).toContain('not logged in');
+  });
+
+  it('reports a Chrome that is not connected', async () => {
+    const { runner } = fakeRunner({
+      browsers: JSON.stringify({ data: { browsers: [{ name: 'Work', connected: false }] } }),
+    });
+
+    const report = await runDoctor({ runner, chatgptTokenPath: tokenPath });
+
+    expect(checkOf(report, 'chrome').status).toBe('unreachable');
+  });
+
+  it('reports an answer of the CLI that cannot be read', async () => {
+    const { runner } = fakeRunner({ browsers: 'not json at all' });
+
+    const report = await runDoctor({ runner, chatgptTokenPath: tokenPath });
+
+    expect(checkOf(report, 'chrome').status).toBe('malformed');
+  });
+
+  it('skips the Chrome check when it is asked to', async () => {
+    const { runner, calls } = fakeRunner();
+
+    const report = await runDoctor({ runner, skipChrome: true, chatgptTokenPath: tokenPath });
+
+    expect(report.checks.some((check) => check.id === 'chrome')).toBe(false);
+    expect(calls.some((call) => call.args[0] === 'browsers')).toBe(false);
+  });
+});
+
+describe('the supported versions of the external CLIs', () => {
+  it('holds a version inside the range', () => {
+    expect(isVersionSupported('0.1.0', '>=0.1.0 <0.2.0')).toBe(true);
+    expect(isVersionSupported('0.1.7', '>=0.1.0 <0.2.0')).toBe(true);
+    expect(isVersionSupported('1.5.296', '>=1.5.0 <1.6.0')).toBe(true);
+  });
+
+  it('refuses a version outside the range', () => {
+    expect(isVersionSupported('0.2.0', '>=0.1.0 <0.2.0')).toBe(false);
+    expect(isVersionSupported('0.0.9', '>=0.1.0 <0.2.0')).toBe(false);
+    expect(isVersionSupported('1.6.0', '>=1.5.0 <1.6.0')).toBe(false);
+  });
+});

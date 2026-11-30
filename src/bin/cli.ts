@@ -2,34 +2,26 @@
 
 import chalk from 'chalk';
 import { Command } from 'commander';
-import { cleanupBrowserOnProcessExit } from '../browser/manager.js';
 import { createChatCommand } from '../cli/chat.js';
 import { createConfigCommand } from '../cli/config.js';
-import { createDaemonCommand } from '../cli/daemon.js';
-import { createDelegateCommand } from '../cli/delegate.js';
-import { createHistoryCommand } from '../cli/history.js';
-import { createImageCommand } from '../cli/image.js';
+import { createDoctorCommand } from '../cli/doctor.js';
 import { createKnowledgeCommand } from '../cli/knowledge.js';
 import { createLoginCommand } from '../cli/login.js';
-import { createMigrateCommand } from '../cli/migrate.js';
-import { createResearchCommand } from '../cli/research.js';
 import { createReviewCommand } from '../cli/review.js';
 import { createSecretsCommand } from '../cli/secrets.js';
 import { createSkillCommand } from '../cli/skill.js';
 import { createSessionCommand, createStatusCommand } from '../cli/status.js';
 import { createWorkflowCommand } from '../cli/workflow.js';
+import { installInterruptHandlers } from '../core/interrupt.js';
 import { getPackageVersion } from '../version.js';
 
-// Clean up browser resources this process owns on unexpected exit. The shared
-// daemon is stopped only through its safety barrier, so another invocation's
-// session is never terminated.
 const cleanupAndExit = (code: number) => {
-  cleanupBrowserOnProcessExit()
-    .catch(() => {})
-    .finally(() => process.exit(code));
+  process.exit(code);
 };
-process.on('SIGINT', () => cleanupAndExit(130));
-process.on('SIGTERM', () => cleanupAndExit(143));
+// An interrupt ends the process — but a request that is running must be
+// cancelled in the backend first, or the external CLI keeps it running and
+// holds the account of ChatGPT against every other run.
+installInterruptHandlers();
 process.on('uncaughtException', (err) => {
   console.error(chalk.red(err instanceof Error ? err.message : String(err)));
   cleanupAndExit(1);
@@ -42,16 +34,13 @@ const program = new Command();
 
 program
   .name('10x-chat')
-  .description('Chat with web AI agents (ChatGPT) via browser automation')
+  .description('Chat with web AI agents (ChatGPT) through the chatgpt-use backend')
   .version(version);
 
 program.addCommand(createLoginCommand());
 program.addCommand(createChatCommand());
-program.addCommand(createDelegateCommand());
-program.addCommand(createHistoryCommand());
-program.addCommand(createImageCommand());
+program.addCommand(createDoctorCommand());
 program.addCommand(createKnowledgeCommand());
-program.addCommand(createResearchCommand());
 program.addCommand(createReviewCommand());
 program.addCommand(createWorkflowCommand());
 program.addCommand(createStatusCommand());
@@ -59,8 +48,6 @@ program.addCommand(createSessionCommand());
 program.addCommand(createConfigCommand());
 program.addCommand(createSecretsCommand());
 program.addCommand(createSkillCommand());
-program.addCommand(createMigrateCommand());
-program.addCommand(createDaemonCommand());
 
 program.parseAsync(process.argv).catch((error) => {
   console.error(chalk.red(error instanceof Error ? error.message : String(error)));

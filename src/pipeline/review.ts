@@ -1,4 +1,4 @@
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { constants } from 'node:fs';
 import type { FileHandle } from 'node:fs/promises';
 import { chmod, link, lstat, mkdir, open, rename, rm, writeFile } from 'node:fs/promises';
@@ -78,6 +78,40 @@ const NO_FOLLOW = process.platform === 'win32' ? 0 : constants.O_NOFOLLOW;
 
 export const REQUIREMENTS_STEP_IDS = [CHECK_REQUIREMENTS_STEP, UPDATE_REQUIREMENTS_STEP] as const;
 
+/**
+ * The longest session name the CLI of ChatGPT accepts.
+ *
+ * The name reaches the command line of `chatgpt-use`, which takes at most 64
+ * characters. A longer name is refused by the CLI, and a refused session is a
+ * refused request.
+ */
+const MAX_SESSION_NAME_LENGTH = 64;
+
+/**
+ * The name of the ChatGPT session of an Issue.
+ *
+ * The session is a group of tabs of the browser `chatgpt-use` drives: one
+ * session per Issue keeps the conversations of two Issues apart, and every
+ * stage of one Issue of one run shares it.
+ *
+ * The name is derived from the run and the Issue, so two runs of one Issue
+ * never share a session and two Issues of one run never share one. A run id
+ * that is not a plain name is hashed, and a name that does not fit the
+ * session name of the CLI is hashed too: the name has to fit.
+ */
+export function sessionForIssue(runId: string, issue: number | undefined): string | undefined {
+  if (issue === undefined) return undefined;
+  const digest = createHash('sha256').update(runId).digest('hex').slice(0, 16);
+  const safe = /^[A-Za-z0-9-]{1,36}$/.test(runId) ? runId : digest;
+  const name = `10x-review-${safe}-i${issue}`;
+  // The name has to fit the session name of the CLI: a long run id and a
+  // long Issue number can make it longer than the CLI accepts, and a name
+  // the CLI refuses is a refused request. The hashed run id is short enough
+  // for every Issue number.
+  if (name.length <= MAX_SESSION_NAME_LENGTH) return name;
+  return `10x-review-${digest}-i${issue}`;
+}
+
 /** What the pipeline needs to run a review. */
 export interface ReviewPipelineOptions {
   /** The backend that answers — never a provider, never a browser. */
@@ -116,6 +150,14 @@ export interface ReviewPipelineOptions {
    * Only ChatGPT backends use it; others reject it at the request boundary.
    */
   chatgptProject?: string;
+  /**
+   * The ChatGPT session of the run — the tab the conversations of the Issue
+   * live in.
+   *
+   * The default is a session of its own for the Issue of the run; an explicit
+   * name of the caller wins.
+   */
+  chatgptSession?: string;
   /**
    * The cost/coverage profile — `standard` (the full review) when absent.
    *
@@ -581,6 +623,8 @@ async function verifyCandidates(options: {
   model?: string;
   timeoutMs?: number;
   chatgptProject?: string;
+  /** The session of the run — the verification happens in the session of the Issue. */
+  chatgptSession?: string;
   /** Abort the verification: queued work must not start after abort. */
   signal?: AbortSignal;
   /** The clock of the run — the bounds and the duration of the stage. */
@@ -747,6 +791,7 @@ async function verifyCandidates(options: {
     ...(options.model ? { model: options.model } : {}),
     ...(options.timeoutMs !== undefined ? { timeoutMs: options.timeoutMs } : {}),
     ...(options.chatgptProject ? { chatgptProject: options.chatgptProject } : {}),
+    ...(options.chatgptSession ? { chatgptSession: options.chatgptSession } : {}),
     ...(options.signal ? { signal: options.signal } : {}),
   };
 
@@ -958,6 +1003,7 @@ async function runReviewerStage(
     ...(options.model ? { model: options.model } : {}),
     ...(options.timeoutMs !== undefined ? { timeoutMs: options.timeoutMs } : {}),
     ...(options.chatgptProject ? { chatgptProject: options.chatgptProject } : {}),
+    ...(options.chatgptSession ? { chatgptSession: options.chatgptSession } : {}),
     ...(options.signal ? { signal: options.signal } : {}),
   };
   let outcome: BackendOutcome<BackendResponse>;
@@ -1101,6 +1147,7 @@ async function runVerificationStage(
     ...(run.options.model ? { model: run.options.model } : {}),
     ...(run.options.timeoutMs !== undefined ? { timeoutMs: run.options.timeoutMs } : {}),
     ...(run.options.chatgptProject ? { chatgptProject: run.options.chatgptProject } : {}),
+    ...(run.options.chatgptSession ? { chatgptSession: run.options.chatgptSession } : {}),
     ...(run.options.signal ? { signal: run.options.signal } : {}),
     now: run.now,
   });
@@ -1164,6 +1211,7 @@ async function runAssessmentStage(stage: ResolvedAssessmentStage, run: StageRun)
     ...(options.model ? { model: options.model } : {}),
     ...(options.timeoutMs !== undefined ? { timeoutMs: options.timeoutMs } : {}),
     ...(options.chatgptProject ? { chatgptProject: options.chatgptProject } : {}),
+    ...(options.chatgptSession ? { chatgptSession: options.chatgptSession } : {}),
     ...(options.signal ? { signal: options.signal } : {}),
     now: run.now,
   });
@@ -1324,6 +1372,14 @@ async function executeStages(
 export async function runReviewPipeline(options: ReviewPipelineOptions): Promise<ReviewRun> {
   const { backend, target } = options;
   const runId = options.runId ?? randomUUID();
+  // The session of the run: one session per Issue, so the conversations of
+  // two Issues never share a tab. An explicit session of the caller wins, and
+  // a run without an Issue uses the shared session of the CLI.
+  const chatgptSession = options.chatgptSession ?? sessionForIssue(runId, target.issue);
+  const effectiveOptions: ReviewPipelineOptions = {
+    ...options,
+    ...(chatgptSession ? { chatgptSession } : {}),
+  };
   const now = options.now ?? Date.now;
   const startedAt = new Date(now()).toISOString();
   const steps: StepOutcome[] = [];
@@ -1444,7 +1500,7 @@ export async function runReviewPipeline(options: ReviewPipelineOptions): Promise
   // handler the application registered for its kind, and the stages a profile
   // omits keep their id in the record.
   const state: StageRun = {
-    options,
+    options: effectiveOptions,
     runId,
     now,
     steps,
@@ -1520,6 +1576,7 @@ export async function runReviewPipeline(options: ReviewPipelineOptions): Promise
       ...(options.provider ? { provider: options.provider } : {}),
       ...(options.model ? { model: options.model } : {}),
     },
+    ...(chatgptSession ? { chatgptSession } : {}),
     startedAt,
     finishedAt: new Date(now()).toISOString(),
   };
@@ -1606,6 +1663,8 @@ async function assessImprovements(options: {
   model?: string;
   timeoutMs?: number;
   chatgptProject?: string;
+  /** The session of the run — the assessment happens in the session of the Issue. */
+  chatgptSession?: string;
   signal?: AbortSignal;
   /** The clock of the run — the duration of the assessment. */
   now: Clock;
@@ -1653,6 +1712,7 @@ async function assessImprovements(options: {
         ...(options.model ? { model: options.model } : {}),
         ...(options.timeoutMs !== undefined ? { timeoutMs: options.timeoutMs } : {}),
         ...(options.chatgptProject ? { chatgptProject: options.chatgptProject } : {}),
+        ...(options.chatgptSession ? { chatgptSession: options.chatgptSession } : {}),
         ...(options.signal ? { signal: options.signal } : {}),
       });
     } catch (error) {

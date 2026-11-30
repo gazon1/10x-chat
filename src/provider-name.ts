@@ -1,9 +1,4 @@
-import type { Provider, ProviderName } from '../types.js';
-import { CHATGPT_CONFIG, chatgptActions } from './chatgpt.js';
-
-const PROVIDERS: Record<ProviderName, Provider> = {
-  chatgpt: { config: CHATGPT_CONFIG, actions: chatgptActions },
-};
+import type { ProviderName } from './types.js';
 
 /**
  * The chat provider this build supports — the target of a migration from a
@@ -11,23 +6,21 @@ const PROVIDERS: Record<ProviderName, Provider> = {
  */
 export const SUPPORTED_PROVIDER: ProviderName = 'chatgpt';
 
-/** Get a provider by name, throws if not found. */
-export function getProvider(name: ProviderName): Provider {
-  if (!Object.hasOwn(PROVIDERS, name)) {
-    const available = Object.keys(PROVIDERS).join(', ');
-    throw new Error(`Unknown provider "${name}". Available: ${available}`);
-  }
-  return PROVIDERS[name];
-}
-
-/** List all registered provider names. */
+/**
+ * The names of the supported providers.
+ *
+ * The name is the identity of a provider in the config file and in the
+ * persisted sessions. The implementation of a provider is not here: ChatGPT is
+ * served by its backend (`src/backend/chatgpt-use.ts`) and there is no browser
+ * path any more.
+ */
 export function listProviders(): ProviderName[] {
-  return Object.keys(PROVIDERS) as ProviderName[];
+  return [SUPPORTED_PROVIDER];
 }
 
-/** Check if a string is a valid provider name. */
+/** Check if a string is the name of a supported provider. */
 export function isValidProvider(name: string): name is ProviderName {
-  return Object.hasOwn(PROVIDERS, name);
+  return name === SUPPORTED_PROVIDER;
 }
 
 /**

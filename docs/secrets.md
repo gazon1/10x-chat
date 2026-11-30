@@ -1,6 +1,6 @@
 # Secrets
 
-The secrets store keeps the credentials of the proxy — **out of `config.json`,
+The secrets store keeps the credentials of the user — **out of `config.json`,
 out of the command line, out of the logs and out of the session files**.
 
 The store has two backends:
@@ -122,7 +122,7 @@ by the other processes of the machine.
 The platform limits:
 
 - **Linux is the supported platform** — for the whole project, not only for the
-  keyring. The lock that guards this store (and the browser profiles) is an
+  keyring. The lock that guards this store is an
   **abstract unix socket**: only the kernel of Linux provides one, so on macOS
   and Windows every command that touches the store fails with `The lock of
   10x-chat is an abstract unix socket — it works on Linux only.`
@@ -182,24 +182,20 @@ or read them out of the keyring with `secret-tool` first.
 
 ## The proxy
 
-The proxy itself is configured in the config file (the section `proxy`: the
-server, the switch and the bypass list — see
-[config-contract.md](config-contract.md)); only its **credentials** are
-secrets. They are two secrets of the store with fixed names:
+The proxy of the browser runtime is gone with the runtime
+([external-clis.md](external-clis.md)). Its two secrets are still **decoded**
+by the store — an old secrets file must not become "corrupt" because of an
+upgrade — but **nothing reads them any more**:
 
 ```bash
-10x-chat secrets set proxy.username
+10x-chat secrets set proxy.username   # still accepted, no effect
 10x-chat secrets set proxy.password
 ```
 
-Without a `proxy` section in the config file the proxy comes from the
-environment (`HTTPS_PROXY` and friends).
+The proxy of each integration is configured where that integration lives: the
+setting of Chrome for ChatGPT, the environment of the `notebooklm` CLI for
+NotebookLM. See [config-contract.md](config-contract.md).
 
-The credentials of the proxy never reach the browser process — the browser
-only sees the bare proxy URL in its command line, Playwright answers the
-authentication challenge of the proxy from its own CDP session, and the proxy
-variables are dropped from the environment of the browser. The daemon stores a
-**hash** of the proxy in its state file, so a changed proxy restarts it.
 
 ## The file and its permissions
 
@@ -296,8 +292,8 @@ underscores. Repair or delete the file, then set the secret again.
 
 ## Rotating and revoking a credential
 
-1. Create a new credential — for the proxy, when the proxy needs one.
-2. `10x-chat secrets set proxy.username` (the value is asked for, hidden).
+1. Create the new credential where the integration needs it.
+2. `10x-chat secrets set <name>` (the value is asked for, hidden).
 3. The next run uses the new value — nothing else has to change.
 4. Remove the old one: `10x-chat secrets remove proxy.username`.
 

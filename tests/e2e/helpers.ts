@@ -1,4 +1,5 @@
 import { spawn } from 'node:child_process';
+import { existsSync } from 'node:fs';
 import { mkdtemp, rm } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
@@ -38,13 +39,16 @@ export function stripAnsi(value: string): string {
  * parent (the forced file store of `tests/setup.ts`) away.
  *
  * @param input what is written to the stdin of the CLI (and closed)
- * @param options `cwd` — the directory the command runs in
+ * @param options `cwd` — the directory the command runs in;
+ *   `interruptAfterMs` — the time in milliseconds after which the CLI is
+ *   interrupted with SIGINT (a run that must cancel its request);
+ *   `interruptWhenFile` — the file whose appearance interrupts the CLI
  */
 export function runCli(
   args: string[],
   env: NodeJS.ProcessEnv = {},
   input?: string,
-  options: { cwd?: string } = {},
+  options: { cwd?: string; interruptAfterMs?: number; interruptWhenFile?: string } = {},
 ): Promise<CliResult> {
   const childEnv: NodeJS.ProcessEnv = { ...process.env, ...env };
   for (const [key, value] of Object.entries(env)) {
@@ -75,6 +79,25 @@ export function runCli(
       const err = clean(stderr);
       resolve({ code: code ?? -1, stdout: out, stderr: err, output: out + err });
     });
+    if (options.interruptWhenFile !== undefined) {
+      // The CLI is interrupted as soon as the file is there: a test that
+      // interrupts a run must not interrupt it before it asked anything.
+      const file = options.interruptWhenFile;
+      const deadline = Date.now() + (options.interruptTimeoutMs ?? 20_000);
+      const poll = setInterval(() => {
+        const there = existsSync(file);
+        if (there || Date.now() > deadline) {
+          clearInterval(poll);
+          child.kill('SIGINT');
+        }
+      }, 50);
+      poll.unref();
+    } else if (options.interruptAfterMs !== undefined) {
+      const timer = setTimeout(() => {
+        child.kill('SIGINT');
+      }, options.interruptAfterMs);
+      timer.unref();
+    }
     if (input !== undefined) {
       child.stdin.end(input);
     }

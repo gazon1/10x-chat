@@ -1,22 +1,33 @@
 import chalk from 'chalk';
 import { Command } from 'commander';
-import { proxyFromEnv, splitProxyCredentials } from '../browser/proxy.js';
 import { loadConfig, saveConfig } from '../config.js';
 import { getConfigPath } from '../paths.js';
-import { isValidProvider, listProviders } from '../providers/index.js';
-import {
-  CREDENTIAL_STORAGE_VALUES,
-  getSecretStore,
-  PROXY_PASSWORD_SECRET,
-  PROXY_USERNAME_SECRET,
-  redactSecretValues,
-} from '../secrets.js';
+import { isValidProvider, listProviders } from '../provider-name.js';
+import { CREDENTIAL_STORAGE_VALUES, getSecretStore, redactSecretValues } from '../secrets.js';
 import type { AppConfig, CredentialStorage, ProviderName } from '../types.js';
 
 /** `profile-mode`, `profileMode` and `profilemode` all mean the same key. */
 function normalizeKey(key: string): string {
   return key.trim().toLowerCase().replace(/[-_]/g, '');
 }
+
+/**
+ * The settings that no run consumes any more.
+ *
+ * They are refused, not ignored: a setting that is silently dropped is a lie
+ * about what the run does. Each of them names the replacement.
+ *
+ * The keys are the normalized ones — `profile-mode`, `profileMode` and
+ * `profilemode` all reach the same entry.
+ */
+const REMOVED_SETTINGS: Record<string, string> = {
+  headless:
+    'The browser is owned by "chatgpt-use" now — the headless mode is a setting of that CLI, not of 10x-chat.',
+  profilemode:
+    'The browser profile is owned by "chrome-use" now — 10x-chat names a session, not a profile.',
+  proxy:
+    'The proxy is a setting of the browser and of the external CLIs now — 10x-chat does not proxy anything itself.',
+};
 
 /** The values of every stored secret — used to redact them from the output. */
 async function storedSecretValues(): Promise<string[]> {
@@ -26,43 +37,19 @@ async function storedSecretValues(): Promise<string[]> {
   return values.filter((value): value is string => typeof value === 'string');
 }
 
-function parseBypass(value: string): string[] {
-  return value
-    .split(',')
-    .map((host) => host.trim())
-    .filter(Boolean);
-}
-
 async function printEffective(config: AppConfig): Promise<void> {
   const store = getSecretStore();
-  const names = await store.list();
-  const has = (name: string) => names.includes(name);
 
   console.log();
   console.log(chalk.bold('Effective (non-secret)\n'));
-
-  // Proxy (effective source + state, never credential values)
-  if (config.proxy) {
-    if (config.proxy.enabled) {
-      const server = config.proxy.server ?? '(missing server)';
-      const bypass = config.proxy.bypass?.length ? ` bypass=${config.proxy.bypass.join(',')}` : '';
-      const user = has(PROXY_USERNAME_SECRET) ? 'configured' : 'not set';
-      const pass = has(PROXY_PASSWORD_SECRET) ? 'configured' : 'not set';
-      console.log(
-        `  proxy: config (enabled) server=${server}${bypass} credentials: username=${user}, password=${pass}`,
-      );
-    } else {
-      console.log('  proxy: disabled in config (environment ignored)');
-    }
-  } else {
-    const env = proxyFromEnv(process.env);
-    console.log(`  proxy: ${env ? `environment (${env.server})` : 'none'}`);
-  }
 
   console.log(
     `  credentialStorage: config=${config.credentialStorage ?? 'auto'} actual=${await store.location()}`,
   );
   console.log(`  chatgptProject: ${config.chatgptProject ? config.chatgptProject : '(none)'}`);
+  console.log(`  defaultProvider: ${config.defaultProvider}`);
+  console.log(`  defaultModel: ${config.defaultModel ?? '(none)'}`);
+  console.log(`  defaultTimeoutMs: ${config.defaultTimeoutMs ?? '(none)'}`);
 }
 
 export function createConfigCommand(): Command {
@@ -88,12 +75,18 @@ export function createConfigCommand(): Command {
     .description('Set a configuration value')
     .argument(
       '<key>',
-      'Configuration key (provider, model, timeout, headless, profile-mode, credential-storage, chatgpt-project)',
+      'Configuration key (provider, model, timeout, credential-storage, chatgpt-project)',
     )
     .argument('<value>', 'Configuration value')
     .action(async (key: string, value: string) => {
       const config = await loadConfig();
       const name = normalizeKey(key);
+
+      const removed = REMOVED_SETTINGS[name];
+      if (removed) {
+        console.error(chalk.red(`The key "${key}" is gone: ${removed}`));
+        process.exit(1);
+      }
 
       switch (name) {
         case 'provider':
@@ -119,24 +112,6 @@ export function createConfigCommand(): Command {
           config.defaultTimeoutMs = timeoutMs;
           break;
         }
-        case 'headless':
-          if (value !== 'true' && value !== 'false') {
-            console.error(
-              chalk.red(`Invalid headless value: ${value} (expected 'true' or 'false')`),
-            );
-            process.exit(1);
-          }
-          config.headless = value === 'true';
-          break;
-        case 'profilemode':
-          if (value !== 'shared' && value !== 'isolated') {
-            console.error(
-              chalk.red(`Invalid profile mode: ${value} (expected 'shared' or 'isolated')`),
-            );
-            process.exit(1);
-          }
-          config.profileMode = value;
-          break;
         case 'credentialstorage':
           if (!(CREDENTIAL_STORAGE_VALUES as readonly string[]).includes(value)) {
             console.error(
@@ -159,21 +134,11 @@ export function createConfigCommand(): Command {
           }
           config.chatgptProject = value.trim();
           break;
-        case 'proxysecret':
-          console.error(
-            chalk.red(
-              'The key "proxy-secret" is gone: configure the proxy with "10x-chat config proxy set <server>" ' +
-                'and store its credentials as secrets "proxy.username" and "proxy.password".',
-            ),
-          );
-          process.exit(1);
-          break;
         default:
           console.error(chalk.red(`Unknown config key: ${key}`));
           console.log(
             chalk.dim(
-              'Available keys: provider, model, timeout, headless, profile-mode, credential-storage, chatgpt-project. ' +
-                'Use "10x-chat config proxy ..." for proxy settings.',
+              'Available keys: provider, model, timeout, credential-storage, chatgpt-project.',
             ),
           );
           process.exit(1);
@@ -187,94 +152,32 @@ export function createConfigCommand(): Command {
   cmd
     .command('unset')
     .description('Remove a configuration value')
-    .argument('<key>', 'Configuration key (credential-storage, proxy, chatgpt-project)')
+    .argument('<key>', 'Configuration key (credential-storage, chatgpt-project)')
     .action(async (key: string) => {
       const config = await loadConfig();
+      const name = normalizeKey(key);
 
-      switch (normalizeKey(key)) {
+      const removed = REMOVED_SETTINGS[name];
+      if (removed) {
+        console.error(chalk.red(`The key "${key}" is gone: ${removed}`));
+        process.exit(1);
+      }
+
+      switch (name) {
         case 'credentialstorage':
           delete config.credentialStorage;
           break;
         case 'chatgptproject':
           delete config.chatgptProject;
           break;
-        case 'proxy':
-          delete config.proxy;
-          break;
-        case 'proxysecret':
-          console.error(
-            chalk.red(
-              'The key "proxy-secret" is gone: clear the proxy with "10x-chat config proxy clear".',
-            ),
-          );
-          process.exit(1);
-          break;
         default:
           console.error(chalk.red(`Unknown config key: ${key}`));
-          console.log(chalk.dim('Available keys: credential-storage, proxy, chatgpt-project'));
+          console.log(chalk.dim('Available keys: credential-storage, chatgpt-project'));
           process.exit(1);
       }
 
       await saveConfig(config);
       console.log(chalk.green(`✓ Unset ${key}`));
-    });
-
-  // Proxy settings: configure/disable/clear without editing the config file by hand.
-  const proxy = cmd.command('proxy').description('Configure, disable, or clear the browser proxy');
-
-  proxy
-    .command('set')
-    .description('Configure and enable the proxy (credentials go in the secrets store)')
-    .argument('<server>', 'Proxy URL without credentials, e.g. http://proxy.example:3128')
-    .option('--bypass <hosts>', 'Comma-separated hosts that bypass the proxy')
-    .action(async (server: string, options: { bypass?: string }) => {
-      if (
-        server.includes('@') ||
-        splitProxyCredentials(server).username ||
-        splitProxyCredentials(server).password
-      ) {
-        console.error(
-          chalk.red(
-            'The proxy URL must not contain credentials. Store them with: 10x-chat secrets set proxy.username && 10x-chat secrets set proxy.password',
-          ),
-        );
-        process.exit(1);
-      }
-      const config = await loadConfig();
-      const bypass =
-        options.bypass !== undefined ? parseBypass(options.bypass) : config.proxy?.bypass;
-      config.proxy = {
-        enabled: true,
-        server: server.trim(),
-        ...(bypass?.length ? { bypass } : {}),
-      };
-      await saveConfig(config);
-      console.log(chalk.green(`✓ Proxy enabled: ${config.proxy.server}`));
-      console.log(
-        chalk.dim(
-          'Credentials (if needed): 10x-chat secrets set proxy.username && 10x-chat secrets set proxy.password',
-        ),
-      );
-    });
-
-  proxy
-    .command('disable')
-    .description('Disable the proxy without removing its settings (environment is ignored)')
-    .action(async () => {
-      const config = await loadConfig();
-      config.proxy = config.proxy ? { ...config.proxy, enabled: false } : { enabled: false };
-      await saveConfig(config);
-      console.log(chalk.green('✓ Proxy disabled (environment fallback suppressed)'));
-    });
-
-  proxy
-    .command('clear')
-    .description('Remove proxy settings (falls back to environment proxy variables)')
-    .action(async () => {
-      const config = await loadConfig();
-      delete config.proxy;
-      await saveConfig(config);
-      console.log(chalk.green('✓ Proxy cleared (environment proxy will be used if set)'));
     });
 
   return cmd;

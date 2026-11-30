@@ -462,6 +462,14 @@ export interface ReviewRun {
    * instead of failing.
    */
   backend?: ReviewBackend;
+  /**
+   * The ChatGPT session the run used — the tab the conversations of the Issue
+   * live in.
+   *
+   * Additive: a run of an older version has none. The record keeps it, so a
+   * resume or a cancel of the run targets the session it was started in.
+   */
+  chatgptSession?: string;
   startedAt: string;
   finishedAt: string;
 }

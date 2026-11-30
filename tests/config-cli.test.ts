@@ -6,6 +6,8 @@ import { createConfigCommand } from '../src/cli/config.js';
 import { getSecretStore } from '../src/secrets.js';
 
 let home = '';
+/** The output of the last run — it survives a command that exits with a code. */
+let captured = '';
 
 async function run(args: string[]): Promise<string> {
   const logs: string[] = [];
@@ -18,8 +20,9 @@ async function run(args: string[]): Promise<string> {
   } finally {
     console.log = origLog;
     console.error = origErr;
+    captured = logs.join('\n');
   }
-  return logs.join('\n');
+  return captured;
 }
 
 async function readConfig(): Promise<any> {
@@ -38,36 +41,8 @@ afterEach(() => {
   delete process.env.TEN_X_CHAT_CREDENTIAL_STORAGE;
 });
 
-describe('config proxy commands', () => {
-  it('sets, disables and clears the proxy', async () => {
-    await run(['proxy', 'set', 'http://proxy.example:3128', '--bypass', 'localhost,127.0.0.1']);
-    let cfg = await readConfig();
-    expect(cfg.proxy).toEqual({
-      enabled: true,
-      server: 'http://proxy.example:3128',
-      bypass: ['localhost', '127.0.0.1'],
-    });
-
-    await run(['proxy', 'disable']);
-    cfg = await readConfig();
-    expect(cfg.proxy).toEqual({
-      enabled: false,
-      server: 'http://proxy.example:3128',
-      bypass: ['localhost', '127.0.0.1'],
-    });
-
-    await run(['proxy', 'clear']);
-    cfg = await readConfig();
-    expect(cfg.proxy).toBeUndefined();
-  });
-
-  it('disables the proxy even without an existing section (suppresses env fallback)', async () => {
-    await run(['proxy', 'disable']);
-    const cfg = await readConfig();
-    expect(cfg.proxy).toEqual({ enabled: false });
-  });
-
-  it('rejects credentials in the proxy URL', async () => {
+describe('the settings of the browser runtime', () => {
+  it('refuses the proxy command instead of ignoring it', async () => {
     const exit = process.exit;
     let code: number | undefined;
     (process.exit as any) = (c: number) => {
@@ -75,7 +50,7 @@ describe('config proxy commands', () => {
       throw new Error('exit');
     };
     try {
-      await expect(run(['proxy', 'set', 'http://user:pass@proxy.example:3128'])).rejects.toThrow();
+      await expect(run(['proxy', 'set', 'http://proxy.example:3128'])).rejects.toThrow();
       expect(code).toBe(1);
       const cfg = await readConfig().catch(() => ({}));
       expect(cfg.proxy).toBeUndefined();
@@ -84,11 +59,20 @@ describe('config proxy commands', () => {
     }
   });
 
-  it('removes proxy via config unset proxy', async () => {
-    await run(['proxy', 'set', 'http://proxy.example:3128']);
-    await run(['unset', 'proxy']);
-    const cfg = await readConfig();
-    expect(cfg.proxy).toBeUndefined();
+  it('refuses to set a setting that no run consumes any more', async () => {
+    const exit = process.exit;
+    let code: number | undefined;
+    (process.exit as any) = (c: number) => {
+      code = c;
+      throw new Error('exit');
+    };
+    try {
+      await expect(run(['set', 'headless', 'true'])).rejects.toThrow();
+      expect(code).toBe(1);
+      expect(captured).toContain('chatgpt-use');
+    } finally {
+      process.exit = exit;
+    }
   });
 });
 
@@ -126,13 +110,11 @@ describe('config chatgpt-project', () => {
 });
 
 describe('config show effective state', () => {
-  it('reports the proxy and the credential storage without printing secret values', async () => {
+  it('reports the credential storage without printing secret values', async () => {
     const secretValue = 'proxy-user-secret';
     await writeFile(
       path.join(home, 'config.json'),
-      JSON.stringify({
-        proxy: { enabled: true, server: 'http://proxy.example:3128' },
-      }),
+      JSON.stringify({ defaultProvider: 'chatgpt', defaultModel: 'pro' }),
       'utf-8',
     );
     await getSecretStore().set('proxy.username', secretValue);
@@ -140,11 +122,7 @@ describe('config show effective state', () => {
 
     const out = await run(['show']);
     expect(out).toContain('chatgpt');
-    expect(out).toContain('proxy');
-    expect(out).toContain('config (enabled)');
-    expect(out).toContain('http://proxy.example:3128');
-    expect(out).toContain('username=configured');
-    expect(out).toContain('password=configured');
+    expect(out).toContain('defaultModel');
     expect(out).toContain('credentialStorage');
     expect(out).not.toContain(secretValue);
     expect(out).not.toContain('proxy-pass-secret');
