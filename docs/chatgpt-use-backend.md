@@ -74,10 +74,13 @@ the shared session `chatgpt-web`.
 - A **review** gives every stage of one run the same session: the name is
   `10x-review-<runId>-i<issue>` (the run id is hashed when it is not a plain
   name), so two Issues are two groups of tabs. A session is tabs, not a
-conversation: every stage of a run starts its own chat. The name is
+  conversation: every stage of a run starts its own chat. The name is
   in the record of the run (`review.json`), and `--chatgpt-session` overrides
   it.
-- A run **without an Issue** has no session of its own and uses the shared one.
+- A run **without an Issue** gets a session of its own, named after the run
+  (`10x-review-<runId>`): two independent reviews must not share the tabs of
+  the shared session of the CLI. The name carries no Issue, so it never
+  collides with the session of a run that judges one.
 - The sessions **isolate, they do not parallelize**: the concurrency of the
   ChatGPT account stays 1, and the sessions are visible to the user
   (`chrome-use session list`).
@@ -141,12 +144,154 @@ chatgpt-use ask --json --request-id <id> --busy fail [--session <name>] \
   ChatGPT is never sent again. The answer of a schema run is the JSON of the
   value — `null` is a value of a schema, not an empty answer.
 
+## The session and the output schema
+
+Two request fields of the contract reach the CLI as flags of the request:
+
+| The field of the contract | The flag of the CLI | What it means |
+| --- | --- | --- |
+| `chatgptSession` | `--session <id>` | The chrome-use session (the tab of the browser of the CLI) the turn runs in. |
+| `outputSchemaPath` | `--output-schema <path>` | A JSON Schema file: the CLI validates the answer of the model against it. |
+
+- **The values are argv elements, never a shell string.** They are validated
+  before the process starts: a value that is empty, that starts with `-` (it
+  would be read as a flag) or that carries a control character is a `rejected`
+  failure with `not_submitted` — the CLI is never started.
+- **The session is a context boundary, not a concurrency pool.** Two requests
+  with distinct sessions still run one turn at a time on one account: the
+  in-process queue is keyed by the **ChatGPT account** and the CLI itself
+  refuses a second turn (`--busy fail`). A distinct session buys a distinct
+  tab (a separate context of the conversation), never a second simultaneous
+  turn.
+- **The session is a tab, the conversation is the history.** `--session` names
+  the chrome-use session — the tab of the browser of the CLI — and every `ask`
+  opens a new chat in it. The adapter declares `conversationReuse: false` and
+  refuses a request that names a conversation: there is no "continue this
+  chat" for `ask`. Two requests that share a session therefore answer in two
+  conversations, and neither sees the history of the other. The isolation of
+  the independent roles of a review is a property of the **conversation**, not
+  of the tab — the review pipeline records the conversation of every step
+  (`conversationId`) and fails the run when two stages of it answered in one
+  conversation (see
+  [review-pipeline.md](review-pipeline.md#the-session-is-a-tab-the-conversation-is-the-history)).
+- **The schema is the upstream contract.** 10x-chat does not define a second
+  schema DSL: the value is a path to a JSON Schema file, and the CLI validates
+  the answer of the model against it. When the request asks for a schema, the
+  adapter consumes the **validated** result of the envelope and hands it to the
+  caller as `BackendResponse.structured`. The validated value arrives in the
+  shape the CLI of 0.1.0 produces: the record of `result` **is** the value
+  (`{"result":{"ok":true}}`). The wrapper keys `result.structured`,
+  `result.value` and `result.text` are accepted as well — the plain `--json`
+  mode of the CLI answers with `result.text`. The two shapes are told apart by
+  the schema of the request: a record that the schema does not forbid **is**
+  the value — the validated answer is never rewritten, not even when one of its
+  properties holds a JSON document. The schema forbids a record that leaves a
+  `required` key out or that carries a declared property of another kind: a
+  property the schema does not require is optional in its presence, never in
+  its kind. A record the schema forbids and that carries no wrapper key holds
+  no value at all: the answer is not usable (`invalid_output`), because there
+  is nothing to read the value out of. A schema that offers alternatives
+  (`oneOf`, `anyOf`) is carried by any of them, and the kinds the
+  alternatives declare hold at the same time as the kind the root declares:
+  a value has to be allowed by the root **and** by one of the alternatives,
+  so a schema with a root of `type: "object"` refuses an array even when one
+  of its alternatives allows one. `oneOf` and `anyOf` are **independent**
+  constraints: a schema that names both of them demands a branch of each of
+  them, and a value that carries a branch of one of them only does not carry
+  the schema. A schema that describes the value only
+  through a conjunction (`allOf`) has no root of its own: every part of it
+  holds at the same time, so the shape of the value is the shape of the parts
+  of it. A part of a conjunction that declares a kind and no key still holds:
+  a schema whose parts demand a string does not accept a record. A schema that
+  declares no key at all — neither `required` nor
+  `properties`, neither in the root nor in a part of it — says nothing about
+  the shape of the value: the record the CLI validated **is** the value, and
+  the keys it carries are properties of that value, not a wrapper around it.
+  A record that the schema forbids
+  is the wrapper of it: the value is read out of the wrapper key, and a JSON
+  document under that key is the value it holds. A schema that cannot be read
+  leaves the question open — the wrapper keys alone decide. 10x-chat never
+  scrapes JSON out of Markdown or free text for such a request.
+- **The subset of JSON Schema the adapter reads.** The adapter reads the shape
+  of the schema — it does not validate the answer, the CLI does that. It reads
+  `type` (of the root, of a branch and of a property), `required`,
+  `properties` and the compositions of the **top level**: `allOf`, `oneOf` and
+  `anyOf`, whose branches are read as plain shapes. Every other keyword —
+  `enum`, `additionalProperties`, `not`, `$ref`, `if`/`then`/`else`,
+  `patternProperties` and the rest — is ignored. A composition **inside** a
+  composition is not read either, and such a schema says nothing about the
+  shape of the value: the record of the envelope **is** the value, and no
+  wrapper is read out of it. A shape that is only half read is no shape at
+  all — the plain branch of a schema does not decide alone when another branch
+  holds a composition of its own.
+- **The kind of the value is checked against the schema.** A schema that
+  declares `"type": "object"` describes an object: an array is not the value of
+  that schema, and the answer that carries one is not usable
+  (`invalid_output`). The same check holds for the value under the wrapper key
+  and for a primitive: a schema that declares a string answers with a string, a
+  schema that declares an array answers with an array. An integer is a number:
+  a schema that declares a number accepts it, and a schema that declares an
+  integer refuses a number that is not an integer. A schema that declares
+  no type says nothing about the kind of the value, and a schema that cannot be
+  read leaves the kind open too — the value of the CLI is taken as it is.
+  `BackendResponse.structured` is present **only** when the request asked for a
+  schema: a value that nobody validated against a contract is not a validated
+  structured result. A plain `--json` request that gets a structured value
+  upstream keeps it as the text of the answer and claims nothing more.
+- **The compatibility of the CLI is checked, not assumed.** Before a request
+  starts, the adapter reads `chatgpt-use --version`: a version outside the
+  supported `0.1.x` line is a `rejected` failure that names the detected
+  version and the command that upgrades the CLI. Nothing is sent in that case.
+  The version is checked for **every** operation — a request that names no flag
+  of the CLI still reads the envelope of it, and the envelope is written
+  against the line of the CLI. A request that needs `--session` or
+  `--output-schema` reads `chatgpt-use <subcommand> --help` as well: a flag
+  the installed CLI does not advertise is a `rejected` failure that names the
+  flag, the detected version and the command that upgrades the CLI.
+  A probe counts only when it answered: the process started, exited with the
+  code `0`, did not time out and was not cancelled. The output of a probe that
+  failed is never read as the help or the version of the CLI, and a failed
+  probe is not remembered — the next request probes again.
+- **The supported version is the `0.1.x` line, not one patch release.** The
+  adapter accepts every `0.1.y` of the CLI: the flag syntax and the envelope
+  of the line are the contract this adapter is written against, and a patch
+  release of the same line does not change them. This is an explicit
+  decision, not an omission — a release of the line that changes the flags or
+  the envelope needs a new adapter, and the check that refuses a version
+  outside the line is the place where the new line is named.
+- **A schema failure is explicit and never retried.** The upstream statuses
+  `schema_violation` and `unparseable` become the contract kind
+  `invalid_output` with the upstream kind kept in `BackendFailure.upstreamKind`;
+  `schema_error` becomes a `rejected` request, because it happened before the
+  request was submitted; `incomplete` stays a `timeout`. A request that
+  reached the model is never sent again — a retry is an explicit orchestration
+  decision with a new request id.
+- **A failure keeps the conversation of its answer.** A failure is not an empty
+  answer: when the envelope names a `conversation_id`, the failure carries it in
+  `BackendFailure.conversationId`. A caller that audits the isolation of the
+  stages of a run sees the stage whose answer was unusable — otherwise the
+  audit would look at the successful stages only. The conversation of a failure
+  means something only when the request reached the model: a request that was
+  never submitted has no answer and no conversation, and a failure that names
+  one anyway does not carry it.
+
 ## The envelope
 
 ```json
 {"status":"completed","request_id":"…","conversation_id":"…","result":{"text":"…"}}
+{"status":"completed","request_id":"…","conversation_id":"…","result":{"ok":true}}
 {"status":"busy","request_id":"…","error":{"kind":"busy","message":"…","submitted":"no"}}
 ```
+
+The second envelope is the answer of a request with `--output-schema`: the
+record of `result` is the validated value itself. The first one is the answer
+of a plain `--json` request: `result.text` carries the text.
+
+The schema decides what the value is: a schema may describe a record with
+keys, an array, a primitive (`"ok"`, `42`) or an object without required keys,
+and the value the CLI validated against it is the answer of the request. A
+value of a kind the schema does not declare is not the value of that schema,
+and the answer is not usable.
 
 The envelope is validated, not trusted: a JSON that is not an object, a
 completed answer without a text, a completed answer without the id of the
@@ -164,6 +309,8 @@ so a cut stderr says nothing about the answer and does not make it unusable
 | `unavailable`, `login_required`, `session_unavailable`, `page_blocked`, `rate_limited`, `not_submitted` | `unavailable` | `not_submitted` |
 | `cancelled`                                | `cancelled`                   | `submitted`       |
 | `incomplete` (the reply was cut off)      | `timeout`                     | `submitted`       |
+| `schema_error` (the schema was refused before the request ran) | `rejected` | `not_submitted` |
+| `schema_violation`, `unparseable`         | `invalid_output`              | `submitted`       |
 | `duplicate_request`                        | `invalid_output`              | as reported       |
 | `submit_unknown`, or a state that is unknown | `unknown_submission`        | `unknown`         |
 | everything else                            | `invalid_output`              | as reported       |
@@ -211,9 +358,12 @@ One ChatGPT window serves one request.
 
 - **Inside one process** the asks are serialized: the second one waits for the
   first one. The backend reports `maxConcurrentRequests: 1` and enforces it at
-  the backend boundary (not only in the review pipeline). Two backend instances
-  created in the same process for the same configured `chatgpt-use` command
-  share that in-process queue by default; pass an explicit `queue` option only
+  the backend boundary (not only in the review pipeline). The queue is keyed by
+  the **ChatGPT account**, not by the command: two backend instances that
+  drive one account share that in-process queue by default, whatever the CLI
+  is called and whatever runner drives it. Two spellings of one command are
+  one account, and one account runs one turn at a time. The key of the account
+  can be set with the `accountKey` option; pass an explicit `queue` option only
   when you intentionally model a separate session boundary (tests do this).
 - **Across processes** the CLI itself refuses the second one
   (`--busy fail`), and the refusal becomes a `busy` failure of the contract

@@ -26,6 +26,7 @@ the reason, never dropped from the table (see *The profiles*).
 | `review-tests` | The tests and verification pass. |
 | `verify-findings` | The independent verification of every candidate finding. |
 | `normalize-findings` | The merge of the duplicates and the states of the findings. |
+| `check-isolation` | The check that no two stages of the run answered in one conversation. |
 | `render-report` | The report of the run. |
 
 The three reviewer passes are isolated: each one is its own request to the
@@ -586,6 +587,138 @@ Issue that changed in the meantime makes the run incomplete: a review of
 stale requirements is never an approval, and the report says that the
 requirements drifted.
 
+## The session of a run
+
+A review that has a governing Issue runs its requests in **one ChatGPT
+session per Issue**: the reviewers, the verification and the assessment of
+that Issue share it, so the context of one Issue never mixes with the context
+of another one.
+
+- The id is derived from the run, the repository and the Issue:
+  `10x-review-<run-id>-i<issue>-<sha256-prefix>`. It is deterministic
+  (the same run and Issue always produce it) and collision-resistant (the
+  digest covers the run id, the repository and the Issue number).
+- Different Issues get different sessions, and a new run gets a new session,
+  because the run id is part of the digest.
+- The session is written into the run metadata (`review.json`), so a resume or
+  a cancel of the run targets the session of the original run.
+- `--chatgpt-session <id>` overrides the generated id for the whole run. It is
+  an explicit override of the session and **not** a review profile: the two
+  options are unrelated, and `--profile` keeps its own meaning.
+- The session is **context isolation, not throughput**: the ChatGPT account
+  still runs one turn at a time (see
+  [chatgpt-use-backend.md](chatgpt-use-backend.md#the-session-and-the-output-schema)).
+
+A run whose stages must not share a history needs a backend that honours the
+session of a request, and the run refuses the ones that do not: the backend
+declares `sessionSelection: true` in `BackendCapabilities`
+([src/backend/contract.ts](../src/backend/contract.ts)), and a backend that
+leaves the capability out refuses the request — before the context is
+collected and before the first request is issued — instead of answering in a
+history nobody chose. The check mirrors the one of `structuredOutput`: a
+capability the pipeline cannot work without is enforced, not assumed.
+
+### The session is a tab, the conversation is the history
+
+The session of the CLI is a **chrome-use session** — the tab of the browser it
+drives. It is not a conversation, and sharing it does not share a history:
+every `ask` opens a new chat, so two stages of a run that share the session
+still answer in two conversations.
+
+That is the reason the roles of a review stay independent even though they
+share one session per Issue, and it is checked rather than promised: every
+stage that got an answer records the conversation it answered in as
+`conversationId`, and the step `check-isolation` fails the run when two stages
+of it answered in one conversation. A stage that answers in the conversation
+of another stage inherits its prompts and answers, and their agreement is no
+longer independent evidence — a run that cannot show the isolation does not
+approve itself.
+
+The check has three answers, and they are kept apart:
+
+| The check | The state of the step | The verdict of the run |
+| --- | --- | --- |
+| Every stage that got an answer named its conversation, and no two share one | `passed` | the run may approve |
+| Two stages answered in one conversation | `failed` | `REQUEST CHANGES` |
+| The backend reported no conversation, or reported one for only some of the stages that answered | `passed` with the note `unverified` | the verdict of the change — the report shows `UNAVAILABLE` and says that the check could not be carried out |
+
+The last row is the policy of the application: **a check that could not be
+carried out is not a check that passed.** A run whose backend does not report
+the conversation of its answers cannot show the isolation of its stages, and it
+never claims an isolation it did not see: the step carries the note
+`unverified`, the report shows `UNAVAILABLE` instead of `PASSED`, and the
+verdict of the report says that the check could not be carried out. The
+verdict of the run stays the verdict of the change — the isolation is a
+property of the run, not a gate of the merge.
+
+The audit covers every request of the run, not only the reviewer passes: the
+**verification** and the **advisory assessment** answer in a conversation like
+the reviewers do, and the assessment — which is not a step of the record and
+never gates the verdict — is audited too. A failure is not an empty answer: a
+stage whose answer the backend could not use still answered in a conversation,
+and the failure carries it (`BackendFailure.conversationId`), so the audit sees
+that stage too.
+
+The conversation of a failure means something only when the request reached the
+model: a request that was never submitted has no answer and no conversation,
+and a failure that names one anyway does not put it into the audit. A stage
+that reached the model and answered in a conversation that nobody named is not
+a stage without an answer — it is a stage whose answer is unknown, and the
+audit says that it could not be checked instead of passing a check it did not
+carry out.
+
+The flag `answered` of a step says that the request **was sent to the
+backend** — and that it may have reached the model. It is not that an answer
+came back. The kind of the failure says that: `invalid_output` is a model that
+answered and a contract that refused the answer, `timeout` is an answer that
+never came back, and `not_submitted` is a request that was never sent. The flag
+is what the audit of the isolation reads, and it counts a stage that reached
+the model even when it did not answer: a prompt that reached the model is a
+part of the history of the conversation, and a stage that hid it would hide a
+shared conversation.
+
+A backend that throws instead of answering is not a typed outcome: the record
+says so — the failure kind is `unknown_submission`, the state of the request is
+`unknown`, and the id of the request is kept for an explicit recovery. The
+state of the request is unknown, so the flag is the conservative truth: the
+request may have reached the model, and the stage stays a part of the audit —
+its history is unknown, and the audit says that it could not be checked. The
+assessment is not a step — its request is not recovered by the recovery of a
+step — but its record is no poorer than the record of a step: it carries the
+kind of the failure, the state of the submission and the id of the request
+(`failureKind`, `submission`, `requestId`) — the id only when the request
+reached the backend, the same rule every step follows — so a failed
+assessment says what happened to it and names the request that ran. It stays a
+part of the audit in the same way.
+
+## The structured answers of the stages
+
+The reviewer, verification and assessment stages ask for a **structured
+answer**: the request carries a stage-specific JSON Schema
+([src/pipeline/schemas.ts](../src/pipeline/schemas.ts)), the CLI validates the
+answer of the model against it, and the pipeline reads the validated value.
+
+- The reviewer stage answers with the findings and the decisions, the
+  verification stage with the verdicts and the assessment stage with the
+  recommendations. The schemas reuse the shapes of the domain types of the
+  pipeline ([src/pipeline/types.ts](../src/pipeline/types.ts)).
+- A stage that asks for a schema **never** extracts JSON from free-form text:
+  there is no fence-stripping, no repair of malformed JSON and no second
+  extraction pipeline. A backend that answers a schema-requesting stage
+  without the validated structured result fails the step — the text parsers
+  stay a public helper of the package, but they are not a second way for a
+  structured stage to succeed.
+- A schema failure upstream is an explicit failure of the step: the run says
+  which stage failed and why, and the request is never sent again.
+- A backend that cannot answer with a validated structured result cannot
+  serve a review at all: the pipeline refuses it **before** the context is
+  collected and before the first request is issued, and the message names the
+  backend that works (`chatgpt-use`). The capability is declared by the
+  backend itself — `structuredOutput: true` in `BackendCapabilities`
+  ([src/backend/contract.ts](../src/backend/contract.ts)); a backend that
+  leaves it absent answers with free text only, and the stages of a review
+  have nothing to read then.
+
 ## The report
 
 The report is the one of
@@ -702,6 +835,34 @@ run — not a line of a log:
 | `queueWaitMs` | The part of the duration the step spent waiting for the backend to be free. Absent when nobody measured it. |
 | `activeSlots` | Backend slots active when the step outcome was reported, when reported by the backend. Completion-time snapshot, not peak concurrency. |
 | `failureKind`, `submission` | Why a failed step failed and whether the request reached the model: `not_submitted` can be sent again, `submitted` can only be resumed. |
+| `requestId`, `stage` | The id of the backend request of the step and the stage it was — the stage says which schema the request carried. They are what a recovery rebuilds the request from. The id is recorded only when the request reached the backend: a request that was never submitted has no answer and no request to look up, and a recovery never targets a request that does not exist. |
+| `schemaHash` | The identity of the schema of the request — the hash of its content. It tells the schema a request was made with apart from the schema of the same stage today. |
+| `conversationId` | The conversation the answer of the step came from. Two stages that share one share its history, and the run does not approve itself in that case. |
+
+The **recovery of a run** reads the record of it: `recoveryRequestOf()` rebuilds
+the request of a step — its id, the session of the run and the path of the
+schema of its stage — from the persisted `review.json`. The path of the schema
+is derived from the stage and not read from the record, so a record written
+before the app dir moved still names the schema the request asked for. The
+identity of the schema is recorded as well: a recovery is refused when the
+schema of the stage is not the schema the request was made with — the answer
+of the model would be judged against a contract it was never asked for. A
+record that names no identity is refused as well: the schema it was made with
+cannot be established, and the check fails closed. A record that names a stage
+the application does not own is refused for the same reason: the kinds of the
+stages are closed, and the schema of such a stage is unknown. The record never
+holds a prompt: a recovery can look up the answer of the request it lost, but
+it never repeats the question.
+
+The file of a schema carries the identity of the schema in its name
+(`<stage>-<hash>.schema.json`): two versions of the application on one machine
+write their own file and never read the schema of the other one, while the
+record of a run keeps the identity of the schema its request was made with.
+
+The helper is the **seam of a recovery workflow**, not one: the CLI exposes no
+`review resume` yet, so the record of a run can be read and a request of it
+rebuilt, but no command of 10x-chat picks an interrupted run up on its own.
+The lifecycle of an interrupted run belongs to #79/#80.
 
 The **queue wait** belongs to the backend, not to the pipeline: only a backend
 that runs one request at a time knows when a request reached the front of its
@@ -723,8 +884,10 @@ result. It is additive: the *Checks* table keeps the shape of
 
 The advisory follow-up assessment is **not a step** and never gates the
 verdict, but it is a request to the backend like the others: it carries its own
-`durationMs` and `queueWaitMs` in `improvements`, and it is a row of the Timing
-table marked *not a step*. Without it a third of the wall clock of a run was
+`durationMs` and `queueWaitMs` in `improvements`, it is a row of the Timing
+table marked *not a step*, and a failure of it is recorded like the failure of a
+step — the kind of the failure, the state of the submission and the id of the
+request (`failureKind`, `submission`, `requestId`). Without it a third of the wall clock of a run was
 unaccounted for — up to 13 minutes in the store of this machine. The total of
 the section includes it, so the rows add up to the total.
 

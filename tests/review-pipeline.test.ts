@@ -37,7 +37,13 @@ import {
 } from '../src/pipeline/findings.js';
 import { REVIEW_PROFILE_COVERAGE, REVIEW_PROFILES } from '../src/pipeline/profiles.js';
 import { renderReviewReport, verdictOf } from '../src/pipeline/report.js';
-import { callersOf, REVIEW_STEP_IDS, runReviewPipeline } from '../src/pipeline/review.js';
+import {
+  callersOf,
+  persistRun,
+  REVIEW_STEP_IDS,
+  runReviewPipeline,
+} from '../src/pipeline/review.js';
+import { schemaPathFor } from '../src/pipeline/schemas.js';
 import type { ReviewContext, ReviewProfile } from '../src/pipeline/types.js';
 
 const SOURCE = ['export function run(input: string) {', '  return exec(input);', '}'].join('\n');
@@ -189,6 +195,379 @@ async function fakeGh(dir: string, script: string): Promise<string> {
 }
 
 describe('the review pipeline', () => {
+  it('assigns one stable session per Issue and reuses it across reviewer/verification/assessment requests', async () => {
+    const requests: Array<{ prompt: string; chatgptSession?: string; outputSchemaPath?: string }> =
+      [];
+    const base = createFakeBackend([
+      { prompt: '# Role: correctness', answer: answerWith([FINDING]) },
+      { prompt: '# Role: architecture', answer: answerWith([]) },
+      { prompt: '# Role: tests', answer: answerWith([]) },
+      {
+        prompt: '# Verification',
+        answer: JSON.stringify({
+          verdicts: [
+            {
+              id: findingId({ file: FINDING.file, line: FINDING.line, title: FINDING.title }),
+              verdict: 'confirmed',
+              evidence: 'exec(input)',
+            },
+          ],
+        }),
+      },
+      {
+        prompt: '# Follow-up improvements',
+        answer: JSON.stringify({ recommendations: [] }),
+      },
+    ]);
+    const backend = {
+      ...base,
+      ask: async (request: any) => {
+        requests.push({
+          prompt: String(request.prompt),
+          chatgptSession: request.chatgptSession,
+          outputSchemaPath: request.outputSchemaPath,
+        });
+        return base.ask(request);
+      },
+    };
+
+    const ctx = contextOf({
+      requirements: {
+        repository: 'owner/name',
+        number: 125,
+        url: 'https://github.com/owner/name/issues/125',
+        title: 't',
+        body: 'b',
+        hash: 'h',
+        status: 'initial',
+        observedAt: new Date().toISOString(),
+      },
+    });
+    const run = await runReviewPipeline({
+      backend,
+      target: { cwd: repo, issue: 125 },
+      collect: async () => ctx,
+      runId: 'run-125',
+    });
+
+    const session = run.chatgptSession;
+    expect(session).toMatch(/^10x-review-run-125-i125-[a-f0-9]{16}$/);
+    const reviewRequests = requests.filter((r) =>
+      /# Role:|# Verification|# Follow-up improvements/.test(r.prompt),
+    );
+    expect(reviewRequests.length).toBeGreaterThanOrEqual(5);
+    for (const req of reviewRequests) {
+      expect(req.chatgptSession).toBe(session);
+      expect(req.outputSchemaPath).toMatch(/\.schema\.json$/);
+    }
+    // Every stage is asked with its own schema: a reviewer that answered
+    // against the schema of the verification would be judged against a
+    // contract it was never asked for.
+    const stageOf = (prompt: string): 'reviewer' | 'verification' | 'assessment' =>
+      prompt.startsWith('# Verification')
+        ? 'verification'
+        : prompt.startsWith('# Follow-up improvements')
+          ? 'assessment'
+          : 'reviewer';
+    const schemasOf = new Map<string, string>();
+    for (const req of reviewRequests) {
+      const stage = stageOf(req.prompt);
+      const written = await readFile(req.outputSchemaPath, 'utf8');
+      schemasOf.set(stage, written);
+      expect(written).toBe(await readFile(await schemaPathFor(stage), 'utf8'));
+    }
+    // The three stages carry three different schemas.
+    expect(new Set(schemasOf.values()).size).toBe(3);
+    expect(schemasOf.get('reviewer')).toContain('findings');
+    expect(schemasOf.get('verification')).toContain('verdicts');
+    expect(schemasOf.get('assessment')).toContain('recommendations');
+  });
+
+  it('does not reuse generated session across different Issues/runs, honors explicit override', async () => {
+    const { reviewIssueSessionId } = await import('../src/pipeline/review.js');
+    const a = reviewIssueSessionId('run-1', 'owner/name', 125);
+    const b = reviewIssueSessionId('run-1', 'owner/name', 126);
+    const c = reviewIssueSessionId('run-2', 'owner/name', 125);
+    expect(new Set([a, b, c]).size).toBe(3);
+
+    const requests: any[] = [];
+    const base = createFakeBackend();
+    const backend = {
+      ...base,
+      ask: async (r: any) => {
+        requests.push(r);
+        return base.ask(r);
+      },
+    };
+    const run = await runReviewPipeline({
+      backend,
+      target: { cwd: repo, issue: 125 },
+      collect: async () =>
+        contextOf({
+          requirements: {
+            repository: 'owner/name',
+            number: 125,
+            url: 'u',
+            title: 't',
+            body: 'b',
+            hash: 'h',
+            status: 'initial',
+            observedAt: new Date().toISOString(),
+          },
+        }),
+      chatgptSession: 'explicit-session',
+    });
+    expect(run.chatgptSession).toBe('explicit-session');
+    // Every request of the run carries the session that was given: one
+    // request with it is not enough — another one without it would send a
+    // stage of the run into another session.
+    expect(requests.length).toBeGreaterThan(0);
+    expect(requests.every((r) => r.chatgptSession === 'explicit-session')).toBe(true);
+  });
+
+  it('gives two Issues of the same run their own generated session', async () => {
+    // The helper alone does not prove it: the requests of the two runs must
+    // carry the two sessions, and every request of one run the session of
+    // that run.
+    const requests: any[] = [];
+    const base = createFakeBackend();
+    const backend = {
+      ...base,
+      ask: async (r: any) => {
+        requests.push(r);
+        return base.ask(r);
+      },
+    };
+    const requirementsOf = (number: number) => ({
+      requirements: {
+        repository: 'owner/name',
+        number,
+        url: `https://github.com/owner/name/issues/${number}`,
+        title: 't',
+        body: 'b',
+        hash: 'h',
+        status: 'initial',
+        observedAt: new Date().toISOString(),
+      },
+    });
+
+    const first = await runReviewPipeline({
+      backend,
+      target: { cwd: repo, issue: 125 },
+      collect: async () => contextOf(requirementsOf(125)),
+      runId: 'run-1',
+    });
+    const firstRequests = requests.splice(0, requests.length);
+    const second = await runReviewPipeline({
+      backend,
+      target: { cwd: repo, issue: 126 },
+      collect: async () => contextOf(requirementsOf(126)),
+      runId: 'run-1',
+    });
+    const secondRequests = requests.splice(0, requests.length);
+
+    expect(first.chatgptSession).not.toBe(second.chatgptSession);
+    expect(firstRequests.length).toBeGreaterThan(0);
+    expect(secondRequests.length).toBeGreaterThan(0);
+    // Every request of a run carries the session of that run.
+    expect(firstRequests.every((r) => r.chatgptSession === first.chatgptSession)).toBe(true);
+    expect(secondRequests.every((r) => r.chatgptSession === second.chatgptSession)).toBe(true);
+  });
+
+  it('gives two runs of the same Issue their own generated session', async () => {
+    // The Issue names the session of a run, not the session of the Issue: two
+    // runs of one Issue are two sessions, so that the history of the first run
+    // never reaches the second one.
+    const requests: any[] = [];
+    const base = createFakeBackend();
+    const backend = {
+      ...base,
+      ask: async (r: any) => {
+        requests.push(r);
+        return base.ask(r);
+      },
+    };
+    const requirementsOf = (number: number) => ({
+      requirements: {
+        repository: 'owner/name',
+        number,
+        url: `https://github.com/owner/name/issues/${number}`,
+        title: 't',
+        body: 'b',
+        hash: 'h',
+        status: 'initial',
+        observedAt: new Date().toISOString(),
+      },
+    });
+
+    const first = await runReviewPipeline({
+      backend,
+      target: { cwd: repo, issue: 125 },
+      collect: async () => contextOf(requirementsOf(125)),
+      runId: 'run-1',
+    });
+    const firstRequests = requests.splice(0, requests.length);
+    const second = await runReviewPipeline({
+      backend,
+      target: { cwd: repo, issue: 125 },
+      collect: async () => contextOf(requirementsOf(125)),
+      runId: 'run-2',
+    });
+    const secondRequests = requests.splice(0, requests.length);
+
+    expect(first.chatgptSession).not.toBe(second.chatgptSession);
+    expect(firstRequests.length).toBeGreaterThan(0);
+    expect(secondRequests.length).toBeGreaterThan(0);
+    expect(firstRequests.every((r) => r.chatgptSession === first.chatgptSession)).toBe(true);
+    expect(secondRequests.every((r) => r.chatgptSession === second.chatgptSession)).toBe(true);
+  });
+
+  it('refuses a backend that cannot answer with a validated structured result', async () => {
+    // Every stage of the plan needs a validated structured answer. A backend
+    // that answers with free text only must be refused before the run asks
+    // anything — otherwise every stage fails on the same ground.
+    const requests: any[] = [];
+    const base = createFakeBackend();
+    const backend = {
+      ...base,
+      capabilities: { ...base.capabilities, structuredOutput: false },
+      ask: async (r: any) => {
+        requests.push(r);
+        return base.ask(r);
+      },
+    };
+    await expect(
+      runReviewPipeline({
+        backend,
+        target: { cwd: repo },
+        collect: async () => contextOf(),
+      }),
+    ).rejects.toThrow(/does not return a validated structured result/);
+    expect(requests).toHaveLength(0);
+  });
+
+  it('refuses a backend that cannot honour the session of a request', async () => {
+    // The session of a run is the isolation of its stages: a backend that
+    // ignores it answers in a history nobody chose. The run is refused before
+    // it asks anything — an explicit session is refused before the context is
+    // even collected.
+    const requests: any[] = [];
+    const base = createFakeBackend();
+    const backend = {
+      ...base,
+      capabilities: { ...base.capabilities, sessionSelection: false },
+      ask: async (r: any) => {
+        requests.push(r);
+        return base.ask(r);
+      },
+    };
+    await expect(
+      runReviewPipeline({
+        backend,
+        target: { cwd: repo },
+        collect: async () => contextOf(),
+        chatgptSession: 'session-nobody-honours',
+      }),
+    ).rejects.toThrow(/does not honour the session/);
+    expect(requests).toHaveLength(0);
+  });
+
+  it('refuses a backend that cannot honour the generated session of an Issue', async () => {
+    // The generated session of an Issue is a session like any other: the run
+    // is refused before the first stage is asked, not in the middle of it.
+    const requests: any[] = [];
+    let collected = 0;
+    const base = createFakeBackend();
+    const backend = {
+      ...base,
+      capabilities: { ...base.capabilities, sessionSelection: false },
+      ask: async (r: any) => {
+        requests.push(r);
+        return base.ask(r);
+      },
+    };
+    await expect(
+      runReviewPipeline({
+        backend,
+        target: { cwd: repo, issue: 125 },
+        collect: async () => {
+          collected += 1;
+          return contextOf({
+            requirements: {
+              repository: 'owner/name',
+              number: 125,
+              url: 'u',
+              title: 't',
+              body: 'b',
+              hash: 'h',
+              status: 'initial',
+              observedAt: new Date().toISOString(),
+            },
+          });
+        },
+      }),
+    ).rejects.toThrow(/does not honour the session/);
+    expect(requests).toHaveLength(0);
+    // The refusal is a preflight: the repository is not read for a run that
+    // cannot run on this backend at all.
+    expect(collected).toBe(0);
+  });
+
+  it('uses the session as it was given, without trimming it', async () => {
+    // A session is an identifier: a trimmed copy is a different session.
+    const requests: any[] = [];
+    const base = createFakeBackend();
+    const backend = {
+      ...base,
+      ask: async (r: any) => {
+        requests.push(r);
+        return base.ask(r);
+      },
+    };
+    const run = await runReviewPipeline({
+      backend,
+      target: { cwd: repo },
+      collect: async () => contextOf(),
+      chatgptSession: ' session-issue-125 ',
+    });
+    expect(run.chatgptSession).toBe(' session-issue-125 ');
+    expect(requests.every((r) => r.chatgptSession === ' session-issue-125 ')).toBe(true);
+  });
+
+  it('keeps the session and the stage schema across the persistence of a run', async () => {
+    // The record of a run is what a later resume or a cancel reads: the
+    // session of the run and the schema of its stage must survive the write,
+    // otherwise a resumed request would reach another session.
+    const requests: Array<{ chatgptSession?: string; outputSchemaPath?: string }> = [];
+    const base = createFakeBackend();
+    const backend = {
+      ...base,
+      ask: async (r: any) => {
+        requests.push({ chatgptSession: r.chatgptSession, outputSchemaPath: r.outputSchemaPath });
+        return base.ask(r);
+      },
+    };
+    const run = await runReviewPipeline({
+      backend,
+      target: { cwd: repo },
+      collect: async () => contextOf(),
+      chatgptSession: 'session-issue-125',
+    });
+
+    const dir = path.join(home, 'reviews', 'run-roundtrip');
+    await persistRun(run, dir);
+    const stored = JSON.parse(await readFile(path.join(dir, 'review.json'), 'utf-8'));
+
+    expect(stored.chatgptSession).toBe('session-issue-125');
+    expect(stored.chatgptSession).toBe(run.chatgptSession);
+    // The schema of a stage has a stable path: a resumed request carries the
+    // schema of the request it continues.
+    const reviewerSchema = await schemaPathFor('reviewer');
+    expect(requests.length).toBeGreaterThan(0);
+    expect(requests.every((r) => r.chatgptSession === 'session-issue-125')).toBe(true);
+    expect(requests.some((r) => r.outputSchemaPath === reviewerSchema)).toBe(true);
+  });
+
   it('runs against the fake backend and reports every step', async () => {
     const backend = createFakeBackend([
       { prompt: '# Role: correctness', answer: answerWith([FINDING]) },
@@ -675,28 +1054,19 @@ describe('the review pipeline', () => {
     expect(run.decisions).toHaveLength(0);
   });
 
-  it('reports a broken decisions list even when another payload answers', async () => {
-    // The answer carries a payload that answers and a payload that breaks the
-    // key: the broken one is reported, and the decision of the other survives.
-    const backend = createFakeBackend([
-      { prompt: '# Role: correctness', answer: answerWith([]) },
-      {
-        prompt: '# Role: architecture',
-        answer: `${answerWithDecisions([DECISION])}\n${JSON.stringify({ findings: [], decisions: 'none' })}`,
-      },
-      { prompt: '# Role: tests', answer: answerWith([]) },
-    ]);
+  it('reports a broken decisions list even when another payload answers', () => {
+    // The free-form answer carries a payload that answers and a payload that
+    // breaks the key: the broken one is reported, and the decision of the
+    // other survives. The structured stages read the validated envelope, so
+    // the rule of the several payloads belongs to the parser of a free-form
+    // answer — the pipeline itself never scans the text of an answer.
+    const parsed = parseReviewerDecisions(
+      `${answerWithDecisions([DECISION])}\n${JSON.stringify({ findings: [], decisions: 'none' })}`,
+      'architecture',
+    );
 
-    const run = await runReviewPipeline({
-      backend,
-      target: { cwd: repo },
-      collect: async () => contextOf(),
-    });
-
-    expect(run.decisions).toHaveLength(1);
-    const step = run.steps.find((candidate) => candidate.id === 'review-architecture');
-    expect(step?.status).toBe('failed');
-    expect(step?.detail).toContain('the property is not an array');
+    expect(parsed.decisions).toHaveLength(1);
+    expect(parsed.invalid.join(' ')).toContain('the property is not an array');
   });
 
   it('accepts a kind that the reviewer wrote in the words of the report', async () => {
@@ -931,6 +1301,9 @@ describe('the review pipeline', () => {
   });
 
   it('rejects a malformed answer instead of turning it into a finding', async () => {
+    // A backend that answers with prose has not answered the request: the
+    // stage asked for a schema, so the text is not scanned for JSON. The
+    // step fails and nothing becomes a finding.
     const backend = createFakeBackend([
       { prompt: '# Role: correctness', answer: 'I found a bug in the input handling.' },
       { prompt: '# Role: architecture', answer: answerWith([]) },
@@ -945,9 +1318,34 @@ describe('the review pipeline', () => {
 
     const step = run.steps.find((candidate) => candidate.id === 'review-correctness');
     expect(step?.status).toBe('failed');
-    expect(step?.detail).toContain('no JSON payload');
+    expect(step?.detail).toContain('without the validated structured result');
     expect(run.findings).toHaveLength(0);
     expect(run.report).toContain('| review-correctness |');
+  });
+
+  it('does not read the JSON of a free-form answer of a structured stage', async () => {
+    // The stage asked for a schema, so the answer is the validated envelope.
+    // The JSON in the prose of the answer is not the answer: nothing becomes a
+    // finding, and the step fails.
+    const backend = createFakeBackend([
+      {
+        prompt: '# Role: correctness',
+        answer: `Here is what I found:\n${answerWith([FINDING])}`,
+      },
+      { prompt: '# Role: architecture', answer: answerWith([]) },
+      { prompt: '# Role: tests', answer: answerWith([]) },
+    ]);
+
+    const run = await runReviewPipeline({
+      backend,
+      target: { cwd: repo },
+      collect: async () => contextOf(),
+    });
+
+    const step = run.steps.find((candidate) => candidate.id === 'review-correctness');
+    expect(step?.status).toBe('failed');
+    expect(step?.detail).toContain('without the validated structured result');
+    expect(run.findings).toHaveLength(0);
   });
 
   it('marks an entry that does not pass the schema as invalid', async () => {
@@ -4922,6 +5320,28 @@ describe('the advisory follow-up improvements', () => {
     expect(run.report).toContain('No follow-up improvements recommended.');
   });
 
+  it('names the request of an assessment that answered', async () => {
+    // The assessment is a request to the backend like every other stage: the
+    // id of the request that ran is named in the record, so a successful
+    // assessment can be looked up like a failed one.
+    const backend = createFakeBackend([
+      { prompt: '# Role: correctness', answer: answerWith([]) },
+      { prompt: '# Role: architecture', answer: answerWith([]) },
+      { prompt: '# Role: tests', answer: answerWith([]) },
+      { prompt: '# Follow-up improvements', answer: improvementsAnswer([RECOMMENDATIONS[0]]) },
+    ]);
+
+    const run = await runReviewPipeline({
+      backend,
+      target: { cwd: repo },
+      collect: async () => contextOf(),
+    });
+
+    expect(run.improvements?.status).toBe('completed');
+    expect(run.improvements?.requestId).toBeTruthy();
+    expect(run.improvements?.requestId).toContain('-improvements');
+  });
+
   it('keeps the verdict when the advisory assessment fails', async () => {
     const backend = createFakeBackend([
       { prompt: '# Role: correctness', answer: answerWith([]) },
@@ -4943,6 +5363,29 @@ describe('the advisory follow-up improvements', () => {
     expect(run.improvements?.detail).toContain('unavailable');
     expect(run.report).toContain('The advisory assessment was unavailable');
     expect(run.report).toContain('verdict is unchanged');
+  });
+
+  it('names no request of an assessment that was never submitted', async () => {
+    // The id of a request is recorded only when the request reached the
+    // backend: an assessment that was refused before it was sent has no
+    // answer and no request to look up — the same rule every step follows.
+    const backend = createFakeBackend([
+      { prompt: '# Role: correctness', answer: answerWith([]) },
+      { prompt: '# Role: architecture', answer: answerWith([]) },
+      { prompt: '# Role: tests', answer: answerWith([]) },
+      { prompt: '# Follow-up improvements', failure: 'unavailable' },
+    ]);
+
+    const run = await runReviewPipeline({
+      backend,
+      target: { cwd: repo },
+      collect: async () => contextOf(),
+    });
+
+    expect(run.improvements?.status).toBe('unavailable');
+    // `unavailable` was never submitted: the request did not reach the model.
+    expect(run.improvements?.submission).toBe('not_submitted');
+    expect(run.improvements?.requestId).toBeUndefined();
   });
 
   it('keeps a REQUEST CHANGES verdict when the advisory assessment fails', async () => {
@@ -5545,8 +5988,411 @@ describe('the review profiles', () => {
         'review-tests',
         'verify-findings',
         'normalize-findings',
+        'check-isolation',
         'render-report',
       ]);
+    });
+
+    it('records the conversation of every stage and checks that no two share one', async () => {
+      const run = await runReviewPipeline({
+        backend: createFakeBackend(CLEAN),
+        target: { cwd: repo },
+        collect: async () => contextOf(),
+      });
+
+      // The conversation of every stage is a fact of the record: it is what
+      // makes the isolation of the roles visible.
+      const reviewerSteps = run.steps.filter((step) => step.id.startsWith('review-'));
+      expect(reviewerSteps).toHaveLength(3);
+      for (const step of reviewerSteps) {
+        expect(step.conversationId).toBeDefined();
+      }
+      expect(new Set(reviewerSteps.map((step) => step.conversationId)).size).toBe(3);
+
+      const isolation = run.steps.find((step) => step.id === 'check-isolation');
+      expect(isolation?.status).toBe('passed');
+      expect(run.verdict).toBe('APPROVE');
+    });
+
+    it('fails the run when two stages answered in one conversation', async () => {
+      // Two stages in one conversation share its history: the agreement of the
+      // roles is no longer independent evidence, and the run does not approve
+      // itself.
+      const backend = createFakeBackend(CLEAN);
+      const shared: typeof backend = {
+        ...backend,
+        ask: async (request) => {
+          const outcome = await backend.ask(request);
+          if (!outcome.ok) return outcome;
+          return {
+            ...outcome,
+            value: { ...outcome.value, conversationId: 'one-conversation' },
+          };
+        },
+      };
+
+      const run = await runReviewPipeline({
+        backend: shared,
+        target: { cwd: repo },
+        collect: async () => contextOf(),
+      });
+
+      const isolation = run.steps.find((step) => step.id === 'check-isolation');
+      expect(isolation?.status).toBe('failed');
+      expect(isolation?.detail).toContain('share the conversation one-conversation');
+      expect(run.verdict).toBe('REQUEST CHANGES');
+    });
+
+    it('audits the verification with the reviewer passes', async () => {
+      // The verification reads the findings of the reviewers, but it answers in
+      // a conversation of its own: a verification that answers in the
+      // conversation of a reviewer inherits its history, and the audit has to
+      // see that.
+      const backend = createFakeBackend([
+        { prompt: '# Role: correctness', answer: answerWith([{ ...FINDING, title: 'C' }]) },
+        { prompt: '# Role: architecture', answer: answerWith([]) },
+        { prompt: '# Role: tests', answer: answerWith([]) },
+      ]);
+      const shared: typeof backend = {
+        ...backend,
+        ask: async (request) => {
+          const outcome = await backend.ask(request);
+          if (!outcome.ok) return outcome;
+          const conversationId =
+            request.requestId.endsWith('-verify') || request.requestId.endsWith('-correctness')
+              ? 'reviewer-conversation'
+              : outcome.value.conversationId;
+          return { ...outcome, value: { ...outcome.value, conversationId } };
+        },
+      };
+
+      const run = await runReviewPipeline({
+        backend: shared,
+        target: { cwd: repo },
+        collect: async () => contextOf(),
+      });
+
+      const isolation = run.steps.find((step) => step.id === 'check-isolation');
+      expect(isolation?.status).toBe('failed');
+      expect(isolation?.detail).toContain('verify-findings');
+      expect(isolation?.detail).toContain('review-correctness');
+      expect(run.verdict).toBe('REQUEST CHANGES');
+    });
+
+    it('audits the advisory assessment with the stages of the run', async () => {
+      // The assessment is not a step of the record, but it is a request of the
+      // run: it answers in a conversation, and that conversation belongs to the
+      // audit. The assessment never gates the verdict, so the run approves
+      // itself — but the report says that the assessment shares its history
+      // with a stage of the run.
+      const backend = createFakeBackend(CLEAN);
+      const shared: typeof backend = {
+        ...backend,
+        ask: async (request) => {
+          const outcome = await backend.ask(request);
+          if (!outcome.ok) return outcome;
+          const conversationId =
+            request.requestId.endsWith('-improvements') ||
+            request.requestId.endsWith('-correctness')
+              ? 'reviewer-conversation'
+              : outcome.value.conversationId;
+          return { ...outcome, value: { ...outcome.value, conversationId } };
+        },
+      };
+
+      const run = await runReviewPipeline({
+        backend: shared,
+        target: { cwd: repo },
+        collect: async () => contextOf(),
+      });
+
+      const isolation = run.steps.find((step) => step.id === 'check-isolation');
+      expect(isolation?.status).toBe('passed');
+      expect(isolation?.detail).toContain('advisory assessment');
+      expect(isolation?.detail).toContain('review-correctness');
+      expect(run.verdict).toBe('APPROVE');
+    });
+
+    it('does not claim a check of the isolation it could not carry out', async () => {
+      // A backend that answers without naming the conversation leaves the
+      // history of the stages unknown. A check that saw nothing is not a check
+      // that passed: the run stays complete — the verdict is the verdict of the
+      // change — but the step says that it could not be checked, and the
+      // report shows `UNAVAILABLE` instead of `PASSED`.
+      const backend = createFakeBackend(CLEAN);
+      const silent: typeof backend = {
+        ...backend,
+        ask: async (request) => {
+          const outcome = await backend.ask(request);
+          if (!outcome.ok) return outcome;
+          const { conversationId: _ignored, ...rest } = outcome.value;
+          return { ...outcome, value: rest };
+        },
+      };
+
+      const run = await runReviewPipeline({
+        backend: silent,
+        target: { cwd: repo },
+        collect: async () => contextOf(),
+      });
+
+      const isolation = run.steps.find((step) => step.id === 'check-isolation');
+      expect(isolation?.status).toBe('passed');
+      expect(isolation?.unverified).toBe(true);
+      expect(isolation?.detail).toContain('could not be checked');
+      expect(run.verdict).toBe('APPROVE');
+      expect(run.report).toContain('UNAVAILABLE');
+      expect(run.report).toContain('could not be carried out');
+    });
+
+    it('records the conversation of a stage whose answer was not usable', async () => {
+      // A stage that got a truncated answer answered in a conversation like any
+      // other: the record names it, and the audit of the isolation sees it. A
+      // run that keeps the conversation only of its successful stages hides a
+      // stage that shares the history of another one.
+      const backend = createFakeBackend([
+        { prompt: '# Role: correctness', answer: answerWith([]), truncated: true },
+        { prompt: '# Role: architecture', answer: answerWith([]) },
+        { prompt: '# Role: tests', answer: answerWith([]) },
+      ]);
+
+      const run = await runReviewPipeline({
+        backend,
+        target: { cwd: repo },
+        collect: async () => contextOf(),
+      });
+
+      const correctness = run.steps.find((step) => step.id === 'review-correctness');
+      expect(correctness?.status).toBe('failed');
+      expect(correctness?.conversationId).toBeDefined();
+      expect(correctness?.answered).toBe(true);
+      expect(run.verdict).toBe('REQUEST CHANGES');
+    });
+
+    it('keeps the state of a stage that reached the model without an answer', async () => {
+      // A timeout is not an empty answer: the request was sent, and the model
+      // never answered. The record says both — the failure kind names the
+      // timeout, and the flag says that the request reached the model. The
+      // request is named too: it may be continued by an explicit recovery.
+      const backend = createFakeBackend([
+        { prompt: '# Role: correctness', failure: 'timeout' },
+        { prompt: '# Role: architecture', answer: answerWith([]) },
+        { prompt: '# Role: tests', answer: answerWith([]) },
+      ]);
+
+      const run = await runReviewPipeline({
+        backend,
+        target: { cwd: repo },
+        collect: async () => contextOf(),
+      });
+
+      const correctness = run.steps.find((step) => step.id === 'review-correctness');
+      expect(correctness?.status).toBe('failed');
+      expect(correctness?.failureKind).toBe('timeout');
+      expect(correctness?.submission).toBe('submitted');
+      expect(correctness?.answered).toBe(true);
+      expect(correctness?.requestId).toBeDefined();
+    });
+
+    it('keeps the state of a stage whose submission is unknown', async () => {
+      // The backend cannot tell whether the request ran: the record says
+      // `unknown`, and the stage stays a part of the audit of the isolation —
+      // its history is unknown, and the check says so instead of passing over
+      // it.
+      const backend = createFakeBackend(CLEAN);
+      const unknown: typeof backend = {
+        ...backend,
+        ask: async (request) => {
+          if (!request.prompt.startsWith('# Role: correctness')) return backend.ask(request);
+          return {
+            ok: false,
+            failure: {
+              kind: 'unknown_submission',
+              message: 'the receipt names another request',
+              submission: 'unknown',
+            },
+          };
+        },
+      };
+
+      const run = await runReviewPipeline({
+        backend: unknown,
+        target: { cwd: repo },
+        collect: async () => contextOf(),
+      });
+
+      const correctness = run.steps.find((step) => step.id === 'review-correctness');
+      expect(correctness?.failureKind).toBe('unknown_submission');
+      expect(correctness?.submission).toBe('unknown');
+      expect(correctness?.answered).toBe(true);
+      expect(correctness?.requestId).toBeDefined();
+      expect(correctness?.conversationId).toBeUndefined();
+      const isolation = run.steps.find((step) => step.id === 'check-isolation');
+      expect(isolation?.unverified).toBe(true);
+    });
+
+    it('records a stage whose backend threw as an unknown submission', async () => {
+      // A throw is not a typed outcome: the backend cannot say whether the
+      // request ran. The record says so instead of guessing — the state is
+      // unknown, and the request is named for an explicit recovery.
+      const backend = createFakeBackend(CLEAN);
+      const throwing: typeof backend = {
+        ...backend,
+        ask: async (request) => {
+          if (request.prompt.startsWith('# Role: correctness')) {
+            throw new Error('the backend is gone');
+          }
+          return backend.ask(request);
+        },
+      };
+
+      const run = await runReviewPipeline({
+        backend: throwing,
+        target: { cwd: repo },
+        collect: async () => contextOf(),
+      });
+
+      const correctness = run.steps.find((step) => step.id === 'review-correctness');
+      expect(correctness?.status).toBe('failed');
+      expect(correctness?.failureKind).toBe('unknown_submission');
+      expect(correctness?.submission).toBe('unknown');
+      expect(correctness?.answered).toBe(true);
+      expect(correctness?.requestId).toBeDefined();
+      expect(correctness?.detail).toContain('the backend is gone');
+    });
+
+    it('fails the run when a stage whose answer was unusable shared a conversation', async () => {
+      // A stage whose answer the backend could not use still answered in a
+      // conversation: the failure carries it. When that conversation is the one
+      // of another stage, the independence of the roles is broken — the run
+      // does not approve itself.
+      const backend = createFakeBackend([
+        { prompt: '# Role: correctness', failure: 'invalid_output' },
+        { prompt: '# Role: architecture', answer: answerWith([]) },
+        { prompt: '# Role: tests', answer: answerWith([]) },
+      ]);
+      const shared: typeof backend = {
+        ...backend,
+        ask: async (request) => {
+          const outcome = await backend.ask(request);
+          if (!outcome.ok) {
+            return {
+              ...outcome,
+              failure: { ...outcome.failure, conversationId: 'one-conversation' },
+            };
+          }
+          return {
+            ...outcome,
+            value: { ...outcome.value, conversationId: 'one-conversation' },
+          };
+        },
+      };
+
+      const run = await runReviewPipeline({
+        backend: shared,
+        target: { cwd: repo },
+        collect: async () => contextOf(),
+      });
+
+      const correctness = run.steps.find((step) => step.id === 'review-correctness');
+      expect(correctness?.status).toBe('failed');
+      expect(correctness?.conversationId).toBe('one-conversation');
+      const isolation = run.steps.find((step) => step.id === 'check-isolation');
+      expect(isolation?.status).toBe('failed');
+      expect(isolation?.detail).toContain('review-correctness');
+      expect(isolation?.detail).toContain('review-architecture');
+      expect(run.verdict).toBe('REQUEST CHANGES');
+    });
+
+    it('does not pass a check of the isolation it could not carry out', async () => {
+      // A stage that reached the model and came back with an answer nobody
+      // named answered in a conversation the record does not know. The stage is
+      // not a stage without an answer: the isolation of the run could not be
+      // checked, and the step says so instead of passing a check it did not
+      // carry out.
+      const backend = createFakeBackend([
+        { prompt: '# Role: correctness', failure: 'invalid_output' },
+        { prompt: '# Role: architecture', answer: answerWith([]) },
+        { prompt: '# Role: tests', answer: answerWith([]) },
+      ]);
+      const silent: typeof backend = {
+        ...backend,
+        ask: async (request) => {
+          const outcome = await backend.ask(request);
+          if (outcome.ok) return outcome;
+          const { conversationId: _ignored, ...failure } = outcome.failure;
+          return { ...outcome, failure };
+        },
+      };
+
+      const run = await runReviewPipeline({
+        backend: silent,
+        target: { cwd: repo },
+        collect: async () => contextOf(),
+      });
+
+      const correctness = run.steps.find((step) => step.id === 'review-correctness');
+      expect(correctness?.answered).toBe(true);
+      expect(correctness?.conversationId).toBeUndefined();
+      const isolation = run.steps.find((step) => step.id === 'check-isolation');
+      expect(isolation?.status).toBe('passed');
+      expect(isolation?.unverified).toBe(true);
+      expect(isolation?.detail).toContain('could not be checked');
+      // The verdict of the run is the verdict of the change: the stage that
+      // failed is the reviewer itself, and the check that could not be carried
+      // out does not add a verdict of its own.
+      expect(run.verdict).toBe('REQUEST CHANGES');
+      expect(run.report).toContain('UNAVAILABLE');
+    });
+
+    it('audits the advisory assessment that failed in a conversation of a stage', async () => {
+      // The assessment reached the model and came back with an answer the
+      // backend could not use. That answer lived in a conversation, and it
+      // belongs to the audit — the audit of the assessment never gated the
+      // verdict, and it does not gate it now.
+      const backend = createFakeBackend([
+        { prompt: '# Role: correctness', answer: answerWith([]) },
+        { prompt: '# Role: architecture', answer: answerWith([]) },
+        { prompt: '# Role: tests', answer: answerWith([]) },
+        { prompt: '# Follow-up improvements', failure: 'invalid_output' },
+      ]);
+      const shared: typeof backend = {
+        ...backend,
+        ask: async (request) => {
+          const outcome = await backend.ask(request);
+          // Only the assessment and one reviewer share a conversation: the
+          // roles of the run keep their own.
+          const sharedConversation =
+            request.requestId.endsWith('-improvements') ||
+            request.requestId.endsWith('-correctness');
+          if (!outcome.ok) {
+            return sharedConversation
+              ? {
+                  ...outcome,
+                  failure: { ...outcome.failure, conversationId: 'reviewer-conversation' },
+                }
+              : outcome;
+          }
+          return sharedConversation
+            ? { ...outcome, value: { ...outcome.value, conversationId: 'reviewer-conversation' } }
+            : outcome;
+        },
+      };
+
+      const run = await runReviewPipeline({
+        backend: shared,
+        target: { cwd: repo },
+        collect: async () => contextOf(),
+      });
+
+      expect(run.improvements?.status).toBe('failed');
+      expect(run.improvements?.conversationId).toBe('reviewer-conversation');
+      expect(run.improvements?.answered).toBe(true);
+      const isolation = run.steps.find((step) => step.id === 'check-isolation');
+      expect(isolation?.status).toBe('passed');
+      expect(isolation?.detail).toContain('advisory assessment');
+      expect(isolation?.detail).toContain('review-correctness');
+      expect(run.verdict).toBe('APPROVE');
     });
 
     it('records an explicit skip reason when verification model work is redundant', async () => {
@@ -5863,6 +6709,47 @@ describe('the review profiles', () => {
       expect(tests?.status).toBe('failed');
       expect(tests?.failureKind).toBe('cancelled');
       expect(tests?.submission).toBe('not_submitted');
+      // A request that was never submitted has no answer and no request to
+      // look up: the record names the id of a request only when the request
+      // ran, so a recovery never targets a request that does not exist.
+      expect(arch?.requestId).toBeUndefined();
+      expect(tests?.requestId).toBeUndefined();
+    });
+
+    it('names the request of a step that reached the backend', async () => {
+      // The mirror of the rule above: a request that reached the model is
+      // recorded, even when its answer was not usable — the recovery needs
+      // the id to look the answer up.
+      const backend = createFakeBackend(CLEAN);
+      const observed: typeof backend = {
+        ...backend,
+        ask: async (request) => {
+          if (request.prompt.startsWith('# Role: architecture')) {
+            return {
+              ok: false,
+              failure: {
+                kind: 'invalid_output',
+                message: 'the answer is not usable',
+                submission: 'submitted',
+                conversationId: 'conv-arch',
+              },
+            };
+          }
+          return backend.ask(request);
+        },
+      };
+
+      const run = await runReviewPipeline({
+        backend: observed,
+        target: { cwd: repo },
+        collect: async () => contextOf(),
+      });
+
+      const arch = run.steps.find((step) => step.id === 'review-architecture');
+      expect(arch?.status).toBe('failed');
+      expect(arch?.submission).toBe('submitted');
+      expect(arch?.requestId).toBeTruthy();
+      expect(arch?.conversationId).toBe('conv-arch');
     });
 
     it('passes run cancellation signal to backend requests', async () => {

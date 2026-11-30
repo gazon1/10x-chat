@@ -395,6 +395,18 @@ function validFailure(failure: unknown): BackendFailure {
     typeof value.partialText === 'string' && value.partialText !== ''
       ? { partialText: value.partialText }
       : {};
+  // The conversation of the answer belongs to the failure: a request that
+  // reached the model and came back with an answer the backend could not use
+  // names the conversation it answered in. The runner checks a failure of a
+  // backend it does not trust, but it must not drop what the backend reported.
+  const conversationId =
+    typeof value.conversationId === 'string' && value.conversationId !== ''
+      ? { conversationId: value.conversationId }
+      : {};
+  const upstreamKind =
+    typeof value.upstreamKind === 'string' && value.upstreamKind !== ''
+      ? { upstreamKind: value.upstreamKind }
+      : {};
   const submission = submissionOf(value.submission);
   if (!SUBMISSIONS_OF_FAILURE[kind].includes(submission)) {
     // The failure contradicts itself: neither the kind nor the state can be
@@ -404,9 +416,11 @@ function validFailure(failure: unknown): BackendFailure {
       message: `The backend failed with the kind '${kind}' and the state '${submission}', which contradict each other. ${message}`,
       submission: 'unknown',
       ...partialText,
+      ...conversationId,
+      ...upstreamKind,
     };
   }
-  return { kind, message, submission, ...partialText };
+  return { kind, message, submission, ...partialText, ...conversationId, ...upstreamKind };
 }
 
 /**

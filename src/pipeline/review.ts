@@ -3,7 +3,13 @@ import { constants } from 'node:fs';
 import type { FileHandle } from 'node:fs/promises';
 import { chmod, link, lstat, mkdir, open, rename, rm, writeFile } from 'node:fs/promises';
 import path from 'node:path';
-import type { AiBackend, BackendOutcome, BackendResponse } from '../backend/contract.js';
+import type {
+  AiBackend,
+  BackendFailureKind,
+  BackendOutcome,
+  BackendResponse,
+  BackendSubmission,
+} from '../backend/contract.js';
 import { fenceFor } from '../core/bundle.js';
 import { getReviewDir } from '../paths.js';
 import { inspectReviewCatalog, type ReviewCatalog, type ReviewCatalogError } from './catalog.js';
@@ -18,15 +24,16 @@ import {
 import {
   dedupeDecisions,
   dedupeFindings,
-  parseImprovementRecommendations,
-  parseReviewerDecisions,
-  parseReviewerFindings,
-  parseVerdicts,
+  parseImprovementRecommendationsFromValue,
+  parseReviewerDecisionsFromValue,
+  parseReviewerFindingsFromValue,
+  parseVerdictsFromValue,
 } from './findings.js';
 import { DEFAULT_REVIEW_PROFILE, gateOf, resolveCatalogProfile } from './profiles.js';
 import { composeStagePrompt, contextBlock, requirementsBlock } from './prompts.js';
 import { renderReviewReport, verdictOf } from './report.js';
 import { advanceBaseline, checkFreshness } from './requirements.js';
+import { schemaHashOf, schemaPathFor } from './schemas.js';
 import { buildDefinitionSnapshot, type ReviewDefinitionSnapshot } from './snapshot.js';
 import {
   type ResolvedAssessmentStage,
@@ -60,6 +67,7 @@ export const REVIEW_STEP_IDS = [
   'review-tests',
   'verify-findings',
   'normalize-findings',
+  'check-isolation',
   'render-report',
 ] as const;
 
@@ -71,6 +79,8 @@ export const REVIEW_STEP_IDS = [
  */
 const CHECK_REQUIREMENTS_STEP = 'check-requirements';
 const UPDATE_REQUIREMENTS_STEP = 'update-requirements';
+/** The step that checks that no two stages of the run shared a conversation. */
+const CHECK_ISOLATION_STEP = 'check-isolation';
 
 // A link is never followed when a file of the run is read: the file it names
 // is outside the run, and the run neither reads nor touches it.
@@ -99,8 +109,7 @@ const MAX_SESSION_NAME_LENGTH = 64;
  * that is not a plain name is hashed, and a name that does not fit the
  * session name of the CLI is hashed too: the name has to fit.
  */
-export function sessionForIssue(runId: string, issue: number | undefined): string | undefined {
-  if (issue === undefined) return undefined;
+export function sessionForIssue(runId: string, issue: number): string {
   const digest = createHash('sha256').update(runId).digest('hex').slice(0, 16);
   const safe = /^[A-Za-z0-9-]{1,36}$/.test(runId) ? runId : digest;
   const name = `10x-review-${safe}-i${issue}`;
@@ -110,6 +119,24 @@ export function sessionForIssue(runId: string, issue: number | undefined): strin
   // for every Issue number.
   if (name.length <= MAX_SESSION_NAME_LENGTH) return name;
   return `10x-review-${digest}-i${issue}`;
+}
+
+/**
+ * The name of the ChatGPT session of a run without a governing Issue.
+ *
+ * A run without an Issue has no Issue to name its session after, but it
+ * still needs one of its own: two independent reviews must not share the
+ * tabs of the shared session of the CLI, and the name of a run is what keeps
+ * them apart. The name carries no Issue, so it never collides with the
+ * session of a run that judges one.
+ */
+export function sessionForRun(runId: string): string {
+  const digest = createHash('sha256').update(runId).digest('hex').slice(0, 16);
+  const safe = /^[A-Za-z0-9-]{1,36}$/.test(runId) ? runId : digest;
+  const name = `10x-review-${safe}`;
+  // The name has to fit the session name of the CLI, or the CLI refuses it.
+  if (name.length <= MAX_SESSION_NAME_LENGTH) return name;
+  return `10x-review-${digest}`;
 }
 
 /** What the pipeline needs to run a review. */
@@ -156,6 +183,10 @@ export interface ReviewPipelineOptions {
    *
    * The default is a session of its own for the Issue of the run; an explicit
    * name of the caller wins.
+   *
+   * When absent, a review with an Issue generates one stable, deterministic
+   * session per Issue and reuses it across all reviewer/verification/assessment
+   * requests for that Issue. This override is not a review profile.
    */
   chatgptSession?: string;
   /**
@@ -199,6 +230,28 @@ function throwIfAborted(signal: AbortSignal | undefined): void {
   throw reason instanceof Error ? reason : new Error('Review run cancelled');
 }
 
+/**
+ * Deterministic, collision-resistant ChatGPT session id for one Issue in one
+ * review run. Different Issues and different runs get different sessions by
+ * default. The format is readable but the hash makes collisions impractical.
+ *
+ * The name has to fit the session name of the CLI: a name that is longer than
+ * the CLI accepts is a refused request, and a run id of a UUID is longer than
+ * the room that is left for it. The run id is shortened to what fits — the
+ * hash of the run, the repository and the Issue keeps the name unique.
+ */
+export function reviewIssueSessionId(runId: string, repository: string, issue: number): string {
+  const digest = createHash('sha256')
+    .update(`${runId}\n${repository}\n${issue}`)
+    .digest('hex')
+    .slice(0, 16);
+  const suffix = `-i${issue}-${digest}`;
+  const room = MAX_SESSION_NAME_LENGTH - '10x-review-'.length - suffix.length;
+  const safeRun =
+    room > 0 ? runId.replace(/[^A-Za-z0-9._-]+/g, '-').slice(0, room) || 'run' : 'run';
+  return `10x-review-${safeRun}${suffix}`;
+}
+
 /** The clock of the pipeline — the seam the tests replace to read the timings. */
 export type Clock = () => number;
 
@@ -218,7 +271,17 @@ function step(
   extra?: Partial<
     Pick<
       StepOutcome,
-      'queueWaitMs' | 'activeSlots' | 'submission' | 'failureKind' | 'omittedByProfile'
+      | 'queueWaitMs'
+      | 'activeSlots'
+      | 'submission'
+      | 'failureKind'
+      | 'omittedByProfile'
+      | 'requestId'
+      | 'stage'
+      | 'schemaHash'
+      | 'conversationId'
+      | 'answered'
+      | 'unverified'
     >
   >,
 ): StepOutcome {
@@ -235,6 +298,12 @@ function step(
     ...(extra?.submission !== undefined ? { submission: extra.submission } : {}),
     ...(extra?.failureKind !== undefined ? { failureKind: extra.failureKind } : {}),
     ...(extra?.omittedByProfile !== undefined ? { omittedByProfile: extra.omittedByProfile } : {}),
+    ...(extra?.requestId !== undefined ? { requestId: extra.requestId } : {}),
+    ...(extra?.stage !== undefined ? { stage: extra.stage } : {}),
+    ...(extra?.schemaHash !== undefined ? { schemaHash: extra.schemaHash } : {}),
+    ...(extra?.conversationId !== undefined ? { conversationId: extra.conversationId } : {}),
+    ...(extra?.answered !== undefined ? { answered: extra.answered } : {}),
+    ...(extra?.unverified !== undefined ? { unverified: extra.unverified } : {}),
   };
 }
 
@@ -246,19 +315,206 @@ function step(
  * backend without a queue reports nothing, and the step says nothing either.
  * A failure carries its kind and whether it reached the model — it says what
  * can be done next: `not_submitted` can be sent again, `submitted` resumed.
+ *
+ * The conversation is reported for every answer, not only for the answer the
+ * stage was happy with: a stage that got a truncated or an unusable answer
+ * answered in a conversation like any other, and a run that keeps the
+ * conversation only of its successful stages hides a stage that shares the
+ * history of another one. Every branch that handled a response goes through
+ * this helper, so the branches cannot drift apart.
  */
 function backendExtra(
   outcome: BackendOutcome<BackendResponse>,
-): Partial<Pick<StepOutcome, 'queueWaitMs' | 'activeSlots' | 'submission' | 'failureKind'>> {
+): Partial<
+  Pick<
+    StepOutcome,
+    'queueWaitMs' | 'activeSlots' | 'submission' | 'failureKind' | 'conversationId' | 'answered'
+  >
+> {
   const queueWaitMs = outcome.ok ? outcome.value.queueWaitMs : outcome.failure.queueWaitMs;
   const activeSlots = outcome.ok ? outcome.value.activeSlots : outcome.failure.activeSlots;
+  const answer = answerState(outcome);
   return {
     ...(queueWaitMs !== undefined ? { queueWaitMs } : {}),
     ...(activeSlots !== undefined ? { activeSlots } : {}),
+    ...(answer.conversationId ? { conversationId: answer.conversationId } : {}),
+    ...(answer.answered ? { answered: true } : {}),
     ...(outcome.ok
       ? {}
       : { failureKind: outcome.failure.kind, submission: outcome.failure.submission }),
   };
+}
+
+/**
+ * The id of the request of a step — recorded only when the request reached the
+ * backend.
+ *
+ * A request that was never submitted has no answer and no request to look up:
+ * the record names the id of a request only when the request ran, so a
+ * recovery never targets a request that the backend refused before it sent
+ * it.
+ */
+function requestIdOf(
+  outcome: BackendOutcome<BackendResponse>,
+  requestId: string,
+): { requestId: string } | Record<string, never> {
+  return answerState(outcome).answered ? { requestId } : {};
+}
+
+/**
+ * What an outcome of a request says about the answer it got.
+ *
+ * A request that reached the model answered, even when the answer was not
+ * usable — the failure carries the conversation of that answer, and the stage
+ * keeps its place in the audit of the isolation. A request that was never
+ * submitted has no answer at all: nothing answered, and there is no
+ * conversation to name.
+ *
+ * The flag says that the request was sent to the backend and that it may have
+ * reached the model, not that an answer came back: the failure kind of the
+ * step says that — `invalid_output` is a model that answered and a contract
+ * that refused the answer, `timeout` is an answer that never came back. A
+ * prompt that reached the model is a part of the history of the conversation
+ * either way, and a stage that hides it would hide a shared conversation.
+ *
+ * A stage that answered in a conversation nobody named is not a stage without
+ * an answer: it is a stage whose answer is unknown, and the audit of the
+ * isolation must say that it could not be checked instead of passing a check
+ * it did not carry out.
+ */
+function answerState(outcome: BackendOutcome<BackendResponse>): {
+  answered?: boolean;
+  conversationId?: string;
+} {
+  if (outcome.ok) {
+    return {
+      answered: true,
+      ...(outcome.value.conversationId ? { conversationId: outcome.value.conversationId } : {}),
+    };
+  }
+  if (outcome.failure.submission === 'not_submitted') return {};
+  return {
+    answered: true,
+    ...(outcome.failure.conversationId ? { conversationId: outcome.failure.conversationId } : {}),
+  };
+}
+
+/**
+ * The isolation of the stages of a run — checked, not promised.
+ *
+ * A conversation is the unit of the history of the model: a stage that answers
+ * in the conversation of another stage sees the prompts and the answers that
+ * came before it, and the agreement of the two is no longer independent
+ * evidence. The roles of a review are independent by contract, so two stages
+ * that shared a conversation break it — the check names them and fails.
+ *
+ * The check has three answers, and they are kept apart:
+ *
+ * - `passed` — every stage that got an answer named its conversation, and no
+ *   two of them share one;
+ * - `failed` — two stages answered in one conversation: the independence of
+ *   the roles is broken, and the run fails;
+ * - `unavailable` — the isolation could not be checked: the backend reported no
+ *   conversation, or reported one for only some of the stages that answered.
+ *   A check that saw nothing is not a check that passed, so the step says so
+ *   instead of claiming an isolation it did not see — but the run is not
+ *   broken either: the verdict of the run is the verdict of the change, and
+ *   the report carries the note that the isolation was not observed.
+ *
+ * The advisory assessment is audited, but it does not gate: it is not a stage
+ * of the record and it never gates the verdict. Its conversation is reported
+ * all the same, so a reader sees that the assessment of the run shares its
+ * history with a stage of it.
+ */
+function isolationOf(
+  steps: readonly StepOutcome[],
+  assessment?: { answered?: boolean; conversationId?: string },
+): { status: 'passed' | 'failed' | 'unavailable'; detail: string } {
+  const entries: { id: string; conversationId?: string }[] = [];
+  for (const outcome of steps) {
+    if (outcome.answered !== true) continue;
+    entries.push({
+      id: outcome.id,
+      ...(outcome.conversationId ? { conversationId: outcome.conversationId } : {}),
+    });
+  }
+  if (entries.length === 0) {
+    return {
+      status: 'unavailable',
+      detail:
+        'no stage of the run got an answer — the isolation of the stages could not be checked',
+    };
+  }
+  const unnamed = entries.filter((entry) => !entry.conversationId);
+  if (unnamed.length > 0) {
+    return {
+      status: 'unavailable',
+      detail:
+        `the backend reported no conversation for ${unnamed.map((entry) => entry.id).join(', ')}` +
+        ' — the isolation of the stages could not be checked',
+    };
+  }
+  const byConversation = new Map<string, Set<string>>();
+  for (const entry of entries) {
+    const conversation = entry.conversationId as string;
+    const stages = byConversation.get(conversation) ?? new Set<string>();
+    stages.add(entry.id);
+    byConversation.set(conversation, stages);
+  }
+  const shared = [...byConversation.entries()].filter(([, stages]) => stages.size > 1);
+  const advisory = advisoryNote(assessment, byConversation);
+  if (shared.length === 0) {
+    return {
+      status: 'passed',
+      detail: `${byConversation.size} conversations, no two stages of the run share one${advisory}`,
+    };
+  }
+  const detail = shared
+    .map(
+      ([conversation, stages]) =>
+        `${[...stages].join(', ')} share the conversation ${conversation}`,
+    )
+    .join('; ');
+  return {
+    status: 'failed',
+    detail: `the stages of the run are not isolated — ${detail}${advisory}`,
+  };
+}
+
+/**
+ * The note about the advisory assessment of the run.
+ *
+ * The assessment is audited, but it never gates the verdict: a note that says
+ * so is the whole of its place in the check.
+ */
+function advisoryNote(
+  assessment: { answered?: boolean; conversationId?: string } | undefined,
+  byConversation: ReadonlyMap<string, Set<string>>,
+): string {
+  if (assessment?.answered !== true) return '';
+  if (!assessment.conversationId) {
+    return ' — the advisory assessment answered without a conversation (it does not gate the verdict)';
+  }
+  const stages = byConversation.get(assessment.conversationId);
+  if (!stages || stages.size === 0) return '';
+  return (
+    ` — the advisory assessment answered in the conversation of ${[...stages].join(', ')}` +
+    ' (it does not gate the verdict)'
+  );
+}
+
+/**
+ * The structured result of a stage that asked for a schema.
+ *
+ * A stage that asks for a schema must be answered with the validated
+ * structured result: the text of the answer is never scanned for JSON, and a
+ * backend that answers with text only has not done what the request asked
+ * for. The stage fails instead of reading the text — the free-text parsers
+ * stay a public helper of the package, but they are not a second way for a
+ * structured stage to succeed.
+ */
+function structuredResult(outcome: BackendOutcome<BackendResponse>): unknown | undefined {
+  return outcome.ok ? outcome.value.structured : undefined;
 }
 
 /** The lines of a file around a line — the lines with their numbers. */
@@ -657,7 +913,7 @@ async function verifyCandidates(options: {
     material.push(prepared.material);
   }
 
-  type ParsedVerdict = ReturnType<typeof parseVerdicts>['verdicts'][number];
+  type ParsedVerdict = ReturnType<typeof parseVerdictsFromValue>['verdicts'][number];
   const resolveFinding = (
     finding: Finding,
     verdict: ParsedVerdict | undefined,
@@ -775,27 +1031,41 @@ async function verifyCandidates(options: {
     };
   }
 
+  let outputSchemaPath: string | undefined;
+  try {
+    outputSchemaPath = await schemaPathFor('verification');
+  } catch (error) {
+    return {
+      findings: candidates,
+      step: step(
+        now,
+        'verify-findings',
+        'failed',
+        `verification schema unavailable: ${error instanceof Error ? error.message : String(error)}`,
+        startedAt,
+      ),
+    };
+  }
   const request = {
     requestId: `${runId}-verify`,
     // The verifier judges the claims against the same requirements the
     // reviewers got: a claim about the requirements of the change is settled
-    // against the Issue and not against the memory of a reviewer.
-    // The verification is owned by the application: its prompt carries no
-    // configured instructions, and nothing a definition says reaches it.
+    // against the Issue, the same as a claim about the code.
     prompt: composeStagePrompt('verification', {
       context: [
-        ...(options.requirements ? [requirementsBlock(options.requirements)] : []),
+        options.requirements ? requirementsBlock(options.requirements) : '',
         ...material,
-      ],
+      ].filter((part) => part !== ''),
     }),
     ...(options.model ? { model: options.model } : {}),
     ...(options.timeoutMs !== undefined ? { timeoutMs: options.timeoutMs } : {}),
     ...(options.chatgptProject ? { chatgptProject: options.chatgptProject } : {}),
     ...(options.chatgptSession ? { chatgptSession: options.chatgptSession } : {}),
+    outputSchemaPath,
     ...(options.signal ? { signal: options.signal } : {}),
   };
 
-  let outcome: Awaited<ReturnType<AiBackend['ask']>>;
+  let outcome: BackendOutcome<BackendResponse>;
   if (options.signal?.aborted) {
     outcome = cancelledOutcome(request.requestId);
   } else {
@@ -810,6 +1080,20 @@ async function verifyCandidates(options: {
           'failed',
           error instanceof Error ? error.message : String(error),
           startedAt,
+          {
+            // A throw is not a typed outcome: the backend cannot say whether
+            // the request ran. The record says so — the state is unknown, and
+            // the request is named for an explicit recovery.
+            failureKind: 'unknown_submission',
+            submission: 'unknown',
+            // The request may have reached the model, and a prompt that
+            // reached the model is a part of the history of the
+            // conversation, whether it answered or not.
+            answered: true,
+            requestId: request.requestId,
+            stage: 'verification',
+            schemaHash: schemaHashOf('verification'),
+          },
         ),
       };
     }
@@ -823,7 +1107,12 @@ async function verifyCandidates(options: {
         'failed',
         `${outcome.failure.kind}: ${outcome.failure.message}`,
         startedAt,
-        backendExtra(outcome),
+        {
+          ...backendExtra(outcome),
+          ...requestIdOf(outcome, request.requestId),
+          stage: 'verification',
+          schemaHash: schemaHashOf('verification'),
+        },
       ),
     };
   }
@@ -836,11 +1125,36 @@ async function verifyCandidates(options: {
         'failed',
         'the answer of the verifier was cut off',
         startedAt,
+        {
+          ...backendExtra(outcome),
+          requestId: request.requestId,
+          stage: 'verification',
+          schemaHash: schemaHashOf('verification'),
+        },
       ),
     };
   }
 
-  const parsed = parseVerdicts(outcome.value.text);
+  const structured = structuredResult(outcome);
+  if (structured === undefined) {
+    return {
+      findings: candidates,
+      step: step(
+        now,
+        'verify-findings',
+        'failed',
+        'the verifier answered without the validated structured result',
+        startedAt,
+        {
+          ...backendExtra(outcome),
+          requestId: request.requestId,
+          stage: 'verification',
+          schemaHash: schemaHashOf('verification'),
+        },
+      ),
+    };
+  }
+  const parsed = parseVerdictsFromValue(structured);
   // Two verdicts for one finding that contradict each other settle nothing:
   // the order of the answer must not decide the state of a finding.
   const verdicts = new Map<string, (typeof parsed.verdicts)[number]>();
@@ -885,7 +1199,12 @@ async function verifyCandidates(options: {
         (contradictory.size > 0 ? `, ${contradictory.size} contradictory verdicts` : '') +
         (complete ? '' : ' — the verification is incomplete'),
       startedAt,
-      backendExtra(outcome),
+      {
+        ...backendExtra(outcome),
+        requestId: request.requestId,
+        stage: 'verification',
+        schemaHash: schemaHashOf('verification'),
+      },
     ),
   };
 }
@@ -951,6 +1270,8 @@ interface StageRun {
   decisions: Decision[];
   /** The advisory assessment of the run. */
   improvements?: ReviewImprovements;
+  /** ChatGPT session assigned to this run's requests, when any. */
+  chatgptSession?: string;
 }
 
 /** What a reviewer pass reported — its step, its findings and its decisions. */
@@ -994,6 +1315,22 @@ async function runReviewerStage(
       decisions: [],
     };
   }
+  let outputSchemaPath: string | undefined;
+  try {
+    outputSchemaPath = await schemaPathFor('reviewer');
+  } catch (error) {
+    return {
+      step: step(
+        now,
+        stage.id,
+        'failed',
+        `reviewer schema unavailable: ${error instanceof Error ? error.message : String(error)}`,
+        roleStart,
+      ),
+      findings: [],
+      decisions: [],
+    };
+  }
   const request = {
     requestId: `${runId}-${role}`,
     prompt: composeStagePrompt(role, {
@@ -1003,7 +1340,8 @@ async function runReviewerStage(
     ...(options.model ? { model: options.model } : {}),
     ...(options.timeoutMs !== undefined ? { timeoutMs: options.timeoutMs } : {}),
     ...(options.chatgptProject ? { chatgptProject: options.chatgptProject } : {}),
-    ...(options.chatgptSession ? { chatgptSession: options.chatgptSession } : {}),
+    ...(run.chatgptSession ? { chatgptSession: run.chatgptSession } : {}),
+    outputSchemaPath,
     ...(options.signal ? { signal: options.signal } : {}),
   };
   let outcome: BackendOutcome<BackendResponse>;
@@ -1020,6 +1358,20 @@ async function runReviewerStage(
           'failed',
           error instanceof Error ? error.message : String(error),
           roleStart,
+          {
+            // A throw is not a typed outcome: the backend cannot say whether
+            // the request ran. The record says so — the state is unknown, and
+            // the request is named for an explicit recovery.
+            failureKind: 'unknown_submission',
+            submission: 'unknown',
+            // The request may have reached the model, and a prompt that
+            // reached the model is a part of the history of the
+            // conversation, whether it answered or not.
+            answered: true,
+            requestId: request.requestId,
+            stage: 'reviewer',
+            schemaHash: schemaHashOf('reviewer'),
+          },
         ),
         findings: [],
         decisions: [],
@@ -1034,43 +1386,53 @@ async function runReviewerStage(
         'failed',
         `${outcome.failure.kind}: ${outcome.failure.message}`,
         roleStart,
-        backendExtra(outcome),
+        {
+          ...backendExtra(outcome),
+          ...requestIdOf(outcome, request.requestId),
+          stage: 'reviewer',
+          schemaHash: schemaHashOf('reviewer'),
+        },
       ),
       findings: [],
       decisions: [],
     };
   }
-  const text = outcome.value.text;
-  if (text.trim() === '') {
+  if (outcome.value.truncated) {
     return {
-      step: step(now, stage.id, 'failed', 'the reviewer answered with nothing', roleStart, {
+      step: step(now, stage.id, 'failed', 'the answer of the reviewer was cut off', roleStart, {
         ...backendExtra(outcome),
+        requestId: request.requestId,
+        stage: 'reviewer',
+        schemaHash: schemaHashOf('reviewer'),
       }),
       findings: [],
       decisions: [],
     };
   }
-  // A cut off answer is not an answer: the findings it carries may be half of
-  // the review.
-  if (outcome.value.truncated) {
+  const structured = structuredResult(outcome);
+  if (structured === undefined) {
     return {
       step: step(
         now,
         stage.id,
         'failed',
-        'the answer of the reviewer was cut off',
+        'the reviewer answered without the validated structured result',
         roleStart,
-        backendExtra(outcome),
+        {
+          ...backendExtra(outcome),
+          requestId: request.requestId,
+          stage: 'reviewer',
+          schemaHash: schemaHashOf('reviewer'),
+        },
       ),
       findings: [],
       decisions: [],
     };
   }
-  const parsed = parseReviewerFindings(text, role);
-  // The decisions are not optional: the answer must carry the key of the
-  // decisions, even when the list is empty. An answer without it did not do
-  // the audit, and the step of the role fails instead of passing by silence.
-  const parsedDecisions = parseReviewerDecisions(text, role);
+  // Structured output comes from the upstream schema-validated envelope.
+  // Do not scrape JSON from free-form text for structured stages.
+  const parsed = parseReviewerFindingsFromValue(structured, role);
+  const parsedDecisions = parseReviewerDecisionsFromValue(structured, role);
   const invalidEntries = [...parsed.invalid, ...parsedDecisions.invalid];
   const invalid = invalidEntries.length > 0 ? `, ${invalidEntries.length} invalid` : '';
   return {
@@ -1082,7 +1444,12 @@ async function runReviewerStage(
       invalidEntries.length > 0 ? 'failed' : 'passed',
       `${parsed.findings.length} findings, ${parsedDecisions.decisions.length} decisions${invalid}${invalidEntries.length > 0 ? ` — ${invalidEntries.join('; ')}` : ''}`,
       roleStart,
-      backendExtra(outcome),
+      {
+        ...backendExtra(outcome),
+        requestId: request.requestId,
+        stage: 'reviewer',
+        schemaHash: schemaHashOf('reviewer'),
+      },
     ),
     findings: parsed.findings,
     decisions: parsedDecisions.decisions,
@@ -1147,7 +1514,7 @@ async function runVerificationStage(
     ...(run.options.model ? { model: run.options.model } : {}),
     ...(run.options.timeoutMs !== undefined ? { timeoutMs: run.options.timeoutMs } : {}),
     ...(run.options.chatgptProject ? { chatgptProject: run.options.chatgptProject } : {}),
-    ...(run.options.chatgptSession ? { chatgptSession: run.options.chatgptSession } : {}),
+    ...(run.chatgptSession ? { chatgptSession: run.chatgptSession } : {}),
     ...(run.options.signal ? { signal: run.options.signal } : {}),
     now: run.now,
   });
@@ -1211,7 +1578,7 @@ async function runAssessmentStage(stage: ResolvedAssessmentStage, run: StageRun)
     ...(options.model ? { model: options.model } : {}),
     ...(options.timeoutMs !== undefined ? { timeoutMs: options.timeoutMs } : {}),
     ...(options.chatgptProject ? { chatgptProject: options.chatgptProject } : {}),
-    ...(options.chatgptSession ? { chatgptSession: options.chatgptSession } : {}),
+    ...(run.chatgptSession ? { chatgptSession: run.chatgptSession } : {}),
     ...(options.signal ? { signal: options.signal } : {}),
     now: run.now,
   });
@@ -1371,15 +1738,37 @@ async function executeStages(
  */
 export async function runReviewPipeline(options: ReviewPipelineOptions): Promise<ReviewRun> {
   const { backend, target } = options;
+  // Every stage of the plan of a review needs a validated structured result:
+  // a backend that answers with free text only cannot serve them. The run is
+  // refused here — before the context is collected and before a single
+  // request is issued — and the message names the backend that works.
+  if (!backend.capabilities.structuredOutput) {
+    throw new Error(
+      `The backend '${backend.name}' does not return a validated structured result — the review cannot run on it. Use the 'chatgpt-use' backend.`,
+    );
+  }
+  // The session of a run is the isolation of its stages: a backend that
+  // ignores it answers in a history nobody chose. The run is refused here —
+  // before the context is collected and before a single request is issued.
+  const requireSession = (session: string | undefined): void => {
+    if (!session || backend.capabilities.sessionSelection) return;
+    throw new Error(
+      `The backend '${backend.name}' does not honour the session of a request — the review cannot run on it. Use the 'chatgpt-use' backend.`,
+    );
+  };
+  requireSession(options.chatgptSession);
+  // A run that judges an Issue asks in the generated session of that Issue:
+  // the session is derived from the Issue, so the capability is required
+  // before the context is collected. A backend that cannot honour a session
+  // is refused before the repository is read, not after it.
+  if (target.issue !== undefined) {
+    requireSession(`issue-${target.issue}`);
+  }
   const runId = options.runId ?? randomUUID();
   // The session of the run: one session per Issue, so the conversations of
   // two Issues never share a tab. An explicit session of the caller wins, and
   // a run without an Issue uses the shared session of the CLI.
-  const chatgptSession = options.chatgptSession ?? sessionForIssue(runId, target.issue);
-  const effectiveOptions: ReviewPipelineOptions = {
-    ...options,
-    ...(chatgptSession ? { chatgptSession } : {}),
-  };
+  const effectiveOptions: ReviewPipelineOptions = { ...options };
   const now = options.now ?? Date.now;
   const startedAt = new Date(now()).toISOString();
   const steps: StepOutcome[] = [];
@@ -1495,6 +1884,34 @@ export async function runReviewPipeline(options: ReviewPipelineOptions): Promise
     steps.push(step(now, 'build-bundle', 'skipped', 'no context to bundle', bundleSkippedAt));
   }
 
+  // A review with a governing Issue gets one stable, deterministic ChatGPT
+  // session per Issue. All independent roles/stages for the same Issue reuse
+  // that session. Different Issues get different sessions; a new review run
+  // gets a new session by default because the run ID changes.
+  // A run without a governing Issue gets a session of its own, named after
+  // the run: two independent reviews must not share the tabs of the shared
+  // session of the CLI.
+  // An explicit user-supplied override wins and is not confused with review
+  // profiles. This is context isolation, not a concurrency pool.
+  // The value is used as it was given: a session is an identifier, and a
+  // trimmed copy is a different session. Only a value that carries nothing
+  // but blanks is no value at all.
+  const explicitChatgptSession = options.chatgptSession;
+  const assignedChatgptSession =
+    explicitChatgptSession !== undefined && explicitChatgptSession.trim() !== ''
+      ? explicitChatgptSession
+      : context?.requirements
+        ? reviewIssueSessionId(runId, context.requirements.repository, context.requirements.number)
+        : target.issue !== undefined
+          ? sessionForIssue(runId, target.issue)
+          : sessionForRun(runId);
+  // The generated session is a session like any other: a backend that cannot
+  // honour it cannot run a review whose stages must not share a history.
+  requireSession(assignedChatgptSession);
+  // Every stage of the run asks in the session of the run — the reviewers,
+  // the verification and the assessment alike.
+  if (assignedChatgptSession) effectiveOptions.chatgptSession = assignedChatgptSession;
+
   // ── the stages of the run ──────────────────────────────────────
   // The plan is executed, not interpreted: every stage of it is run by the
   // handler the application registered for its kind, and the stages a profile
@@ -1509,8 +1926,33 @@ export async function runReviewPipeline(options: ReviewPipelineOptions): Promise
     candidates: [],
     findings: [],
     decisions: [],
+    ...(assignedChatgptSession ? { chatgptSession: assignedChatgptSession } : {}),
   };
   await executeStages(plan, state, refusal);
+
+  // The independence of the roles is checked, not promised: two stages that
+  // answered in one conversation share its history, and their agreement is no
+  // longer independent evidence. A check that could not be carried out is not
+  // a check that passed: the step says so (`unverified`) and the report shows
+  // it, but the run itself is not broken by it.
+  const isolationStart = now();
+  if (refusal !== undefined) {
+    steps.push(
+      step(now, CHECK_ISOLATION_STEP, 'skipped', 'the run asked the model nothing', isolationStart),
+    );
+  } else {
+    const isolation = isolationOf(steps, state.improvements);
+    steps.push(
+      step(
+        now,
+        CHECK_ISOLATION_STEP,
+        isolation.status === 'failed' ? 'failed' : 'passed',
+        isolation.detail,
+        isolationStart,
+        isolation.status === 'unavailable' ? { unverified: true } : undefined,
+      ),
+    );
+  }
 
   const findings = state.findings;
   const decisions = state.decisions;
@@ -1576,7 +2018,7 @@ export async function runReviewPipeline(options: ReviewPipelineOptions): Promise
       ...(options.provider ? { provider: options.provider } : {}),
       ...(options.model ? { model: options.model } : {}),
     },
-    ...(chatgptSession ? { chatgptSession } : {}),
+    ...(assignedChatgptSession ? { chatgptSession: assignedChatgptSession } : {}),
     startedAt,
     finishedAt: new Date(now()).toISOString(),
   };
@@ -1688,6 +2130,8 @@ async function assessImprovements(options: {
   // request to the backend: without its duration the time of the run would
   // not be accounted for, and a slow assessment would look like a slow review.
   const startedAt = options.now();
+  /** The id of the request of the assessment — it names the request that ran. */
+  const assessmentRequestId = `${options.runId}-improvements`;
   /** The assessment with its timing — every way it can end. */
   const timed = (value: ReviewImprovements): ReviewImprovements => {
     const durationMs = options.now() - startedAt;
@@ -1696,10 +2140,30 @@ async function assessImprovements(options: {
       durationMs,
       ...(queueWaitMs !== undefined ? { queueWaitMs } : {}),
       ...(activeSlots !== undefined ? { activeSlots } : {}),
+      ...(answered !== undefined ? { answered } : {}),
+      ...(conversationId ? { conversationId } : {}),
+      ...(failureKind ? { failureKind } : {}),
+      ...(submission ? { submission } : {}),
+      ...(requestId ? { requestId } : {}),
     };
   };
   let queueWaitMs: number | undefined;
   let activeSlots: number | undefined;
+  let answered: boolean | undefined;
+  let conversationId: string | undefined;
+  let failureKind: BackendFailureKind | undefined;
+  let submission: BackendSubmission | undefined;
+  let requestId: string | undefined;
+  let outputSchemaPath: string | undefined;
+  try {
+    outputSchemaPath = await schemaPathFor('assessment');
+  } catch (error) {
+    return timed({
+      status: 'failed',
+      recommendations: [],
+      detail: `assessment schema unavailable: ${error instanceof Error ? error.message : String(error)}`,
+    });
+  }
 
   let outcome: Awaited<ReturnType<AiBackend['ask']>>;
   if (options.signal?.aborted) {
@@ -1707,15 +2171,25 @@ async function assessImprovements(options: {
   } else {
     try {
       outcome = await options.backend.ask({
-        requestId: `${options.runId}-improvements`,
+        requestId: assessmentRequestId,
         prompt,
         ...(options.model ? { model: options.model } : {}),
         ...(options.timeoutMs !== undefined ? { timeoutMs: options.timeoutMs } : {}),
         ...(options.chatgptProject ? { chatgptProject: options.chatgptProject } : {}),
         ...(options.chatgptSession ? { chatgptSession: options.chatgptSession } : {}),
+        outputSchemaPath,
         ...(options.signal ? { signal: options.signal } : {}),
       });
     } catch (error) {
+      // A throw is not a typed outcome: the backend cannot say whether the
+      // request ran. The record says so — the state is unknown, and the
+      // request is named. The request may have reached the model, and a
+      // prompt that reached the model is a part of the history of the
+      // conversation, whether it answered or not.
+      answered = true;
+      failureKind = 'unknown_submission';
+      submission = 'unknown';
+      requestId = assessmentRequestId;
       return timed({
         status: 'failed',
         recommendations: [],
@@ -1726,7 +2200,23 @@ async function assessImprovements(options: {
 
   queueWaitMs = outcome.ok ? outcome.value.queueWaitMs : outcome.failure.queueWaitMs;
   activeSlots = outcome.ok ? outcome.value.activeSlots : outcome.failure.activeSlots;
+  // The assessment answered in a conversation like every other request of the
+  // run: it is named in the record, and the audit of the isolation sees it.
+  // A failure is not an empty answer either — an assessment that reached the
+  // model and came back with an answer the backend could not use still
+  // answered in a conversation, and that conversation belongs to the audit.
+  const answer = answerState(outcome);
+  answered = answer.answered;
+  conversationId = answer.conversationId;
   if (!outcome.ok) {
+    // The failure of the assessment is a typed outcome: the record names its
+    // kind and the state of the request, like the record of a step does.
+    failureKind = outcome.failure.kind;
+    submission = outcome.failure.submission;
+    // The id of the request is recorded only when the request reached the
+    // backend — the same rule every step follows: a request that was never
+    // submitted has no answer and no request to look up.
+    if (answered) requestId = assessmentRequestId;
     return timed({
       status:
         outcome.failure.kind === 'timeout' || outcome.failure.kind === 'unavailable'
@@ -1736,13 +2226,9 @@ async function assessImprovements(options: {
       detail: `${outcome.failure.kind}: ${outcome.failure.message}`,
     });
   }
-  if (outcome.value.text.trim() === '') {
-    return timed({
-      status: 'failed',
-      recommendations: [],
-      detail: 'the assessment answered with nothing',
-    });
-  }
+  // The assessment answered: the request that ran is named, so the record of
+  // the assessment can be correlated with the request of the backend.
+  requestId = assessmentRequestId;
   if (outcome.value.truncated) {
     return timed({
       status: 'failed',
@@ -1751,13 +2237,15 @@ async function assessImprovements(options: {
     });
   }
 
-  // The fake backend's default answer is not a payload: existing tests that
-  // do not stub the assessment get a completed assessment with no advice.
-  if (outcome.value.text.startsWith('Fake answer for: # Follow-up improvements')) {
-    return timed({ status: 'completed', recommendations: [] });
+  const structured = structuredResult(outcome);
+  if (structured === undefined) {
+    return timed({
+      status: 'failed',
+      recommendations: [],
+      detail: 'the assessment answered without the validated structured result',
+    });
   }
-
-  const parsed = parseImprovementRecommendations(outcome.value.text);
+  const parsed = parseImprovementRecommendationsFromValue(structured);
   if (parsed.missing) {
     return timed({
       status: 'failed',

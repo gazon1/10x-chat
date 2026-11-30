@@ -6,6 +6,7 @@
  */
 
 import type { BackendFailureKind, BackendSubmission } from '../backend/contract.js';
+import type { StructuredStage } from './schemas.js';
 
 /** The severities of the report format of the repository. */
 export type FindingSeverity = 'BLOCKING' | 'MAJOR' | 'MINOR' | 'INFO';
@@ -162,6 +163,72 @@ export interface StepOutcome {
    * own coverage has no verification.
    */
   omittedByProfile?: boolean;
+  /**
+   * The id of the backend request of the step.
+   *
+   * It is the id a `status`, a `resume` or a `cancel` of the step targets: the
+   * request of the stage, not of the run. It is recorded only for a step that
+   * reached the backend — a stage that never asked has no request to name.
+   */
+  requestId?: string;
+  /**
+   * The kind of the stage — the schema its request asked for.
+   *
+   * A recovery rebuilds the request of the step from the record of the run:
+   * the stage says which schema the request carried, and the path of the
+   * schema is derived from the stage, so the record stays true when the app
+   * dir of the machine moves.
+   */
+  stage?: StructuredStage;
+  /**
+   * The identity of the schema of the request — the hash of its content.
+   *
+   * A recovery after an upgrade of the application must not continue a request
+   * with a schema that is not the one the request was made with: the hash
+   * tells the two apart.
+   */
+  schemaHash?: string;
+  /**
+   * The conversation the answer of the step came from.
+   *
+   * A conversation is the unit of the history of the model: two stages that
+   * answer in one conversation see each other's prompts and answers, and their
+   * agreement is no longer independent evidence. The record names the
+   * conversation of every step that reached a backend that reports one, so the
+   * isolation of the roles is a fact of the record and not a promise of the
+   * documentation.
+   */
+  conversationId?: string;
+  /**
+   * The request of this step was sent to the backend — and it may have
+   * reached the model.
+   *
+   * It does not say that an answer came back: the failure kind of the step
+   * says that — `invalid_output` is a model that answered and a contract that
+   * refused the answer, `timeout` is an answer that never came back,
+   * `not_submitted` is a request that was never sent. A backend that throws
+   * instead of answering does not say either, and the record names the state of
+   * the request as `unknown` — the flag is then the conservative truth, and a
+   * prompt that reached the model is a part of the history of the conversation
+   * whether it answered or not.
+   *
+   * A step that never reached the model has no conversation and cannot share
+   * one: it is not a part of the isolation of the run. A step that reached the
+   * model without a conversation to name is the other case — its history is
+   * unknown, and the check of the isolation says so instead of passing over
+   * it.
+   */
+  answered?: boolean;
+  /**
+   * The step ran, but what it checks could not be verified.
+   *
+   * A check that could not be carried out is not a passed check — but it is
+   * not a broken one either: the run stays complete, and the report says
+   * `UNAVAILABLE` instead of `PASSED`, so a reader sees that the property
+   * was not observed. The verdict is the verdict of the run, and the note
+   * travels with it.
+   */
+  unverified?: boolean;
 }
 
 /** What answered a review run — the backend and the model of it. */
@@ -375,6 +442,54 @@ export interface ReviewImprovements {
   queueWaitMs?: number;
   /** Backend slots active while the assessment ran, when reported. */
   activeSlots?: number;
+  /**
+   * The request of the assessment was sent to the backend — and it may have
+   * reached the model.
+   *
+   * It does not say that an answer came back — the status of the assessment
+   * says that. The assessment is not a step and never gates the verdict, but
+   * it is a request to the backend like the others: it answers in a
+   * conversation, and that conversation is a part of the isolation of the run.
+   *
+   * A backend that throws instead of answering leaves the state of the request
+   * unknown: the record of the assessment carries the flag and the status, and
+   * the assessment stays a part of the audit of the isolation — its history is
+   * unknown, and the audit says that it could not be checked.
+   */
+  answered?: boolean;
+  /**
+   * The conversation the answer of the assessment came from.
+   *
+   * The audit of the isolation names it: the assessment shares the session of
+   * the run, and the check has to see that it answered in a conversation of its
+   * own.
+   */
+  conversationId?: string;
+  /**
+   * The kind of the failure of the assessment, when it failed.
+   *
+   * The assessment is not a step, but it is a request to the backend like the
+   * others: the kind says what happened to it — `timeout` is an answer that
+   * never came back, `unknown_submission` is a request the backend cannot say
+   * anything about.
+   */
+  failureKind?: BackendFailureKind;
+  /**
+   * The state of the submission of the assessment — how far it got.
+   *
+   * It follows the kind of the failure: a request that was never submitted
+   * can be sent again, a submitted one must not, and an unknown one has to be
+   * treated like a submitted one.
+   */
+  submission?: BackendSubmission;
+  /**
+   * The id of the request of the assessment.
+   *
+   * The assessment is not a step and its request is not recovered by the
+   * recovery of a step, but the id names the request that ran — a failure
+   * that cannot name it is a failure nobody can look up.
+   */
+  requestId?: string;
 }
 
 /**
@@ -463,8 +578,14 @@ export interface ReviewRun {
    */
   backend?: ReviewBackend;
   /**
-   * The ChatGPT session the run used — the tab the conversations of the Issue
-   * live in.
+   * The ChatGPT session assigned to this review run's requests — the tab the
+   * conversations of the Issue live in.
+   *
+   * When the run has a governing Issue, the pipeline generates one stable,
+   * deterministic session per Issue and reuses it across all reviewer,
+   * verification and assessment requests. An explicit `chatgptSession`
+   * override takes precedence. Persisted so resume/cancel can target the
+   * original session.
    *
    * Additive: a run of an older version has none. The record keeps it, so a
    * resume or a cancel of the run targets the session it was started in.

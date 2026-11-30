@@ -185,8 +185,9 @@ else:
 - the name fits what the CLI of ChatGPT accepts: at most 64 characters, so a
   long run id and a long Issue number are hashed into the name;
 - `--chatgpt-session` overrides the name when a run needs its own;
-- a run **without an Issue has no session** — the shared `chatgpt-web` is
-  used;
+- a run **without an Issue** gets a session of its own, named after the run
+  (`10x-review-<runId>`): two independent reviews do not share the tabs of the
+  shared `chatgpt-web` session of the CLI;
 - the **concurrency of ChatGPT stays 1**: the sessions isolate, they do not
   parallelize. There is no pool, no lease and no second Chromium.
 
