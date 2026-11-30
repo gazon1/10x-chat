@@ -181,15 +181,15 @@ export interface BackendRequest {
    *
    * A session is a named tab of the browser `chatgpt-use` drives: two
    * sessions keep two conversations apart. It is ChatGPT-only — a backend
-   * without sessions ignores it.
+   * that does not drive ChatGPT sessions rejects the request; it must never
+   * answer in a conversation nobody chose.
    *
    * The name is a trust boundary: it reaches a command line, so the backend
    * checks it before it is passed on.
    *
    * Passed as `chatgpt-use --session <id>`. It is a session boundary, not a
    * concurrency pool: distinct sessions on one account still run at most one
-   * turn at a time in 10x-chat. A backend that does not drive ChatGPT sessions
-   * rejects the request.
+   * turn at a time in 10x-chat.
    */
   chatgptSession?: string;
   /**

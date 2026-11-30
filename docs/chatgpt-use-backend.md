@@ -169,13 +169,12 @@ Two request fields of the contract reach the CLI as flags of the request:
   (`{"result":{"ok":true}}`). The wrapper keys `result.structured`,
   `result.value` and `result.text` are accepted as well — the plain `--json`
   mode of the CLI answers with `result.text`. The two shapes are told apart by
-  the schema of the request: a record that carries the value of the schema,
-  with the type the schema declares for it, **is** the value — the
-  validated answer is never rewritten, not even when one of its properties
-  holds a JSON document. The schema decides what the value carries: the
-  `required` keys of the schema — a property the schema does not require is
-  optional and may be left out — or, for a schema that requires nothing, at
-  least one of its `properties`. A schema that offers alternatives
+  the schema of the request: a record that the schema does not forbid **is**
+  the value — the validated answer is never rewritten, not even when one of its
+  properties holds a JSON document. The schema forbids a record that leaves a
+  `required` key out or that carries a declared property of another kind: a
+  property the schema does not require is optional in its presence, never in
+  its kind. A schema that offers alternatives
   (`oneOf`, `anyOf`) is carried by any of them, and the kinds the
   alternatives declare hold at the same time as the kind the root declares:
   a value has to be allowed by the root **and** by one of the alternatives,
@@ -187,11 +186,23 @@ Two request fields of the contract reach the CLI as flags of the request:
   `properties`, neither in the root nor in a part of it — says nothing about
   the shape of the value: the record the CLI validated **is** the value, and
   the keys it carries are properties of that value, not a wrapper around it.
-  A record that does not carry the value of the schema
+  A record that the schema forbids
   is the wrapper of it: the value is read out of the wrapper key, and a JSON
   document under that key is the value it holds. A schema that cannot be read
   leaves the question open — the wrapper keys alone decide. 10x-chat never
   scrapes JSON out of Markdown or free text for such a request.
+- **The subset of JSON Schema the adapter reads.** The adapter reads the shape
+  of the schema — it does not validate the answer, the CLI does that. It reads
+  `type` (of the root, of a branch and of a property), `required`,
+  `properties` and the compositions of the **top level**: `allOf`, `oneOf` and
+  `anyOf`, whose branches are read as plain shapes. Every other keyword —
+  `enum`, `additionalProperties`, `not`, `$ref`, `if`/`then`/`else`,
+  `patternProperties` and the rest — is ignored. A composition **inside** a
+  composition is not read either, and such a schema says nothing about the
+  shape of the value: the record of the envelope **is** the value, and no
+  wrapper is read out of it. A shape that is only half read is no shape at
+  all — the plain branch of a schema does not decide alone when another branch
+  holds a composition of its own.
 - **The kind of the value is checked against the schema.** A schema that
   declares `"type": "object"` describes an object: an array is not the value of
   that schema, and the answer that carries one is not usable

@@ -1462,6 +1462,148 @@ describe('the ChatGPT backend of chatgpt-use', () => {
     expect(outcome.value.structured).toEqual({ text: 'a value', ok: true });
   });
 
+  it('refuses a record that carries a declared property of another kind', async () => {
+    // The property is optional in its presence, never in its kind: a record
+    // that carries `bar` as a string does not carry the schema — the schema
+    // declares a number there. The record is then the wrapper of the value.
+    const schemaPath = await writeTempSchema({
+      allOf: [
+        { type: 'object', required: ['foo'], properties: { foo: { type: 'string' } } },
+        { type: 'object', properties: { bar: { type: 'number' } } },
+      ],
+    });
+    const { runner } = fakeRunner([
+      {
+        code: 0,
+        stdout: helpFor('ask', ['--session', '--output-schema', '--json']),
+        stderr: '',
+        timedOut: false,
+      },
+      { code: 0, stdout: 'chatgpt-use 0.1.0\n', stderr: '', timedOut: false },
+      {
+        code: 0,
+        stdout: completedValue({ foo: 'ok', bar: 'not a number', text: { foo: 'valid' } }),
+        stderr: '',
+        timedOut: false,
+      },
+    ]);
+    const backend = createChatgptUseBackend({ runner });
+
+    const outcome = await backend.ask({ ...request, outputSchemaPath: schemaPath });
+
+    expect(outcome.ok).toBe(true);
+    if (!outcome.ok) return;
+    // The record is not the value of the schema — the value is under the
+    // wrapper key.
+    expect(outcome.value.structured).toEqual({ foo: 'valid' });
+  });
+
+  it('keeps a record whose declared properties have the declared kinds', async () => {
+    // The same schema, with a record that keeps the kinds the schema
+    // declares: the record is the value, and it is never rewritten.
+    const schemaPath = await writeTempSchema({
+      allOf: [
+        { type: 'object', required: ['foo'], properties: { foo: { type: 'string' } } },
+        { type: 'object', properties: { bar: { type: 'number' } } },
+      ],
+    });
+    const { runner } = fakeRunner([
+      {
+        code: 0,
+        stdout: helpFor('ask', ['--session', '--output-schema', '--json']),
+        stderr: '',
+        timedOut: false,
+      },
+      { code: 0, stdout: 'chatgpt-use 0.1.0\n', stderr: '', timedOut: false },
+      {
+        code: 0,
+        stdout: completedValue({ foo: 'ok', bar: 1 }),
+        stderr: '',
+        timedOut: false,
+      },
+    ]);
+    const backend = createChatgptUseBackend({ runner });
+
+    const outcome = await backend.ask({ ...request, outputSchemaPath: schemaPath });
+
+    expect(outcome.ok).toBe(true);
+    if (!outcome.ok) return;
+    expect(outcome.value.structured).toEqual({ foo: 'ok', bar: 1 });
+  });
+
+  it('keeps the record of a schema that forbids nothing', async () => {
+    // The schema requires nothing and forbids nothing: the record the CLI
+    // validated is the value, and the key it carries is a property of that
+    // value — even when the key is named like a wrapper key.
+    const schemaPath = await writeTempSchema({
+      type: 'object',
+      properties: { ok: { type: 'boolean' } },
+    });
+    const { runner } = fakeRunner([
+      {
+        code: 0,
+        stdout: helpFor('ask', ['--session', '--output-schema', '--json']),
+        stderr: '',
+        timedOut: false,
+      },
+      { code: 0, stdout: 'chatgpt-use 0.1.0\n', stderr: '', timedOut: false },
+      {
+        code: 0,
+        stdout: completedValue({ text: { other: true } }),
+        stderr: '',
+        timedOut: false,
+      },
+    ]);
+    const backend = createChatgptUseBackend({ runner });
+
+    const outcome = await backend.ask({ ...request, outputSchemaPath: schemaPath });
+
+    expect(outcome.ok).toBe(true);
+    if (!outcome.ok) return;
+    // The answer of the model is never rewritten: the value is the record.
+    expect(outcome.value.structured).toEqual({ text: { other: true } });
+  });
+
+  it('keeps the record of a schema with a composition inside a composition', async () => {
+    // The interpreter reads the compositions of the top level only: a schema
+    // whose branch holds a composition of its own says nothing about the shape
+    // of the value — the record of the envelope is the value itself, and no
+    // wrapper is read out of it. The plain branch of the schema does not
+    // decide alone: a shape that is only half read is no shape at all.
+    const schemaPath = await writeTempSchema({
+      anyOf: [
+        {
+          allOf: [
+            { type: 'object', required: ['other'], properties: { other: { type: 'boolean' } } },
+          ],
+        },
+        { type: 'object', required: ['ok'], properties: { ok: { type: 'boolean' } } },
+      ],
+    });
+    const { runner } = fakeRunner([
+      {
+        code: 0,
+        stdout: helpFor('ask', ['--session', '--output-schema', '--json']),
+        stderr: '',
+        timedOut: false,
+      },
+      { code: 0, stdout: 'chatgpt-use 0.1.0\n', stderr: '', timedOut: false },
+      {
+        code: 0,
+        stdout: completedValue({ text: { ok: true } }),
+        stderr: '',
+        timedOut: false,
+      },
+    ]);
+    const backend = createChatgptUseBackend({ runner });
+
+    const outcome = await backend.ask({ ...request, outputSchemaPath: schemaPath });
+
+    expect(outcome.ok).toBe(true);
+    if (!outcome.ok) return;
+    expect(outcome.value.structured).toEqual({ text: { ok: true } });
+  });
+
   it('reads the value of a schema that offers alternatives', async () => {
     // The schema describes the value with any of its alternatives: a record
     // that carries one of them is the value.
@@ -3246,6 +3388,43 @@ describe('the ChatGPT session and the output schema of chatgpt-use', () => {
             request_id: 'req-1',
             conversation_id: 'conv-1',
             result: { value: { ok: true } },
+          }),
+          stderr: '',
+          timedOut: false,
+        };
+      },
+    };
+    const backend = createChatgptUseBackend({ runner });
+
+    const outcome = await backend.ask({ ...request, outputSchemaPath: schemaPath });
+
+    expect(outcome.ok).toBe(true);
+    if (!outcome.ok) return;
+    expect(outcome.value.structured).toEqual({ ok: true });
+  });
+
+  it('keeps the inline answer when the schema is gone after the run started', async () => {
+    // The same run, with the value inlined into the result — the live
+    // envelope of 0.1.0. The schema is gone by then, so the question stays
+    // open and the wrapper keys alone decide: an inline record carries no
+    // wrapper key, and the record itself is the value.
+    const schemaPath = await writeTempSchema({
+      type: 'object',
+      required: ['ok'],
+      properties: { ok: { type: 'boolean' } },
+    });
+    const runner: ProcessRunner = {
+      run: async (_command, args) => {
+        if (isProbe(args)) return probeAnswer(args);
+        // The schema disappears while the request runs.
+        await rm(path.dirname(schemaPath), { recursive: true, force: true });
+        return {
+          code: 0,
+          stdout: JSON.stringify({
+            status: 'completed',
+            request_id: 'req-1',
+            conversation_id: 'conv-1',
+            result: { ok: true },
           }),
           stderr: '',
           timedOut: false,

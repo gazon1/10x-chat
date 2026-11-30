@@ -1412,13 +1412,6 @@ interface SchemaVariant {
   properties: string[];
   /** The declared type of every declared key — a list, because a schema may allow several. */
   types: Record<string, string[]>;
-  /**
-   * Whether the value has to carry at least one of the declared properties.
-   *
-   * A schema that requires nothing describes the value with its properties: a
-   * value that carries none of them is something else — a wrapper of a value.
-   */
-  atLeastOneProperty: boolean;
 }
 
 /**
@@ -1460,10 +1453,8 @@ interface SchemaContract {
  *
  * The keys the value must carry are the required keys of the schema: a
  * property that the schema does not require is optional, and a value that
- * leaves it out still carries the schema. The properties are kept apart from
- * the required keys, because a schema that requires nothing still describes
- * the value with its properties — the value carries at least one of them.
- * A schema that names neither describes nothing — it has no shape.
+ * leaves it out still carries the schema. A schema that names neither
+ * describes nothing — it has no shape.
  */
 function schemaVariantOf(schema: Record<string, unknown>): SchemaVariant | undefined {
   const required = Array.isArray(schema.required)
@@ -1481,7 +1472,7 @@ function schemaVariantOf(schema: Record<string, unknown>): SchemaVariant | undef
       types[key] = type.filter((entry): entry is string => typeof entry === 'string');
     }
   }
-  return { required, properties: keys, types, atLeastOneProperty: required.length === 0 };
+  return { required, properties: keys, types };
 }
 
 /**
@@ -1489,8 +1480,7 @@ function schemaVariantOf(schema: Record<string, unknown>): SchemaVariant | undef
  *
  * Every part of a conjunction holds at the same time, so the shape of the
  * value is the shape of all of them: the keys they require and the keys they
- * declare. The rule of the shape belongs to the schema as a whole — a schema
- * that requires nothing describes the value with the properties it declares.
+ * declare.
  */
 function mergedShape(parts: SchemaVariant[]): SchemaVariant | undefined {
   if (parts.length === 0) return undefined;
@@ -1504,7 +1494,7 @@ function mergedShape(parts: SchemaVariant[]): SchemaVariant | undefined {
       types[key] = types[key] ? [...types[key], ...declared] : [...declared];
     }
   }
-  return { required, properties, types, atLeastOneProperty: required.length === 0 };
+  return { required, properties, types };
 }
 
 /**
@@ -1542,6 +1532,12 @@ async function schemaContractOf(schemaPath: string): Promise<SchemaContract | un
     const parsed: unknown = JSON.parse(await readFile(schemaPath, 'utf8'));
     if (!isRecord(parsed)) return undefined;
     const types = declaredTypesOf(parsed);
+    // A composition inside a composition is not read by the interpreter: a
+    // schema whose shape is only half read has no shape at all, and its value
+    // is the record of the envelope — never a wrapper read out of it.
+    if (holdsNestedComposition(parsed)) {
+      return { alternatives: [], conjunction: [], types, alternativeTypes: [] };
+    }
     const alternativeTypes: string[][] = [];
     const alternatives: SchemaVariant[] = [];
     const root = schemaVariantOf(parsed);
@@ -1567,9 +1563,8 @@ async function schemaContractOf(schemaPath: string): Promise<SchemaContract | un
         if (!isRecord(part)) continue;
         const variant = schemaVariantOf(part);
         // A part of a conjunction does not describe the value on its own: it
-        // adds its constraints to the value, so the rule of the shape belongs
-        // to the schema as a whole.
-        if (variant) conjunction.push({ ...variant, atLeastOneProperty: false });
+        // adds its constraints to the value.
+        if (variant) conjunction.push(variant);
       }
     }
     // A schema that describes a primitive or an empty object has no shape of
@@ -1578,6 +1573,30 @@ async function schemaContractOf(schemaPath: string): Promise<SchemaContract | un
   } catch {
     return undefined;
   }
+}
+
+/** The composition keywords of a schema — the ones that hold several shapes at once. */
+const COMPOSITIONS = ['allOf', 'oneOf', 'anyOf'] as const;
+
+/**
+ * Whether a schema holds a composition inside a composition.
+ *
+ * The interpreter reads the compositions of the top level: the branches of
+ * `oneOf`/`anyOf` and the parts of `allOf` are read as plain shapes. A
+ * composition inside one of them is not read — and a shape that is only half
+ * read is no shape at all: such a schema says nothing about the shape of the
+ * value, and the record of the envelope is the value itself.
+ */
+function holdsNestedComposition(schema: Record<string, unknown>): boolean {
+  for (const key of COMPOSITIONS) {
+    const branches = schema[key];
+    if (!Array.isArray(branches)) continue;
+    for (const branch of branches) {
+      if (!isRecord(branch)) continue;
+      if (COMPOSITIONS.some((inner) => inner in branch)) return true;
+    }
+  }
+  return false;
 }
 
 /** Whether a value fits the type the schema declares for it. */
@@ -1617,17 +1636,21 @@ function fitsType(value: unknown, types: string[] | undefined): boolean {
  * A record carries a shape when every required key of the shape is there,
  * with the type the schema declares. A property that the schema does not
  * require is optional — a record that leaves it out still carries the shape.
+ * A property the record does carry has to have the type the schema declares
+ * for it: an optional property is optional in its presence, never in its
+ * kind.
  *
- * A shape that requires nothing describes the value with its properties: the
- * record has to carry at least one of them, or it is not the value of that
- * schema — it is something else that wraps a value.
+ * A shape that requires nothing forbids nothing: the value may leave every
+ * declared property out, and it may carry keys the schema never named. A
+ * schema that forbids a record does not describe a value of it — the record is
+ * then something else, and the wrapper keys decide what it holds.
  */
 function carriesSchema(record: Record<string, unknown>, contract: SchemaContract): boolean {
   // The root holds for every value of the schema.
-  if (contract.root && !carriesRequiredKeys(record, contract.root)) return false;
+  if (contract.root && !carriesShape(record, contract.root)) return false;
   // Every part of a conjunction holds at the same time.
   for (const part of contract.conjunction) {
-    if (!carriesRequiredKeys(record, part)) return false;
+    if (!carriesShape(record, part)) return false;
   }
   if (contract.alternatives.length === 0) {
     // A schema without alternatives describes the value with its own shape.
@@ -1636,28 +1659,37 @@ function carriesSchema(record: Record<string, unknown>, contract: SchemaContract
     // of the value is the shape of the parts of it.
     const shape = contract.root ?? mergedShape(contract.conjunction);
     if (!shape) return false;
-    return shape.atLeastOneProperty ? carriesOneProperty(record, shape) : true;
+    return carriesShape(record, shape);
   }
   // The shape of the value is the shape of the alternative it carries: the
   // rule of the root — a value that carries one of the properties of the root
   // — would refuse a value that the schema accepts.
-  return contract.alternatives.some(
-    (variant) =>
-      carriesRequiredKeys(record, variant) &&
-      (!variant.atLeastOneProperty || carriesOneProperty(record, variant)),
+  return contract.alternatives.some((variant) => carriesShape(record, variant));
+}
+
+/** Whether a record carries a shape: its required keys, and the kinds of the properties it carries. */
+function carriesShape(record: Record<string, unknown>, variant: SchemaVariant): boolean {
+  return carriesRequiredKeys(record, variant) && carriesDeclaredTypes(record, variant);
+}
+
+/**
+ * Whether every property the record carries has the type the shape declares
+ * for it.
+ *
+ * A property the schema does not require is optional — the record may leave
+ * it out — but a property it does carry holds only when it has the declared
+ * kind. A record that carries a property of another kind does not carry the
+ * shape: it is not the value of that schema.
+ */
+function carriesDeclaredTypes(record: Record<string, unknown>, variant: SchemaVariant): boolean {
+  return variant.properties.every(
+    (key) => !(key in record) || fitsType(record[key], variant.types[key]),
   );
 }
 
 /** Whether a record carries every required key of a shape, with its type. */
 function carriesRequiredKeys(record: Record<string, unknown>, variant: SchemaVariant): boolean {
   return variant.required.every(
-    (key) => key in record && fitsType(record[key], variant.types[key]),
-  );
-}
-
-/** Whether a record carries at least one of the properties of a shape. */
-function carriesOneProperty(record: Record<string, unknown>, variant: SchemaVariant): boolean {
-  return variant.properties.some(
     (key) => key in record && fitsType(record[key], variant.types[key]),
   );
 }
@@ -1672,17 +1704,16 @@ function carriesOneProperty(record: Record<string, unknown>, variant: SchemaVari
  *
  * The two shapes are told apart by the schema of the request:
  *
- * - a record that carries the value of the schema, with the type the schema
- *   declares for it, *is* the value — the validated answer is never
- *   rewritten, not even when one of its properties holds a JSON document. The
- *   schema decides this: a schema that requires nothing describes the value
- *   with its properties, and a schema that offers alternatives describes it
- *   with any of them. A property that the schema does not require is
- *   optional: a record that leaves it out still carries the schema;
- * - a record that does not carry the value of the schema is the wrapper of it:
- *   the value is read out of the wrapper key, and a JSON document under that
- *   key is the value it holds. A key the schema declares as a property of the
- *   value is not a wrapper key — the schema said what the value holds;
+ * - a record that the schema does not forbid *is* the value — the validated
+ *   answer is never rewritten, not even when one of its properties holds a JSON
+ *   document. The schema decides this: the schema forbids a record that leaves
+ *   a required key out or that carries a declared property of another kind, a
+ *   schema that offers alternatives forbids a record that carries none of
+ *   them, and a schema that forbids nothing forbids every record;
+ * - a record that the schema forbids is the wrapper of it: the value is read
+ *   out of the wrapper key, and a JSON document under that key is the value it
+ *   holds. A key the schema declares as a property of the value is not a
+ *   wrapper key — the schema said what the value holds;
  * - a schema that declares no key at all says nothing about the shape of the
  *   value: the record the CLI validated is the value itself, and the keys it
  *   carries are properties of that value — not a wrapper around it. Reading a
