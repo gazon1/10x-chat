@@ -130,12 +130,22 @@ export function createFakeBackend(rules: FakeBackendRule[] = []): AiBackend {
     };
   };
 
-  const failureFor = (kind: BackendFailureKind, rule?: FakeBackendOutcome): BackendFailure => {
+  const failureFor = (
+    kind: BackendFailureKind,
+    request: BackendRequest,
+    rule?: FakeBackendOutcome,
+  ): BackendFailure => {
+    const submission = SUBMISSIONS_OF_FAILURE[kind][0];
     return {
       kind,
       message: `The fake backend failed with '${kind}'.`,
-      submission: SUBMISSIONS_OF_FAILURE[kind][0],
+      submission,
       ...(rule?.partial ? { partialText: rule.partial } : {}),
+      // A failure is not an empty answer: a request that reached the model
+      // answered in a conversation, even when the answer was unusable.
+      ...(submission === 'not_submitted'
+        ? {}
+        : { conversationId: request.conversationId ?? `fake-conversation-${request.requestId}` }),
     };
   };
 
@@ -198,7 +208,7 @@ export function createFakeBackend(rules: FakeBackendRule[] = []): AiBackend {
       return { ok: false, failure };
     }
     if (rule?.failure) {
-      const failure = failureFor(rule.failure, rule);
+      const failure = failureFor(rule.failure, request, rule);
       // The request is remembered even when it failed: a timeout was sent,
       // and the status of the request must say so.
       known.set(request.requestId, {

@@ -79,6 +79,17 @@ const RESULT_OF: Record<StepOutcome['status'], string> = {
   unavailable: 'UNAVAILABLE',
 };
 
+/**
+ * The result of a step as the report shows it.
+ *
+ * A step that ran but could not be verified is not a passed check — it says
+ * so: the result is `UNAVAILABLE`, and the notes carry the reason. The run
+ * itself is not broken by it, so the verdict stays the verdict of the change.
+ */
+function resultOf(step: StepOutcome): string {
+  return step.unverified === true ? 'UNAVAILABLE' : RESULT_OF[step.status];
+}
+
 /** The command of a step — what the step did, in the wording of the format. */
 function commandOf(step: StepOutcome, run: ReviewRun): string {
   const context = run.context;
@@ -292,7 +303,7 @@ function timingSection(run: ReviewRun): string[] {
     lines.push(
       `| ${step.id} | ${ms(step.durationMs ?? 0)} | ${wait !== undefined ? ms(wait) : '—'} | ${
         wait !== undefined ? ms((step.durationMs ?? 0) - wait) : '—'
-      } | ${slots !== undefined ? String(slots) : '—'} | ${RESULT_OF[step.status]}${
+      } | ${slots !== undefined ? String(slots) : '—'} | ${resultOf(step)}${
         step.failureKind ? ` (${literal(step.failureKind)})` : ''
       } |`,
     );
@@ -595,6 +606,16 @@ export function renderReviewReport(run: ReviewRun, options: ReportOptions = {}):
   lines.push('');
   lines.push('## Verdict');
   lines.push(`${verdict} — ${reason}`);
+  // A check that could not be carried out does not break the run, but a reader
+  // of the verdict must see it: the verdict is about the change, and the
+  // isolation of the stages was not observed.
+  for (const step of run.steps) {
+    if (step.unverified !== true) continue;
+    lines.push('');
+    lines.push(
+      `> Note: the check \`${step.id}\` could not be carried out — ${step.detail ?? 'the reason is not recorded'}. The verdict above does not claim that this check passed.`,
+    );
+  }
   lines.push('');
 
   lines.push(...provenanceSection(run));
@@ -605,7 +626,7 @@ export function renderReviewReport(run: ReviewRun, options: ReportOptions = {}):
   for (const step of run.steps) {
     if (step.id === 'render-report') continue;
     lines.push(
-      `| ${step.id} | \`${cell(commandOf(step, run))}\` | ${RESULT_OF[step.status]} | ${cell(step.detail ?? '')} |`,
+      `| ${step.id} | \`${cell(commandOf(step, run))}\` | ${resultOf(step)} | ${cell(step.detail ?? '')} |`,
     );
   }
   lines.push('');

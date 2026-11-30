@@ -5891,7 +5891,9 @@ describe('the review profiles', () => {
     it('audits the advisory assessment with the stages of the run', async () => {
       // The assessment is not a step of the record, but it is a request of the
       // run: it answers in a conversation, and that conversation belongs to the
-      // audit.
+      // audit. The assessment never gates the verdict, so the run approves
+      // itself — but the report says that the assessment shares its history
+      // with a stage of the run.
       const backend = createFakeBackend(CLEAN);
       const shared: typeof backend = {
         ...backend,
@@ -5914,16 +5916,18 @@ describe('the review profiles', () => {
       });
 
       const isolation = run.steps.find((step) => step.id === 'check-isolation');
-      expect(isolation?.status).toBe('failed');
-      expect(isolation?.detail).toContain('assessment');
+      expect(isolation?.status).toBe('passed');
+      expect(isolation?.detail).toContain('advisory assessment');
       expect(isolation?.detail).toContain('review-correctness');
-      expect(run.verdict).toBe('REQUEST CHANGES');
+      expect(run.verdict).toBe('APPROVE');
     });
 
-    it('does not pass a check of the isolation it could not carry out', async () => {
+    it('does not claim a check of the isolation it could not carry out', async () => {
       // A backend that answers without naming the conversation leaves the
       // history of the stages unknown. A check that saw nothing is not a check
-      // that passed: the run stays incomplete and never approves itself.
+      // that passed: the run stays complete — the verdict is the verdict of the
+      // change — but the step says that it could not be checked, and the
+      // report shows `UNAVAILABLE` instead of `PASSED`.
       const backend = createFakeBackend(CLEAN);
       const silent: typeof backend = {
         ...backend,
@@ -5942,9 +5946,12 @@ describe('the review profiles', () => {
       });
 
       const isolation = run.steps.find((step) => step.id === 'check-isolation');
-      expect(isolation?.status).toBe('unavailable');
+      expect(isolation?.status).toBe('passed');
+      expect(isolation?.unverified).toBe(true);
       expect(isolation?.detail).toContain('could not be checked');
-      expect(run.verdict).toBe('REQUEST CHANGES');
+      expect(run.verdict).toBe('APPROVE');
+      expect(run.report).toContain('UNAVAILABLE');
+      expect(run.report).toContain('could not be carried out');
     });
 
     it('records the conversation of a stage whose answer was not usable', async () => {
@@ -5968,6 +5975,49 @@ describe('the review profiles', () => {
       expect(correctness?.status).toBe('failed');
       expect(correctness?.conversationId).toBeDefined();
       expect(correctness?.answered).toBe(true);
+      expect(run.verdict).toBe('REQUEST CHANGES');
+    });
+
+    it('fails the run when a stage whose answer was unusable shared a conversation', async () => {
+      // A stage whose answer the backend could not use still answered in a
+      // conversation: the failure carries it. When that conversation is the one
+      // of another stage, the independence of the roles is broken — the run
+      // does not approve itself.
+      const backend = createFakeBackend([
+        { prompt: '# Role: correctness', failure: 'invalid_output' },
+        { prompt: '# Role: architecture', answer: answerWith([]) },
+        { prompt: '# Role: tests', answer: answerWith([]) },
+      ]);
+      const shared: typeof backend = {
+        ...backend,
+        ask: async (request) => {
+          const outcome = await backend.ask(request);
+          if (!outcome.ok) {
+            return {
+              ...outcome,
+              failure: { ...outcome.failure, conversationId: 'one-conversation' },
+            };
+          }
+          return {
+            ...outcome,
+            value: { ...outcome.value, conversationId: 'one-conversation' },
+          };
+        },
+      };
+
+      const run = await runReviewPipeline({
+        backend: shared,
+        target: { cwd: repo },
+        collect: async () => contextOf(),
+      });
+
+      const correctness = run.steps.find((step) => step.id === 'review-correctness');
+      expect(correctness?.status).toBe('failed');
+      expect(correctness?.conversationId).toBe('one-conversation');
+      const isolation = run.steps.find((step) => step.id === 'check-isolation');
+      expect(isolation?.status).toBe('failed');
+      expect(isolation?.detail).toContain('review-correctness');
+      expect(isolation?.detail).toContain('review-architecture');
       expect(run.verdict).toBe('REQUEST CHANGES');
     });
 

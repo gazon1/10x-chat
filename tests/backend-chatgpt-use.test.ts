@@ -754,6 +754,44 @@ describe('the ChatGPT backend of chatgpt-use', () => {
     expect(outcome.value.structured).toEqual({ ok: true });
   });
 
+  it('reads the value of a schema that offers any of its alternatives', async () => {
+    // `anyOf` describes the value like `oneOf` does: a record that carries one
+    // of the alternatives is the value.
+    const schemaPath = await writeTempSchema({
+      anyOf: [
+        { type: 'object', required: ['text'], properties: { text: { type: 'string' } } },
+        { type: 'object', required: ['ok'], properties: { ok: { type: 'boolean' } } },
+      ],
+    });
+    const { runner } = fakeRunner([
+      {
+        code: 0,
+        stdout: helpFor('ask', ['--session', '--output-schema', '--json']),
+        stderr: '',
+        timedOut: false,
+      },
+      { code: 0, stdout: 'chatgpt-use 0.1.0\n', stderr: '', timedOut: false },
+      {
+        code: 0,
+        stdout: JSON.stringify({
+          status: 'completed',
+          request_id: 'req-1',
+          conversation_id: 'conv-1',
+          result: { ok: true },
+        }),
+        stderr: '',
+        timedOut: false,
+      },
+    ]);
+    const backend = createChatgptUseBackend({ runner });
+
+    const outcome = await backend.ask({ ...request, outputSchema: schemaPath });
+
+    expect(outcome.ok).toBe(true);
+    if (!outcome.ok) return;
+    expect(outcome.value.structured).toEqual({ ok: true });
+  });
+
   it('reads the wrapper of a key whose type the schema contradicts', async () => {
     // The schema asks for an object under `text`: a string there is the
     // wrapper of the value, not the value itself.
@@ -2266,6 +2304,61 @@ describe('the ChatGPT backend of chatgpt-use', () => {
 
     const first = a.ask(request);
     const second = b.ask({ ...request, requestId: 'req-2' });
+    await firstStarted;
+    // The second turn waits for the slot of the account.
+    await until(() => account.waiting === 1);
+    release?.();
+    const [one, two] = await Promise.all([first, second]);
+
+    expect(one.ok).toBe(true);
+    expect(two.ok).toBe(true);
+    expect(maxActive).toBe(1);
+  });
+
+  it('keeps the concurrency of one account at one across two default backends', async () => {
+    // Two backends that drive one account share its queue without being told
+    // to: the account is the boundary of the concurrency, and the queue of the
+    // account is the one the backends fall back to.
+    let active = 0;
+    let maxActive = 0;
+    let release: (() => void) | undefined;
+    let started: (() => void) | undefined;
+    const held = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const firstStarted = new Promise<void>((resolve) => {
+      started = resolve;
+    });
+    const runner: ProcessRunner = {
+      run: async (_command, args) => {
+        if (args.includes('--help')) {
+          return {
+            code: 0,
+            stdout: helpFor('ask', ['--session', '--output-schema', '--json']),
+            stderr: '',
+            timedOut: false,
+          };
+        }
+        if (args[0] === '--version') {
+          return { code: 0, stdout: 'chatgpt-use 0.1.0\n', stderr: '', timedOut: false };
+        }
+        const id = args[args.indexOf('--request-id') + 1] ?? 'req-1';
+        active += 1;
+        maxActive = Math.max(maxActive, active);
+        if (id === 'req-1') {
+          started?.();
+          await held;
+        }
+        active -= 1;
+        return { code: 0, stdout: completed('ok', id), stderr: '', timedOut: false };
+      },
+    };
+    const a = createChatgptUseBackend({ runner });
+    const b = createChatgptUseBackend({ runner });
+    const account = getSharedRequestQueue(CHATGPT_USE_ACCOUNT_KEY);
+
+    const first = a.ask({ ...request, chatgptSession: 'session-a' });
+    const second = b.ask({ ...request, requestId: 'req-2', chatgptSession: 'session-b' });
     await firstStarted;
     // The second turn waits for the slot of the account.
     await until(() => account.waiting === 1);

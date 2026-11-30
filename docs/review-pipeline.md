@@ -631,18 +631,24 @@ The check has three answers, and they are kept apart:
 | --- | --- | --- |
 | Every stage that got an answer named its conversation, and no two share one | `passed` | the run may approve |
 | Two stages answered in one conversation | `failed` | `REQUEST CHANGES` |
-| The backend reported no conversation, or reported one for only some of the stages that answered | `unavailable` | `REQUEST CHANGES` — the run is incomplete |
+| The backend reported no conversation, or reported one for only some of the stages that answered | `passed` with the note `unverified` | the verdict of the change — the report shows `UNAVAILABLE` and says that the check could not be carried out |
 
 The last row is the policy of the application: **a check that could not be
 carried out is not a check that passed.** A run whose backend does not report
 the conversation of its answers cannot show the isolation of its stages, and it
-never claims an isolation it did not see — the step says that it could not
-check it, and the verdict asks for changes.
+never claims an isolation it did not see: the step carries the note
+`unverified`, the report shows `UNAVAILABLE` instead of `PASSED`, and the
+verdict of the report says that the check could not be carried out. The
+verdict of the run stays the verdict of the change — the isolation is a
+property of the run, not a gate of the merge.
 
 The audit covers every request of the run, not only the reviewer passes: the
 **verification** and the **advisory assessment** answer in a conversation like
-the reviewers do, and the assessment — which is not a step of the record — is
-audited under the id `assessment`.
+the reviewers do, and the assessment — which is not a step of the record and
+never gates the verdict — is audited too. A failure is not an empty answer: a
+stage whose answer the backend could not use still answered in a conversation,
+and the failure carries it (`BackendFailure.conversationId`), so the audit sees
+that stage too.
 
 ## The structured answers of the stages
 

@@ -465,12 +465,30 @@ export function createChatgptUseBackend(options: ChatgptUseBackendOptions = {}):
     return 'unknown';
   };
 
+  /**
+   * The conversation of an envelope of the CLI.
+   *
+   * The conversation is the unit of the history of the model: an answer that
+   * the backend could not use still came from a conversation, and a caller
+   * that audits the isolation of the stages must see it.
+   */
+  const conversationIdOf = (envelope: Envelope): string | undefined =>
+    typeof envelope.conversation_id === 'string' && envelope.conversation_id !== ''
+      ? envelope.conversation_id
+      : undefined;
+
   /** The failure of an envelope of the CLI. */
   const failureOf = (envelope: Envelope, fallback: string): BackendFailure => {
     const error = isRecord(envelope.error) ? envelope.error : undefined;
+    const conversationId = conversationIdOf(envelope);
     // An envelope without an error says nothing: the answer is unusable.
     if (!error) {
-      return { kind: 'invalid_output', message: fallback, submission: 'unknown' };
+      return {
+        kind: 'invalid_output',
+        message: fallback,
+        submission: 'unknown',
+        ...(conversationId ? { conversationId } : {}),
+      };
     }
     const kind = typeof error.kind === 'string' ? error.kind : '';
     const mapped = FAILURE_KIND_OF[kind] ?? 'invalid_output';
@@ -485,6 +503,7 @@ export function createChatgptUseBackend(options: ChatgptUseBackendOptions = {}):
         message: `The submission state of the request is unknown: ${message}`,
         submission: 'unknown',
         ...(kind ? { upstreamKind: kind } : {}),
+        ...(conversationId ? { conversationId } : {}),
       };
     }
     // The state of a failure follows its kind: a busy backend is the only one
@@ -503,6 +522,7 @@ export function createChatgptUseBackend(options: ChatgptUseBackendOptions = {}):
       message,
       submission,
       ...(kind ? { upstreamKind: kind } : {}),
+      ...(conversationId ? { conversationId } : {}),
     };
   };
 
@@ -513,10 +533,7 @@ export function createChatgptUseBackend(options: ChatgptUseBackendOptions = {}):
   ): Promise<BackendOutcome<BackendResponse>> => {
     const result = isRecord(envelope.result) ? envelope.result : undefined;
     const hasResultRecord = result !== undefined;
-    const conversationId =
-      typeof envelope.conversation_id === 'string' && envelope.conversation_id !== ''
-        ? envelope.conversation_id
-        : undefined;
+    const conversationId = conversationIdOf(envelope);
 
     // The upstream CLI (0.1.0) reports the validated output-schema value in
     // `result` itself — the record of the envelope is the value. The wrapper
@@ -534,6 +551,7 @@ export function createChatgptUseBackend(options: ChatgptUseBackendOptions = {}):
             message:
               'chatgpt-use completed with --output-schema but the envelope has no structured result.',
             submission: 'submitted',
+            ...(conversationId ? { conversationId } : {}),
           },
         };
       }
@@ -552,6 +570,7 @@ export function createChatgptUseBackend(options: ChatgptUseBackendOptions = {}):
                 message:
                   'chatgpt-use completed with --output-schema but the structured result is not valid JSON.',
                 submission: 'submitted',
+                ...(conversationId ? { conversationId } : {}),
               },
             };
           }
@@ -606,6 +625,7 @@ export function createChatgptUseBackend(options: ChatgptUseBackendOptions = {}):
           kind: 'invalid_output',
           message: 'chatgpt-use answered without a text.',
           submission: 'submitted',
+          ...(conversationId ? { conversationId } : {}),
         },
       };
     }

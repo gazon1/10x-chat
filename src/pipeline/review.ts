@@ -212,6 +212,7 @@ function step(
       | 'schemaHash'
       | 'conversationId'
       | 'answered'
+      | 'unverified'
     >
   >,
 ): StepOutcome {
@@ -233,6 +234,7 @@ function step(
     ...(extra?.schemaHash !== undefined ? { schemaHash: extra.schemaHash } : {}),
     ...(extra?.conversationId !== undefined ? { conversationId: extra.conversationId } : {}),
     ...(extra?.answered !== undefined ? { answered: extra.answered } : {}),
+    ...(extra?.unverified !== undefined ? { unverified: extra.unverified } : {}),
   };
 }
 
@@ -262,12 +264,16 @@ function backendExtra(
 > {
   const queueWaitMs = outcome.ok ? outcome.value.queueWaitMs : outcome.failure.queueWaitMs;
   const activeSlots = outcome.ok ? outcome.value.activeSlots : outcome.failure.activeSlots;
-  const conversationId = outcome.ok ? outcome.value.conversationId : undefined;
+  // A failure is not an empty answer: the request may have reached the model
+  // and come back with an answer the backend could not use. The conversation
+  // names that answer, so the stage keeps its place in the audit of the
+  // isolation.
+  const conversationId = outcome.ok ? outcome.value.conversationId : outcome.failure.conversationId;
   return {
     ...(queueWaitMs !== undefined ? { queueWaitMs } : {}),
     ...(activeSlots !== undefined ? { activeSlots } : {}),
     ...(conversationId ? { conversationId } : {}),
-    ...(outcome.ok ? { answered: true } : {}),
+    ...(outcome.ok || conversationId ? { answered: true } : {}),
     ...(outcome.ok
       ? {}
       : { failureKind: outcome.failure.kind, submission: outcome.failure.submission }),
@@ -288,11 +294,18 @@ function backendExtra(
  * - `passed` — every stage that got an answer named its conversation, and no
  *   two of them share one;
  * - `failed` — two stages answered in one conversation: the independence of
- *   the roles is broken;
+ *   the roles is broken, and the run fails;
  * - `unavailable` — the isolation could not be checked: the backend reported no
- *   conversation, or reported one for only some of the stages that answered. A
- *   check that saw nothing is not a check that passed — the run stays
- *   incomplete, and it never claims an isolation it did not see.
+ *   conversation, or reported one for only some of the stages that answered.
+ *   A check that saw nothing is not a check that passed, so the step says so
+ *   instead of claiming an isolation it did not see — but the run is not
+ *   broken either: the verdict of the run is the verdict of the change, and
+ *   the report carries the note that the isolation was not observed.
+ *
+ * The advisory assessment is audited, but it does not gate: it is not a stage
+ * of the record and it never gates the verdict. Its conversation is reported
+ * all the same, so a reader sees that the assessment of the run shares its
+ * history with a stage of it.
  */
 function isolationOf(
   steps: readonly StepOutcome[],
@@ -304,14 +317,6 @@ function isolationOf(
     entries.push({
       id: outcome.id,
       ...(outcome.conversationId ? { conversationId: outcome.conversationId } : {}),
-    });
-  }
-  // The advisory assessment is not a step of the record, but it is a request of
-  // the run: it answers in a conversation, and the audit has to see it.
-  if (assessment?.answered === true) {
-    entries.push({
-      id: 'assessment',
-      ...(assessment.conversationId ? { conversationId: assessment.conversationId } : {}),
     });
   }
   if (entries.length === 0) {
@@ -338,10 +343,11 @@ function isolationOf(
     byConversation.set(conversation, stages);
   }
   const shared = [...byConversation.entries()].filter(([, stages]) => stages.size > 1);
+  const advisory = advisoryNote(assessment, byConversation);
   if (shared.length === 0) {
     return {
       status: 'passed',
-      detail: `${byConversation.size} conversations, no two stages of the run share one`,
+      detail: `${byConversation.size} conversations, no two stages of the run share one${advisory}`,
     };
   }
   const detail = shared
@@ -352,8 +358,30 @@ function isolationOf(
     .join('; ');
   return {
     status: 'failed',
-    detail: `the stages of the run are not isolated — ${detail}`,
+    detail: `the stages of the run are not isolated — ${detail}${advisory}`,
   };
+}
+
+/**
+ * The note about the advisory assessment of the run.
+ *
+ * The assessment is audited, but it never gates the verdict: a note that says
+ * so is the whole of its place in the check.
+ */
+function advisoryNote(
+  assessment: { answered?: boolean; conversationId?: string } | undefined,
+  byConversation: ReadonlyMap<string, Set<string>>,
+): string {
+  if (assessment?.answered !== true) return '';
+  if (!assessment.conversationId) {
+    return ' — the advisory assessment answered without a conversation (it does not gate the verdict)';
+  }
+  const stages = byConversation.get(assessment.conversationId);
+  if (!stages || stages.size === 0) return '';
+  return (
+    ` — the advisory assessment answered in the conversation of ${[...stages].join(', ')}` +
+    ' (it does not gate the verdict)'
+  );
 }
 
 /**
@@ -1731,8 +1759,8 @@ export async function runReviewPipeline(options: ReviewPipelineOptions): Promise
   // The independence of the roles is checked, not promised: two stages that
   // answered in one conversation share its history, and their agreement is no
   // longer independent evidence. A check that could not be carried out is not
-  // a check that passed: the run stays incomplete instead of claiming an
-  // isolation it did not see.
+  // a check that passed: the step says so (`unverified`) and the report shows
+  // it, but the run itself is not broken by it.
   const isolationStart = now();
   if (refusal !== undefined) {
     steps.push(
@@ -1740,7 +1768,16 @@ export async function runReviewPipeline(options: ReviewPipelineOptions): Promise
     );
   } else {
     const isolation = isolationOf(steps, state.improvements);
-    steps.push(step(now, CHECK_ISOLATION_STEP, isolation.status, isolation.detail, isolationStart));
+    steps.push(
+      step(
+        now,
+        CHECK_ISOLATION_STEP,
+        isolation.status === 'failed' ? 'failed' : 'passed',
+        isolation.detail,
+        isolationStart,
+        isolation.status === 'unavailable' ? { unverified: true } : undefined,
+      ),
+    );
   }
 
   const findings = state.findings;

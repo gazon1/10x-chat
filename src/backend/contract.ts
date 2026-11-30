@@ -96,6 +96,15 @@ export interface BackendFailure {
   submission: BackendSubmission;
   /** The output the backend produced before it failed. */
   partialText?: string;
+  /**
+   * The conversation the answer of the failed request came from.
+   *
+   * A failure is not an empty answer: the request may have reached the model
+   * and come back with an answer the backend could not use. The conversation
+   * names it, so a caller can tell an answer that was unusable from a request
+   * that never got one.
+   */
+  conversationId?: string;
   /** Upstream/backend-specific error kind, when the contract kind is broader. */
   upstreamKind?: string;
   /**

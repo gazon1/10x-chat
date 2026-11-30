@@ -171,6 +171,11 @@ Two request fields of the contract reach the CLI as flags of the request:
   `incomplete` stays a `timeout`. The request reached the model, so it is
   never sent again — a retry is an explicit orchestration decision with a new
   request id.
+- **A failure keeps the conversation of its answer.** A failure is not an empty
+  answer: when the envelope names a `conversation_id`, the failure carries it in
+  `BackendFailure.conversationId`. A caller that audits the isolation of the
+  stages of a run sees the stage whose answer was unusable — otherwise the
+  audit would look at the successful stages only.
 
 ## The envelope
 

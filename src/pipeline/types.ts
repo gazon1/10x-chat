@@ -209,6 +209,16 @@ export interface StepOutcome {
    * and the check of the isolation says so instead of passing over it.
    */
   answered?: boolean;
+  /**
+   * The step ran, but what it checks could not be verified.
+   *
+   * A check that could not be carried out is not a passed check — but it is
+   * not a broken one either: the run stays complete, and the report says
+   * `UNAVAILABLE` instead of `PASSED`, so a reader sees that the property
+   * was not observed. The verdict is the verdict of the run, and the note
+   * travels with it.
+   */
+  unverified?: boolean;
 }
 
 /** What answered a review run — the backend and the model of it. */
