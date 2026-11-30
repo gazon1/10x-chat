@@ -114,7 +114,12 @@ describe('the recovery of a review run', () => {
         };
       },
     };
-    const backend = createChatgptUseBackend({ runner });
+    // The program of the CLI is opened and its identity is read, so the command
+    // has to name a real file even when the fake runner answers the traffic.
+    const programDir = await mkdtemp(path.join(os.tmpdir(), 'ten-x-chat-recovery-cli-'));
+    const program = path.join(programDir, 'chatgpt-use');
+    await writeFile(program, '#!/bin/sh\necho "chatgpt-use 0.1.0"\n');
+    const backend = createChatgptUseBackend({ runner, command: program });
 
     const run = await runReviewPipeline({
       backend,
@@ -163,6 +168,52 @@ describe('the recovery of a review run', () => {
     );
     // The request that continues another one keeps its own id.
     expect(resumeCall?.[1]).toBe('run-recovery-correctness');
+
+    // The first asks of the run carry the session of the run and the schema of
+    // their stage: the record of the run is not the only place the recovery
+    // reads the session from — the argv of the request says it too.
+    const asks = calls.filter((args) => args[0] === 'ask' && !args.includes('--help'));
+    expect(asks.length).toBeGreaterThan(0);
+    const stageSchemas = [
+      await schemaPathFor('reviewer'),
+      await schemaPathFor('verification'),
+      await schemaPathFor('assessment'),
+    ];
+    for (const ask of asks) {
+      expect(ask[ask.indexOf('--session') + 1]).toBe('session-issue-125');
+      expect(stageSchemas).toContain(ask[ask.indexOf('--output-schema') + 1]);
+    }
+    // Every ask of the run carries the schema of *its own* stage: the schema
+    // of the reviewers, the schema of the verification and the schema of the
+    // advisory assessment are three different contracts, and an ask that
+    // carried the schema of another stage would be judged against a contract
+    // it was never asked for.
+    const schemaOfStep = new Map<string, string>([
+      ['correctness', await schemaPathFor('reviewer')],
+      ['architecture', await schemaPathFor('reviewer')],
+      ['tests', await schemaPathFor('reviewer')],
+      ['verify', await schemaPathFor('verification')],
+      ['improvements', await schemaPathFor('assessment')],
+    ]);
+    for (const ask of asks) {
+      const id = ask[ask.indexOf('--request-id') + 1] ?? '';
+      const step = id.replace(/^run-recovery-/, '');
+      const expected = schemaOfStep.get(step);
+      expect(expected, `the ask of '${id}' names no known step`).toBeDefined();
+      expect(ask[ask.indexOf('--output-schema') + 1]).toBe(expected);
+    }
+    // The ask of the stage of the record carries the schema of that stage.
+    const reviewerAsk = asks.find(
+      (ask) => ask[ask.indexOf('--request-id') + 1] === 'run-recovery-correctness',
+    );
+    expect(reviewerAsk?.[reviewerAsk!.indexOf('--output-schema') + 1]).toBe(
+      await schemaPathFor('reviewer'),
+    );
+    // Every ask of the run names its own request: the receipt of a stage is
+    // the id of that stage.
+    const ids = asks.map((ask) => ask[ask.indexOf('--request-id') + 1]);
+    expect(new Set(ids).size).toBe(ids.length);
+    expect(ids).toContain('run-recovery-correctness');
 
     // The cancellation of the same run carries the session of the record too.
     const cancelled = await backend.cancel(recovery!.requestId, {

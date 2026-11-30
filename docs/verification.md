@@ -1135,3 +1135,429 @@ three external CLIs, their tested versions and the upgrade procedure are in
 The check set of this round: typecheck, lint, knip, test (50 files /
 **1053 tests**), e2e (**33 CLI scenarios**, 10 live scenarios skipped) and build —
 all pass.
+
+## 15. Round 18 — the schema of a request, the version of the CLI and the texts of the stages
+
+The review of [#125](https://github.com/gazon1/10x-chat/issues/125) went on as a loop of
+review and development. Round 18 read the head `c9c94d1` against the base `e7749eb`
+(the tip of `main` of the moment) with three roles, each of them a separate run of
+`chatgpt-use ask --session session-issue-125`. The roles found eight findings: one
+**MAJOR** and seven **MINOR**. All of them are closed in this round, and every finding
+of the round has a regression test.
+
+| Item | State | Notes |
+|---|---|---|
+| The closed schema (`additionalProperties: false`) | **verified (unit)** | `tests/backend-chatgpt-use.test.ts` — a schema that forbids the keys it does not declare forbids a record that carries one: the extra key is the marker of the wrapper around the value, and the record is not the value itself (`SchemaVariant.closed`, `carriesNoExtraKeys()`) |
+| The branch that names only a kind | **verified (unit)** | a branch of a group without `required` and without `properties` is a branch — it is carried by every record of that kind (`AlternativeBranch`, `carriesBranch()`) |
+| The group without a branch | **verified (unit)** | a constraint nothing satisfies is no schema the CLI can validate: the request is refused **before** it is submitted (`rejected`, `not_submitted`) — the turn of the model is not spent on a request no answer can satisfy |
+| The version of the CLI, per operation | **verified (unit)** | `ask`, `resume`, `cancel`, `status` and the emergency cancel of an aborted request check the version: a `status` of an unsupported CLI is `unknown`, never `submitted`; a `cancel` without a session checks it too |
+| The version and the program | **verified (unit)** | the command is resolved in `PATH` once per backend, the identity of the file (path, modification time, size) is read before every operation — a CLI that was replaced in the meantime is probed again, and a failed probe is not remembered |
+| The texts of the stage schemas | **verified (unit)** | `tests/pipeline-schemas.test.ts` — the schemas ask for a text that is not only whitespace (`pattern: "\\S"`): the parsers of the pipeline trim the text, so a value of spaces is no text at all, and `minLength: 1` does not say that |
+| The propagation of the session and the schema to the CLI | **verified (unit)** | `tests/review-recovery.test.ts` — every initial `ask` of a recovered run carries `--session session-issue-125`, the schema of its own stage and its own `--request-id` |
+| The exclusivity of `oneOf` | **not read, documented** | the adapter does not count the branches a record carries, so a record that carries two branches of one `oneOf` is read as carrying the group. The exclusivity does not change what the adapter decides — whether the record of the envelope is the value or the wrapper around it — and the CLI validates the answer itself. The limitation is stated in [docs/chatgpt-use-backend.md](chatgpt-use-backend.md) instead of being paid for with a second reading of the same schema |
+| The barrier of the tests | **verified (unit)** | the wait of the tests is a **time**, not a count of turns of the event loop: the identity of the program of the CLI is read before every operation, and how many turns a file round trip needs depends on the load of the machine |
+
+The check set of this round: typecheck, lint (0 errors), knip, test (56 files /
+**1227 tests**), e2e (**33 CLI scenarios**, 10 live scenarios skipped) and build —
+all pass. The findings of the round are the ones of the roles A, B and C of the
+round; the decisions the roles named are not defects and are kept apart from them.
+
+
+## 16. Round 19 — the value under the wrapper key, the program of the CLI and the values of the options
+
+Round 19 read the head `f7f1c70` of the follow-up pull request
+[#137](https://github.com/gazon1/10x-chat/pull/137) against the base `a7a57f7`
+(the tip of `main`, the merge of #130) with three roles, each of them a separate
+run of `chatgpt-use ask --session session-issue-125`. The roles found nine
+findings: four **MAJOR** and five **MINOR**. All of them are closed in this
+round, and every finding of the round has a regression test.
+
+| Item | State | Notes |
+|---|---|---|
+| The value under the wrapper key (MAJOR) | **verified (unit)** | `tests/backend-chatgpt-use.test.ts` — the rule of the adapter is one rule: the document under the wrapper key is judged by the **whole** schema and not by its kind alone. A document that leaves a `required` key out, that carries a declared property of another kind or that carries a key a closed schema forbids is not the value of the request (`invalid_output`, `submitted`) |
+| The program of the CLI (MAJOR) | **verified (unit)** | the command is resolved in `PATH` once per backend and the **file** is handed to the runner: the name the caller gave is never handed to the runner again, so the program whose version was checked and the program that answers are one program. The identity of the file is its path, its device and inode, its modification time and its size |
+| The values of the options (MAJOR) | **verified (unit)** | the model (`--model`) and the attachments (`--file`, `--image`) are values of options and are checked like the session and the schema: empty, a leading `-` or a control character is a `rejected` failure with `not_submitted`, before any process starts |
+| The boolean branches of a composition (MINOR) | **verified (unit)** | a branch that is `true` forbids nothing and is carried by every value; a branch that is `false` accepts nothing — the schema is no schema the CLI can validate and the request is refused before it is submitted |
+| The evidence of a verdict (MAJOR) | **verified (unit)** | `tests/pipeline-schemas.test.ts` — `VERIFICATION_OUTPUT_SCHEMA` asks for a text that is not only whitespace (`pattern: "\\S"`), like the other texts of the stages |
+| The stage of a recovered request (MINOR) | **verified (unit)** | `tests/review-recovery.test.ts` — every `ask` of a recovered run carries the schema of **its own** stage: the schema of the reviewers, the schema of the verification and the schema of the advisory assessment are three different contracts |
+| The answer of the second probe (MINOR) | **verified (unit)** | the test of the replaced program proves that the answer of the **new** probe is the answer that counts: the replacement reports another version and the request is refused |
+| The version of `resume` (MINOR) | **verified (unit)** | a `resume` of an unsupported CLI is a `rejected` failure with `not_submitted` — nothing is resumed |
+| The emergency cancel of an interrupted request (MINOR) | **verified (unit)** | the cancel of an aborted request checks the version too: a program that is not supported any more cancels nothing |
+| The session and the profile together (MINOR) | **verified (e2e)** | `tests/e2e/cli.e2e.ts` — the session of the command line and the profile of the run are two independent options: neither of them consumes the other, and the profile of the run is the one the command line asked for |
+
+The check set of this round: typecheck, lint (0 errors), knip, test (56 files /
+**1242 tests**), e2e (**34 CLI scenarios**, 10 live scenarios skipped) and build —
+all pass. The regression coverage of the round was proved by reverting the
+sources to the head of the round: the new tests of the round fail on it.
+
+Two behaviors of the adapter changed with this round, and both are recorded in
+[docs/chatgpt-use-backend.md](chatgpt-use-backend.md):
+
+- the value under a wrapper key is judged by the whole schema (before, only its
+  kind was checked), so a value that the schema forbids is no longer accepted;
+- the boolean branches `true` and `false` of a composition are read (before, a
+  branch that is neither was skipped, and a group that held only such a branch
+  was read as a group without a branch).
+
+The findings of the round are the ones of the roles A, B and C of the round; the
+decisions the roles named are not defects and are kept apart from them.
+
+## 17. Round 20 — the descriptor, the branch `false` and the home of the program of the CLI
+
+Round 20 read the head `d064a19` against the base `a7a57f7` with three roles. The
+round closed one **BLOCKING**, three **MAJOR**, two **MINOR** and one **INFO**
+finding: the program is opened and the child starts `/proc/self/fd/3`, the caches
+of the version and of the help are keyed by the identity of the program, and the
+name of the project is validated like every other value of an option.
+
+| Item | State | Notes |
+|---|---|---|
+| A binary replaced at its path (BLOCKING) | **verified (unit)** | the program is opened and the child inherits the descriptor; a replacement that keeps the name answers nothing |
+| The caches of the version and of the help (MAJOR) | **verified (unit)** | a replaced CLI is probed again and advertises its own flags |
+| The branch `false` of a composition (MAJOR) | **verified (unit)** | `false` is a branch no value carries; a group that holds a satisfiable branch beside it is still satisfiable |
+| The name of the project (MAJOR) | **verified (unit)** | a name that starts with a dash is refused before any process starts |
+| The concurrency of the account (MINOR) | **verified (unit)** | two requests of two sessions of one account never run at the same time |
+| The tests of the round | **verified (unit)** | eight new regression tests, six of them fail on the head of the previous round |
+
+The check set of this round: typecheck, lint (0 errors), knip, test (56 files /
+**1250 tests**), e2e (34 CLI scenarios, 10 live scenarios skipped) and build — all
+pass.
+
+## 18. Round 21 — the contents of the program, one program per operation and the schemas that forbid every value
+
+Round 21 read the head `8c371f2` against the base `a7a57f7` with three roles. The
+round closed one **BLOCKING**, four **MAJOR**, eight **MINOR** findings and one
+**INFO**. The guarantee "the file that answers is the file that was inspected"
+grew the contents of the file, every operation holds one program for its check and
+its run, a program that exists but cannot be opened is refused, and a schema that
+forbids every value is refused before the request is submitted.
+
+| Item | State | Notes |
+|---|---|---|
+| The contents of the program (BLOCKING) | **verified (unit)** | the identity carries the SHA-256 of the file; a program written in place is not run (`rejected`, `not_submitted`) and the answer of a program that changed while it answered is not trusted |
+| One program per operation (MAJOR) | **verified (unit)** | `status`, the explicit cancel and the emergency cancel hold one program for their check and their run |
+| A program that cannot be opened (MAJOR) | **verified (unit)** | `unavailable`, `not_submitted`, before any process starts |
+| The schemas that forbid every value (MINOR) | **verified (unit)** | a group without a satisfiable branch, a part of a conjunction that forbids every value and a required property whose schema forbids every value are refused before submission; an optional property that carries one is still sent |
+| The tests of the round | **verified (unit)** | seven new tests; six of them fail on the head of the previous round |
+
+The check set of this round: typecheck, lint (0 errors), knip, test (56 files /
+**1257 tests**), e2e (34 CLI scenarios, 10 live scenarios skipped) and build — all
+pass.
+
+## 19. Round 22 — the answer of a changed program, the emergency cancel and the honest guarantee
+
+Round 22 read the head `85f6148` against the base `a7a57f7` with three roles
+(correctness, architecture, tests), each of them a separate run of `chatgpt-use
+ask --session session-issue-125`. The roles found four **MAJOR**, twelve **MINOR**
+and one **INFO** finding. All of them are closed in this round.
+
+| Item | State | Notes |
+|---|---|---|
+| `resume` accepted the answer of a changed program (MAJOR, roles A and C) | **verified (unit)** | `resume` reads `mutated` like every other operation: `invalid_output`, `unknown` |
+| The submission of a changed answer (MAJOR, role A) | **verified (unit)** | a program that changed **while** it answered is `invalid_output` with the submission `unknown`, never `submitted`: the request may have reached the model and nobody established that it did, so a caller must not resubmit it |
+| The emergency cancel ignored its own result (MAJOR, roles A and C) | **verified (unit)** | the note of a cancel that was not established is carried into the failure of the cancelled request: the queue waits for the cancel and appends the note to the message |
+| The guarantee was stronger than the code (MAJOR, role B) | **verified (docs)** | the hash detects a changed program, it does not pin its contents: the window between the last hash and the `execve` of the child stays open, and closing it would need an immutable snapshot. The code, `AGENTS.md`, `docs/chatgpt-use-backend.md` and `docs/external-clis.md` say so now |
+| A missing program was started by its path (MINOR, roles A and C) | **verified (unit)** | `ENOENT` is refused like a program that cannot be opened: `unavailable`, `not_submitted` |
+| The block of `ask` was duplicated (MINOR, role B) | **verified (code)** | one `mutatedFailure()` for the four operations |
+| The failure travelled inside the handle (MINOR, role B) | **verified (code)** | `ProgramHandle` is a union of `opened` and `refused`: `run()` takes only an opened program, so an operation cannot run a program nobody inspected |
+| The hash read the file three times per request (MINOR, role B) | **verified (code)** | the check of a run is the check of the run that follows it: only the first run of a handle reads the file before it starts |
+| The tests of the round (MINOR, role C) | **verified (unit)** | eight new tests of the round: a missing program, a resume of a missing program, a changed resume, a changed receipt, a changed cancel, a cancel that was not established, an impossible schema behind a nested composition and the positive control of the schema that is sent |
+
+The check set of this round: typecheck, lint (0 errors), knip, test (56 files /
+**1265 tests**), e2e (34 CLI scenarios, 10 live scenarios skipped) and build — all
+pass. The regression coverage of the round was proved by reverting the sources to
+the head of the round: four of the eight new tests fail on it, and three of the
+rest are the positive controls of the rules they cover.
+
+The findings of the round are the ones of the roles A, B and C of the round; the
+decisions the roles named are not defects and are kept apart from them. The three
+roles agreed on the substance: the guarantee of the program had to be stated as
+what it is, and every operation had to apply the same rule.
+
+## 20. Round 23 — one rule for the changed program, the missing program and the honest guarantee
+
+Round 23 closed the findings of round 22 (four **MAJOR**, twelve **MINOR**, one
+**INFO**) — the four MAJOR ones and the substantive MINOR ones:
+
+| Item | State | Notes |
+|---|---|---|
+| `resume` accepted the answer of a changed program (MAJOR) | **verified (unit)** | `resume` reads `mutated` like every other operation |
+| The submission of a changed answer (MAJOR) | **verified (unit)** | `invalid_output` with `unknown`, never `submitted`: the adapter cannot read the receipt of a program it does not trust |
+| The emergency cancel ignored its result (MAJOR) | **verified (unit)** | the note of a cancel that was not established reaches the failure of the cancelled request through the queue |
+| The guarantee was stronger than the code (MAJOR) | **verified (docs)** | the hash **detects** a change; it does not pin the contents, and the window before `execve` stays open |
+| A missing program was started by its path (MINOR) | **verified (unit)** | `ENOENT` is `unavailable`, `not_submitted` |
+| The duplicated block of `ask` (MINOR) | **verified (code)** | one `mutatedFailure()` |
+| The failure inside the handle (MINOR) | **verified (code)** | `ProgramHandle` is a union of `opened` and `refused`; `run()` takes only an opened program |
+
+The check set: typecheck, lint (0 errors), knip, test (56 files / **1265 tests**),
+e2e (34 CLI scenarios, 10 live scenarios skipped) and build — all pass.
+
+## 21. Round 24 — the window between the probe and the run, and the closed schema
+
+Round 24 read the head `5335a43` with three roles. They found one **MAJOR**, one
+**MINOR** of correctness and five **MINOR** of maintainability; role B gave the
+change **APPROVE** and the two other roles **REQUEST CHANGES**.
+
+| Item | State | Notes |
+|---|---|---|
+| A skipped pre-run check widened the window to the whole probe (MAJOR) | **verified (unit)** | the `verified` optimization was **reverted**: the check of the contents sits after the probe of the version and before the start of the child, and it is not skipped because an earlier run already checked |
+| A closed schema that requires a key it does not declare (MINOR) | **verified (unit)** | such a schema forbids every record: the request is refused before it is submitted. An **open** schema that requires an undeclared key is still sent — the positive control |
+| `cancel` kept its own mutation branch (MINOR) | **verified (code)** | `mutatedFailure()` is the one rule of the four operations |
+| `OpenedProgram` carried state nobody read (MINOR) | **verified (code)** | `file` and `contentHash` are held by the closures that need them |
+
+Round 24 was closed before the commit that carries these fixes; the round 24
+findings are the ones the three roles of the round named.
+
+## 22. Round 25 — the submission state of an aborted request
+
+The round 24 role C found one **MAJOR** in the queue: `cancelledAfterAbort()`
+rewrote the state of an aborted request to `submitted` or `not_submitted`,
+collapsing the `unknown` a backend reports when it could not establish that the
+request reached the model.
+
+| Item | State | Notes |
+|---|---|---|
+| The queue collapsed `unknown` into `submitted` (MAJOR) | **verified (unit)** | the queue rewrites the **kind** of the outcome, never the state: a request whose backend did not establish the submission stays `unknown`, and one that never ran stays `not_submitted` |
+| The emergency cancel test did not assert the state (MINOR) | **verified (unit)** | the test asserts the state as well as the diagnostic |
+
+The check set: typecheck, lint (0 errors), knip, test (56 files / **1271 tests**),
+e2e (34 CLI scenarios, 10 live scenarios skipped) and build — all pass.
+
+One finding of the round was **not** accepted: role C named the emergency cancel
+of a request that reached the model as a state that should become `unknown`. The
+request did reach the model and it was the cancel that was not established, so
+the state is `submitted` — the most dangerous of the three, and the one a caller
+must not resubmit. The resolution is recorded in the test that asserts it.
+
+## 23. Round 26 — the root schema that accepts nothing
+
+Round 26 read the head `551d103` with three roles. Role A found one **MAJOR**
+(and repeated the residual window of the hash, which the documentation states)
+and role C one **MINOR**; roles B and C gave the change **APPROVE**.
+
+| Item | State | Notes |
+|---|---|---|
+| A root schema of `false` escaped the impossible-schema check (MAJOR) | **verified (unit)** | `false` is not an object, and the interpreter returned before the check. The root boolean schema is read first now: `false` is refused (`rejected`, `not_submitted`), `true` is sent — it forbids nothing and describes no shape |
+| A resume from a program that cannot be inspected (MINOR) | **verified (unit)** | the test of the unreadable program covers `resume` as well as `ask` |
+| The residual window of the hash (MAJOR, repeated) | **stated, not closed** | the window between the last hash and the `execve` is real and documented as the limit of the guarantee; closing it needs an immutable snapshot, which is out of the scope of the Issue. Recorded as a remaining risk, not as a defect of the change |
+
+The check set: typecheck, lint (0 errors), knip, test (56 files / **1274 tests**),
+e2e (34 CLI scenarios, 10 live scenarios skipped) and build — all pass.
+
+## 24. Round 28 — the two phases of a run
+
+Round 28 read the head `7bebd0b` with three roles. Role A found two **MAJOR**
+findings and role C six **MINOR** test gaps; roles B and C gave the change
+**APPROVE**.
+
+| Item | State | Notes |
+|---|---|---|
+| A failed check after a started run was reported as `not_submitted` (MAJOR) | **verified (code)** | the start of the child and the check that follows it are two phases now: a `runner.run()` that threw is `started: false`, and a check that failed after the run is `mutated` on a run that **did** start. Such a run is `invalid_output` with `unknown`, never `unavailable` with `not_submitted` — the second state invites a caller to send the request again |
+| The residual window between the check and `execve` (MAJOR, repeated) | **stated, not closed** | the same remaining risk as in round 26: the window is documented, and closing it needs an immutable snapshot of the program, which is out of the scope of the Issue |
+| The mutation classification of `status`, of the explicit `cancel` and of the emergency cancel (MINOR) | **verified (unit)** | three tests of the round 26 already cover them: a receipt, a cancel and an emergency cancel that answer from a program written in place |
+
+The check set: typecheck, lint (0 errors), knip, test (56 files / **1274 tests**),
+e2e (34 CLI scenarios, 10 live scenarios skipped) and build — all pass.
+
+## 25. Round 30 — the regression test of the two phases of a run
+
+Round 30 read the head `b86a0a1` with three roles. Role A found **no** BLOCKING,
+MAJOR or MINOR defect and gave the change **APPROVE**; role B gave it **APPROVE**
+with four **MINOR** maintainability findings; role C found one **MAJOR** that is
+a *test* finding: the fix of the previous round had no regression test.
+
+| Item | State | Notes |
+|---|---|---|
+| A run that started was reported as `not_submitted` when its check could not be made (MAJOR, role C) | **verified (unit)** | the check of the program is injectable (`checkProgram` of the backend options), so the test makes the post-run check throw after the child has answered. The outcome is `invalid_output` with `unknown`, the child started exactly once and the request is not sent again. The test fails with `unavailable` / `not_submitted` on the previous structure — it guards the fix |
+| The interpreter treats every alternative group as satisfiable on its own (MINOR, role B) | **recorded** | the interpreter is deliberately a subset; the CLI is the validator |
+| The module has grown large (MINOR, role B) | **recorded** | the extraction of the program lifecycle into its own module is a follow-up, not a defect of the change |
+| The validation of the values of the options is repeated in `ask` and `resume` (MINOR, role B) | **recorded** | a follow-up |
+
+The check set: typecheck, lint (0 errors), knip, test (56 files / **1275 tests**),
+e2e (34 CLI scenarios, 10 live scenarios skipped) and build — all pass.
+
+The round converged: two of the three roles approved the change, and the third
+approved the code and asked for the proof of its fix, which this round adds.
+
+## 26. Round 32 — the change is approved
+
+Round 32 read the head `85bb3ef` with three roles, each of them a separate run of
+`chatgpt-use ask --session session-issue-125`. **All three roles approved the
+change**: role A with two **MINOR**, role B with **no** finding above MINOR, and
+role C with five **MINOR** test-coverage notes. No role found a BLOCKING or a
+MAJOR finding, and no role asked for a code change: the remaining notes are
+test-coverage and resource-cleanup improvements.
+
+| Item | State | Notes |
+|---|---|---|
+| The two phases of a run are approved | **verified (unit + review)** | role A: "no BLOCKING or MAJOR correctness or safety defects remain"; role C: "the critical two-phase execution regression is now protected by a targeted test" |
+| The residual window between the hash and `execve` | **accepted** | role A and role B read the documented limit and accepted it for this change: it is stated in `AGENTS.md`, `docs/chatgpt-use-backend.md` and `docs/external-clis.md`, and closing it needs an immutable snapshot of the program |
+| A resume whose check cannot be made (MINOR, role C) | **verified (unit)** | the two phases hold for `resume` as well: the reply of a program whose contents cannot be checked is not trusted, and the state is `unknown` |
+| The argv of the run (MINOR, role C) | **verified (unit)** | the test asserts the session, the schema and the request id of the one run it made |
+| Mutation tests for status, cancel and the emergency cancel (MINOR, role C) | **already covered** | three tests of round 23 exercise them; role C's checklist missed them |
+| The cleanup of the temporary resources of the tests (MINOR, role C) | **recorded** | a leftover directory after a failed assertion, not a defect of the change |
+| The separation of the program lifecycle into its own module (MINOR, role B) | **recorded** | a follow-up, explicitly not a reason to block the change |
+
+The check set: typecheck, lint (0 errors), knip, test (56 files / **1277 tests**),
+e2e (34 CLI scenarios, 10 live scenarios skipped) and build — all pass.
+
+## 27. Round 34 — the missing program on every platform
+
+Round 34 read the head `a16c8a6` — the head that round 32 approved — and role A
+found one **MAJOR** in the platform without descriptor execution.
+
+| Item | State | Notes |
+|---|---|---|
+| A missing program was opened on the platform that starts it by its path (MAJOR, role A) | **verified (unit)** | without `/proc` the fallback returned an *opened* program whose identity was the bare path, so a file that appeared at that path afterwards would be started without ever being inspected. The missing program is refused (`unavailable`, `not_submitted`) on every platform now: the weaker guarantee of the path is about the **contents**, never about the presence of the program |
+| The fallback was unreachable from a test (role C, previous round) | **verified (unit)** | `descriptorExecution` of the backend options injects `false`, so both paths of `openProgram` are covered: a missing program is refused, and a program that is there runs by its path without a descriptor |
+
+The check set: typecheck, lint (0 errors), knip, test (56 files / **1279 tests**),
+e2e (34 CLI scenarios, 10 live scenarios skipped) and build — all pass.
+
+## 28. Rounds 36–38 — the checks fail closed on every platform
+
+Round 36 read the head `aefe102`. Role A found one **MAJOR**: the check of the
+program before the run could throw out of the operation and be classified by the
+queue as an unknown submission instead of `not_submitted`. Role B found one
+**MAJOR**: the platform that starts the program by its path answered `true` to
+every check of the contents, so a program replaced in the meantime was trusted.
+
+| Item | State | Notes |
+|---|---|---|
+| The pre-run check could throw out of the operation (MAJOR, role A) | **verified (unit)** | a check that cannot be made did not pass: nothing runs against a program nobody inspected, and the failure is `rejected` with `not_submitted` — never an unknown submission leaked into the queue |
+| The path-based platform had no check at all (MAJOR, role B) | **verified (unit)** | without a descriptor the check reads the **identity of the path**: a program replaced in the meantime is reported (`rejected`, `not_submitted`) instead of being trusted. It is the weaker guarantee of the platform (a replacement between the check and the start still answers), and it is the strongest one the platform allows |
+| The version and help caches are keyed by the identity (role B, note) | **verified (code)** | the identity of the path carries the device, the inode, the modification time and the size, so a replaced program is probed again |
+
+Four tests of the rounds: the pre-run check that throws, the path-based program
+that changed, the path-based program that did not (the positive control), and
+the descriptor-platform pair from the previous round.
+
+The check set: typecheck, lint (0 errors), knip, test (56 files / **1282 tests**),
+e2e (34 CLI scenarios, 10 live scenarios skipped) and build — all pass.
+
+## 29. The tests do not need the installed CLI
+
+CI failed on the head `2745b03` while the suite passed on the developer machine:
+the tests that inject a fake `ProcessRunner` still named the command
+`chatgpt-use`, and the backend now **opens** the program and reads the identity
+of the file before it runs anything. A machine with the CLI installed has the
+file; a clean CI runner does not, and the backend answered `unavailable`
+instead of the answer the fake runner was written to give.
+
+| Item | State | Notes |
+|---|---|---|
+| A unit test needs an installed CLI (CI failure) | **fixed** | every test that injects a fake runner names a **fixture program file** (`programFile()` — a small executable in a private directory, removed after the test). The two tests that are *about* the resolution of `PATH` keep the bare name and build their own program in the directory they put on `PATH` |
+| The suite passes without the CLI | **verified** | the whole unit suite was run with `~/.local/bin` removed from `PATH`: 56 files, **1282 tests**, pass |
+
+The check set: typecheck, lint (0 errors), knip, test (56 files / **1282 tests**),
+e2e (34 CLI scenarios, 10 live scenarios skipped) and build — all pass.
+
+## 30. Round 39–42 — the path-based platform hashes too
+
+Round 39 read the head `2745b03` with three roles. Role A found one **MAJOR**:
+on the platform without `/proc/self/fd` the check of the program compared the
+**metadata** of the path, so a write in place that kept the inode, the size and
+the modification time went undetected. Roles B and C approved the change.
+
+| Item | State | Notes |
+|---|---|---|
+| The path-based platform checked metadata, not contents (MAJOR, role A) | **verified (unit)** | the platform has no descriptor to **start**, but the file can still be **read**: the check hashes the file where it lives (`contentHashOfPath`), so a write in place that keeps the inode, the size and the moment is caught. What stays weaker is the start of the program, which is the name and not the file — and the code says exactly that. The test writes the file in place, puts the modification time back and asserts `rejected` / `not_submitted` with no ask |
+| The metadata fallback | **kept** | a file that cannot be read has no hash: the check falls back to the identity of the path, and the code path says so |
+
+The check set: typecheck, lint (0 errors), knip, test (56 files / **1283 tests**),
+e2e (34 CLI scenarios, 10 live scenarios skipped) and build — all pass. The unit
+suite passes with `~/.local/bin` removed from `PATH` as well — the condition CI
+runs in.
+
+## 31. Round 43–44 — the check of the contents cannot fall back to the metadata
+
+Round 43 read the head `f72e532` with three roles and found two **MAJOR**
+findings about the integrity of the program.
+
+| Item | State | Notes |
+|---|---|---|
+| An unreadable program fell back to the metadata on the path-based platform (MAJOR, role A) | **verified (unit)** | a file that cannot be read has no hash, and the fallback compared the very fields a write in place keeps — it said "unchanged" about a program nobody inspected. Such a program is refused now (`unavailable`, `not_submitted`) on that platform, exactly as on the platform with a descriptor |
+| A write in place **during** the run, restored before the check (MAJOR, role A) | **stated as a limit** | the post-run hash compares two snapshots: a change made and undone between them leaves the same hash on both sides. Closing it needs an immutable snapshot of the program (a sealed `memfd`, so what executes is a copy nobody else can write), which this adapter does not build. The docs say so in the same words as the pre-run window — it is a limit of the check, not a claim of integrity |
+
+The check set: typecheck, lint (0 errors), knip, test (56 files / **1284 tests**),
+e2e (34 CLI scenarios, 10 live scenarios skipped) and build — all pass.
+
+## 32. Round 43–45 — the identity of the path-based program carries its contents
+
+The round 43 role C found one **MAJOR** in the path-based platform: the identity
+of the program was the **metadata** of the path, and the caches of the version
+and of the help are keyed by that identity. A program written in place between
+two operations kept its metadata, so the second operation reused the
+compatibility answer of the previous contents.
+
+| Item | State | Notes |
+|---|---|---|
+| The version and help caches of the path-based platform (MAJOR, role C) | **verified (unit)** | the identity of a path-based program is `${metadata}:${hash of the contents}`. A program written in place between two operations is a different program, so it is probed again and the answer of the old contents is never reused. The test writes the program in place with the same inode, size and moment and asserts a second version probe — it fails when the hash is taken out of the identity |
+| An unreadable program fell back to the metadata (MAJOR, roles A and B) | **verified (unit)** | closed by the previous round: a file that cannot be read is refused (`unavailable`, `not_submitted`) instead of being checked by its metadata |
+| A write in place during the run, restored before the check (MAJOR, role A) | **stated as a limit** | the post-run check compares two snapshots; a change made and undone between them is invisible to it. The docs say so, next to the window before the run |
+
+The check set: typecheck, lint (0 errors), knip, test (56 files / **1285 tests**),
+e2e (34 CLI scenarios, 10 live scenarios skipped) and build — all pass, and the
+unit suite passes with `~/.local/bin` removed from `PATH`.
+
+## 33. Round 46–47 — the change is approved again, and the `oneOf` count
+
+Round 46 read the head `b6e0a42` with three roles, each of them a separate run of
+`chatgpt-use ask --session session-issue-125`. **All three roles approved the
+change**: role A with one **MINOR**, role B with two **MINOR** and role C with two
+**MINOR**. No role found a BLOCKING or a MAJOR finding, and every MAJOR of the
+previous rounds is confirmed closed:
+
+- the unreadable program on the path-based platform is refused (round A: "the
+  round 44 changes correctly resolve the unreadable-program fallback problem");
+- the caches of the version and of the help are bound to the contents on that
+  platform (round A: "the round 45 changes correctly bind path-based cache
+  identity to executable contents");
+- the residual windows are read as an acceptable, honestly documented limit
+  (round A: "I do not consider an immutable snapshot necessary to satisfy
+  Issue #125").
+
+| Item | State | Notes |
+|---|---|---|
+| A `oneOf` with two branches that forbid nothing forbids every value (MINOR, role A) | **verified (unit)** | `oneOf` demands **exactly one** matching branch, `anyOf` at least one. Two branches that forbid nothing are carried by every value together, so no value carries exactly one of them such a schema is refused before submission. The rule is read only where it cannot be wrong — a branch that forbids nothing is the one case the count is known without knowing the value; two shaped branches are still sent, and so is the `anyOf` |
+| The test precision and the portability of the tests (MINOR, role C) | **recorded** | a cleanup of the tests, not a defect of the change |
+| The maintainability of the module (MINOR, role B) | **recorded** | the extraction of the program lifecycle is the follow-up both architecture reviews named |
+
+The check set: typecheck, lint (0 errors), knip, test (56 files / **1288 tests**),
+e2e (34 CLI scenarios, 10 live scenarios skipped) and build — all pass.
+
+## 34. Round 49 — the approved head
+
+Round 49 read the head `0b185ea` — the head that carries the `oneOf` rule — with
+three roles, each of them a separate run of `chatgpt-use ask --session
+session-issue-125`. **All three roles approved the change**, and none of them
+reported a finding above MINOR:
+
+- **role A (correctness and safety) — APPROVE**: "the change correctly fixes the
+  outstanding `oneOf` defect, preserves the established safety invariants, and
+  introduces no blocking or major regression";
+- **role B (architecture) — APPROVE, no finding at all**: "the implementation
+  satisfies the governing Issue, preserves the existing architecture and public
+  contracts, and introduces no blocking or major regression";
+- **role C (tests) — APPROVE**: "the new rule is correctly implemented and its
+  principal regression is tested, with one minor additional schema-branch test
+  recommended".
+
+The one MINOR of role C — a test of a branch that is an **empty object** (a
+schema that forbids nothing, written as `{}` rather than `true`) — is covered by
+the rule already: `declaresNothing()` reads it, and the control test of the
+`oneOf` of two shaped branches keeps the rule from over-reaching. It is recorded
+as a follow-up of the test suite, not as a defect of the change.
+
+The state of the change at this head:
+
+| Check | Result |
+|---|---|
+| typecheck | pass |
+| lint (`biome check --diagnostic-level=error .`) | 0 errors |
+| knip | clean |
+| test | 56 files, **1288 tests**, pass |
+| e2e | 34 CLI scenarios passed, 10 live scenarios skipped |
+| build | pass |
+| CI on the head | **SUCCESS** |
+| the unit suite without the installed CLI | 56 files, 1288 tests, pass |

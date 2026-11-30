@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
-import { constants } from 'node:fs';
-import { access, readFile } from 'node:fs/promises';
+import { constants, existsSync } from 'node:fs';
+import { access, type FileHandle, open, readFile, stat } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import type {
@@ -190,6 +190,24 @@ export interface ChatgptUseBackendOptions {
    * a second slot. Two accounts are two keys.
    */
   accountKey?: string;
+  /**
+   * How the contents of the program are checked around a run.
+   *
+   * The real implementation reads the file through its descriptor and hashes
+   * it again. Tests inject this to make the check itself fail: the failure of
+   * the check after a started run is the state this backend has to classify
+   * without ever reporting the request as one that never ran.
+   */
+  checkProgram?: (program: OpenedProgram) => Promise<boolean>;
+  /**
+   * Whether a program may be started through the descriptor of its open file.
+   *
+   * The real answer is the platform's (`/proc/self/fd` on Linux). A test
+   * injects `false` to reach the platform without descriptor execution, whose
+   * guarantee is the weaker one and whose refusal of a missing program is the
+   * same rule as everywhere else.
+   */
+  descriptorExecution?: boolean;
 }
 
 /** The name of the backend in the registry. */
@@ -303,6 +321,93 @@ interface Envelope {
 }
 
 /**
+ * The program the adapter runs — the file itself, not its name.
+ *
+ * The descriptor is what the child inherits and starts: the file that answers
+ * is the file that was opened, and a program that is replaced at its path in
+ * the meantime does not replace the program of the run.
+ *
+ * The handle is a union of the two states a program can be in, so a caller
+ * cannot run a program that was never inspected: `opened` is the program the
+ * operation may use, `refused` is the program whose inspection failed and whose
+ * failure the operation has to report. There is no third state — a program
+ * whose file could not be read is not run by its path.
+ */
+interface ProgramHandleBase {
+  /** The path the program was resolved to. */
+  path: string;
+  /** The identity of the file — its device, inode, time, size and contents. */
+  identity: string;
+  /**
+   * Whether the file still holds the contents it held when it was opened.
+   *
+   * A program that was changed in place is not the program that was checked,
+   * and the run is refused before it starts.
+   */
+  unchanged: () => Promise<boolean>;
+  /** Release the descriptor of the program. */
+  close: () => Promise<void>;
+}
+
+interface OpenedProgram extends ProgramHandleBase {
+  opened: true;
+  /** The descriptor of the open file — absent when the program is run by its path. */
+  fd?: number;
+}
+
+interface RefusedProgram extends ProgramHandleBase {
+  opened: false;
+  /** The program could not be inspected — the operation has to refuse itself. */
+  failure: BackendFailure;
+}
+
+type ProgramHandle = OpenedProgram | RefusedProgram;
+
+/**
+ * The hash of the contents of an open file.
+ *
+ * The file is read by its descriptor and by its position, so the handle keeps
+ * the place it was at — the hash of the file is the same before and after the
+ * run.
+ */
+async function contentHashOf(file: FileHandle): Promise<string> {
+  const hash = createHash('sha256');
+  const buffer = Buffer.alloc(1 << 20);
+  let position = 0;
+  for (;;) {
+    const { bytesRead } = await file.read(buffer, 0, buffer.length, position);
+    if (bytesRead === 0) break;
+    hash.update(buffer.subarray(0, bytesRead));
+    position += bytesRead;
+  }
+  return hash.digest('hex');
+}
+
+/**
+ * The hash of the contents of a file, read through its path.
+ *
+ * The platform without `/proc` has no descriptor to hand to the child, so the
+ * check reads the file where it lives. A file that cannot be read has no hash:
+ * the caller falls back to the identity of the path.
+ */
+async function contentHashOfPath(filePath: string): Promise<string> {
+  return createHash('sha256')
+    .update(await readFile(filePath))
+    .digest('hex');
+}
+
+/**
+ * Whether a program can be started through a descriptor.
+ *
+ * On Linux the child inherits the descriptor and starts the file it holds
+ * (`/proc/self/fd/3`), so the program that runs is the program that was
+ * inspected. Without `/proc` the program is started by its path, and the
+ * guarantee is the weaker one — the file at the path may be replaced between
+ * the inspection and the start.
+ */
+const supportsFdExec = process.platform === 'linux' && existsSync('/proc/self/fd');
+
+/**
  * Create the ChatGPT backend.
  *
  * The backend drives one ChatGPT session: the asks of one process run one
@@ -312,6 +417,11 @@ interface Envelope {
 export function createChatgptUseBackend(options: ChatgptUseBackendOptions = {}): AiBackend {
   const command = options.command ?? CHATGPT_USE_BACKEND_NAME;
   const runner = options.runner ?? nodeProcessRunner;
+  // The check of the contents of the program that runs. The real one reads the
+  // file again; a test injects its own to make the check fail.
+  const checkProgram =
+    options.checkProgram ?? ((program: OpenedProgram): Promise<boolean> => program.unchanged());
+  const descriptorExecution = options.descriptorExecution ?? supportsFdExec;
   const projectsPath = options.projectsPath ?? chatgptUseProjectsPath();
   const capacity = CHATGPT_USE_CAPABILITIES.maxConcurrentRequests ?? 1;
   // Session boundary: the ChatGPT account, not the command. The account runs
@@ -323,32 +433,72 @@ export function createChatgptUseBackend(options: ChatgptUseBackendOptions = {}):
 
   const queued = (
     request: BackendRequest,
-    task: () => Promise<BackendOutcome<BackendResponse>>,
+    task: (program: ProgramHandle) => Promise<BackendOutcome<BackendResponse>>,
   ): Promise<BackendOutcome<BackendResponse>> =>
-    queue.enqueue(request, task, {
-      onActiveAbort: () => {
-        // Best-effort: chatgpt-use supports cancellation; the running CLI may
-        // also observe it. We never blindly retry unknown submissions. The
-        // session of the request is kept — the conversation lives there.
-        // The promise is returned: the queue waits for the cancel before it
-        // reports the outcome, so the process may not leave while the cancel
-        // of the external CLI is still running.
+    queue.enqueue(request, () => withProgram(task), {
+      onActiveAbort: async () => {
+        // The version of the CLI is checked here as well: a cancel that is
+        // sent to an unknown program cancels nothing, and the turn of the
+        // model keeps the account of ChatGPT against every other run. The
+        // check costs one probe of the version, and the version is
+        // remembered per program.
+        // The check and the cancel share one program: the file that cancels
+        // the request is the file whose version was checked.
         const session = sessionOf(request);
-        return run(
-          [
-            'cancel',
-            effectiveId(request.requestId),
-            // The cancel waits for the window instead of refusing it: the
-            // abort kills the process of the request first, and the cancel
-            // needs that window to stop the generation behind it.
-            '--busy',
-            'wait',
-            ...(session ? ['--session', session] : []),
-          ],
-          { timeoutMs: CHATGPT_CANCEL_TIMEOUT_MS },
-        )
-          .then(() => undefined)
-          .catch(() => undefined);
+        // The note of a cancel that was not established: the queue carries it
+        // into the failure of the cancelled request, so a best-effort cancel
+        // that did not happen is never reported as a cancel that did.
+        let unverified: string | undefined;
+        const unestablished = (why: string): void => {
+          unverified ??= `The cancel of '${request.requestId}' was not established: ${why}. The turn of ChatGPT may still be running.`;
+        };
+        await withProgram(async (program) => {
+          if (!program.opened) {
+            unestablished(program.failure.message);
+            return;
+          }
+          const compat = await ensureSupportedVersion(program, 'cancel');
+          if (compat) {
+            unestablished(compat.message);
+            return;
+          }
+          // Best-effort: chatgpt-use supports cancellation; the running CLI may
+          // also observe it. We never blindly retry unknown submissions. The
+          // session of the request is kept — the conversation lives there.
+          // The promise is returned: the queue waits for the cancel before it
+          // reports the outcome, so the process may not leave while the cancel
+          // of the external CLI is still running.
+          const result = await run(
+            program,
+            [
+              'cancel',
+              effectiveId(request.requestId),
+              // The cancel waits for the window instead of refusing it: the
+              // abort kills the process of the request first, and the cancel
+              // needs that window to stop the generation behind it.
+              '--busy',
+              'wait',
+              ...(session ? ['--session', session] : []),
+            ],
+            { timeoutMs: CHATGPT_CANCEL_TIMEOUT_MS },
+          ).catch(() => undefined);
+          // The cancellation is best-effort, but it is not silent: a cancel
+          // that did not run, or whose program was changed while it answered,
+          // leaves the turn of the model behind the account of ChatGPT, and the
+          // user has to know that the cancel was not established.
+          if (!result) {
+            unestablished('the cancel of the CLI could not be started');
+            return;
+          }
+          if (result.mutated) {
+            unestablished('the program of chatgpt-use was changed while it cancelled the request');
+            return;
+          }
+          if (!result.started || result.timedOut) {
+            unestablished(`the cancel of the CLI did not confirm it${orphanNote(result.orphaned)}`);
+          }
+        });
+        return unverified;
       },
     });
 
@@ -362,6 +512,9 @@ export function createChatgptUseBackend(options: ChatgptUseBackendOptions = {}):
    * process when it is over.
    */
   const run = async (
+    // Only an inspected program is run: the handle of a refused program has no
+    // descriptor and no identity, and the type does not let it reach here.
+    program: OpenedProgram,
     args: string[],
     options: {
       /** The whole bound of the process. */
@@ -380,23 +533,52 @@ export function createChatgptUseBackend(options: ChatgptUseBackendOptions = {}):
     truncated?: boolean;
     /** The group of the CLI was still alive when the run ended. */
     orphaned?: boolean;
+    /** The program was changed while it was inspected. */
+    mutated?: boolean;
   }> => {
+    // The file that was inspected must still hold the contents it held: a
+    // program that was written in place is not the program that was checked,
+    // and nothing is run against it. The check sits as close to the start of
+    // the child as the adapter can put it — the window it leaves open is the
+    // `execve` itself, and it is never widened to save a read.
+    // A check that cannot be made is a check that did not pass: nothing runs
+    // against a program nobody inspected, and the failure is the same as a
+    // program that was changed — the request was never submitted.
+    let intact: boolean;
     try {
-      const result = await runner.run(command, args, {
+      intact = await checkProgram(program);
+    } catch {
+      intact = false;
+    }
+    if (!intact) {
+      return {
+        stdout: '',
+        stderr: 'the program of chatgpt-use was changed while it was inspected',
+        timedOut: false,
+        exitCode: null,
+        started: false,
+        mutated: true,
+      };
+    }
+    // The two phases of a run are kept apart: the start of the child and the
+    // check that follows it. A child that started is a request that may have
+    // reached ChatGPT, and a failure of the check must never be reported as a
+    // run that never started — that state is `not_submitted`, and a caller
+    // would send the request a second time.
+    let started: ProcessResult;
+    try {
+      // The program is the file the backend opened — the same file whose
+      // version was checked. The name the caller gave is never handed to the
+      // runner again: the program that answers and the program that was
+      // inspected are one program. The descriptor of the file is passed to
+      // the runner, so the child starts the file it holds and not the name
+      // that points at it.
+      started = await runner.run(program.path, args, {
         ...(options.timeoutMs ? { timeoutMs: options.timeoutMs } : {}),
         ...(options.input !== undefined ? { input: options.input } : {}),
         ...(options.signal ? { signal: options.signal } : {}),
+        ...(program.fd !== undefined ? { execFd: program.fd } : {}),
       });
-      return {
-        stdout: result.stdout,
-        stderr: result.stderr,
-        timedOut: result.timedOut,
-        exitCode: result.code,
-        started: true,
-        ...(result.cancelled ? { cancelled: true } : {}),
-        ...(result.truncated ? { truncated: true } : {}),
-        ...(result.orphaned ? { orphaned: true } : {}),
-      };
     } catch (error) {
       return {
         stdout: '',
@@ -406,6 +588,27 @@ export function createChatgptUseBackend(options: ChatgptUseBackendOptions = {}):
         started: false,
       };
     }
+    // The program is checked once more: a file that was changed while the run
+    // was going answers a question nobody asked. A check that cannot be made
+    // answers the same question: the answer of the program is not trusted, and
+    // the run is still a run that started.
+    let mutated = false;
+    try {
+      mutated = !(await checkProgram(program));
+    } catch {
+      mutated = true;
+    }
+    return {
+      stdout: started.stdout,
+      stderr: started.stderr,
+      timedOut: started.timedOut,
+      exitCode: started.code,
+      started: true,
+      ...(started.cancelled ? { cancelled: true } : {}),
+      ...(started.truncated ? { truncated: true } : {}),
+      ...(started.orphaned ? { orphaned: true } : {}),
+      ...(mutated ? { mutated: true } : {}),
+    };
   };
 
   /**
@@ -430,22 +633,239 @@ export function createChatgptUseBackend(options: ChatgptUseBackendOptions = {}):
     exitCode: number | null;
     timedOut: boolean;
     cancelled?: boolean;
-  }): boolean => result.started && result.exitCode === 0 && !result.timedOut && !result.cancelled;
+    mutated?: boolean;
+  }): boolean =>
+    result.started &&
+    result.exitCode === 0 &&
+    !result.timedOut &&
+    !result.cancelled &&
+    !result.mutated;
 
-  const versionCache: { promise?: Promise<string | null> } = {};
-  const versionText = async (): Promise<string | null> => {
-    if (versionCache.promise) return versionCache.promise;
+  /**
+   * The program the adapter runs.
+   *
+   * The command is usually a name: the file it names in `PATH` is the program
+   * that answers. The file is looked up once per backend, and **that file** is
+   * the program the runner is given — the name the caller gave is never
+   * handed to the runner again. The program whose version was checked is
+   * therefore the program that answers: a `PATH` that changes afterwards
+   * changes nothing, because the backend keeps the program it resolved.
+   *
+   * A command that resolves to no file is not remembered: the runner reports
+   * that the CLI could not be started, and a CLI that is installed later is
+   * found then.
+   */
+  let resolvedProgram: string | undefined;
+  const resolveProgram = async (): Promise<string> => {
+    if (resolvedProgram !== undefined) return resolvedProgram;
+    if (command.includes(path.sep)) {
+      resolvedProgram = path.resolve(command);
+      return resolvedProgram;
+    }
+    for (const dir of (process.env.PATH ?? '').split(path.delimiter)) {
+      if (dir === '') continue;
+      const candidate = path.join(dir, command);
+      try {
+        const info = await stat(candidate);
+        if (info.isFile()) {
+          resolvedProgram = candidate;
+          return candidate;
+        }
+      } catch {
+        // The next directory of `PATH` may hold the program.
+      }
+    }
+    return command;
+  };
+
+  /**
+   * The identity of a program at a path — the file the path points at.
+   *
+   * The identity is the file itself: its path, the device and the inode it
+   * lives on, its modification time and its size. The inode is what tells an
+   * atomic replacement from the file that was there before — a program that
+   * was replaced keeps neither its inode nor its modification time.
+   */
+  const identityOfPath = async (program: string): Promise<string | undefined> => {
+    try {
+      const info = await stat(program);
+      return `${program}:${info.dev}:${info.ino}:${info.mtimeMs}:${info.size}`;
+    } catch {
+      // The file the path names is not there: the caller decides whether that
+      // is a refusal or a program that is resolved later, and a bare path is
+      // never an identity of a file that was read.
+      return undefined;
+    }
+  };
+
+  /**
+   * The program the adapter runs — opened.
+   *
+   * The file is **opened**, and the descriptor is what the child inherits and
+   * starts: the file that answers is the file that was inspected, and a
+   * program that is replaced at its path afterwards does not replace the
+   * program of the run. The identity is read from the open file, so it
+   * describes the file that runs and not the name that points at it.
+   *
+   * The program is opened per operation and released with it: the handle of
+   * one operation is never the handle of another, and a descriptor is never
+   * closed while an operation still needs it.
+   *
+   * A program that cannot be opened is run by its path, and its identity is
+   * read from the path: the guarantee is then the weaker one, and the runner
+   * starts the program by its name.
+   */
+  const openProgram = async (): Promise<ProgramHandle> => {
+    const program = await resolveProgram();
+    const refused = (message: string): RefusedProgram => ({
+      opened: false,
+      path: program,
+      identity: program,
+      unchanged: async () => true,
+      close: async () => {},
+      failure: { kind: 'unavailable', message, submission: 'not_submitted' },
+    });
+    // A platform without `/proc` starts the program by its path: there is no
+    // descriptor to hold, and the guarantee is the weaker one — documented in
+    // docs/chatgpt-use-backend.md, and the identity is read from the path.
+    // What does not change with the platform is that a program has to be
+    // **there** before an operation runs it: a file that appears at that path
+    // afterwards would be started without ever being inspected, and the
+    // refusal of a missing program is not a feature of `O_NOFOLLOW` — it is
+    // the rule of the operation.
+    if (!descriptorExecution) {
+      const present = await identityOfPath(program);
+      if (present === undefined) {
+        return refused(
+          `The program of chatgpt-use ('${program}') is not there — install a supported chatgpt-use 0.1.x release and re-run.`,
+        );
+      }
+      // There is no descriptor to **start**, but the file can still be read:
+      // the check of the contents is the same rule as on the platform with a
+      // descriptor — the hash of the file, not its metadata. A write in place
+      // that keeps the inode, the size and even the modification time is what
+      // the hash catches and the metadata does not. What stays weaker is the
+      // **start** of the program, which is the name and not the file.
+      let contents: string;
+      try {
+        contents = await contentHashOfPath(program);
+      } catch (error) {
+        // The file is there and cannot be read, so its contents cannot be
+        // hashed. A check that would fall back to the metadata would compare
+        // the very fields a write in place keeps — the check would say
+        // "unchanged" about a program nobody inspected. The operation is
+        // refused instead, on this platform exactly as on the one with a
+        // descriptor.
+        const code = (error as NodeJS.ErrnoException).code;
+        return refused(
+          `The program of chatgpt-use ('${program}') cannot be read: ${code ?? 'unknown error'}.`,
+        );
+      }
+      return {
+        opened: true,
+        path: program,
+        identity: `${present}:${contents}`,
+        unchanged: async () => {
+          try {
+            return (await contentHashOfPath(program)) === contents;
+          } catch {
+            return false;
+          }
+        },
+        close: async () => {},
+      };
+    }
+    let handle: FileHandle;
+    try {
+      handle = await open(program, 'r');
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code;
+      // A program that is not there accepts nothing, and it is not run by its
+      // path: a file that appears at that path afterwards would be started
+      // without ever being inspected, and the guarantee of this round — the
+      // file that answers is the file that was checked — would be lost for
+      // exactly the program nobody checked. The diagnostic says how to fix it.
+      if (code === 'ENOENT') {
+        return refused(
+          `The program of chatgpt-use ('${program}') is not there — install a supported chatgpt-use 0.1.x release and re-run.`,
+        );
+      }
+      // The program is there and cannot be read: it would be started by its
+      // path, and the file that answers is not the file that was inspected.
+      // The operation is refused instead of being run against a program
+      // nobody checked.
+      return refused(
+        `The program of chatgpt-use ('${program}') cannot be opened: ${code ?? 'unknown error'}.`,
+      );
+    }
+    try {
+      const info = await handle.stat();
+      const contentHash = await contentHashOf(handle);
+      // The closures hold the handle and the hash: they are the only ones that
+      // need them, and a `FileHandle` that is dropped closes its descriptor
+      // when the garbage collector comes — so the handle is held here, for as
+      // long as the program lives.
+      return {
+        opened: true,
+        path: program,
+        // The identity carries the contents of the file as well: a program
+        // that was written in place keeps its inode, its size and even its
+        // modification time — the hash is what tells it from the file that was
+        // inspected, and the program is probed again.
+        identity: `${program}:${info.dev}:${info.ino}:${info.mtimeMs}:${info.size}:${contentHash}`,
+        fd: handle.fd,
+        unchanged: async () => (await contentHashOf(handle)) === contentHash,
+        close: async () => {
+          await handle.close();
+        },
+      };
+    } catch (error) {
+      await handle.close().catch(() => undefined);
+      const code = (error as NodeJS.ErrnoException).code;
+      if (code === 'ENOENT') {
+        return refused(
+          `The program of chatgpt-use ('${program}') is not there — install a supported chatgpt-use 0.1.x release and re-run.`,
+        );
+      }
+      return refused(
+        `The program of chatgpt-use ('${program}') cannot be inspected: ${code ?? 'unknown error'}.`,
+      );
+    }
+  };
+
+  /**
+   * Run a task with the program of the CLI open.
+   *
+   * The descriptor is held for the whole operation — every probe and every
+   * run of the operation start the file it holds — and released with it.
+   */
+  const withProgram = async <T>(task: (program: ProgramHandle) => Promise<T>): Promise<T> => {
+    const program = await openProgram();
+    try {
+      return await task(program);
+    } finally {
+      await program.close();
+    }
+  };
+
+  const versionCache = new Map<string, Promise<string | null>>();
+  const versionText = async (program: OpenedProgram): Promise<string | null> => {
+    const identity = program.identity;
+    const cached = versionCache.get(identity);
+    if (cached) return cached;
     const pending = (async () => {
-      const result = await run(['--version'], { timeoutMs: 15_000 });
+      const result = await run(program, ['--version'], { timeoutMs: 15_000 });
       if (!inspected(result)) return null;
       const text = `${result.stdout}\n${result.stderr}`.trim();
       return text === '' ? null : text;
     })();
-    versionCache.promise = pending;
+    versionCache.set(identity, pending);
     const version = await pending;
     // Only a successful inspection is remembered: a probe that failed is
-    // probed again, so a CLI that was fixed in the meantime is seen.
-    if (version === null) versionCache.promise = undefined;
+    // probed again, so a CLI that was fixed in the meantime is seen. The
+    // version belongs to the program that was inspected: a CLI that was
+    // replaced in the meantime is a different program, and it is probed again.
+    if (version === null) versionCache.delete(identity);
     return version;
   };
 
@@ -454,9 +874,10 @@ export function createChatgptUseBackend(options: ChatgptUseBackendOptions = {}):
   // envelope including schema statuses and validated structured result).
   const SUPPORTED_VERSION = /^chatgpt-use\s+0\.1\.\d+(?:[+-].*)?$/i;
   const ensureSupportedVersion = async (
-    subcommand: 'ask' | 'resume' | 'cancel',
+    program: OpenedProgram,
+    subcommand: 'ask' | 'resume' | 'cancel' | 'status',
   ): Promise<BackendFailure | undefined> => {
-    const version = await versionText();
+    const version = await versionText(program);
     const firstLine = version?.split('\n')[0]?.trim() ?? '';
     // The version is established, never assumed: a CLI that does not report
     // one is a CLI whose envelope was not verified, and a request that needs a
@@ -482,21 +903,33 @@ export function createChatgptUseBackend(options: ChatgptUseBackendOptions = {}):
     };
   };
 
+  /**
+   * The help of the CLI — remembered per program.
+   *
+   * The help belongs to the program it was read from: a CLI that was replaced
+   * advertises the flags of another CLI, and the help of the old one must not
+   * be used for it. The key of the cache is therefore the identity of the
+   * program and the subcommand.
+   */
   const helpCache = new Map<string, Promise<string | null>>();
-  const helpText = async (subcommand: 'ask' | 'resume' | 'cancel'): Promise<string | null> => {
-    const cached = helpCache.get(subcommand);
+  const helpText = async (
+    program: OpenedProgram,
+    subcommand: 'ask' | 'resume' | 'cancel',
+  ): Promise<string | null> => {
+    const key = `${program.identity}:${subcommand}`;
+    const cached = helpCache.get(key);
     if (cached) return cached;
     const pending = (async () => {
-      const result = await run([subcommand, '--help'], { timeoutMs: 15_000 });
+      const result = await run(program, [subcommand, '--help'], { timeoutMs: 15_000 });
       if (!inspected(result)) return null;
       const text = `${result.stdout}\n${result.stderr}`;
       return text.trim() === '' ? null : text;
     })();
-    helpCache.set(subcommand, pending);
+    helpCache.set(key, pending);
     const help = await pending;
     // Only a successful inspection is remembered: a probe that failed or that
     // timed out is probed again by the next request.
-    if (help === null) helpCache.delete(subcommand);
+    if (help === null) helpCache.delete(key);
     return help;
   };
 
@@ -535,13 +968,14 @@ export function createChatgptUseBackend(options: ChatgptUseBackendOptions = {}):
   };
 
   const ensureFlagsSupported = async (
+    program: OpenedProgram,
     subcommand: 'ask' | 'resume' | 'cancel',
     flags: string[],
   ): Promise<BackendFailure | undefined> => {
     // The version of the CLI is checked for every operation: the envelope of
     // the adapter is written against the line of the CLI, and a request that
     // names no flag of it still reads that envelope.
-    const help = flags.length > 0 ? await helpText(subcommand) : null;
+    const help = flags.length > 0 ? await helpText(program, subcommand) : null;
     if (help) {
       const missing = flags.filter((flag) => !advertisesFlag(help, flag));
       if (missing.length > 0) {
@@ -552,7 +986,7 @@ export function createChatgptUseBackend(options: ChatgptUseBackendOptions = {}):
     // 0.1.x line so we don't silently accept an incompatible JSON/schema
     // envelope. When version is undetermined and help was unavailable, report
     // the actionable "could not read help" diagnostic.
-    const versionFailure = await ensureSupportedVersion(subcommand);
+    const versionFailure = await ensureSupportedVersion(program, subcommand);
     if (versionFailure) return versionFailure;
     if (flags.length === 0) return undefined;
     if (!help) return compatibilityFailure(subcommand, flags, null);
@@ -827,12 +1261,21 @@ export function createChatgptUseBackend(options: ChatgptUseBackendOptions = {}):
   /** The receipt id of the CLI for a request — the charset is checked below. */
   const effectiveId = (requestId: string): string => encodeId(requestId);
 
-  /** The model of the request as the level of the composer of ChatGPT. */
+  /**
+   * The model of the request as the level of the composer of ChatGPT.
+   *
+   * The model is a value of an option, so it is checked like every other
+   * value of an option: a value that starts with a dash would be read as
+   * another flag by the CLI, and a control character is not a model name. The
+   * check happens before the value is normalized, so the value that is checked
+   * is the value the caller gave.
+   */
   const modelArg = (model: string): string => {
-    const normalized = model.trim().toLowerCase().replace(/\s+/g, ' ');
+    const value = safeCliValue('model', model);
+    const normalized = value.trim().toLowerCase().replace(/\s+/g, ' ');
     if (MODEL_LEVELS.has(normalized)) return normalized;
     // A raw menu label of the picker ("GPT-5.5") is accepted as it is.
-    return model.trim();
+    return value.trim();
   };
 
   /**
@@ -873,17 +1316,64 @@ export function createChatgptUseBackend(options: ChatgptUseBackendOptions = {}):
     failure: { kind: 'rejected', message, submission: 'not_submitted' },
   });
 
-  /** The attachments of the request: the images are uploaded, the rest is context. */
+  /**
+   * The failure of a run whose program was changed.
+   *
+   * A program that was changed **before** the run is a request that was never
+   * submitted: nothing was started, and no turn of the model was spent. A
+   * program that was changed **while** the run was going is a different
+   * question: the run started, and whether its request reached the model is
+   * not something the adapter can read — the answer of the program that
+   * answered it is not trusted, so neither is the claim that the run left the
+   * request behind. The submission is `unknown`, never `submitted`: a caller
+   * must not resubmit a request whose state nobody established.
+   */
+  const mutatedFailure = (started: boolean): BackendOutcome<never> =>
+    started
+      ? {
+          ok: false,
+          failure: {
+            kind: 'invalid_output',
+            message:
+              'The program of chatgpt-use was changed while it answered — its answer is not trusted, and whether the request reached ChatGPT is unknown.',
+            submission: 'unknown',
+          },
+        }
+      : {
+          ok: false,
+          failure: {
+            kind: 'rejected',
+            message:
+              'The program of chatgpt-use was changed while it was inspected — the request was not submitted.',
+            submission: 'not_submitted',
+          },
+        };
+
+  /**
+   * The attachments of the request: the images are uploaded, the rest is context.
+   *
+   * A path is a value of an option as well: a path that starts with a dash
+   * would be read as another flag by the CLI, and a control character is not a
+   * path. Such a path is refused before the process starts.
+   */
   const attachmentArgs = (attachments: string[]): string[] => {
     const args: string[] = [];
     for (const file of attachments) {
-      const extension = file.slice(file.lastIndexOf('.')).toLowerCase();
-      args.push(IMAGE_TYPES.has(extension) ? '--image' : '--file', file);
+      const value = safeCliValue('attachment', file);
+      const extension = value.slice(value.lastIndexOf('.')).toLowerCase();
+      args.push(IMAGE_TYPES.has(extension) ? '--image' : '--file', value);
     }
     return args;
   };
 
-  const ask = async (request: BackendRequest): Promise<BackendOutcome<BackendResponse>> => {
+  const ask = async (
+    request: BackendRequest,
+    program: ProgramHandle,
+  ): Promise<BackendOutcome<BackendResponse>> => {
+    // The program of the CLI could not be opened: the request is refused
+    // before any process starts — a program that is run by its path is not the
+    // program that was inspected.
+    if (!program.opened) return { ok: false, failure: program.failure };
     // A conversation the CLI cannot continue is refused: `ask` always opens a
     // new chat, so answering here would silently drop the conversation the
     // caller asked for.
@@ -927,19 +1417,61 @@ export function createChatgptUseBackend(options: ChatgptUseBackendOptions = {}):
           },
         };
       }
+      // The schema is read before the turn as well: a schema that is not a
+      // schema — a composition without a branch — is refused here instead of
+      // being sent to a CLI that would refuse it in its own words.
+      const contract = await schemaContractOf(schema);
+      if (contract?.invalid) {
+        return {
+          ok: false,
+          failure: {
+            kind: 'rejected',
+            message: `The JSON Schema '${schema}' is not a schema the CLI can validate: ${contract.invalid}.`,
+            submission: 'not_submitted',
+          },
+        };
+      }
+    }
+    // Every value that reaches an option of the CLI is checked before any
+    // process starts: a value that starts with a dash would be read as another
+    // flag, and a broken value is a mistake of the caller that must not cost a
+    // turn of the model.
+    let model: string | undefined;
+    if (request.model !== undefined) {
+      try {
+        model = modelArg(request.model);
+      } catch (error) {
+        return rejected(error instanceof Error ? error.message : String(error));
+      }
+    }
+    let attachments: string[];
+    try {
+      attachments = attachmentArgs(request.attachments ?? []);
+    } catch (error) {
+      return rejected(error instanceof Error ? error.message : String(error));
     }
     let project: ResolvedChatgptProject | undefined;
     if (request.chatgptProject) {
       const resolved = await resolveChatgptProject(request.chatgptProject, projectsPath);
       if (!resolved.ok) return { ok: false, failure: resolved.failure };
-      project = resolved.value;
+      // The name of the project is a value of an option as well: it is read
+      // from the configuration of the CLI (`projects.json`), and a name that
+      // starts with a dash would be read as another flag. It is refused before
+      // any process starts, like every other value of an option.
+      try {
+        project = { ...resolved.value, name: safeCliValue('project', resolved.value.name) };
+      } catch (error) {
+        return rejected(error instanceof Error ? error.message : String(error));
+      }
     }
     const id = effectiveId(request.requestId);
     const requiredFlags = [
       ...(session ? ['--session'] : []),
       ...(schema ? ['--output-schema'] : []),
     ];
-    const compat = await ensureFlagsSupported('ask', requiredFlags);
+    // The program of the CLI is opened before the first process of the
+    // operation: every probe and the run itself start the file it holds.
+    const compat = await ensureFlagsSupported(program, 'ask', requiredFlags);
     if (compat) return { ok: false, failure: compat };
     // A prompt that does not fit into one argument of a process travels
     // through the stdin of the CLI: the kernel refuses a bigger argument
@@ -974,20 +1506,21 @@ export function createChatgptUseBackend(options: ChatgptUseBackendOptions = {}):
       ...(throughStdin ? ['--stdin'] : ['--no-stdin']),
       ...(session ? ['--session', session] : []),
       ...(schema ? ['--output-schema', schema] : []),
-      ...(request.model ? ['--model', modelArg(request.model)] : []),
+      ...(model ? ['--model', model] : []),
       ...(project ? ['--project', project.name] : []),
       ...(request.timeoutMs ? ['--timeout', String(Math.ceil(request.timeoutMs / 1000))] : []),
-      ...attachmentArgs(request.attachments ?? []),
+      ...attachments,
       // The prompt is a positional argument: `--` keeps a prompt that starts
       // with a dash out of the options.
       '--',
       throughStdin ? CONTEXT_PROMPT : request.prompt,
     ];
-    const result = await run(args, {
+    const result = await run(program, args, {
       timeoutMs: turnTimeout(request.timeoutMs),
       ...(throughStdin ? { input: request.prompt } : {}),
       ...(request.signal ? { signal: request.signal } : {}),
     });
+    if (result.mutated) return mutatedFailure(result.started);
     if (!result.started) {
       return { ok: false, failure: { ...UNAVAILABLE, message: result.stderr } };
     }
@@ -1038,7 +1571,13 @@ export function createChatgptUseBackend(options: ChatgptUseBackendOptions = {}):
     return outcome;
   };
 
-  const resume = async (request: BackendRequest): Promise<BackendOutcome<BackendResponse>> => {
+  const resume = async (
+    request: BackendRequest,
+    program: ProgramHandle,
+  ): Promise<BackendOutcome<BackendResponse>> => {
+    // The program of the CLI could not be opened: the request is refused
+    // before any process starts.
+    if (!program.opened) return { ok: false, failure: program.failure };
     const id = effectiveId(request.requestId);
     // A resume waits for the reply of the request in the session it was sent
     // in: the session and the schema of the request are kept.
@@ -1070,13 +1609,37 @@ export function createChatgptUseBackend(options: ChatgptUseBackendOptions = {}):
           },
         };
       }
+      const contract = await schemaContractOf(schema);
+      if (contract?.invalid) {
+        return {
+          ok: false,
+          failure: {
+            kind: 'rejected',
+            message: `The JSON Schema '${schema}' is not a schema the CLI can validate: ${contract.invalid}.`,
+            submission: 'not_submitted',
+          },
+        };
+      }
+    }
+    // The model is a value of an option: it is checked before any process
+    // starts, exactly as in `ask`.
+    let model: string | undefined;
+    if (request.model !== undefined) {
+      try {
+        model = modelArg(request.model);
+      } catch (error) {
+        return rejected(error instanceof Error ? error.message : String(error));
+      }
     }
     const resumeFlags = [...(session ? ['--session'] : []), ...(schema ? ['--output-schema'] : [])];
-    const compat = await ensureFlagsSupported('resume', resumeFlags);
+    // The program of the CLI is opened before the first process of the
+    // operation: every probe and the run itself start the file it holds.
+    const compat = await ensureFlagsSupported(program, 'resume', resumeFlags);
     if (compat) return { ok: false, failure: compat };
     // `resume` waits for the reply of the request on the server — the prompt
     // is not sent again.
     const result = await run(
+      program,
       [
         'resume',
         id,
@@ -1085,7 +1648,7 @@ export function createChatgptUseBackend(options: ChatgptUseBackendOptions = {}):
         'fail',
         ...(session ? ['--session', session] : []),
         ...(schema ? ['--output-schema', schema] : []),
-        ...(request.model ? ['--model', modelArg(request.model)] : []),
+        ...(model ? ['--model', model] : []),
         ...(request.timeoutMs ? ['--timeout', String(Math.ceil(request.timeoutMs / 1000))] : []),
       ],
       {
@@ -1093,6 +1656,10 @@ export function createChatgptUseBackend(options: ChatgptUseBackendOptions = {}):
         ...(request.signal ? { signal: request.signal } : {}),
       },
     );
+    // A resume is a read of a reply the model already produced: a program that
+    // was changed does not answer the question the caller asked, and the rule
+    // is the rule of every other operation.
+    if (result.mutated) return mutatedFailure(result.started);
     if (!result.started) {
       return { ok: false, failure: { ...UNAVAILABLE, message: result.stderr } };
     }
@@ -1158,13 +1725,33 @@ export function createChatgptUseBackend(options: ChatgptUseBackendOptions = {}):
     name: CHATGPT_USE_BACKEND_NAME,
     capabilities: CHATGPT_USE_CAPABILITIES,
 
-    ask: (request) => queued(request, () => ask(request)),
+    ask: (request) => queued(request, (program) => ask(request, program)),
 
-    resume: (request) => queued(request, () => resume(request)),
+    resume: (request) => queued(request, (program) => resume(request, program)),
 
     status: async (requestId: string): Promise<BackendStatus> => {
       const id = effectiveId(requestId);
-      const result = await run(['status', id], { timeoutMs: CHATGPT_STATUS_TIMEOUT_MS });
+      // The receipt of the CLI is read with the envelope of the CLI: a
+      // version that is not supported is a receipt whose fields cannot be
+      // read, and the state of the request is unknown then — never
+      // `submitted`.
+      // The check and the read share one program: the file that answers is
+      // the file whose version was checked — a program that was replaced in
+      // between is not run at all.
+      const checked = await withProgram(async (program) => {
+        if (!program.opened) return { failure: program.failure, result: undefined };
+        const compat = await ensureSupportedVersion(program, 'status');
+        if (compat) return { failure: compat, result: undefined };
+        const result = await run(program, ['status', id], {
+          timeoutMs: CHATGPT_STATUS_TIMEOUT_MS,
+        });
+        return { failure: undefined, result };
+      });
+      if (checked.failure) return { requestId, submission: 'unknown' };
+      const result = checked.result;
+      // A program that was changed while it answered says nothing about the
+      // request.
+      if (result.mutated) return { requestId, submission: 'unknown' };
       if (!result.started) return { requestId, submission: 'unknown' };
       // A cut receipt is not a whole receipt: what it says is unknown.
       if (result.truncated) return { requestId, submission: 'unknown' };
@@ -1204,22 +1791,36 @@ export function createChatgptUseBackend(options: ChatgptUseBackendOptions = {}):
       // The cancel looks for the conversation of the request: it needs the
       // session the request was sent in.
       const session = request ? sessionOf(request) : undefined;
-      if (session) {
-        const compat = await ensureFlagsSupported('cancel', ['--session']);
-        if (compat) return { ok: false, failure: compat };
-      }
-      const result = await run(
-        [
-          'cancel',
-          id,
-          // The cancel waits for the window instead of refusing it: it needs
-          // that window to stop the generation behind the request.
-          '--busy',
-          'wait',
-          ...(session ? ['--session', session] : []),
-        ],
-        { timeoutMs: CHATGPT_CANCEL_TIMEOUT_MS },
-      );
+      // The version of the CLI is checked for every operation: the cancel
+      // reads the envelope of the CLI like every other operation, and a
+      // cancel that is sent to an unknown program cancels nothing.
+      // The check and the cancel share one program: the file that cancels
+      // the request is the file whose version was checked.
+      const checked = await withProgram(async (program) => {
+        if (!program.opened) return { failure: program.failure, result: undefined };
+        const compat = await ensureFlagsSupported(program, 'cancel', session ? ['--session'] : []);
+        if (compat) return { failure: compat, result: undefined };
+        const result = await run(
+          program,
+          [
+            'cancel',
+            id,
+            // The cancel waits for the window instead of refusing it: it needs
+            // that window to stop the generation behind the request.
+            '--busy',
+            'wait',
+            ...(session ? ['--session', session] : []),
+          ],
+          { timeoutMs: CHATGPT_CANCEL_TIMEOUT_MS },
+        );
+        return { failure: undefined, result };
+      });
+      if (checked.failure) return { ok: false, failure: checked.failure };
+      const result = checked.result;
+      // One rule for the changed program, and it is the rule of the other
+      // operations: a cancel that a program nobody checked reported is not a
+      // cancel anybody established.
+      if (result.mutated) return mutatedFailure(result.started);
       if (!result.started) {
         return { ok: false, failure: { ...UNAVAILABLE, message: result.stderr } };
       }
@@ -1429,6 +2030,30 @@ interface SchemaVariant {
   properties: string[];
   /** The declared type of every declared key — a list, because a schema may allow several. */
   types: Record<string, string[]>;
+  /**
+   * The schema forbids the keys it does not declare (`additionalProperties:
+   * false`).
+   *
+   * A record that carries a key the schema never named is not a value of that
+   * schema — the key is the marker of the wrapper around it. The keyword is
+   * read because it decides that question; every other keyword of JSON Schema
+   * is left to the CLI, which validates the answer.
+   */
+  closed: boolean;
+}
+
+/**
+ * One branch of a group of alternatives.
+ *
+ * A branch that names keys describes a shape; a branch that names only a kind
+ * describes nothing about the keys of the value — it is carried by every
+ * record of that kind.
+ */
+interface AlternativeBranch {
+  /** The shape of the branch — undefined when the branch names no key. */
+  variant?: SchemaVariant;
+  /** The kinds the branch declares. */
+  types: string[];
 }
 
 /**
@@ -1441,10 +2066,8 @@ interface SchemaVariant {
  * schema that demands a branch of `oneOf` as well.
  */
 interface AlternativeGroup {
-  /** The shapes of the branches — the value has to carry one of them. */
-  variants: SchemaVariant[];
-  /** The types every branch declares — one list per branch. */
-  types: string[][];
+  /** The branches of the group — the value has to carry one of them. */
+  branches: AlternativeBranch[];
 }
 
 /**
@@ -1483,6 +2106,14 @@ interface SchemaContract {
   types: string[];
   /** The types every part of the conjunction declares — one list per part. */
   conjunctionTypes: string[][];
+  /**
+   * The schema is no schema the CLI can validate — the reason it is refused.
+   *
+   * A composition without a branch is a constraint nothing satisfies: the
+   * schema is invalid, and a request that names it is refused before it is
+   * submitted rather than sent to a CLI that would refuse it in its own words.
+   */
+  invalid?: string;
 }
 
 /**
@@ -1499,7 +2130,10 @@ function schemaVariantOf(schema: Record<string, unknown>): SchemaVariant | undef
     : [];
   const properties = isRecord(schema.properties) ? schema.properties : {};
   const keys = Object.keys(properties);
-  if (keys.length === 0 && required.length === 0) return undefined;
+  // A schema that forbids the keys it does not declare describes a shape even
+  // when it names no key: the empty record is the only value it allows.
+  const closed = schema.additionalProperties === false;
+  if (keys.length === 0 && required.length === 0 && !closed) return undefined;
   const types: Record<string, string[]> = {};
   for (const key of keys) {
     const property = isRecord(properties[key]) ? properties[key] : undefined;
@@ -1509,7 +2143,7 @@ function schemaVariantOf(schema: Record<string, unknown>): SchemaVariant | undef
       types[key] = type.filter((entry): entry is string => typeof entry === 'string');
     }
   }
-  return { required, properties: keys, types };
+  return { required, properties: keys, types, closed };
 }
 
 /**
@@ -1521,8 +2155,17 @@ function schemaVariantOf(schema: Record<string, unknown>): SchemaVariant | undef
 function describesShape(contract: SchemaContract): boolean {
   if (contract.root !== undefined) return true;
   if (contract.conjunction.length > 0) return true;
-  return contract.groups.some((group) => group.variants.length > 0);
+  // A branch that names only a kind describes no key of the value: it does
+  // not make the schema a schema of keys.
+  return contract.groups.some((group) =>
+    group.branches.some((branch) => branch.variant !== undefined),
+  );
 }
+
+/**
+ * The reason a schema that forbids every value is refused.
+ */
+const IMPOSSIBLE_SCHEMA = 'the schema forbids every value — no answer can carry it';
 
 /**
  * The types a schema declares for the value itself.
@@ -1540,16 +2183,116 @@ function declaredTypesOf(schema: Record<string, unknown>): string[] {
   return [];
 }
 
+/**
+ * Whether a schema forbids every value.
+ *
+ * A group of alternatives without a branch a value can carry forbids every
+ * record, and so does a part of a conjunction that forbids every value. The
+ * check reads the compositions inside the compositions and the schemas of the
+ * **required** properties: a property that the schema does not require may be
+ * left out, and a schema that forbids it is not a schema nobody can satisfy.
+ *
+ * A schema nobody can satisfy is refused before the request is submitted: the
+ * turn of the model is not spent on an answer no value can carry.
+ */
+/**
+ * Whether a schema declares no constraint at all.
+ *
+ * A schema that names no keyword is carried by every value — the boolean `true`
+ * written as an object. Two such branches of one `oneOf` are carried by every
+ * value together, so no value carries exactly one of them.
+ */
+function declaresNothing(schema: unknown): boolean {
+  return isRecord(schema) && Object.keys(schema).length === 0;
+}
+
+function forbidsEveryValue(schema: unknown): boolean {
+  // The boolean schema of JSON Schema: `false` accepts nothing.
+  if (schema === false) return true;
+  if (!isRecord(schema)) return false;
+  for (const key of ['oneOf', 'anyOf'] as const) {
+    const branches = schema[key];
+    if (!Array.isArray(branches)) continue;
+    // A branch that is `true` forbids nothing, and a branch that is `false`
+    // forbids every value: the group is impossible when no branch is left that
+    // a value can carry.
+    const satisfiable = branches.filter((branch) => branch !== false && !forbidsEveryValue(branch));
+    if (satisfiable.length === 0) return true;
+    // `oneOf` demands **exactly one** matching branch, `anyOf` at least one.
+    // Two branches that forbid nothing are carried by every value at once, so
+    // no value carries exactly one of them: such a `oneOf` forbids every
+    // value. The rule is read only where it cannot be wrong — a branch that
+    // forbids nothing is the one case the count is known without knowing the
+    // value.
+    if (key === 'oneOf' && satisfiable.length > 1) {
+      const open = satisfiable.filter((branch) => branch === true || declaresNothing(branch));
+      if (open.length > 1) return true;
+    }
+  }
+  // Every part of a conjunction holds at the same time: a part that forbids
+  // every value forbids every value of the whole schema.
+  const parts = schema.allOf;
+  if (Array.isArray(parts)) {
+    for (const part of parts) {
+      if (forbidsEveryValue(part)) return true;
+    }
+  }
+  // A required property has to be there: a property whose schema forbids
+  // every value makes the whole schema impossible.
+  const properties = schema.properties;
+  const required = schema.required;
+  if (Array.isArray(required)) {
+    // A closed schema forbids every key it does not declare. A required
+    // property that is not declared is then a key that has to be there and
+    // cannot be there — no record satisfies it. An open schema declares
+    // nothing about such a key, so it is left alone.
+    const closed = schema.additionalProperties === false;
+    for (const name of required) {
+      if (typeof name !== 'string') continue;
+      const declared = isRecord(properties) ? properties[name] : undefined;
+      if (declared === undefined) {
+        if (closed) return true;
+        continue;
+      }
+      if (forbidsEveryValue(declared)) return true;
+    }
+  }
+  return false;
+}
+
 async function schemaContractOf(schemaPath: string): Promise<SchemaContract | undefined> {
   try {
     const parsed: unknown = JSON.parse(await readFile(schemaPath, 'utf8'));
+    // A boolean schema of JSON Schema at the root. `true` forbids nothing and
+    // describes no shape, so the record the CLI validated is the value. `false`
+    // accepts nothing: no answer can carry it, and the request is refused
+    // before it is submitted — the same rule as every other impossible schema,
+    // and it must not be lost because the schema is not an object.
+    if (parsed === false) {
+      return {
+        groups: [],
+        conjunction: [],
+        types: [],
+        conjunctionTypes: [],
+        invalid: IMPOSSIBLE_SCHEMA,
+      };
+    }
     if (!isRecord(parsed)) return undefined;
     const types = declaredTypesOf(parsed);
+    // A schema that forbids every value is refused before the request is
+    // submitted: no answer can carry it.
+    const impossible = forbidsEveryValue(parsed);
     // A composition inside a composition is not read by the interpreter: a
     // schema whose shape is only half read has no shape at all, and its value
     // is the record of the envelope — never a wrapper read out of it.
     if (holdsNestedComposition(parsed)) {
-      return { groups: [], conjunction: [], types, conjunctionTypes: [] };
+      return {
+        groups: [],
+        conjunction: [],
+        types,
+        conjunctionTypes: [],
+        ...(impossible ? { invalid: IMPOSSIBLE_SCHEMA } : {}),
+      };
     }
     // A schema that offers alternatives describes the value with any of them.
     // The kinds of an alternative are kept apart from the kinds of the root:
@@ -1558,18 +2301,35 @@ async function schemaContractOf(schemaPath: string): Promise<SchemaContract | un
     // has to carry one branch of each of them.
     const groups: AlternativeGroup[] = [];
     const root = schemaVariantOf(parsed);
+    // A boolean schema of JSON Schema: `true` forbids nothing and `false`
+    // accepts nothing. A branch that is `true` is carried by every value, and a
+    // branch that is `false` is carried by no value at all — it is no branch
+    // of the group. It does not make the group impossible either: a group that
+    // holds a satisfiable branch beside it is still satisfiable.
     for (const key of ['oneOf', 'anyOf'] as const) {
       const branches = parsed[key];
       if (!Array.isArray(branches)) continue;
-      const variants: SchemaVariant[] = [];
-      const branchTypes: string[][] = [];
+      const list: AlternativeBranch[] = [];
       for (const branch of branches) {
+        if (branch === true) {
+          // A branch that forbids nothing: it declares no kind, and a kind it
+          // does not declare is every kind.
+          list.push({ types: [] });
+          continue;
+        }
+        if (branch === false) {
+          // A branch that accepts nothing is never carried by a value: it is
+          // no branch of the group. The group is impossible only when no
+          // satisfiable branch is left.
+          continue;
+        }
         if (!isRecord(branch)) continue;
         const variant = schemaVariantOf(branch);
-        if (variant) variants.push(variant);
-        branchTypes.push(declaredTypesOf(branch));
+        // A branch that names no key still names a kind — and a branch that
+        // names neither is carried by every value.
+        list.push({ ...(variant ? { variant } : {}), types: declaredTypesOf(branch) });
       }
-      groups.push({ variants, types: branchTypes });
+      groups.push({ branches: list });
     }
     // Every part of a conjunction holds at the same time: a value that breaks
     // one of them does not carry the schema. A part that declares no key still
@@ -1589,12 +2349,22 @@ async function schemaContractOf(schemaPath: string): Promise<SchemaContract | un
     }
     // A schema that describes a primitive or an empty object has no shape of
     // keys — the contract still holds, because it holds the types.
+    // A composition without a branch is a constraint nothing satisfies: the
+    // schema is invalid, and a request that names it is refused before it is
+    // submitted.
+    const emptyGroup = groups.find((group) => group.branches.length === 0);
+    const invalid = emptyGroup
+      ? 'a composition of the schema holds no branch it can satisfy'
+      : impossible
+        ? IMPOSSIBLE_SCHEMA
+        : undefined;
     return {
       ...(root ? { root } : {}),
       groups,
       conjunction,
       types,
       conjunctionTypes,
+      ...(invalid ? { invalid } : {}),
     };
   } catch {
     return undefined;
@@ -1682,10 +2452,11 @@ function carriesSchema(record: Record<string, unknown>, contract: SchemaContract
     if (!carriesShape(record, part)) return false;
   }
   // Every group of alternatives holds at the same time: the value carries one
-  // branch of each of them.
+  // branch of each of them. A group without a branch is a constraint nothing
+  // satisfies — the schema forbids every record.
   for (const group of contract.groups) {
-    if (group.variants.length === 0) continue;
-    if (!group.variants.some((variant) => carriesShape(record, variant))) return false;
+    if (group.branches.length === 0) return false;
+    if (!group.branches.some((branch) => carriesBranch(record, branch))) return false;
   }
   // A schema that describes no shape of keys at all describes the value with
   // its kind alone — there is no shape to carry.
@@ -1693,9 +2464,37 @@ function carriesSchema(record: Record<string, unknown>, contract: SchemaContract
   return true;
 }
 
+/**
+ * Whether a record carries a branch of a group of alternatives.
+ *
+ * A branch that names keys is carried when the record carries that shape. A
+ * branch that names only a kind is carried by every record of that kind: it
+ * says nothing about the keys of the value, and it forbids nothing either.
+ */
+function carriesBranch(record: Record<string, unknown>, branch: AlternativeBranch): boolean {
+  if (branch.variant !== undefined && !carriesShape(record, branch.variant)) return false;
+  return acceptsDeclared(branch.types, jsonTypeOf(record));
+}
+
 /** Whether a record carries a shape: its required keys, and the kinds of the properties it carries. */
 function carriesShape(record: Record<string, unknown>, variant: SchemaVariant): boolean {
-  return carriesRequiredKeys(record, variant) && carriesDeclaredTypes(record, variant);
+  return (
+    carriesRequiredKeys(record, variant) &&
+    carriesDeclaredTypes(record, variant) &&
+    carriesNoExtraKeys(record, variant)
+  );
+}
+
+/**
+ * Whether the record carries no key the shape does not declare.
+ *
+ * A schema that forbids the keys it does not declare (`additionalProperties:
+ * false`) forbids a record that carries one: the key is then the marker of
+ * the wrapper around the value, and the record is not the value itself.
+ */
+function carriesNoExtraKeys(record: Record<string, unknown>, variant: SchemaVariant): boolean {
+  if (!variant.closed) return true;
+  return Object.keys(record).every((key) => variant.properties.includes(key));
 }
 
 /**
@@ -1806,11 +2605,33 @@ function validatedValueOf(value: unknown, contract: SchemaContract | undefined):
     const parsed = parseJsonValue(candidate);
     if (parsed !== undefined && (isRecord(parsed) || Array.isArray(parsed))) {
       // The document under the wrapper key answers only when the schema
-      // allows its kind.
-      return allowsKind(contract, jsonTypeOf(parsed)) ? parsed : undefined;
+      // allows it — the whole rule, not only its kind.
+      return isValueOfSchema(parsed, contract) ? parsed : undefined;
     }
   }
-  return allowsKind(contract, jsonTypeOf(candidate)) ? candidate : undefined;
+  return isValueOfSchema(candidate, contract) ? candidate : undefined;
+}
+
+/**
+ * Whether a value is the value of a schema.
+ *
+ * The rule of the adapter is one rule: a record that the schema does not
+ * forbid **is** the value. It holds for the record of the envelope and for the
+ * document under a wrapper key alike — a document that the schema forbids
+ * is not the value, in whatever place it was found. A value that is not a
+ * record answers when the schema allows its kind.
+ *
+ * A schema that cannot be read says nothing: the value of the CLI is taken as
+ * it is.
+ */
+function isValueOfSchema(value: unknown, contract: SchemaContract | undefined): boolean {
+  if (contract === undefined) return true;
+  if (!isRecord(value)) return allowsKind(contract, jsonTypeOf(value));
+  if (carriesSchema(value, contract)) return true;
+  // A schema that declares no key describes the value with its kind alone: the
+  // record the CLI validated is the value itself, and the keys it carries are
+  // properties of that value.
+  return !describesShape(contract) && allowsKind(contract, 'object');
 }
 
 /** The kind of a JSON value — the type a schema declares for a value. */
@@ -1850,8 +2671,8 @@ function allowsKind(contract: SchemaContract | undefined, kind: string): boolean
     if (!acceptsDeclared(declared, kind)) return false;
   }
   for (const group of contract.groups) {
-    if (group.types.length === 0) continue;
-    if (!group.types.some((declared) => acceptsDeclared(declared, kind))) return false;
+    if (group.branches.length === 0) continue;
+    if (!group.branches.some((branch) => acceptsDeclared(branch.types, kind))) return false;
   }
   return true;
 }
@@ -1875,7 +2696,7 @@ function declaresString(contract: SchemaContract | undefined): boolean {
   if (contract.types.includes('string')) return true;
   if (contract.conjunctionTypes.some((declared) => declared.includes('string'))) return true;
   return contract.groups.some((group) =>
-    group.types.some((declared) => declared.includes('string')),
+    group.branches.some((branch) => branch.types.includes('string')),
   );
 }
 

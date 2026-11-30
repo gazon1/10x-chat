@@ -70,6 +70,34 @@ What it does **not** have:
 `~/.chatgpt-use/auth.json` and prints the next steps. That is the login of
 10x-chat now — the CLI no longer opens a browser of its own.
 
+The **version** of the CLI is read before every operation of the adapter
+(`ask`, `resume`, `cancel`, `status` and the emergency cancel of an aborted
+request): the envelope of the adapter is written against the `0.1.x` line, and
+a receipt read in the envelope of another line cannot be read at all. The
+version is bound to the **program** that was inspected — the command is
+resolved in `PATH` once per backend, and the identity of the file (path,
+device, inode, modification time, size) is read before every check, so a CLI
+that was replaced in the meantime is probed again instead of being trusted.
+The program that answers is that file: the name is never handed to the runner
+again, so the program whose version was checked and the program that runs the
+request are one program. The file is **opened** and the run is bound to it: on
+Linux the child inherits the descriptor and starts the file it holds
+(`/proc/self/fd/3`), so a binary that is replaced at its path between the
+inspection and the start cannot run a request under a version nobody
+checked. The descriptor pins the inode, not the contents: the identity of the
+program carries the hash of the file as well, and the file is hashed around
+every run — a binary that was written in place is not run, and the answer of a
+binary that changed while it answered is not trusted (the submission is then
+`unknown`, never `submitted`). The hash is detection, not pinning: the window
+between the hash and the start of the child stays open, and closing it would
+need an immutable snapshot of the binary. A binary that is missing ('ENOENT')
+and a binary that exists but cannot be opened are both refused instead of being
+started by their path: the file that answers has to be the file that was
+inspected. The check of the version and the run of an operation share one
+program, so the binary that answers is the binary that was checked. The help
+of the CLI is remembered per program as well — a replaced CLI is asked about
+its flags again.
+
 ### `chrome-use`
 
 | Capability | How | Notes |

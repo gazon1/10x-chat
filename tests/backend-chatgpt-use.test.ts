@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { chmod, mkdtemp, readFile, rename, rm, stat, utimes, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
@@ -75,6 +75,28 @@ function fakeRunner(
   return { runner, calls };
 }
 
+/**
+ * A real program file for the CLI, in a private directory.
+ *
+ * The backend opens the program and reads the identity of the file before it
+ * runs anything, so the command has to name a file that exists — installing
+ * the real `chatgpt-use` is not a precondition of a unit test, and a test that
+ * injects a fake runner only needs the file to be there. The directory is
+ * removed when the test ends.
+ */
+const programDirs: string[] = [];
+async function programFile(): Promise<string> {
+  const dir = await mkdtemp(path.join(os.tmpdir(), 'ten-x-chat-fixture-cli-'));
+  programDirs.push(dir);
+  const file = path.join(dir, 'chatgpt-use');
+  await writeFile(file, '#!/bin/sh\necho "chatgpt-use 0.1.0"\n');
+  return file;
+}
+
+afterEach(async () => {
+  await Promise.all(programDirs.splice(0).map((dir) => rm(dir, { recursive: true, force: true })));
+});
+
 /** The envelope of a completed answer. */
 function completed(text: string, requestId = 'req-1'): string {
   return JSON.stringify({
@@ -146,9 +168,18 @@ async function writeTempSchema(schema: Record<string, unknown>): Promise<string>
  * waits for is reached, and it fails when the state never arrives. A fixed
  * delay would be a guess about the scheduler of the machine the test runs
  * on — and a guess that breaks under load.
+ *
+ * The bound of the barrier is a **time**, not a count of turns: the turn of
+ * the model may wait for a file of the disk (the identity of the program of
+ * the CLI is read before every operation), and how many turns of the event
+ * loop a file round trip needs depends on the load of the machine. A count of
+ * turns is a guess about that machine; a time is a limit of the wait. The
+ * bound is a limit, not a delay: the wait ends as soon as the condition
+ * holds.
  */
-async function until(condition: () => boolean, attempts = 1000): Promise<void> {
-  for (let attempt = 0; attempt < attempts; attempt += 1) {
+async function until(condition: () => boolean, timeoutMs = 10_000): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
     if (condition()) return;
     await new Promise((resolve) => setImmediate(resolve));
   }
@@ -163,7 +194,7 @@ describe('the ChatGPT backend of chatgpt-use', () => {
     const { runner, calls } = fakeRunner([
       { code: 0, stdout: completed('the answer'), stderr: '', timedOut: false },
     ]);
-    const backend = createChatgptUseBackend({ runner });
+    const backend = createChatgptUseBackend({ runner, command: await programFile() });
 
     const outcome = await backend.ask(request);
 
@@ -175,7 +206,9 @@ describe('the ChatGPT backend of chatgpt-use', () => {
     expect(outcome.value.truncated).toBe(false);
     expect(outcome.value.requestId).toBe('req-1');
     // The CLI is called without a shell: the prompt is a plain argument.
-    expect(calls[0]?.command).toBe('chatgpt-use');
+    // The program that answers is the file the backend resolved from `PATH`
+    // — the name alone is never handed to the runner.
+    expect(calls[0]?.command).toMatch(/(^|\/)chatgpt-use$/);
     expect(calls[0]?.args).toContain('--json');
     expect(calls[0]?.args).toContain('req-1');
     // The default request names neither a session nor a schema: a request
@@ -189,7 +222,7 @@ describe('the ChatGPT backend of chatgpt-use', () => {
     const { runner } = fakeRunner([
       { code: 7, stdout: failed('busy', 'no'), stderr: '', timedOut: false },
     ]);
-    const backend = createChatgptUseBackend({ runner });
+    const backend = createChatgptUseBackend({ runner, command: await programFile() });
 
     const outcome = await backend.ask(request);
 
@@ -217,7 +250,7 @@ describe('the ChatGPT backend of chatgpt-use', () => {
         timedOut: false,
       },
     ]);
-    const backend = createChatgptUseBackend({ runner });
+    const backend = createChatgptUseBackend({ runner, command: await programFile() });
 
     const outcome = await backend.ask(request);
 
@@ -244,7 +277,7 @@ describe('the ChatGPT backend of chatgpt-use', () => {
         timedOut: false,
       },
     ]);
-    const backend = createChatgptUseBackend({ runner });
+    const backend = createChatgptUseBackend({ runner, command: await programFile() });
 
     const outcome = await backend.ask(request);
 
@@ -259,7 +292,7 @@ describe('the ChatGPT backend of chatgpt-use', () => {
     const { runner } = fakeRunner([
       { code: 1, stdout: failed('login_required', 'no'), stderr: '', timedOut: false },
     ]);
-    const backend = createChatgptUseBackend({ runner });
+    const backend = createChatgptUseBackend({ runner, command: await programFile() });
 
     const outcome = await backend.ask(request);
 
@@ -273,7 +306,7 @@ describe('the ChatGPT backend of chatgpt-use', () => {
     const { runner } = fakeRunner([
       { code: 5, stdout: failed('incomplete', 'yes'), stderr: '', timedOut: false },
     ]);
-    const backend = createChatgptUseBackend({ runner });
+    const backend = createChatgptUseBackend({ runner, command: await programFile() });
 
     const outcome = await backend.ask(request);
 
@@ -287,7 +320,7 @@ describe('the ChatGPT backend of chatgpt-use', () => {
     const { runner, calls } = fakeRunner([
       { code: 9, stdout: failed('duplicate_request', 'yes'), stderr: '', timedOut: false },
     ]);
-    const backend = createChatgptUseBackend({ runner });
+    const backend = createChatgptUseBackend({ runner, command: await programFile() });
 
     const outcome = await backend.ask(request);
 
@@ -301,7 +334,7 @@ describe('the ChatGPT backend of chatgpt-use', () => {
     const { runner, calls } = fakeRunner([
       { code: 1, stdout: failed('submit_unknown', 'unknown'), stderr: '', timedOut: false },
     ]);
-    const backend = createChatgptUseBackend({ runner });
+    const backend = createChatgptUseBackend({ runner, command: await programFile() });
 
     const outcome = await backend.ask(request);
 
@@ -316,7 +349,7 @@ describe('the ChatGPT backend of chatgpt-use', () => {
     const { runner } = fakeRunner([
       { code: 0, stdout: 'not json', stderr: 'it broke', timedOut: false },
     ]);
-    const backend = createChatgptUseBackend({ runner });
+    const backend = createChatgptUseBackend({ runner, command: await programFile() });
 
     const outcome = await backend.ask(request);
 
@@ -329,7 +362,7 @@ describe('the ChatGPT backend of chatgpt-use', () => {
     const { runner } = fakeRunner([
       { code: 0, stdout: JSON.stringify({ request_id: 'req-1' }), stderr: '', timedOut: false },
     ]);
-    const backend = createChatgptUseBackend({ runner });
+    const backend = createChatgptUseBackend({ runner, command: await programFile() });
 
     const outcome = await backend.ask(request);
 
@@ -347,7 +380,7 @@ describe('the ChatGPT backend of chatgpt-use', () => {
         timedOut: false,
       },
     ]);
-    const backend = createChatgptUseBackend({ runner });
+    const backend = createChatgptUseBackend({ runner, command: await programFile() });
 
     const outcome = await backend.ask(request);
 
@@ -360,7 +393,7 @@ describe('the ChatGPT backend of chatgpt-use', () => {
     const { runner } = fakeRunner([
       { code: 0, stdout: completed('the answer', 'other-request'), stderr: '', timedOut: false },
     ]);
-    const backend = createChatgptUseBackend({ runner });
+    const backend = createChatgptUseBackend({ runner, command: await programFile() });
 
     const outcome = await backend.ask(request);
 
@@ -371,7 +404,7 @@ describe('the ChatGPT backend of chatgpt-use', () => {
 
   it('reports a CLI that cannot be started as unavailable', async () => {
     const { runner } = fakeRunner([new Error('spawn chatgpt-use ENOENT')]);
-    const backend = createChatgptUseBackend({ runner });
+    const backend = createChatgptUseBackend({ runner, command: await programFile() });
 
     const outcome = await backend.ask(request);
 
@@ -385,7 +418,7 @@ describe('the ChatGPT backend of chatgpt-use', () => {
     const { runner, calls } = fakeRunner([
       { code: 0, stdout: completed('ok'), stderr: '', timedOut: false },
     ]);
-    const backend = createChatgptUseBackend({ runner });
+    const backend = createChatgptUseBackend({ runner, command: await programFile() });
 
     await backend.ask({
       ...request,
@@ -408,7 +441,7 @@ describe('the ChatGPT backend of chatgpt-use', () => {
     const { runner, calls } = fakeRunner([
       { code: 0, stdout: completed('the rest'), stderr: '', timedOut: false },
     ]);
-    const backend = createChatgptUseBackend({ runner });
+    const backend = createChatgptUseBackend({ runner, command: await programFile() });
 
     const outcome = await backend.resume(request);
 
@@ -423,7 +456,7 @@ describe('the ChatGPT backend of chatgpt-use', () => {
     const { runner, calls } = fakeRunner([
       { code: 0, stdout: completedValue({ ok: true }), stderr: '', timedOut: false },
     ]);
-    const backend = createChatgptUseBackend({ runner });
+    const backend = createChatgptUseBackend({ runner, command: await programFile() });
 
     const outcome = await backend.resume({
       ...request,
@@ -449,7 +482,7 @@ describe('the ChatGPT backend of chatgpt-use', () => {
       { code: 0, stdout: completed('the answer'), stderr: '', timedOut: false },
       { code: 0, stdout: completed('the rest'), stderr: '', timedOut: false },
     ]);
-    const backend = createChatgptUseBackend({ runner });
+    const backend = createChatgptUseBackend({ runner, command: await programFile() });
 
     await backend.ask(request);
     await backend.resume(request);
@@ -464,7 +497,7 @@ describe('the ChatGPT backend of chatgpt-use', () => {
     const { runner, calls } = fakeRunner([
       { code: 0, stdout: completed('ok'), stderr: '', timedOut: false },
     ]);
-    const backend = createChatgptUseBackend({ runner });
+    const backend = createChatgptUseBackend({ runner, command: await programFile() });
 
     const outcome = await backend.ask(request);
 
@@ -482,7 +515,7 @@ describe('the ChatGPT backend of chatgpt-use', () => {
         timedOut: false,
       },
     ]);
-    const backend = createChatgptUseBackend({ runner });
+    const backend = createChatgptUseBackend({ runner, command: await programFile() });
 
     const outcome = await backend.ask({
       ...request,
@@ -506,7 +539,7 @@ describe('the ChatGPT backend of chatgpt-use', () => {
     const { runner, calls } = fakeRunner([
       { code: 0, stdout: completed('ok'), stderr: '', timedOut: false },
     ]);
-    const backend = createChatgptUseBackend({ runner });
+    const backend = createChatgptUseBackend({ runner, command: await programFile() });
 
     const outcome = await backend.ask({ ...request, chatgptSession: 's1' });
 
@@ -525,7 +558,7 @@ describe('the ChatGPT backend of chatgpt-use', () => {
     const { runner } = fakeRunner([
       { code: 0, stdout: completedStructured({ verdict: 'ok' }), stderr: '', timedOut: false },
     ]);
-    const backend = createChatgptUseBackend({ runner });
+    const backend = createChatgptUseBackend({ runner, command: await programFile() });
 
     const outcome = await backend.ask(request);
 
@@ -540,7 +573,7 @@ describe('the ChatGPT backend of chatgpt-use', () => {
     const { runner, calls } = fakeRunner([
       { code: 0, stdout: completedValue({ verdict: 'ok' }), stderr: '', timedOut: false },
     ]);
-    const backend = createChatgptUseBackend({ runner });
+    const backend = createChatgptUseBackend({ runner, command: await programFile() });
 
     const outcome = await backend.ask({ ...request, outputSchemaPath: schemaPath });
 
@@ -573,7 +606,7 @@ describe('the ChatGPT backend of chatgpt-use', () => {
         timedOut: false,
       },
     ]);
-    const backend = createChatgptUseBackend({ runner });
+    const backend = createChatgptUseBackend({ runner, command: await programFile() });
 
     const outcome = await backend.ask({
       ...request,
@@ -604,7 +637,7 @@ describe('the ChatGPT backend of chatgpt-use', () => {
           timedOut: false,
         },
       ]);
-      const backend = createChatgptUseBackend({ runner });
+      const backend = createChatgptUseBackend({ runner, command: await programFile() });
 
       const outcome = await backend.ask({
         ...request,
@@ -642,7 +675,7 @@ describe('the ChatGPT backend of chatgpt-use', () => {
         timedOut: false,
       },
     ]);
-    const backend = createChatgptUseBackend({ runner });
+    const backend = createChatgptUseBackend({ runner, command: await programFile() });
 
     const outcome = await backend.ask({
       ...request,
@@ -673,7 +706,7 @@ describe('the ChatGPT backend of chatgpt-use', () => {
         timedOut: false,
       },
     ]);
-    const backend = createChatgptUseBackend({ runner });
+    const backend = createChatgptUseBackend({ runner, command: await programFile() });
 
     const outcome = await backend.ask({ ...request, outputSchemaPath: schemaPath });
 
@@ -700,7 +733,7 @@ describe('the ChatGPT backend of chatgpt-use', () => {
         timedOut: false,
       },
     ]);
-    const backend = createChatgptUseBackend({ runner });
+    const backend = createChatgptUseBackend({ runner, command: await programFile() });
 
     const outcome = await backend.ask({ ...request, outputSchemaPath: schemaPath });
 
@@ -726,7 +759,7 @@ describe('the ChatGPT backend of chatgpt-use', () => {
         timedOut: false,
       },
     ]);
-    const backend = createChatgptUseBackend({ runner });
+    const backend = createChatgptUseBackend({ runner, command: await programFile() });
 
     const outcome = await backend.ask({ ...request, outputSchemaPath: schemaPath });
 
@@ -752,7 +785,7 @@ describe('the ChatGPT backend of chatgpt-use', () => {
         timedOut: false,
       },
     ]);
-    const backend = createChatgptUseBackend({ runner });
+    const backend = createChatgptUseBackend({ runner, command: await programFile() });
 
     const outcome = await backend.ask({ ...request, outputSchemaPath: schemaPath });
 
@@ -778,7 +811,7 @@ describe('the ChatGPT backend of chatgpt-use', () => {
         timedOut: false,
       },
     ]);
-    const backend = createChatgptUseBackend({ runner });
+    const backend = createChatgptUseBackend({ runner, command: await programFile() });
 
     const outcome = await backend.ask({ ...request, outputSchemaPath: schemaPath });
 
@@ -804,7 +837,7 @@ describe('the ChatGPT backend of chatgpt-use', () => {
         timedOut: false,
       },
     ]);
-    const backend = createChatgptUseBackend({ runner });
+    const backend = createChatgptUseBackend({ runner, command: await programFile() });
 
     const outcome = await backend.ask({ ...request, outputSchemaPath: schemaPath });
 
@@ -829,7 +862,7 @@ describe('the ChatGPT backend of chatgpt-use', () => {
         timedOut: false,
       },
     ]);
-    const backend = createChatgptUseBackend({ runner });
+    const backend = createChatgptUseBackend({ runner, command: await programFile() });
 
     const outcome = await backend.ask({ ...request, outputSchemaPath: schemaPath });
 
@@ -855,7 +888,7 @@ describe('the ChatGPT backend of chatgpt-use', () => {
         timedOut: false,
       },
     ]);
-    const backend = createChatgptUseBackend({ runner });
+    const backend = createChatgptUseBackend({ runner, command: await programFile() });
 
     const outcome = await backend.ask({ ...request, outputSchemaPath: schemaPath });
 
@@ -886,7 +919,7 @@ describe('the ChatGPT backend of chatgpt-use', () => {
         timedOut: false,
       },
     ]);
-    const backend = createChatgptUseBackend({ runner });
+    const backend = createChatgptUseBackend({ runner, command: await programFile() });
 
     const outcome = await backend.ask({ ...request, outputSchemaPath: schemaPath });
 
@@ -916,7 +949,7 @@ describe('the ChatGPT backend of chatgpt-use', () => {
         timedOut: false,
       },
     ]);
-    const backend = createChatgptUseBackend({ runner });
+    const backend = createChatgptUseBackend({ runner, command: await programFile() });
 
     const outcome = await backend.ask({ ...request, outputSchemaPath: schemaPath });
 
@@ -927,8 +960,8 @@ describe('the ChatGPT backend of chatgpt-use', () => {
 
   it('carries the root of the schema and one of its alternatives at the same time', async () => {
     // The constraints of the root and the constraints of the alternative hold
-    // at the same time: a record that carries the root alone is a wrapper of
-    // the value, not the value.
+    // at the same time: the value carries the root *and* one of the
+    // alternatives.
     const schemaPath = await writeTempSchema({
       type: 'object',
       required: ['kind'],
@@ -948,21 +981,59 @@ describe('the ChatGPT backend of chatgpt-use', () => {
           status: 'completed',
           request_id: 'req-1',
           conversation_id: 'conv-1',
-          // The CLI wrapped the value: the root of the schema is carried by
-          // the wrapper, the alternative is not.
-          result: { kind: 'wrapper', value: { payload: { ok: true } } },
+          // The CLI wrapped the value: the value under the wrapper key carries
+          // the root of the schema and the alternative at the same time.
+          result: { value: { kind: 'answer', payload: { ok: true } } },
         }),
         stderr: '',
         timedOut: false,
       },
     ]);
-    const backend = createChatgptUseBackend({ runner });
+    const backend = createChatgptUseBackend({ runner, command: await programFile() });
 
     const outcome = await backend.ask({ ...request, outputSchemaPath: schemaPath });
 
     expect(outcome.ok).toBe(true);
     if (!outcome.ok) return;
-    expect(outcome.value.structured).toEqual({ payload: { ok: true } });
+    expect(outcome.value.structured).toEqual({ kind: 'answer', payload: { ok: true } });
+  });
+
+  it('refuses a value that carries the root of the schema and none of its alternatives', async () => {
+    // The value under a wrapper key is judged by the whole schema: a value
+    // that carries the root alone does not carry the schema, and it is not
+    // the value of the request.
+    const schemaPath = await writeTempSchema({
+      type: 'object',
+      required: ['kind'],
+      properties: { kind: { type: 'string' } },
+      anyOf: [
+        {
+          type: 'object',
+          required: ['payload'],
+          properties: { payload: { type: 'object' } },
+        },
+      ],
+    });
+    const { runner } = fakeRunner([
+      {
+        code: 0,
+        stdout: JSON.stringify({
+          status: 'completed',
+          request_id: 'req-1',
+          conversation_id: 'conv-1',
+          result: { value: { kind: 'answer' } },
+        }),
+        stderr: '',
+        timedOut: false,
+      },
+    ]);
+    const backend = createChatgptUseBackend({ runner, command: await programFile() });
+
+    const outcome = await backend.ask({ ...request, outputSchemaPath: schemaPath });
+
+    expect(outcome.ok).toBe(false);
+    if (outcome.ok) return;
+    expect(outcome.failure.kind).toBe('invalid_output');
   });
 
   it('keeps a value that carries the root of the schema and one of its alternatives', async () => {
@@ -991,7 +1062,7 @@ describe('the ChatGPT backend of chatgpt-use', () => {
         timedOut: false,
       },
     ]);
-    const backend = createChatgptUseBackend({ runner });
+    const backend = createChatgptUseBackend({ runner, command: await programFile() });
 
     const outcome = await backend.ask({ ...request, outputSchemaPath: schemaPath });
 
@@ -1001,8 +1072,8 @@ describe('the ChatGPT backend of chatgpt-use', () => {
   });
 
   it('holds every part of a conjunction at the same time', async () => {
-    // A part of `allOf` holds at the same time as the root: a record that
-    // carries the root alone is a wrapper of the value.
+    // A part of `allOf` holds at the same time as the root: the value carries
+    // the root and every part of the conjunction.
     const schemaPath = await writeTempSchema({
       type: 'object',
       required: ['kind'],
@@ -1022,19 +1093,54 @@ describe('the ChatGPT backend of chatgpt-use', () => {
           status: 'completed',
           request_id: 'req-1',
           conversation_id: 'conv-1',
-          result: { kind: 'wrapper', value: { payload: { ok: true } } },
+          result: { value: { kind: 'answer', payload: { ok: true } } },
         }),
         stderr: '',
         timedOut: false,
       },
     ]);
-    const backend = createChatgptUseBackend({ runner });
+    const backend = createChatgptUseBackend({ runner, command: await programFile() });
 
     const outcome = await backend.ask({ ...request, outputSchemaPath: schemaPath });
 
     expect(outcome.ok).toBe(true);
     if (!outcome.ok) return;
-    expect(outcome.value.structured).toEqual({ payload: { ok: true } });
+    expect(outcome.value.structured).toEqual({ kind: 'answer', payload: { ok: true } });
+  });
+
+  it('refuses a value that carries the root of the schema and not every part of the conjunction', async () => {
+    const schemaPath = await writeTempSchema({
+      type: 'object',
+      required: ['kind'],
+      properties: { kind: { type: 'string' } },
+      allOf: [
+        {
+          type: 'object',
+          required: ['payload'],
+          properties: { payload: { type: 'object' } },
+        },
+      ],
+    });
+    const { runner } = fakeRunner([
+      {
+        code: 0,
+        stdout: JSON.stringify({
+          status: 'completed',
+          request_id: 'req-1',
+          conversation_id: 'conv-1',
+          result: { value: { kind: 'answer' } },
+        }),
+        stderr: '',
+        timedOut: false,
+      },
+    ]);
+    const backend = createChatgptUseBackend({ runner, command: await programFile() });
+
+    const outcome = await backend.ask({ ...request, outputSchemaPath: schemaPath });
+
+    expect(outcome.ok).toBe(false);
+    if (outcome.ok) return;
+    expect(outcome.failure.kind).toBe('invalid_output');
   });
 
   it('accepts the kind an alternative of the schema declares', async () => {
@@ -1054,7 +1160,7 @@ describe('the ChatGPT backend of chatgpt-use', () => {
         timedOut: false,
       },
     ]);
-    const backend = createChatgptUseBackend({ runner });
+    const backend = createChatgptUseBackend({ runner, command: await programFile() });
 
     const outcome = await backend.ask({ ...request, outputSchemaPath: schemaPath });
 
@@ -1080,7 +1186,7 @@ describe('the ChatGPT backend of chatgpt-use', () => {
         timedOut: false,
       },
     ]);
-    const backend = createChatgptUseBackend({ runner });
+    const backend = createChatgptUseBackend({ runner, command: await programFile() });
 
     const outcome = await backend.ask({ ...request, outputSchemaPath: schemaPath });
 
@@ -1104,7 +1210,7 @@ describe('the ChatGPT backend of chatgpt-use', () => {
         timedOut: false,
       },
     ]);
-    const backend = createChatgptUseBackend({ runner });
+    const backend = createChatgptUseBackend({ runner, command: await programFile() });
 
     const outcome = await backend.ask({ ...request, outputSchemaPath: schemaPath });
 
@@ -1136,7 +1242,7 @@ describe('the ChatGPT backend of chatgpt-use', () => {
         timedOut: false,
       },
     ]);
-    const backend = createChatgptUseBackend({ runner });
+    const backend = createChatgptUseBackend({ runner, command: await programFile() });
 
     const outcome = await backend.ask({ ...request, outputSchemaPath: schemaPath });
 
@@ -1167,7 +1273,7 @@ describe('the ChatGPT backend of chatgpt-use', () => {
         timedOut: false,
       },
     ]);
-    const backend = createChatgptUseBackend({ runner });
+    const backend = createChatgptUseBackend({ runner, command: await programFile() });
 
     const outcome = await backend.ask({ ...request, outputSchemaPath: schemaPath });
 
@@ -1197,7 +1303,7 @@ describe('the ChatGPT backend of chatgpt-use', () => {
           timedOut: false,
         },
       ]);
-      const backend = createChatgptUseBackend({ runner });
+      const backend = createChatgptUseBackend({ runner, command: await programFile() });
 
       const outcome = await backend.ask({ ...request, outputSchemaPath: schemaPath });
 
@@ -1228,7 +1334,7 @@ describe('the ChatGPT backend of chatgpt-use', () => {
         timedOut: false,
       },
     ]);
-    const backend = createChatgptUseBackend({ runner });
+    const backend = createChatgptUseBackend({ runner, command: await programFile() });
 
     const outcome = await backend.ask({ ...request, outputSchemaPath: schemaPath });
 
@@ -1258,7 +1364,7 @@ describe('the ChatGPT backend of chatgpt-use', () => {
         timedOut: false,
       },
     ]);
-    const backend = createChatgptUseBackend({ runner });
+    const backend = createChatgptUseBackend({ runner, command: await programFile() });
 
     const outcome = await backend.ask({ ...request, outputSchemaPath: schemaPath });
 
@@ -1285,7 +1391,7 @@ describe('the ChatGPT backend of chatgpt-use', () => {
         timedOut: false,
       },
     ]);
-    const backend = createChatgptUseBackend({ runner });
+    const backend = createChatgptUseBackend({ runner, command: await programFile() });
 
     const outcome = await backend.ask({ ...request, outputSchemaPath: schemaPath });
 
@@ -1313,7 +1419,7 @@ describe('the ChatGPT backend of chatgpt-use', () => {
         timedOut: false,
       },
     ]);
-    const backend = createChatgptUseBackend({ runner });
+    const backend = createChatgptUseBackend({ runner, command: await programFile() });
 
     const outcome = await backend.ask({ ...request, outputSchemaPath: schemaPath });
 
@@ -1338,7 +1444,7 @@ describe('the ChatGPT backend of chatgpt-use', () => {
         timedOut: false,
       },
     ]);
-    const backend = createChatgptUseBackend({ runner });
+    const backend = createChatgptUseBackend({ runner, command: await programFile() });
 
     const outcome = await backend.ask({ ...request, outputSchemaPath: schemaPath });
 
@@ -1372,7 +1478,7 @@ describe('the ChatGPT backend of chatgpt-use', () => {
         timedOut: false,
       },
     ]);
-    const backend = createChatgptUseBackend({ runner });
+    const backend = createChatgptUseBackend({ runner, command: await programFile() });
 
     const outcome = await backend.ask({ ...request, outputSchemaPath: schemaPath });
 
@@ -1403,7 +1509,7 @@ describe('the ChatGPT backend of chatgpt-use', () => {
         timedOut: false,
       },
     ]);
-    const backend = createChatgptUseBackend({ runner });
+    const backend = createChatgptUseBackend({ runner, command: await programFile() });
 
     const outcome = await backend.ask({ ...request, outputSchemaPath: schemaPath });
 
@@ -1434,7 +1540,7 @@ describe('the ChatGPT backend of chatgpt-use', () => {
         timedOut: false,
       },
     ]);
-    const backend = createChatgptUseBackend({ runner });
+    const backend = createChatgptUseBackend({ runner, command: await programFile() });
 
     const outcome = await backend.ask({ ...request, outputSchemaPath: schemaPath });
 
@@ -1465,7 +1571,7 @@ describe('the ChatGPT backend of chatgpt-use', () => {
         timedOut: false,
       },
     ]);
-    const backend = createChatgptUseBackend({ runner });
+    const backend = createChatgptUseBackend({ runner, command: await programFile() });
 
     const outcome = await backend.ask({ ...request, outputSchemaPath: schemaPath });
 
@@ -1492,7 +1598,7 @@ describe('the ChatGPT backend of chatgpt-use', () => {
         timedOut: false,
       },
     ]);
-    const backend = createChatgptUseBackend({ runner });
+    const backend = createChatgptUseBackend({ runner, command: await programFile() });
 
     const outcome = await backend.ask({ ...request, outputSchemaPath: schemaPath });
 
@@ -1519,7 +1625,7 @@ describe('the ChatGPT backend of chatgpt-use', () => {
         timedOut: false,
       },
     ]);
-    const backend = createChatgptUseBackend({ runner });
+    const backend = createChatgptUseBackend({ runner, command: await programFile() });
 
     const outcome = await backend.ask({ ...request, outputSchemaPath: schemaPath });
 
@@ -1551,7 +1657,7 @@ describe('the ChatGPT backend of chatgpt-use', () => {
         timedOut: false,
       },
     ]);
-    const backend = createChatgptUseBackend({ runner });
+    const backend = createChatgptUseBackend({ runner, command: await programFile() });
 
     const outcome = await backend.ask({ ...request, outputSchemaPath: schemaPath });
 
@@ -1580,7 +1686,7 @@ describe('the ChatGPT backend of chatgpt-use', () => {
         timedOut: false,
       },
     ]);
-    const backend = createChatgptUseBackend({ runner });
+    const backend = createChatgptUseBackend({ runner, command: await programFile() });
 
     const outcome = await backend.ask({ ...request, outputSchemaPath: schemaPath });
 
@@ -1603,19 +1709,19 @@ describe('the ChatGPT backend of chatgpt-use', () => {
           status: 'completed',
           request_id: 'req-1',
           conversation_id: 'conv-1',
-          result: { text: '{"text":"validated answer"}' },
+          result: { text: '{"text":{"answer":"validated answer"}}' },
         }),
         stderr: '',
         timedOut: false,
       },
     ]);
-    const backend = createChatgptUseBackend({ runner });
+    const backend = createChatgptUseBackend({ runner, command: await programFile() });
 
     const outcome = await backend.ask({ ...request, outputSchemaPath: schemaPath });
 
     expect(outcome.ok).toBe(true);
     if (!outcome.ok) return;
-    expect(outcome.value.structured).toEqual({ text: 'validated answer' });
+    expect(outcome.value.structured).toEqual({ text: { answer: 'validated answer' } });
   });
 
   const CANCELLATION_STATES: {
@@ -1650,7 +1756,7 @@ describe('the ChatGPT backend of chatgpt-use', () => {
           timedOut: false,
         },
       ]);
-      const backend = createChatgptUseBackend({ runner });
+      const backend = createChatgptUseBackend({ runner, command: await programFile() });
 
       const outcome = await backend.ask(request);
 
@@ -1663,7 +1769,7 @@ describe('the ChatGPT backend of chatgpt-use', () => {
 
   it('rejects invalid session values before spawning ask', async () => {
     const { runner, calls } = fakeRunner([]);
-    const backend = createChatgptUseBackend({ runner });
+    const backend = createChatgptUseBackend({ runner, command: await programFile() });
 
     const outcome = await backend.ask({ ...request, chatgptSession: '--evil' });
 
@@ -1687,7 +1793,7 @@ describe('the ChatGPT backend of chatgpt-use', () => {
       ],
       { probes: 'manual' },
     );
-    const backend = createChatgptUseBackend({ runner });
+    const backend = createChatgptUseBackend({ runner, command: await programFile() });
 
     const outcome = await backend.ask({ ...request, outputSchemaPath: schemaPath });
 
@@ -1718,7 +1824,7 @@ describe('the ChatGPT backend of chatgpt-use', () => {
       ],
       { probes: 'manual' },
     );
-    const backend = createChatgptUseBackend({ runner });
+    const backend = createChatgptUseBackend({ runner, command: await programFile() });
 
     const first = await backend.ask({ ...request, chatgptSession: 's1' });
 
@@ -1754,7 +1860,7 @@ describe('the ChatGPT backend of chatgpt-use', () => {
       ],
       { probes: 'manual' },
     );
-    const backend = createChatgptUseBackend({ runner });
+    const backend = createChatgptUseBackend({ runner, command: await programFile() });
 
     const outcome = await backend.ask({ ...request, chatgptSession: 's1' });
 
@@ -1780,7 +1886,7 @@ describe('the ChatGPT backend of chatgpt-use', () => {
       ],
       { probes: 'manual' },
     );
-    const backend = createChatgptUseBackend({ runner });
+    const backend = createChatgptUseBackend({ runner, command: await programFile() });
 
     const outcome = await backend.ask({ ...request, outputSchemaPath: schemaPath });
 
@@ -1801,7 +1907,7 @@ describe('the ChatGPT backend of chatgpt-use', () => {
       [{ code: 0, stdout: 'chatgpt-use 0.0.9\n', stderr: '', timedOut: false }],
       { probes: 'manual' },
     );
-    const backend = createChatgptUseBackend({ runner });
+    const backend = createChatgptUseBackend({ runner, command: await programFile() });
 
     const outcome = await backend.ask(request);
 
@@ -1824,7 +1930,7 @@ describe('the ChatGPT backend of chatgpt-use', () => {
       ],
       { probes: 'manual' },
     );
-    const backend = createChatgptUseBackend({ runner });
+    const backend = createChatgptUseBackend({ runner, command: await programFile() });
 
     const outcome = await backend.ask(request);
 
@@ -1848,7 +1954,7 @@ describe('the ChatGPT backend of chatgpt-use', () => {
         timedOut: false,
       },
     ]);
-    const backend = createChatgptUseBackend({ runner });
+    const backend = createChatgptUseBackend({ runner, command: await programFile() });
     const outcome = await backend.ask({ ...request, outputSchemaPath: schemaPath });
     expect(outcome.ok).toBe(false);
     if (outcome.ok) return;
@@ -1871,7 +1977,7 @@ describe('the ChatGPT backend of chatgpt-use', () => {
         timedOut: false,
       },
     ]);
-    const backend = createChatgptUseBackend({ runner });
+    const backend = createChatgptUseBackend({ runner, command: await programFile() });
     const outcome = await backend.ask({ ...request, outputSchemaPath: schemaPath });
     expect(outcome.ok).toBe(false);
     if (outcome.ok) return;
@@ -1896,7 +2002,7 @@ describe('the ChatGPT backend of chatgpt-use', () => {
         timedOut: false,
       },
     ]);
-    const backend = createChatgptUseBackend({ runner });
+    const backend = createChatgptUseBackend({ runner, command: await programFile() });
     const outcome = await backend.ask({ ...request, outputSchemaPath: schemaPath });
     expect(outcome.ok).toBe(false);
     if (outcome.ok) return;
@@ -1926,7 +2032,7 @@ describe('the ChatGPT backend of chatgpt-use', () => {
         timedOut: false,
       },
     ]);
-    const backend = createChatgptUseBackend({ runner, projectsPath });
+    const backend = createChatgptUseBackend({ runner, projectsPath, command: await programFile() });
 
     const outcome = await backend.ask({ ...request, chatgptProject: 'chatgpt-use' });
 
@@ -1944,7 +2050,7 @@ describe('the ChatGPT backend of chatgpt-use', () => {
       'utf8',
     );
     const { runner, calls } = fakeRunner([]);
-    const backend = createChatgptUseBackend({ runner, projectsPath });
+    const backend = createChatgptUseBackend({ runner, projectsPath, command: await programFile() });
 
     const outcome = await backend.ask({ ...request, chatgptProject: 'typo-project' });
 
@@ -1988,7 +2094,7 @@ describe('the ChatGPT backend of chatgpt-use', () => {
         timedOut: false,
       },
     ]);
-    const backend = createChatgptUseBackend({ runner });
+    const backend = createChatgptUseBackend({ runner, command: await programFile() });
 
     const state = await backend.status('req-1');
 
@@ -2006,7 +2112,7 @@ describe('the ChatGPT backend of chatgpt-use', () => {
         timedOut: false,
       },
     ]);
-    const backend = createChatgptUseBackend({ runner });
+    const backend = createChatgptUseBackend({ runner, command: await programFile() });
 
     const state = await backend.status('req-1');
 
@@ -2028,7 +2134,7 @@ describe('the ChatGPT backend of chatgpt-use', () => {
         timedOut: false,
       },
     ]);
-    const backend = createChatgptUseBackend({ runner });
+    const backend = createChatgptUseBackend({ runner, command: await programFile() });
 
     const cancelled = await backend.cancel('req-1');
     expect(cancelled.ok).toBe(true);
@@ -2048,7 +2154,7 @@ describe('the ChatGPT backend of chatgpt-use', () => {
         timedOut: false,
       },
     ]);
-    const backend = createChatgptUseBackend({ runner });
+    const backend = createChatgptUseBackend({ runner, command: await programFile() });
     const outcome = await backend.cancel('req-1', { ...request, chatgptSession: 's1' });
     expect(outcome.ok).toBe(true);
     const cancelCall = calls.find((c) => c.args[0] === 'cancel' && !c.args.includes('--help'));
@@ -2063,7 +2169,7 @@ describe('the ChatGPT backend of chatgpt-use', () => {
       [{ code: 0, stdout: completed('the rest'), stderr: '', timedOut: false }],
       { probes: 'auto' },
     );
-    const backend = createChatgptUseBackend({ runner });
+    const backend = createChatgptUseBackend({ runner, command: await programFile() });
 
     await backend.resume({ ...request, chatgptSession: 'issue-127' });
 
@@ -2085,7 +2191,7 @@ describe('the ChatGPT backend of chatgpt-use', () => {
       ],
       { probes: 'auto' },
     );
-    const backend = createChatgptUseBackend({ runner });
+    const backend = createChatgptUseBackend({ runner, command: await programFile() });
 
     await backend.cancel('req-1', { ...request, chatgptSession: 'issue-127' });
 
@@ -2119,7 +2225,7 @@ describe('the ChatGPT backend of chatgpt-use', () => {
       },
     };
     const queue = createRequestQueue(1);
-    const backend = createChatgptUseBackend({ runner, queue, command: 'chatgpt-use' });
+    const backend = createChatgptUseBackend({ runner, queue, command: await programFile() });
 
     const first = backend.ask(request);
     const second = backend.ask({ ...request, requestId: 'req-2' });
@@ -2159,8 +2265,8 @@ describe('the ChatGPT backend of chatgpt-use', () => {
     };
     // Same command/session boundary, different instances, same injected queue.
     const queue = createRequestQueue(1);
-    const a = createChatgptUseBackend({ runner, queue, command: 'chatgpt-use' });
-    const b = createChatgptUseBackend({ runner, queue, command: 'chatgpt-use' });
+    const a = createChatgptUseBackend({ runner, queue, command: await programFile() });
+    const b = createChatgptUseBackend({ runner, queue, command: await programFile() });
 
     const first = a.ask(request);
     const second = b.ask({ ...request, requestId: 'req-2' });
@@ -2215,13 +2321,15 @@ describe('the ChatGPT backend of chatgpt-use', () => {
       },
     };
     const queue = createRequestQueue(1);
-    const backend = createChatgptUseBackend({ runner, queue });
+    const backend = createChatgptUseBackend({ runner, queue, command: await programFile() });
 
     const first = backend.ask({ ...request, chatgptSession: 'session-a' });
     const second = backend.ask({ ...request, requestId: 'req-2', chatgptSession: 'session-b' });
     // The second request waits behind the first turn: while the first one is
-    // held open, nothing else runs.
-    await until(() => queue.waiting === 1);
+    // held open, nothing else runs. The barrier waits for the turn itself and
+    // not for the queue alone: the program of the CLI is resolved before the
+    // turn starts, and a barrier that stopped earlier would measure nothing.
+    await until(() => queue.waiting === 1 && peak >= 1);
     expect(peak).toBe(1);
     release?.();
     await Promise.all([first, second]);
@@ -2260,7 +2368,7 @@ describe('the ChatGPT backend of chatgpt-use', () => {
         return { code: 0, stdout: completed(prompt, id), stderr: '', timedOut: false };
       },
     };
-    const backend = createChatgptUseBackend({ runner });
+    const backend = createChatgptUseBackend({ runner, command: await programFile() });
     // The default backend falls back to the queue of the account: it is the
     // boundary of the concurrency, not the instance of the backend.
     const account = getSharedRequestQueue(CHATGPT_USE_ACCOUNT_KEY);
@@ -2315,7 +2423,7 @@ describe('the ChatGPT backend of chatgpt-use', () => {
         return answer;
       },
     };
-    const backend = createChatgptUseBackend({ runner });
+    const backend = createChatgptUseBackend({ runner, command: await programFile() });
 
     const first = backend.ask(request);
     const second = backend.ask({ ...request, requestId: 'req-2' });
@@ -2336,7 +2444,7 @@ describe('the ChatGPT backend of chatgpt-use', () => {
     const { runner, calls } = fakeRunner([
       { code: 0, stdout: completed('ok'), stderr: '', timedOut: false },
     ]);
-    const backend = createChatgptUseBackend({ runner });
+    const backend = createChatgptUseBackend({ runner, command: await programFile() });
 
     await backend.ask({
       requestId: 'req-1',
@@ -2378,7 +2486,7 @@ describe('the ChatGPT backend of chatgpt-use', () => {
     const { runner, calls } = fakeRunner([
       { code: 0, stdout: completed('ok'), stderr: '', timedOut: false },
     ]);
-    const backend = createChatgptUseBackend({ runner });
+    const backend = createChatgptUseBackend({ runner, command: await programFile() });
     const prompt = 'x'.repeat(200_000);
 
     const outcome = await backend.ask({ requestId: 'req-1', prompt });
@@ -2393,7 +2501,7 @@ describe('the ChatGPT backend of chatgpt-use', () => {
     const { runner, calls } = fakeRunner([
       { code: 0, stdout: completed('ok'), stderr: '', timedOut: false },
     ]);
-    const backend = createChatgptUseBackend({ runner });
+    const backend = createChatgptUseBackend({ runner, command: await programFile() });
     const prompt = 'x'.repeat(29_000);
 
     await backend.ask({ requestId: 'req-1', prompt });
@@ -2420,7 +2528,7 @@ describe('the ChatGPT backend of chatgpt-use', () => {
       { code: 0, stdout: completed('ok', 'task_3Fa'), stderr: '', timedOut: false },
       { code: 0, stdout: completed('ok'), stderr: '', timedOut: false },
     ]);
-    const backend = createChatgptUseBackend({ runner });
+    const backend = createChatgptUseBackend({ runner, command: await programFile() });
 
     await backend.ask({ requestId: 'task/a', prompt: 'hello' });
     await backend.ask({ requestId: 'task?a', prompt: 'hello' });
@@ -2439,7 +2547,7 @@ describe('the ChatGPT backend of chatgpt-use', () => {
         timedOut: false,
       },
     ]);
-    const backend = createChatgptUseBackend({ runner });
+    const backend = createChatgptUseBackend({ runner, command: await programFile() });
 
     const outcome = await backend.ask(request);
 
@@ -2457,7 +2565,7 @@ describe('the ChatGPT backend of chatgpt-use', () => {
         timedOut: false,
       },
     ]);
-    const backend = createChatgptUseBackend({ runner });
+    const backend = createChatgptUseBackend({ runner, command: await programFile() });
 
     const outcome = await backend.ask(request);
 
@@ -2475,7 +2583,7 @@ describe('the ChatGPT backend of chatgpt-use', () => {
         timedOut: false,
       },
     ]);
-    const backend = createChatgptUseBackend({ runner });
+    const backend = createChatgptUseBackend({ runner, command: await programFile() });
 
     const outcome = await backend.cancel('req-1');
 
@@ -2493,7 +2601,7 @@ describe('the ChatGPT backend of chatgpt-use', () => {
         timedOut: false,
       },
     ]);
-    const backend = createChatgptUseBackend({ runner });
+    const backend = createChatgptUseBackend({ runner, command: await programFile() });
 
     const outcome = await backend.cancel('req-1');
 
@@ -2515,7 +2623,7 @@ describe('the ChatGPT backend of chatgpt-use', () => {
         timedOut: false,
       },
     ]);
-    const backend = createChatgptUseBackend({ runner });
+    const backend = createChatgptUseBackend({ runner, command: await programFile() });
 
     const state = await backend.status('req-1');
 
@@ -2531,7 +2639,7 @@ describe('the ChatGPT backend of chatgpt-use', () => {
         timedOut: false,
       },
     ]);
-    const backend = createChatgptUseBackend({ runner });
+    const backend = createChatgptUseBackend({ runner, command: await programFile() });
 
     const outcome = await backend.resume(request);
 
@@ -2546,7 +2654,7 @@ describe('the ChatGPT backend of chatgpt-use', () => {
       { code: 0, stdout: completed('ok'), stderr: '', timedOut: false },
       { code: 0, stdout: completed('ok'), stderr: '', timedOut: false },
     ]);
-    const backend = createChatgptUseBackend({ runner });
+    const backend = createChatgptUseBackend({ runner, command: await programFile() });
 
     await backend.ask({ requestId: '', prompt: 'hello' });
     await backend.ask({ requestId: 'request', prompt: 'hello' });
@@ -2557,7 +2665,7 @@ describe('the ChatGPT backend of chatgpt-use', () => {
 
   it('reports a CLI that does not finish in time as an unknown submission', async () => {
     const { runner, calls } = fakeRunner([{ code: null, stdout: '', stderr: '', timedOut: true }]);
-    const backend = createChatgptUseBackend({ runner });
+    const backend = createChatgptUseBackend({ runner, command: await programFile() });
 
     const outcome = await backend.ask(request);
 
@@ -2573,7 +2681,7 @@ describe('the ChatGPT backend of chatgpt-use', () => {
     const { runner } = fakeRunner([
       { code: 1, stdout: failed('something_new', 'yes'), stderr: '', timedOut: false },
     ]);
-    const backend = createChatgptUseBackend({ runner });
+    const backend = createChatgptUseBackend({ runner, command: await programFile() });
 
     const outcome = await backend.ask(request);
 
@@ -2629,7 +2737,7 @@ describe('the ChatGPT backend of chatgpt-use', () => {
     const projectsPath = path.join(dir, 'projects.json');
     await writeFile(projectsPath, JSON.stringify({}), 'utf8');
     const { runner, calls } = fakeRunner([]);
-    const backend = createChatgptUseBackend({ runner, projectsPath });
+    const backend = createChatgptUseBackend({ runner, projectsPath, command: await programFile() });
 
     const outcome = await backend.ask({ ...request, chatgptProject: 'constructor' });
 
@@ -2671,7 +2779,7 @@ describe('the ChatGPT backend of chatgpt-use', () => {
         return { code: 0, stdout: completed('ok', id), stderr: '', timedOut: false };
       },
     };
-    const backend = createChatgptUseBackend({ runner, queue });
+    const backend = createChatgptUseBackend({ runner, queue, command: await programFile() });
 
     const first = backend.ask(request);
     const second = backend.ask({ ...request, requestId: 'req-2' });
@@ -2733,7 +2841,7 @@ describe('the ChatGPT backend of chatgpt-use', () => {
         return { code: 0, stdout: completed('ok', id), stderr: '', timedOut: false };
       },
     };
-    const backend = createChatgptUseBackend({ runner, queue });
+    const backend = createChatgptUseBackend({ runner, queue, command: await programFile() });
 
     const first = backend.ask({ ...request, chatgptSession: 'session-a' });
     const second = backend.ask({
@@ -2797,21 +2905,39 @@ describe('the ChatGPT backend of chatgpt-use', () => {
         return { code: 0, stdout: completed('ok', id), stderr: '', timedOut: false };
       },
     };
-    const a = createChatgptUseBackend({ runner, command: 'chatgpt-use' });
-    const b = createChatgptUseBackend({ runner, command: '/usr/local/bin/chatgpt-use' });
+    // Two real files: the program of the CLI is opened and its contents are
+    // pinned, so a command that resolves to no file is refused before the
+    // queue is reached — and the test would prove nothing about the queue.
+    const dir = await mkdtemp(path.join(os.tmpdir(), 'ten-x-chat-account-'));
+    const programA = path.join(dir, 'chatgpt-use');
+    const programB = path.join(dir, 'chatgpt-use-copy');
+    await writeFile(programA, '#!/bin/sh\necho "chatgpt-use 0.1.0"\n');
+    await writeFile(programB, '#!/bin/sh\necho "chatgpt-use 0.1.0"\n');
+    const a = createChatgptUseBackend({ runner, command: programA });
+    const b = createChatgptUseBackend({ runner, command: programB });
     const account = getSharedRequestQueue(CHATGPT_USE_ACCOUNT_KEY);
 
-    const first = a.ask(request);
-    const second = b.ask({ ...request, requestId: 'req-2' });
-    await firstStarted;
-    // The second turn waits for the slot of the account.
-    await until(() => account.waiting === 1);
-    release?.();
-    const [one, two] = await Promise.all([first, second]);
+    try {
+      const first = a.ask(request);
+      const second = b.ask({ ...request, requestId: 'req-2' });
+      await firstStarted;
+      // The second turn had its own turn to start, and it did not: the slot of
+      // the account is held by the first one.
+      expect(maxActive).toBe(1);
+      // The second turn waits for the slot of the account.
+      await until(() => account.waiting === 1);
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      expect(maxActive).toBe(1);
+      release?.();
+      const [one, two] = await Promise.all([first, second]);
 
-    expect(one.ok).toBe(true);
-    expect(two.ok).toBe(true);
-    expect(maxActive).toBe(1);
+      expect(one.ok).toBe(true);
+      expect(two.ok).toBe(true);
+      expect(maxActive).toBe(1);
+    } finally {
+      release?.();
+      await rm(dir, { recursive: true, force: true });
+    }
   });
 
   it('keeps the concurrency of one account at one across two default backends that name different sessions', async () => {
@@ -2858,8 +2984,8 @@ describe('the ChatGPT backend of chatgpt-use', () => {
         return { code: 0, stdout: completed('ok', id), stderr: '', timedOut: false };
       },
     };
-    const a = createChatgptUseBackend({ runner });
-    const b = createChatgptUseBackend({ runner });
+    const a = createChatgptUseBackend({ runner, command: await programFile() });
+    const b = createChatgptUseBackend({ runner, command: await programFile() });
     const account = getSharedRequestQueue(CHATGPT_USE_ACCOUNT_KEY);
 
     const first = a.ask({ ...request, chatgptSession: 'session-a' });
@@ -2902,7 +3028,7 @@ describe('the ChatGPT backend of chatgpt-use', () => {
         return { code: 0, stdout: completed('ok', id), stderr: '', timedOut: false };
       },
     };
-    const backend = createChatgptUseBackend({ runner, queue });
+    const backend = createChatgptUseBackend({ runner, queue, command: await programFile() });
     const controller = new AbortController();
 
     const first = backend.ask(request);
@@ -2954,7 +3080,7 @@ describe('the ChatGPT backend of chatgpt-use', () => {
         };
       },
     };
-    const backend = createChatgptUseBackend({ runner });
+    const backend = createChatgptUseBackend({ runner, command: await programFile() });
     const controller = new AbortController();
 
     const pending = backend.ask({ ...request, signal: controller.signal });
@@ -2994,7 +3120,7 @@ describe('the ChatGPT backend of chatgpt-use', () => {
         return { code: 0, stdout: completed('ok', id), stderr: '', timedOut: false };
       },
     };
-    const backend = createChatgptUseBackend({ runner });
+    const backend = createChatgptUseBackend({ runner, command: await programFile() });
     const controller = new AbortController();
 
     const pending = backend.ask({ ...request, signal: controller.signal });
@@ -3022,7 +3148,7 @@ describe('the ChatGPT backend of chatgpt-use', () => {
         };
       },
     };
-    const backend = createChatgptUseBackend({ runner });
+    const backend = createChatgptUseBackend({ runner, command: await programFile() });
 
     await backend.status('req-1');
     await backend.cancel('req-1', request);
@@ -3052,7 +3178,7 @@ describe('the ChatGPT backend of chatgpt-use', () => {
         return { code: 0, stdout: completed('ok', id), stderr: '', timedOut: false };
       },
     };
-    const backend = createChatgptUseBackend({ runner });
+    const backend = createChatgptUseBackend({ runner, command: await programFile() });
     const controller = new AbortController();
 
     const pending = backend.ask({ ...request, signal: controller.signal });
@@ -3065,7 +3191,7 @@ describe('the ChatGPT backend of chatgpt-use', () => {
 
   it('reports a cancel that did not answer in time as a timeout', async () => {
     const { runner } = fakeRunner([{ code: 0, stdout: '', stderr: '', timedOut: true }]);
-    const backend = createChatgptUseBackend({ runner });
+    const backend = createChatgptUseBackend({ runner, command: await programFile() });
 
     const outcome = await backend.cancel('req-1', request);
 
@@ -3083,7 +3209,7 @@ describe('the ChatGPT backend of chatgpt-use', () => {
       { code: 0, stdout: completed('ok'), stderr: '', timedOut: false },
       { code: 0, stdout: completed('ok'), stderr: '', timedOut: false },
     ]);
-    const backend = createChatgptUseBackend({ runner });
+    const backend = createChatgptUseBackend({ runner, command: await programFile() });
 
     await backend.ask({ requestId: '', prompt: 'hello' });
     await backend.ask({ requestId: digest, prompt: 'hello' });
@@ -3111,7 +3237,7 @@ describe('the ChatGPT session and the output schema of chatgpt-use', () => {
       [{ code: 0, stdout: completed('the answer'), stderr: '', timedOut: false }],
       { probes: 'auto' },
     );
-    const backend = createChatgptUseBackend({ runner });
+    const backend = createChatgptUseBackend({ runner, command: await programFile() });
 
     const outcome = await backend.ask({ ...request, chatgptSession: '10x-review-abc-i42' });
 
@@ -3124,7 +3250,7 @@ describe('the ChatGPT session and the output schema of chatgpt-use', () => {
     const { runner, calls } = fakeRunner([
       { code: 0, stdout: completed('the answer'), stderr: '', timedOut: false },
     ]);
-    const backend = createChatgptUseBackend({ runner });
+    const backend = createChatgptUseBackend({ runner, command: await programFile() });
 
     await backend.ask(request);
 
@@ -3133,7 +3259,7 @@ describe('the ChatGPT session and the output schema of chatgpt-use', () => {
 
   it('refuses a session name the CLI cannot take without spending a turn', async () => {
     const { runner, calls } = fakeRunner([]);
-    const backend = createChatgptUseBackend({ runner });
+    const backend = createChatgptUseBackend({ runner, command: await programFile() });
 
     const outcome = await backend.ask({ ...request, chatgptSession: '--not-a-session' });
 
@@ -3158,7 +3284,7 @@ describe('the ChatGPT session and the output schema of chatgpt-use', () => {
       ],
       { probes: 'auto' },
     );
-    const backend = createChatgptUseBackend({ runner });
+    const backend = createChatgptUseBackend({ runner, command: await programFile() });
 
     await backend.resume({ ...request, chatgptSession: 'session-a' });
     await backend.cancel('req-1', { ...request, chatgptSession: 'session-a' });
@@ -3190,7 +3316,7 @@ describe('the ChatGPT session and the output schema of chatgpt-use', () => {
       ],
       { probes: 'auto' },
     );
-    const backend = createChatgptUseBackend({ runner });
+    const backend = createChatgptUseBackend({ runner, command: await programFile() });
 
     const outcome = await backend.ask({ ...request, outputSchemaPath: schema });
 
@@ -3219,7 +3345,7 @@ describe('the ChatGPT session and the output schema of chatgpt-use', () => {
       ],
       { probes: 'auto' },
     );
-    const backend = createChatgptUseBackend({ runner });
+    const backend = createChatgptUseBackend({ runner, command: await programFile() });
 
     const outcome = await backend.ask({ ...request, outputSchemaPath: schema });
 
@@ -3240,7 +3366,7 @@ describe('the ChatGPT session and the output schema of chatgpt-use', () => {
         truncated: true,
       },
     ]);
-    const backend = createChatgptUseBackend({ runner });
+    const backend = createChatgptUseBackend({ runner, command: await programFile() });
 
     const outcome = await backend.ask(request);
 
@@ -3262,7 +3388,7 @@ describe('the ChatGPT session and the output schema of chatgpt-use', () => {
         stderrTruncated: true,
       },
     ]);
-    const backend = createChatgptUseBackend({ runner });
+    const backend = createChatgptUseBackend({ runner, command: await programFile() });
 
     const outcome = await backend.ask(request);
 
@@ -3276,7 +3402,7 @@ describe('the ChatGPT session and the output schema of chatgpt-use', () => {
     // bigger before it sends it: the request is refused here, with the
     // reason, and no turn is spent.
     const { runner, calls } = fakeRunner([]);
-    const backend = createChatgptUseBackend({ runner });
+    const backend = createChatgptUseBackend({ runner, command: await programFile() });
 
     const outcome = await backend.ask({ ...request, prompt: 'x'.repeat(512 * 1024 + 1) });
 
@@ -3305,7 +3431,7 @@ describe('the ChatGPT session and the output schema of chatgpt-use', () => {
         truncated: true,
       },
     ]);
-    const backend = createChatgptUseBackend({ runner });
+    const backend = createChatgptUseBackend({ runner, command: await programFile() });
 
     const state = await backend.status('req-1');
     expect(state.submission).toBe('unknown');
@@ -3318,7 +3444,7 @@ describe('the ChatGPT session and the output schema of chatgpt-use', () => {
 
   it('refuses a schema that cannot be read without spending a turn', async () => {
     const { runner, calls } = fakeRunner([]);
-    const backend = createChatgptUseBackend({ runner });
+    const backend = createChatgptUseBackend({ runner, command: await programFile() });
 
     const outcome = await backend.ask({
       ...request,
@@ -3360,7 +3486,7 @@ describe('the ChatGPT session and the output schema of chatgpt-use', () => {
         };
       },
     };
-    const backend = createChatgptUseBackend({ runner });
+    const backend = createChatgptUseBackend({ runner, command: await programFile() });
 
     const outcome = await backend.ask({ ...request, outputSchemaPath: schemaPath });
 
@@ -3397,7 +3523,7 @@ describe('the ChatGPT session and the output schema of chatgpt-use', () => {
         };
       },
     };
-    const backend = createChatgptUseBackend({ runner });
+    const backend = createChatgptUseBackend({ runner, command: await programFile() });
 
     const outcome = await backend.ask({ ...request, outputSchemaPath: schemaPath });
 
@@ -3423,7 +3549,7 @@ describe('the ChatGPT session and the output schema of chatgpt-use', () => {
         timedOut: false,
       },
     ]);
-    const backend = createChatgptUseBackend({ runner });
+    const backend = createChatgptUseBackend({ runner, command: await programFile() });
 
     const outcome = await backend.ask(request);
 
@@ -3449,7 +3575,7 @@ describe('the ChatGPT session and the output schema of chatgpt-use', () => {
         timedOut: false,
       },
     ]);
-    const backend = createChatgptUseBackend({ runner });
+    const backend = createChatgptUseBackend({ runner, command: await programFile() });
 
     const outcome = await backend.ask(request);
 
@@ -3461,5 +3587,2076 @@ describe('the ChatGPT session and the output schema of chatgpt-use', () => {
     expect(outcome.failure.kind).toBe('rejected');
     expect(outcome.failure.upstreamKind).toBe('schema_error');
     expect(outcome.failure.submission).toBe('not_submitted');
+  });
+});
+
+describe('the round 18 fixes of the ChatGPT backend', () => {
+  afterEach(() => {
+    resetSharedRequestQueues();
+  });
+
+  it('reads a record that a closed schema forbids as the wrapper of the value', async () => {
+    // The schema forbids the keys it does not declare: a record that carries
+    // one is not the value itself — it is the wrapper around it. The value is
+    // read out of the wrapper key, and the answer of the model is not
+    // rewritten.
+    const schemaPath = await writeTempSchema({
+      type: 'object',
+      additionalProperties: false,
+      required: ['findings', 'decisions'],
+      properties: {
+        findings: { type: 'array' },
+        decisions: { type: 'array' },
+      },
+    });
+    const { runner } = fakeRunner([
+      {
+        code: 0,
+        stdout: completedValue({
+          findings: [],
+          decisions: [],
+          text: JSON.stringify({ findings: [], decisions: [] }),
+        }),
+        stderr: '',
+        timedOut: false,
+      },
+    ]);
+    const backend = createChatgptUseBackend({ runner, command: await programFile() });
+
+    const outcome = await backend.ask({ ...request, outputSchemaPath: schemaPath });
+
+    expect(outcome.ok).toBe(true);
+    if (!outcome.ok) return;
+    // The record carries a key the schema never named: it is the wrapper, and
+    // the value is the document under the wrapper key.
+    expect(outcome.value.structured).toEqual({ findings: [], decisions: [] });
+  });
+
+  it('refuses a record that carries a key a closed schema forbids', async () => {
+    // The record carries a key the schema never named and no wrapper key
+    // besides: it holds no value of the schema, and the answer is not usable.
+    const schemaPath = await writeTempSchema({
+      type: 'object',
+      additionalProperties: false,
+      required: ['ok'],
+      properties: { ok: { type: 'boolean' } },
+    });
+    const { runner } = fakeRunner([
+      {
+        code: 0,
+        stdout: completedValue({ ok: true, extra: 1 }),
+        stderr: '',
+        timedOut: false,
+      },
+    ]);
+    const backend = createChatgptUseBackend({ runner, command: await programFile() });
+
+    const outcome = await backend.ask({ ...request, outputSchemaPath: schemaPath });
+
+    expect(outcome.ok).toBe(false);
+    if (outcome.ok) return;
+    expect(outcome.failure.kind).toBe('invalid_output');
+  });
+
+  it('keeps a record that a closed schema allows', async () => {
+    // The other side of the same rule: a record that carries only the keys
+    // the schema declares is the value itself.
+    const schemaPath = await writeTempSchema({
+      type: 'object',
+      additionalProperties: false,
+      required: ['ok'],
+      properties: { ok: { type: 'boolean' } },
+    });
+    const { runner } = fakeRunner([
+      {
+        code: 0,
+        stdout: completedValue({ ok: true }),
+        stderr: '',
+        timedOut: false,
+      },
+    ]);
+    const backend = createChatgptUseBackend({ runner, command: await programFile() });
+
+    const outcome = await backend.ask({ ...request, outputSchemaPath: schemaPath });
+
+    expect(outcome.ok).toBe(true);
+    if (!outcome.ok) return;
+    expect(outcome.value.structured).toEqual({ ok: true });
+  });
+
+  it('keeps a branch of a group that names only a kind', async () => {
+    // A branch that declares only a kind is a branch: it is carried by every
+    // record of that kind, and a value it accepts is not refused.
+    const schemaPath = await writeTempSchema({
+      anyOf: [{ type: 'object' }, { required: ['ok'] }],
+    });
+    const { runner } = fakeRunner([
+      {
+        code: 0,
+        stdout: completedValue({}),
+        stderr: '',
+        timedOut: false,
+      },
+    ]);
+    const backend = createChatgptUseBackend({ runner, command: await programFile() });
+
+    const outcome = await backend.ask({ ...request, outputSchemaPath: schemaPath });
+
+    expect(outcome.ok).toBe(true);
+    if (!outcome.ok) return;
+    expect(outcome.value.structured).toEqual({});
+  });
+
+  it('refuses a request whose schema holds a composition without a branch', async () => {
+    // A composition without a branch is a constraint nothing satisfies: the
+    // request is refused before it is sent, and the CLI is never started.
+    const schemaPath = await writeTempSchema({ oneOf: [] });
+    const { runner, calls } = fakeRunner([]);
+    const backend = createChatgptUseBackend({ runner, command: await programFile() });
+
+    const outcome = await backend.ask({ ...request, outputSchemaPath: schemaPath });
+
+    expect(outcome.ok).toBe(false);
+    if (outcome.ok) return;
+    expect(outcome.failure.kind).toBe('rejected');
+    expect(outcome.failure.submission).toBe('not_submitted');
+    expect(calls).toHaveLength(0);
+  });
+
+  it('refuses a resume whose schema holds a composition without a branch', async () => {
+    const schemaPath = await writeTempSchema({ anyOf: [] });
+    const { runner, calls } = fakeRunner([]);
+    const backend = createChatgptUseBackend({ runner, command: await programFile() });
+
+    const outcome = await backend.resume({ ...request, outputSchemaPath: schemaPath });
+
+    expect(outcome.ok).toBe(false);
+    if (outcome.ok) return;
+    expect(outcome.failure.kind).toBe('rejected');
+    expect(outcome.failure.submission).toBe('not_submitted');
+    expect(calls).toHaveLength(0);
+  });
+
+  it('reports an unknown state of a request when the version of the CLI is not supported', async () => {
+    // The receipt is read in the envelope of the CLI: a version that is not
+    // supported is a receipt whose fields cannot be read, and the state of the
+    // request is unknown then — never `submitted`.
+    const { runner, calls } = fakeRunner(
+      [{ code: 0, stdout: 'chatgpt-use 0.0.9\n', stderr: '', timedOut: false }],
+      { probes: 'manual' },
+    );
+    const backend = createChatgptUseBackend({ runner, command: await programFile() });
+
+    const state = await backend.status('req-1');
+
+    expect(state.submission).toBe('unknown');
+    expect(calls.some((c) => c.args[0] === 'status')).toBe(false);
+  });
+
+  it('refuses a cancel without a session when the version of the CLI is not supported', async () => {
+    // The cancel reads the envelope of the CLI like every other operation: a
+    // cancel that is sent to an unknown program cancels nothing.
+    const { runner, calls } = fakeRunner(
+      [{ code: 0, stdout: 'chatgpt-use 0.0.9\n', stderr: '', timedOut: false }],
+      { probes: 'manual' },
+    );
+    const backend = createChatgptUseBackend({ runner, command: await programFile() });
+
+    const outcome = await backend.cancel('req-1');
+
+    expect(outcome.ok).toBe(false);
+    if (outcome.ok) return;
+    expect(outcome.failure.kind).toBe('rejected');
+    expect(outcome.failure.submission).toBe('not_submitted');
+    expect(calls.some((c) => c.args[0] === 'cancel')).toBe(false);
+  });
+
+  it('probes the version again when the program of the CLI is replaced', async () => {
+    // The version belongs to the program that was inspected: a CLI that was
+    // replaced in the meantime is a different program, and it is probed again.
+    const dir = await mkdtemp(path.join(os.tmpdir(), 'ten-x-chat-cli-'));
+    const file = path.join(dir, 'chatgpt-use');
+    await writeFile(file, '#!/bin/sh\necho "chatgpt-use 0.1.0"\n');
+    const versionCalls: string[][] = [];
+    const runner: ProcessRunner = {
+      run: async (_command, args) => {
+        if (args[0] === '--version') {
+          versionCalls.push(args);
+          return { code: 0, stdout: 'chatgpt-use 0.1.0\n', stderr: '', timedOut: false };
+        }
+        if (args[0] === 'ask' && args.includes('--help')) {
+          return {
+            code: 0,
+            stdout: helpFor('ask', ['--session', '--output-schema', '--json']),
+            stderr: '',
+            timedOut: false,
+          };
+        }
+        return { code: 0, stdout: completed('the answer'), stderr: '', timedOut: false };
+      },
+    };
+    const backend = createChatgptUseBackend({ runner, command: file });
+
+    const first = await backend.ask(request);
+    expect(first.ok).toBe(true);
+    expect(versionCalls).toHaveLength(1);
+
+    // The program is replaced: another file, another version.
+    await writeFile(file, '#!/bin/sh\necho "chatgpt-use 0.1.0 (rebuilt)"\n');
+
+    const second = await backend.ask(request);
+    expect(second.ok).toBe(true);
+    expect(versionCalls).toHaveLength(2);
+
+    await rm(dir, { recursive: true, force: true });
+  });
+});
+
+describe('the round 19 fixes of the ChatGPT backend', () => {
+  afterEach(() => {
+    resetSharedRequestQueues();
+  });
+
+  it('refuses a document under a wrapper key that misses a required key', async () => {
+    // The wrapper key holds a document that the schema forbids: the rule of
+    // the adapter is one rule — a record that the schema does not forbid is
+    // the value — and it holds for the document under a wrapper key as well.
+    // Before the fix the document was accepted because its kind was allowed.
+    const schemaPath = await writeTempSchema({
+      type: 'object',
+      additionalProperties: false,
+      required: ['ok'],
+      properties: { ok: { type: 'boolean' } },
+    });
+    const { runner } = fakeRunner([
+      {
+        code: 0,
+        stdout: JSON.stringify({
+          status: 'completed',
+          request_id: 'req-1',
+          conversation_id: 'conv-1',
+          result: { text: '{"other":1}' },
+        }),
+        stderr: '',
+        timedOut: false,
+      },
+    ]);
+    const backend = createChatgptUseBackend({ runner, command: await programFile() });
+
+    const outcome = await backend.ask({ ...request, outputSchemaPath: schemaPath });
+
+    expect(outcome.ok).toBe(false);
+    if (outcome.ok) return;
+    expect(outcome.failure.kind).toBe('invalid_output');
+    expect(outcome.failure.submission).toBe('submitted');
+  });
+
+  it('refuses a document under a wrapper key that carries a key a closed schema forbids', async () => {
+    // The same rule, another side of it: a closed schema forbids a key it does
+    // not declare, and the document under the wrapper key is judged by the
+    // whole rule — not by its kind alone.
+    const schemaPath = await writeTempSchema({
+      type: 'object',
+      additionalProperties: false,
+      required: ['ok'],
+      properties: { ok: { type: 'boolean' } },
+    });
+    const { runner } = fakeRunner([
+      {
+        code: 0,
+        stdout: JSON.stringify({
+          status: 'completed',
+          request_id: 'req-1',
+          conversation_id: 'conv-1',
+          result: { value: { ok: true, extra: 1 } },
+        }),
+        stderr: '',
+        timedOut: false,
+      },
+    ]);
+    const backend = createChatgptUseBackend({ runner, command: await programFile() });
+
+    const outcome = await backend.ask({ ...request, outputSchemaPath: schemaPath });
+
+    expect(outcome.ok).toBe(false);
+    if (outcome.ok) return;
+    expect(outcome.failure.kind).toBe('invalid_output');
+  });
+
+  it('runs the program it resolved from PATH and not the name of it', async () => {
+    // The program that answers and the program whose version was checked are
+    // one program: the backend resolves the name in `PATH` once and hands the
+    // file itself to the runner.
+    const dir = await mkdtemp(path.join(os.tmpdir(), 'ten-x-chat-path-'));
+    const file = path.join(dir, 'chatgpt-use');
+    await writeFile(file, '#!/bin/sh\nexit 0\n');
+    const previousPath = process.env.PATH;
+    process.env.PATH = dir;
+    try {
+      const { runner, calls } = fakeRunner([
+        { code: 0, stdout: completed('the answer'), stderr: '', timedOut: false },
+      ]);
+      const backend = createChatgptUseBackend({ runner, command: 'chatgpt-use' });
+
+      const outcome = await backend.ask(request);
+
+      expect(outcome.ok).toBe(true);
+      expect(calls[0]?.command).toBe(file);
+    } finally {
+      if (previousPath === undefined) delete process.env.PATH;
+      else process.env.PATH = previousPath;
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('checks the version of the program it runs', async () => {
+    // The probe of the version and the request go to the same file: the
+    // compatibility that was established is the compatibility of the program
+    // that answers.
+    const dir = await mkdtemp(path.join(os.tmpdir(), 'ten-x-chat-path-'));
+    const file = path.join(dir, 'chatgpt-use');
+    await writeFile(file, '#!/bin/sh\nexit 0\n');
+    const previousPath = process.env.PATH;
+    process.env.PATH = dir;
+    try {
+      const commands: string[] = [];
+      const runner: ProcessRunner = {
+        run: async (command, args) => {
+          commands.push(command);
+          if (args[0] === '--version') {
+            return { code: 0, stdout: 'chatgpt-use 0.1.0\n', stderr: '', timedOut: false };
+          }
+          if (args[0] === 'ask' && args.includes('--help')) {
+            return {
+              code: 0,
+              stdout: helpFor('ask', ['--session', '--output-schema', '--json']),
+              stderr: '',
+              timedOut: false,
+            };
+          }
+          return { code: 0, stdout: completed('the answer'), stderr: '', timedOut: false };
+        },
+      };
+      const backend = createChatgptUseBackend({ runner, command: 'chatgpt-use' });
+
+      const outcome = await backend.ask(request);
+
+      expect(outcome.ok).toBe(true);
+      expect(commands.length).toBeGreaterThan(1);
+      expect(new Set(commands)).toEqual(new Set([file]));
+    } finally {
+      if (previousPath === undefined) delete process.env.PATH;
+      else process.env.PATH = previousPath;
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('refuses a model that would be read as another flag', async () => {
+    // A value of an option is checked like every other value of an option: a
+    // value that starts with a dash would be read as another flag by the CLI.
+    const { runner, calls } = fakeRunner([]);
+    const backend = createChatgptUseBackend({ runner, command: await programFile() });
+
+    const outcome = await backend.ask({ ...request, model: '--busy' });
+
+    expect(outcome.ok).toBe(false);
+    if (outcome.ok) return;
+    expect(outcome.failure.kind).toBe('rejected');
+    expect(outcome.failure.submission).toBe('not_submitted');
+    expect(calls.some((call) => call.args[0] === 'ask')).toBe(false);
+  });
+
+  it('refuses a model that carries a control character', async () => {
+    const { runner, calls } = fakeRunner([]);
+    const backend = createChatgptUseBackend({ runner, command: await programFile() });
+
+    const outcome = await backend.ask({ ...request, model: 'gpt\n5' });
+
+    expect(outcome.ok).toBe(false);
+    if (outcome.ok) return;
+    expect(outcome.failure.kind).toBe('rejected');
+    expect(outcome.failure.submission).toBe('not_submitted');
+    expect(calls.some((call) => call.args[0] === 'ask')).toBe(false);
+  });
+
+  it('refuses an attachment that would be read as another flag', async () => {
+    // The path of an attachment is a value of an option as well: a path that
+    // starts with a dash is a flag for the CLI, not a file.
+    const { runner, calls } = fakeRunner([]);
+    const backend = createChatgptUseBackend({ runner, command: await programFile() });
+
+    const outcome = await backend.ask({ ...request, attachments: ['--busy'] });
+
+    expect(outcome.ok).toBe(false);
+    if (outcome.ok) return;
+    expect(outcome.failure.kind).toBe('rejected');
+    expect(outcome.failure.submission).toBe('not_submitted');
+    expect(calls.some((call) => call.args[0] === 'ask')).toBe(false);
+  });
+
+  it('refuses a resume whose model would be read as another flag', async () => {
+    const { runner, calls } = fakeRunner([]);
+    const backend = createChatgptUseBackend({ runner, command: await programFile() });
+
+    const outcome = await backend.resume({ ...request, model: '--busy' });
+
+    expect(outcome.ok).toBe(false);
+    if (outcome.ok) return;
+    expect(outcome.failure.kind).toBe('rejected');
+    expect(outcome.failure.submission).toBe('not_submitted');
+    expect(calls.some((call) => call.args[0] === 'resume')).toBe(false);
+  });
+
+  it('accepts a schema whose branch forbids nothing', async () => {
+    // `true` is a schema of JSON Schema that forbids nothing: the branch is
+    // carried by every value, and the request is sent.
+    const schemaPath = await writeTempSchema({ anyOf: [true] });
+    const { runner } = fakeRunner([
+      {
+        code: 0,
+        stdout: completedValue({ ok: true }),
+        stderr: '',
+        timedOut: false,
+      },
+    ]);
+    const backend = createChatgptUseBackend({ runner, command: await programFile() });
+
+    const outcome = await backend.ask({ ...request, outputSchemaPath: schemaPath });
+
+    expect(outcome.ok).toBe(true);
+    if (!outcome.ok) return;
+    expect(outcome.value.structured).toEqual({ ok: true });
+  });
+
+  it('refuses a schema whose branch accepts nothing', async () => {
+    // `false` is a schema of JSON Schema that accepts nothing: the schema is
+    // no schema the CLI can validate, and the request is refused before it is
+    // sent.
+    const schemaPath = await writeTempSchema({ anyOf: [false] });
+    const { runner, calls } = fakeRunner([]);
+    const backend = createChatgptUseBackend({ runner, command: await programFile() });
+
+    const outcome = await backend.ask({ ...request, outputSchemaPath: schemaPath });
+
+    expect(outcome.ok).toBe(false);
+    if (outcome.ok) return;
+    expect(outcome.failure.kind).toBe('rejected');
+    expect(outcome.failure.submission).toBe('not_submitted');
+    expect(calls).toHaveLength(0);
+  });
+
+  it('uses the answer of the probe of the program that replaced the old one', async () => {
+    // The version belongs to the program that was inspected: a CLI that was
+    // replaced in the meantime is a different program, it is probed again, and
+    // the answer of the new probe is the answer that counts.
+    const dir = await mkdtemp(path.join(os.tmpdir(), 'ten-x-chat-cli-'));
+    const file = path.join(dir, 'chatgpt-use');
+    await writeFile(file, 'the first program');
+    let version = 'chatgpt-use 0.1.0\n';
+    const versionCalls: string[] = [];
+    const runner: ProcessRunner = {
+      run: async (_command, args) => {
+        if (args[0] === '--version') {
+          versionCalls.push(args.join(' '));
+          return { code: 0, stdout: version, stderr: '', timedOut: false };
+        }
+        if (args[0] === 'ask' && args.includes('--help')) {
+          return {
+            code: 0,
+            stdout: helpFor('ask', ['--session', '--output-schema', '--json']),
+            stderr: '',
+            timedOut: false,
+          };
+        }
+        return { code: 0, stdout: completed('the answer'), stderr: '', timedOut: false };
+      },
+    };
+    const backend = createChatgptUseBackend({ runner, command: file });
+
+    const first = await backend.ask(request);
+    expect(first.ok).toBe(true);
+    expect(versionCalls).toHaveLength(1);
+
+    // The program is replaced by another one — another file, another version.
+    await writeFile(file, 'the second program, another version');
+    version = 'chatgpt-use 0.0.9\n';
+
+    const second = await backend.ask(request);
+
+    expect(second.ok).toBe(false);
+    if (second.ok) return;
+    expect(second.failure.kind).toBe('rejected');
+    expect(second.failure.submission).toBe('not_submitted');
+    expect(versionCalls).toHaveLength(2);
+
+    await rm(dir, { recursive: true, force: true });
+  });
+
+  it('refuses a resume whose version of the CLI is not supported', async () => {
+    // The version is checked for every operation: a resume that is sent to an
+    // unknown program continues nothing.
+    const { runner, calls } = fakeRunner(
+      [{ code: 0, stdout: 'chatgpt-use 0.0.9\n', stderr: '', timedOut: false }],
+      { probes: 'manual' },
+    );
+    const backend = createChatgptUseBackend({ runner, command: await programFile() });
+
+    const outcome = await backend.resume(request);
+
+    expect(outcome.ok).toBe(false);
+    if (outcome.ok) return;
+    expect(outcome.failure.kind).toBe('rejected');
+    expect(outcome.failure.submission).toBe('not_submitted');
+    expect(calls.some((call) => call.args[0] === 'resume')).toBe(false);
+  });
+
+  it('refuses the emergency cancel of an interrupted request when the program is not supported', async () => {
+    // The cancel of an interrupted request is sent to the program of the CLI:
+    // a program that is not supported any more cancels nothing, and the turn
+    // of the model keeps the account of ChatGPT against every other run.
+    const dir = await mkdtemp(path.join(os.tmpdir(), 'ten-x-chat-cli-'));
+    const file = path.join(dir, 'chatgpt-use');
+    await writeFile(file, 'the first program');
+    let version = 'chatgpt-use 0.1.0\n';
+    let release: (() => void) | undefined;
+    let started: (() => void) | undefined;
+    const held = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const askStarted = new Promise<void>((resolve) => {
+      started = resolve;
+    });
+    const calls: string[][] = [];
+    const runner: ProcessRunner = {
+      run: async (_command, args) => {
+        if (args[0] === '--version') {
+          return { code: 0, stdout: version, stderr: '', timedOut: false };
+        }
+        if (args[0] === 'ask' && args.includes('--help')) {
+          return {
+            code: 0,
+            stdout: helpFor('ask', ['--session', '--output-schema', '--json']),
+            stderr: '',
+            timedOut: false,
+          };
+        }
+        calls.push(args);
+        if (args[0] === 'ask') {
+          started?.();
+          await held;
+        }
+        return { code: 0, stdout: completed('the answer'), stderr: '', timedOut: false };
+      },
+    };
+    const backend = createChatgptUseBackend({ runner, command: file });
+    const controller = new AbortController();
+
+    const pending = backend.ask({ ...request, signal: controller.signal });
+    await askStarted;
+    // The program of the CLI is replaced by one that is not supported.
+    await writeFile(file, 'the second program, another version');
+    version = 'chatgpt-use 0.0.9\n';
+    controller.abort();
+    release?.();
+    const outcome = await pending;
+
+    expect(outcome.ok).toBe(false);
+    // The cancel was not sent to a program that cannot cancel anything.
+    expect(calls.some((args) => args[0] === 'cancel')).toBe(false);
+
+    await rm(dir, { recursive: true, force: true });
+  });
+});
+
+describe('the round 20 fixes of the ChatGPT backend', () => {
+  afterEach(() => {
+    resetSharedRequestQueues();
+  });
+
+  it('starts the program through the descriptor of the file it inspected', async () => {
+    // The program of the CLI is bound to the file that was opened: the runner
+    // receives the descriptor of that file, so the child starts the file it
+    // holds and not the name that points at it. A program that is replaced at
+    // its path between the inspection and the start does not run.
+    const dir = await mkdtemp(path.join(os.tmpdir(), 'ten-x-chat-program-'));
+    const file = path.join(dir, 'chatgpt-use');
+    await writeFile(file, 'the program of the CLI');
+    const descriptors: number[] = [];
+    // The descriptor lives as long as the operation, so the file it holds is
+    // read while the operation runs.
+    let held = '';
+    const runner: ProcessRunner = {
+      run: async (_command, args, options) => {
+        if (options?.execFd !== undefined) {
+          descriptors.push(options.execFd);
+          if (held === '') held = await readFile(`/proc/self/fd/${options.execFd}`, 'utf8');
+        }
+        if (isProbe(args)) return probeAnswer(args);
+        return { code: 0, stdout: completed('the answer'), stderr: '', timedOut: false };
+      },
+    };
+    const backend = createChatgptUseBackend({ runner, command: file });
+
+    const outcome = await backend.ask(request);
+
+    expect(outcome.ok).toBe(true);
+    expect(descriptors.length).toBeGreaterThan(0);
+    // The descriptor holds the file the backend inspected.
+    expect(held).toBe('the program of the CLI');
+    await rm(dir, { recursive: true, force: true });
+  });
+
+  it('accepts a schema whose branch accepts nothing beside a branch it can satisfy', async () => {
+    // `false` is a branch that no value carries: it is no branch of the group.
+    // It does not make the group impossible either — a group that holds a
+    // branch that can be satisfied beside it is still satisfiable, and such a
+    // schema is a schema the CLI can validate.
+    const schemaPath = await writeTempSchema({
+      anyOf: [false, { type: 'object', required: ['ok'], properties: { ok: { type: 'boolean' } } }],
+    });
+    const { runner, calls } = fakeRunner([
+      { code: 0, stdout: completedValue({ ok: true }), stderr: '', timedOut: false },
+    ]);
+    const backend = createChatgptUseBackend({ runner, command: await programFile() });
+
+    const outcome = await backend.ask({ ...request, outputSchemaPath: schemaPath });
+
+    expect(outcome.ok).toBe(true);
+    if (!outcome.ok) return;
+    expect(outcome.value.structured).toEqual({ ok: true });
+    expect(calls.some((call) => call.args[0] === 'ask')).toBe(true);
+  });
+
+  it('refuses a project name that the CLI would read as another option', async () => {
+    // The name of a project is a value of an option as well: it is read from
+    // the configuration of the CLI, and a name that starts with a dash would
+    // be read as another flag. It is refused before any process starts.
+    const dir = await mkdtemp(path.join(os.tmpdir(), 'ten-x-chat-projects-'));
+    const projectsPath = path.join(dir, 'projects.json');
+    await writeFile(projectsPath, JSON.stringify({ '-help': 'g-p-1' }));
+    const { runner, calls } = fakeRunner([]);
+    const backend = createChatgptUseBackend({ runner, projectsPath, command: await programFile() });
+
+    const outcome = await backend.ask({ ...request, chatgptProject: '-help' });
+
+    expect(outcome.ok).toBe(false);
+    if (outcome.ok) return;
+    expect(outcome.failure.kind).toBe('rejected');
+    expect(outcome.failure.submission).toBe('not_submitted');
+    expect(calls).toHaveLength(0);
+    await rm(dir, { recursive: true, force: true });
+  });
+
+  it('reads the help of the program that replaced the old one', async () => {
+    // The help belongs to the program it was read from: a CLI that was
+    // replaced advertises the flags of another CLI, and the cached help of
+    // the old one must not be used for it.
+    const dir = await mkdtemp(path.join(os.tmpdir(), 'ten-x-chat-program-'));
+    const file = path.join(dir, 'chatgpt-use');
+    await writeFile(file, 'the first program');
+    const helpCalls: string[] = [];
+    const runner: ProcessRunner = {
+      run: async (_command, args) => {
+        if (args[0] === '--version') {
+          return { code: 0, stdout: 'chatgpt-use 0.1.0\n', stderr: '', timedOut: false };
+        }
+        if (args[1] === '--help') {
+          helpCalls.push(args[0]);
+          return {
+            code: 0,
+            stdout: helpFor(args[0], ['--session', '--output-schema', '--json']),
+            stderr: '',
+            timedOut: false,
+          };
+        }
+        return { code: 0, stdout: completed('the answer'), stderr: '', timedOut: false };
+      },
+    };
+    const backend = createChatgptUseBackend({ runner, command: file });
+
+    // The request names a flag of the CLI, so the help is read.
+    await backend.ask({ ...request, chatgptSession: 'session-a' });
+    expect(helpCalls).toEqual(['ask']);
+
+    // The program is replaced by another file — a new inode behind the same
+    // path.
+    const other = path.join(dir, 'other');
+    await writeFile(other, 'the second program');
+    await rename(other, file);
+
+    await backend.ask({ ...request, requestId: 'req-2', chatgptSession: 'session-a' });
+    expect(helpCalls).toEqual(['ask', 'ask']);
+    await rm(dir, { recursive: true, force: true });
+  });
+
+  it('runs one turn of the account at a time, whatever the session names', async () => {
+    // The concurrency of ChatGPT is 1 for the account: two requests of two
+    // sessions of one backend must not run at the same time. The session
+    // isolates the tab, not the turn.
+    let active = 0;
+    let maxActive = 0;
+    let release: (() => void) | undefined;
+    const held = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const runner: ProcessRunner = {
+      run: async (_command, args) => {
+        if (isProbe(args)) return probeAnswer(args);
+        const id = args[args.indexOf('--request-id') + 1] ?? 'req-1';
+        active += 1;
+        maxActive = Math.max(maxActive, active);
+        if (id === 'req-1') await held;
+        active -= 1;
+        return { code: 0, stdout: completed('ok', id), stderr: '', timedOut: false };
+      },
+    };
+    const backend = createChatgptUseBackend({ runner, command: await programFile() });
+    const account = getSharedRequestQueue(CHATGPT_USE_ACCOUNT_KEY);
+
+    const first = backend.ask({ ...request, chatgptSession: 'session-a' });
+    const second = backend.ask({ ...request, requestId: 'req-2', chatgptSession: 'session-b' });
+    // The second turn waits for the slot of the account.
+    await until(() => account.waiting === 1);
+    release?.();
+    const [one, two] = await Promise.all([first, second]);
+
+    expect(one.ok).toBe(true);
+    expect(two.ok).toBe(true);
+    expect(maxActive).toBe(1);
+  });
+
+  it('sees the replacement of the program even when the file keeps its size and its time', async () => {
+    // The identity of the program is the file itself: the inode is what tells
+    // an atomic replacement from the file that was there before. A
+    // replacement that keeps the size and the modification time of the old
+    // file is still another file, and the CLI is probed again.
+    const dir = await mkdtemp(path.join(os.tmpdir(), 'ten-x-chat-program-'));
+    const file = path.join(dir, 'chatgpt-use');
+    await writeFile(file, 'the first program');
+    // A round moment: the replacement keeps it exactly.
+    const moment = new Date(1_700_000_000_000);
+    await utimes(file, moment, moment);
+    let version = 'chatgpt-use 0.1.0\n';
+    const runner: ProcessRunner = {
+      run: async (_command, args) => {
+        if (args[0] === '--version') {
+          return { code: 0, stdout: version, stderr: '', timedOut: false };
+        }
+        if (args[1] === '--help') {
+          return {
+            code: 0,
+            stdout: helpFor('ask', ['--session', '--output-schema', '--json']),
+            stderr: '',
+            timedOut: false,
+          };
+        }
+        return { code: 0, stdout: completed('ok'), stderr: '', timedOut: false };
+      },
+    };
+    const backend = createChatgptUseBackend({ runner, command: file });
+
+    expect((await backend.ask(request)).ok).toBe(true);
+
+    // Another file of the same size and of the same moment, put at the path
+    // of the program by an atomic rename.
+    const other = path.join(dir, 'other');
+    await writeFile(other, 'the first program');
+    await utimes(other, moment, moment);
+    const original = await stat(file);
+    const replacement = await stat(other);
+    expect(replacement.size).toBe(original.size);
+    expect(replacement.mtimeMs).toBe(original.mtimeMs);
+    expect(replacement.ino).not.toBe(original.ino);
+    await rename(other, file);
+    version = 'chatgpt-use 0.0.9\n';
+
+    const outcome = await backend.ask({ ...request, requestId: 'req-2' });
+
+    expect(outcome.ok).toBe(false);
+    if (outcome.ok) return;
+    expect(outcome.failure.kind).toBe('rejected');
+    expect(outcome.failure.message).toContain('0.0.9');
+    await rm(dir, { recursive: true, force: true });
+  });
+});
+
+describe('the round 21 fixes of the ChatGPT backend', () => {
+  afterEach(() => {
+    resetSharedRequestQueues();
+  });
+
+  it('refuses a program of the CLI that cannot be opened', async () => {
+    // A program that is executable but not readable would be started by its
+    // path, and the file that answers would not be the file that was
+    // inspected. The operation is refused instead of being run against a
+    // program nobody checked.
+    if (typeof process.getuid === 'function' && process.getuid() === 0) return;
+    const dir = await mkdtemp(path.join(os.tmpdir(), 'ten-x-chat-program-'));
+    const file = path.join(dir, 'chatgpt-use');
+    await writeFile(file, 'the program of the CLI');
+    await chmod(file, 0o111);
+    let started = 0;
+    const runner: ProcessRunner = {
+      run: async () => {
+        started += 1;
+        return { code: 0, stdout: '', stderr: '', timedOut: false };
+      },
+    };
+    const backend = createChatgptUseBackend({ runner, command: file });
+
+    const outcome = await backend.ask(request);
+
+    expect(outcome.ok).toBe(false);
+    if (outcome.ok) return;
+    expect(outcome.failure.kind).toBe('unavailable');
+    expect(outcome.failure.submission).toBe('not_submitted');
+    // No process of the CLI was started at all.
+    expect(started).toBe(0);
+    await chmod(file, 0o600).catch(() => undefined);
+    await rm(dir, { recursive: true, force: true });
+  });
+
+  it('refuses a program of the CLI that was changed while it was inspected', async () => {
+    // The descriptor pins the inode of the program, not its contents: a
+    // program that is written in place keeps its inode, its size and even its
+    // modification time. The contents are what tell the two apart, and a
+    // program that changed is not run.
+    const dir = await mkdtemp(path.join(os.tmpdir(), 'ten-x-chat-program-'));
+    const file = path.join(dir, 'chatgpt-use');
+    await writeFile(file, 'the first program');
+    // A round moment: the change keeps it exactly.
+    const moment = new Date(1_700_000_000_000);
+    await utimes(file, moment, moment);
+    let changed = false;
+    const runner: ProcessRunner = {
+      run: async (_command, args) => {
+        if (isProbe(args)) {
+          if (args[0] === 'ask' && args[1] === '--help') {
+            // The program is changed in place between the probes and the run.
+            await writeFile(file, 'the other program');
+            await utimes(file, moment, moment);
+            changed = true;
+          }
+          return probeAnswer(args);
+        }
+        return { code: 0, stdout: completed('the answer'), stderr: '', timedOut: false };
+      },
+    };
+    const backend = createChatgptUseBackend({ runner, command: file });
+
+    const outcome = await backend.ask({ ...request, chatgptSession: 'session-a' });
+
+    expect(changed).toBe(true);
+    expect(outcome.ok).toBe(false);
+    if (outcome.ok) return;
+    expect(outcome.failure.kind).toBe('rejected');
+    expect(outcome.failure.submission).toBe('not_submitted');
+    await rm(dir, { recursive: true, force: true });
+  });
+
+  it('does not trust the answer of a program that was changed while it answered', async () => {
+    // The program is changed while the run is going: the answer that came is
+    // the answer of a program nobody checked, and it is not trusted.
+    const dir = await mkdtemp(path.join(os.tmpdir(), 'ten-x-chat-program-'));
+    const file = path.join(dir, 'chatgpt-use');
+    await writeFile(file, 'the first program');
+    const moment = new Date(1_700_000_000_000);
+    await utimes(file, moment, moment);
+    const runner: ProcessRunner = {
+      run: async (_command, args) => {
+        if (isProbe(args)) return probeAnswer(args);
+        await writeFile(file, 'the other program');
+        await utimes(file, moment, moment);
+        return { code: 0, stdout: completed('the answer'), stderr: '', timedOut: false };
+      },
+    };
+    const backend = createChatgptUseBackend({ runner, command: file });
+
+    const outcome = await backend.ask(request);
+
+    expect(outcome.ok).toBe(false);
+    if (outcome.ok) return;
+    expect(outcome.failure.kind).toBe('invalid_output');
+    // The run started, but whether its request reached ChatGPT is not
+    // something the adapter can read from a program it does not trust: the
+    // submission is `unknown`, and a caller must not resubmit it.
+    expect(outcome.failure.submission).toBe('unknown');
+    await rm(dir, { recursive: true, force: true });
+  });
+
+  it('checks the version and reads the receipt of one program', async () => {
+    // The check of the version and the read of the receipt share one program:
+    // a CLI that is replaced between them is not run at all — the file that
+    // answers is the file whose version was checked.
+    const dir = await mkdtemp(path.join(os.tmpdir(), 'ten-x-chat-program-'));
+    const file = path.join(dir, 'chatgpt-use');
+    await writeFile(file, 'the first program');
+    const other = path.join(dir, 'other');
+    await writeFile(other, 'the second program');
+    const held: string[] = [];
+    const runner: ProcessRunner = {
+      run: async (_command, args, options) => {
+        if (options?.execFd !== undefined) {
+          held.push(await readFile(`/proc/self/fd/${options.execFd}`, 'utf8'));
+        }
+        if (args[0] === '--version') {
+          // The program is replaced while its version is checked.
+          await rename(other, file);
+          return { code: 0, stdout: 'chatgpt-use 0.1.0\n', stderr: '', timedOut: false };
+        }
+        return {
+          code: 0,
+          stdout: JSON.stringify({ request_id: 'req-1', submitted: 'yes', state: 'completed' }),
+          stderr: '',
+          timedOut: false,
+        };
+      },
+    };
+    const backend = createChatgptUseBackend({ runner, command: file });
+
+    const receipt = await backend.status('req-1');
+
+    expect(receipt.submission).toBe('submitted');
+    // Every process of the operation started the file that was checked.
+    expect(held.length).toBeGreaterThan(1);
+    expect(held.every((content) => content === 'the first program')).toBe(true);
+    await rm(dir, { recursive: true, force: true });
+  });
+
+  it('refuses a schema that forbids every value', async () => {
+    // A part of a conjunction that forbids every value forbids every value
+    // of the whole schema: no answer can carry it, and the turn of the model
+    // is not spent on it.
+    const schemaPath = await writeTempSchema({ type: 'object', allOf: [false] });
+    const { runner, calls } = fakeRunner([]);
+    const backend = createChatgptUseBackend({ runner, command: await programFile() });
+
+    const outcome = await backend.ask({ ...request, outputSchemaPath: schemaPath });
+
+    expect(outcome.ok).toBe(false);
+    if (outcome.ok) return;
+    expect(outcome.failure.kind).toBe('rejected');
+    expect(outcome.failure.submission).toBe('not_submitted');
+    expect(calls).toHaveLength(0);
+  });
+
+  it('refuses a schema whose required property carries an impossible composition', async () => {
+    // A required property has to be there: a property whose schema forbids
+    // every value makes the whole schema impossible.
+    const schemaPath = await writeTempSchema({
+      type: 'object',
+      required: ['ok'],
+      properties: { ok: { oneOf: [] } },
+    });
+    const { runner, calls } = fakeRunner([]);
+    const backend = createChatgptUseBackend({ runner, command: await programFile() });
+
+    const outcome = await backend.ask({ ...request, outputSchemaPath: schemaPath });
+
+    expect(outcome.ok).toBe(false);
+    if (outcome.ok) return;
+    expect(outcome.failure.kind).toBe('rejected');
+    expect(outcome.failure.submission).toBe('not_submitted');
+    expect(calls).toHaveLength(0);
+  });
+
+  it('accepts a schema whose optional property carries an impossible composition', async () => {
+    // A property the schema does not require may be left out: a schema that
+    // forbids it is not a schema nobody can satisfy.
+    const schemaPath = await writeTempSchema({
+      type: 'object',
+      properties: { ok: { type: 'boolean' }, note: { oneOf: [] } },
+    });
+    const { runner } = fakeRunner([
+      { code: 0, stdout: completedValue({ ok: true }), stderr: '', timedOut: false },
+    ]);
+    const backend = createChatgptUseBackend({ runner, command: await programFile() });
+
+    const outcome = await backend.ask({ ...request, outputSchemaPath: schemaPath });
+
+    expect(outcome.ok).toBe(true);
+  });
+});
+
+describe('the round 23 fixes of the ChatGPT backend', () => {
+  afterEach(() => {
+    resetSharedRequestQueues();
+  });
+
+  /** A real program of the CLI in a private directory. */
+  async function programIn(dir: string, name = 'chatgpt-use'): Promise<string> {
+    const file = path.join(dir, name);
+    await writeFile(file, '#!/bin/sh\necho "chatgpt-use 0.1.0"\n');
+    return file;
+  }
+
+  it('refuses a program of the CLI that is not there', async () => {
+    // A program that is not there is not run by its path: a file that appears
+    // at that path afterwards would be started without ever being inspected.
+    const dir = await mkdtemp(path.join(os.tmpdir(), 'ten-x-chat-missing-'));
+    const file = path.join(dir, 'chatgpt-use');
+    let started = 0;
+    const runner: ProcessRunner = {
+      run: async () => {
+        started += 1;
+        return { code: 0, stdout: '', stderr: '', timedOut: false };
+      },
+    };
+    const backend = createChatgptUseBackend({ runner, command: file });
+
+    try {
+      const outcome = await backend.ask(request);
+
+      expect(outcome.ok).toBe(false);
+      if (outcome.ok) return;
+      expect(outcome.failure.kind).toBe('unavailable');
+      expect(outcome.failure.submission).toBe('not_submitted');
+      // Nothing was started against a program nobody inspected.
+      expect(started).toBe(0);
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('refuses a resume from a program of the CLI that is not there', async () => {
+    // The refusal of the program is the refusal of every operation, not of
+    // `ask` alone: a resume is a read of a reply, and it is still a read from
+    // a program that has to be the one that was inspected.
+    const dir = await mkdtemp(path.join(os.tmpdir(), 'ten-x-chat-missing-'));
+    const file = path.join(dir, 'chatgpt-use');
+    let started = 0;
+    const runner: ProcessRunner = {
+      run: async () => {
+        started += 1;
+        return { code: 0, stdout: '', stderr: '', timedOut: false };
+      },
+    };
+    const backend = createChatgptUseBackend({ runner, command: file });
+
+    try {
+      const outcome = await backend.resume({ ...request, chatgptSession: 'session-a' });
+
+      expect(outcome.ok).toBe(false);
+      if (outcome.ok) return;
+      expect(outcome.failure.kind).toBe('unavailable');
+      expect(outcome.failure.submission).toBe('not_submitted');
+      expect(started).toBe(0);
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('does not trust a resume from a program that was changed while it answered', async () => {
+    // The rule of the round is one rule for every operation: a program that
+    // was changed while it answered does not answer the question the caller
+    // asked, and a resume is no exception.
+    const dir = await mkdtemp(path.join(os.tmpdir(), 'ten-x-chat-resume-'));
+    const file = await programIn(dir);
+    const runner: ProcessRunner = {
+      run: async (_command, args) => {
+        if (isProbe(args)) return probeAnswer(args);
+        // The program is written in place while the resume waits for the
+        // reply: the inode stays the same, and only its contents change.
+        await writeFile(file, '#!/bin/sh\necho "chatgpt-use 0.1.0 changed"\n');
+        return { code: 0, stdout: completed('the answer'), stderr: '', timedOut: false };
+      },
+    };
+    const backend = createChatgptUseBackend({ runner, command: file });
+
+    try {
+      const outcome = await backend.resume({ ...request, chatgptSession: 'session-a' });
+
+      expect(outcome.ok).toBe(false);
+      if (outcome.ok) return;
+      expect(outcome.failure.kind).toBe('invalid_output');
+      expect(outcome.failure.submission).toBe('unknown');
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('does not read a receipt from a program that was changed while it answered', async () => {
+    // A receipt read by a program that changed under the read says nothing
+    // about the request: the state of the request is unknown, never submitted.
+    const dir = await mkdtemp(path.join(os.tmpdir(), 'ten-x-chat-status-'));
+    const file = await programIn(dir);
+    const runner: ProcessRunner = {
+      run: async (_command, args) => {
+        if (isProbe(args)) return probeAnswer(args);
+        // Written in place: the inode stays, the contents change.
+        await writeFile(file, '#!/bin/sh\necho "chatgpt-use 0.1.0 changed"\n');
+        return {
+          code: 0,
+          stdout: JSON.stringify({ request_id: 'req-1', submitted: 'yes', state: 'completed' }),
+          stderr: '',
+          timedOut: false,
+        };
+      },
+    };
+    const backend = createChatgptUseBackend({ runner, command: file });
+
+    try {
+      const receipt = await backend.status('req-1');
+
+      expect(receipt.submission).toBe('unknown');
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('does not trust a cancel from a program that was changed while it answered', async () => {
+    // A cancel that a changed program reports is a cancel nobody established.
+    const dir = await mkdtemp(path.join(os.tmpdir(), 'ten-x-chat-cancel-'));
+    const file = await programIn(dir);
+    const runner: ProcessRunner = {
+      run: async (_command, args) => {
+        if (isProbe(args)) return probeAnswer(args);
+        // Written in place: the inode stays, the contents change.
+        await writeFile(file, '#!/bin/sh\necho "chatgpt-use 0.1.0 changed"\n');
+        return { code: 0, stdout: '', stderr: '', timedOut: false };
+      },
+    };
+    const backend = createChatgptUseBackend({ runner, command: file });
+
+    try {
+      const outcome = await backend.cancel('req-1', { chatgptSession: 'session-a' });
+
+      expect(outcome.ok).toBe(false);
+      if (outcome.ok) return;
+      expect(outcome.failure.kind).toBe('invalid_output');
+      expect(outcome.failure.submission).toBe('unknown');
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('says that an emergency cancel was not established', async () => {
+    // The emergency cancel is best-effort, but it is not silent: when the
+    // cancel cannot be established, the failure of the cancelled request says
+    // so instead of reporting a cancel that did not happen.
+    const dir = await mkdtemp(path.join(os.tmpdir(), 'ten-x-chat-emergency-'));
+    const file = await programIn(dir);
+    let cancelled = false;
+    let askStarted: (() => void) | undefined;
+    const started = new Promise<void>((resolve) => {
+      askStarted = resolve;
+    });
+    const runner: ProcessRunner = {
+      run: async (_command, args, options) => {
+        if (isProbe(args)) return probeAnswer(args);
+        if (args[0] === 'cancel') {
+          // The program is written in place while the cancel answers: the
+          // inode stays, and the cancel is not established.
+          cancelled = true;
+          await writeFile(file, '#!/bin/sh\necho "chatgpt-use 0.1.0 changed"\n');
+          return { code: 0, stdout: '', stderr: '', timedOut: false };
+        }
+        askStarted?.();
+        // The turn of the model runs until the abort of the request. The runner
+        // of the process reports a cancelled run the way the real one does: the
+        // process started and was killed, so the report is `cancelled`.
+        return new Promise<ProcessResult>((resolve) => {
+          options?.signal?.addEventListener(
+            'abort',
+            () =>
+              resolve({
+                code: null,
+                stdout: '',
+                stderr: 'aborted',
+                timedOut: false,
+                cancelled: true,
+              }),
+            { once: true },
+          );
+        });
+      },
+    };
+    const backend = createChatgptUseBackend({ runner, command: file });
+    const controller = new AbortController();
+    const pending = backend.ask({
+      ...request,
+      chatgptSession: 'session-a',
+      signal: controller.signal,
+      timeoutMs: 60_000,
+    });
+    await started;
+    controller.abort();
+
+    try {
+      const outcome = await pending;
+
+      expect(outcome.ok).toBe(false);
+      if (outcome.ok) return;
+      expect(outcome.failure.kind).toBe('cancelled');
+      expect(outcome.failure.message).toContain('was not established');
+      // The request did reach the model and the cancel that was supposed to
+      // stop it is not established: the state is `submitted`, the strongest
+      // and the most dangerous of the three — a caller must not resubmit it.
+      expect(outcome.failure.submission).toBe('submitted');
+      // The cancel itself was attempted; its answer is what is not trusted.
+      expect(cancelled).toBe(true);
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('refuses a schema that forbids every value inside a nested composition', async () => {
+    // The rule holds through the branch of the interpreter that does not read
+    // a nested composition: such a schema has no shape, and a schema nobody
+    // can satisfy is still a schema nobody can satisfy.
+    const schemaPath = await writeTempSchema({
+      allOf: [{ oneOf: [{ type: 'object' }, { type: 'string' }] }],
+      required: ['ok'],
+      properties: { ok: { oneOf: [] } },
+    });
+    const { runner, calls } = fakeRunner([
+      { code: 0, stdout: completedValue({ ok: true }), stderr: '', timedOut: false },
+    ]);
+    const backend = createChatgptUseBackend({ runner, command: await programFile() });
+
+    const outcome = await backend.ask({ ...request, outputSchemaPath: schemaPath });
+
+    expect(outcome.ok).toBe(false);
+    if (outcome.ok) return;
+    expect(outcome.failure.kind).toBe('rejected');
+    expect(outcome.failure.submission).toBe('not_submitted');
+    expect(calls.filter((call) => call.args[0] === 'ask')).toHaveLength(0);
+  });
+
+  it('passes the schema of an accepted request and keeps its structured value', async () => {
+    // The positive control of the impossible-schema rule: a schema an answer
+    // can carry is sent, and the validated value is the value of the answer.
+    const schemaPath = await writeTempSchema({
+      type: 'object',
+      properties: { ok: { type: 'boolean' }, note: { oneOf: [] } },
+    });
+    const { runner, calls } = fakeRunner([
+      { code: 0, stdout: completedValue({ ok: true }), stderr: '', timedOut: false },
+    ]);
+    const backend = createChatgptUseBackend({ runner, command: await programFile() });
+
+    const outcome = await backend.ask({ ...request, outputSchemaPath: schemaPath });
+
+    expect(outcome.ok).toBe(true);
+    if (!outcome.ok) return;
+    expect(outcome.value.structured).toEqual({ ok: true });
+    const asks = calls.filter((call) => call.args[0] === 'ask');
+    expect(asks).toHaveLength(1);
+    expect(asks[0]?.args[asks[0].args.indexOf('--output-schema') + 1]).toBe(schemaPath);
+  });
+});
+
+describe('the round 24 fixes of the ChatGPT backend', () => {
+  afterEach(() => {
+    resetSharedRequestQueues();
+  });
+
+  it('inspects the program between the probe of the version and the run', async () => {
+    // The check of the contents sits as close to the start of the child as the
+    // adapter can put it — after the probe of the version, not before it. A
+    // check that is skipped because an earlier probe already passed would
+    // widen the window between the last check and the `execve` to the whole of
+    // that probe, and a program written in place in that window would answer.
+    const dir = await mkdtemp(path.join(os.tmpdir(), 'ten-x-chat-window-'));
+    const file = path.join(dir, 'chatgpt-use');
+    await writeFile(file, '#!/bin/sh\necho "chatgpt-use 0.1.0"\n');
+    let asked = 0;
+    const runner: ProcessRunner = {
+      run: async (_command, args) => {
+        if (args[0] === '--version') {
+          // The program is written in place while its version is checked: the
+          // probe passed, and the program that is about to answer is not the
+          // program that was checked.
+          await writeFile(file, '#!/bin/sh\necho "chatgpt-use 0.1.0 changed"\n');
+          return { code: 0, stdout: 'chatgpt-use 0.1.0\n', stderr: '', timedOut: false };
+        }
+        if (isProbe(args)) return probeAnswer(args);
+        asked += 1;
+        return { code: 0, stdout: completed('the answer'), stderr: '', timedOut: false };
+      },
+    };
+    const backend = createChatgptUseBackend({ runner, command: file });
+
+    try {
+      const outcome = await backend.ask(request);
+
+      expect(outcome.ok).toBe(false);
+      if (outcome.ok) return;
+      expect(outcome.failure.kind).toBe('rejected');
+      expect(outcome.failure.submission).toBe('not_submitted');
+      // The changed program never received the request.
+      expect(asked).toBe(0);
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('the round 25 fixes of the ChatGPT backend', () => {
+  afterEach(() => {
+    resetSharedRequestQueues();
+  });
+
+  it('refuses a closed schema that requires a key it does not declare', async () => {
+    // A closed schema forbids every key it does not declare. A required
+    // property it does not declare is a key that has to be there and cannot be
+    // there: no answer can carry such a schema, and the request is refused
+    // before the turn of the model is spent.
+    const schemaPath = await writeTempSchema({
+      type: 'object',
+      additionalProperties: false,
+      required: ['result'],
+    });
+    const { runner, calls } = fakeRunner([
+      { code: 0, stdout: completedValue({ ok: true }), stderr: '', timedOut: false },
+    ]);
+    const backend = createChatgptUseBackend({ runner, command: await programFile() });
+
+    const outcome = await backend.ask({ ...request, outputSchemaPath: schemaPath });
+
+    expect(outcome.ok).toBe(false);
+    if (outcome.ok) return;
+    expect(outcome.failure.kind).toBe('rejected');
+    expect(outcome.failure.submission).toBe('not_submitted');
+    expect(calls.filter((call) => call.args[0] === 'ask')).toHaveLength(0);
+  });
+
+  it('still sends a schema that requires an undeclared key beside declared ones', async () => {
+    // An open schema declares nothing about a key it does not name, so a
+    // required key it does not name is not a key the schema forbids.
+    const schemaPath = await writeTempSchema({
+      type: 'object',
+      required: ['ok'],
+    });
+    const { runner, calls } = fakeRunner([
+      { code: 0, stdout: completedValue({ ok: true }), stderr: '', timedOut: false },
+    ]);
+    const backend = createChatgptUseBackend({ runner, command: await programFile() });
+
+    const outcome = await backend.ask({ ...request, outputSchemaPath: schemaPath });
+
+    expect(outcome.ok).toBe(true);
+    expect(calls.filter((call) => call.args[0] === 'ask')).toHaveLength(1);
+  });
+
+  it('still sends a closed schema whose required key is declared', async () => {
+    // The positive control: a closed schema whose required key it declares is
+    // a schema an answer can carry, and it is sent.
+    const schemaPath = await writeTempSchema({
+      type: 'object',
+      additionalProperties: false,
+      required: ['ok'],
+      properties: { ok: { type: 'boolean' } },
+    });
+    const { runner, calls } = fakeRunner([
+      { code: 0, stdout: completedValue({ ok: true }), stderr: '', timedOut: false },
+    ]);
+    const backend = createChatgptUseBackend({ runner, command: await programFile() });
+
+    const outcome = await backend.ask({ ...request, outputSchemaPath: schemaPath });
+
+    expect(outcome.ok).toBe(true);
+    if (!outcome.ok) return;
+    expect(outcome.value.structured).toEqual({ ok: true });
+    expect(calls.filter((call) => call.args[0] === 'ask')).toHaveLength(1);
+  });
+});
+
+describe('the abort of a queued request', () => {
+  afterEach(() => {
+    resetSharedRequestQueues();
+  });
+
+  it('keeps the unknown submission of a request whose backend did not establish it', async () => {
+    // The queue rewrites the outcome of an aborted request into `cancelled`. It
+    // rewrites the kind, never the state of the request: a backend that could
+    // not establish that the request reached the model leaves it `unknown`, and
+    // the queue must not upgrade it to `submitted` — that would tell a caller
+    // the request was sent when nobody knows it was.
+    const queue = createRequestQueue(1);
+    const controller = new AbortController();
+    let started: (() => void) | undefined;
+    const running = new Promise<void>((resolve) => {
+      started = resolve;
+    });
+    const pending = queue.enqueue(
+      { requestId: 'req-1', prompt: 'hello', signal: controller.signal },
+      async () => {
+        started?.();
+        // The backend answers with a failure whose state it did not establish.
+        await new Promise((resolve) => setTimeout(resolve, 5));
+        return {
+          ok: false as const,
+          failure: {
+            kind: 'invalid_output' as const,
+            message: 'the answer of the CLI is not usable',
+            submission: 'unknown' as const,
+          },
+        };
+      },
+      { onActiveAbort: async () => undefined },
+    );
+    await running;
+    controller.abort();
+
+    const outcome = await pending;
+
+    expect(outcome.ok).toBe(false);
+    if (outcome.ok) return;
+    expect(outcome.failure.kind).toBe('cancelled');
+    expect(outcome.failure.submission).toBe('unknown');
+  });
+
+  it('keeps the not_submitted state of a request that never ran', async () => {
+    // The other end of the same rule: a request the backend reports as never
+    // submitted stays `not_submitted`, and a caller may send it again.
+    const queue = createRequestQueue(1);
+    const controller = new AbortController();
+    let started: (() => void) | undefined;
+    const running = new Promise<void>((resolve) => {
+      started = resolve;
+    });
+    const pending = queue.enqueue(
+      { requestId: 'req-1', prompt: 'hello', signal: controller.signal },
+      async () => {
+        started?.();
+        await new Promise((resolve) => setTimeout(resolve, 5));
+        return {
+          ok: false as const,
+          failure: {
+            kind: 'rejected' as const,
+            message: 'the request was refused before it ran',
+            submission: 'not_submitted' as const,
+          },
+        };
+      },
+      { onActiveAbort: async () => undefined },
+    );
+    await running;
+    controller.abort();
+
+    const outcome = await pending;
+
+    expect(outcome.ok).toBe(false);
+    if (outcome.ok) return;
+    expect(outcome.failure.kind).toBe('cancelled');
+    expect(outcome.failure.submission).toBe('not_submitted');
+  });
+});
+
+describe('the round 27 fixes of the ChatGPT backend', () => {
+  afterEach(() => {
+    resetSharedRequestQueues();
+  });
+
+  it('refuses a root schema that accepts nothing', async () => {
+    // `false` is a JSON Schema that no value carries. It is not an object, so
+    // it must be read before the interpreter decides that a schema which is
+    // not a record describes no shape: the request is refused before the turn
+    // of the model is spent.
+    const schemaPath = await writeTempSchema(false as unknown as Record<string, unknown>);
+    const { runner, calls } = fakeRunner([
+      { code: 0, stdout: completedValue({ ok: true }), stderr: '', timedOut: false },
+    ]);
+    const backend = createChatgptUseBackend({ runner, command: await programFile() });
+
+    const outcome = await backend.ask({ ...request, outputSchemaPath: schemaPath });
+
+    expect(outcome.ok).toBe(false);
+    if (outcome.ok) return;
+    expect(outcome.failure.kind).toBe('rejected');
+    expect(outcome.failure.submission).toBe('not_submitted');
+    expect(calls.filter((call) => call.args[0] === 'ask')).toHaveLength(0);
+  });
+
+  it('still sends a root schema that forbids nothing', async () => {
+    // `true` forbids nothing and describes no shape: the record the CLI
+    // validated is the value, and the request is sent.
+    const schemaPath = await writeTempSchema(true as unknown as Record<string, unknown>);
+    const { runner, calls } = fakeRunner([
+      { code: 0, stdout: completedValue({ ok: true }), stderr: '', timedOut: false },
+    ]);
+    const backend = createChatgptUseBackend({ runner, command: await programFile() });
+
+    const outcome = await backend.ask({ ...request, outputSchemaPath: schemaPath });
+
+    expect(outcome.ok).toBe(true);
+    expect(calls.filter((call) => call.args[0] === 'ask')).toHaveLength(1);
+  });
+});
+
+describe('the round 28 fixes of the ChatGPT backend', () => {
+  afterEach(() => {
+    resetSharedRequestQueues();
+  });
+
+  it('refuses a resume from a program that cannot be inspected', async () => {
+    // The refusal of the program is the refusal of every operation that starts
+    // a process, and `resume` starts one. A program that exists but cannot be
+    // read would be started by its path, so the operation refuses itself
+    // instead — with the same failure `ask` reports.
+    if (typeof process.getuid === 'function' && process.getuid() === 0) return;
+    const dir = await mkdtemp(path.join(os.tmpdir(), 'ten-x-chat-resume-unreadable-'));
+    const file = path.join(dir, 'chatgpt-use');
+    await writeFile(file, 'the program of the CLI');
+    await chmod(file, 0o111);
+    let started = 0;
+    const runner: ProcessRunner = {
+      run: async () => {
+        started += 1;
+        return { code: 0, stdout: '', stderr: '', timedOut: false };
+      },
+    };
+    const backend = createChatgptUseBackend({ runner, command: file });
+
+    try {
+      const outcome = await backend.resume({ ...request, chatgptSession: 'session-a' });
+
+      expect(outcome.ok).toBe(false);
+      if (outcome.ok) return;
+      expect(outcome.failure.kind).toBe('unavailable');
+      expect(outcome.failure.submission).toBe('not_submitted');
+      expect(started).toBe(0);
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('the round 31 fixes of the ChatGPT backend', () => {
+  afterEach(() => {
+    resetSharedRequestQueues();
+  });
+
+  it('never reports a started run as not submitted when its program cannot be checked', async () => {
+    // The child started and answered. The check of its contents that follows
+    // the run throws — an I/O error on the descriptor. The answer is not
+    // trusted, but the request may have reached the model: the state is
+    // `unknown`, and never `not_submitted`, which would invite a caller to
+    // send the same request a second time.
+    const dir = await mkdtemp(path.join(os.tmpdir(), 'ten-x-chat-check-threw-'));
+    const file = path.join(dir, 'chatgpt-use');
+    await writeFile(file, '#!/bin/sh\necho "chatgpt-use 0.1.0"\n');
+    let asked = 0;
+    // Set when the actual request has run — the probes run the same way, and
+    // the check has to fail only after the request itself.
+    let afterTheAsk = false;
+    const runner: ProcessRunner = {
+      run: async (_command, args) => {
+        if (isProbe(args)) return probeAnswer(args);
+        asked += 1;
+        afterTheAsk = true;
+        return { code: 0, stdout: completed('the answer'), stderr: '', timedOut: false };
+      },
+    };
+    const backend = createChatgptUseBackend({
+      runner,
+      command: file,
+      checkProgram: async () => {
+        // The check before the run passes, so the child starts. The check
+        // after it cannot be made at all.
+        if (afterTheAsk) throw new Error('the descriptor of the program could not be read');
+        return true;
+      },
+    });
+
+    try {
+      const outcome = await backend.ask(request);
+
+      expect(asked).toBe(1);
+      expect(outcome.ok).toBe(false);
+      if (outcome.ok) return;
+      expect(outcome.failure.kind).toBe('invalid_output');
+      expect(outcome.failure.submission).toBe('unknown');
+      // The request was not sent a second time.
+      expect(asked).toBe(1);
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('the round 33 fixes of the ChatGPT backend', () => {
+  afterEach(() => {
+    resetSharedRequestQueues();
+  });
+
+  it('never reports a resumed run as one that never ran when its program cannot be checked', async () => {
+    // The two phases of a run hold for `resume` as well: the reply was read
+    // from a program whose contents cannot be checked, so it is not trusted,
+    // and the request is `unknown` — never `not_submitted`, which would invite
+    // a caller to send the request again.
+    const dir = await mkdtemp(path.join(os.tmpdir(), 'ten-x-chat-resume-threw-'));
+    const file = path.join(dir, 'chatgpt-use');
+    await writeFile(file, '#!/bin/sh\necho "chatgpt-use 0.1.0"\n');
+    let afterTheResume = false;
+    const runner: ProcessRunner = {
+      run: async (_command, args) => {
+        if (isProbe(args)) return probeAnswer(args);
+        afterTheResume = true;
+        return { code: 0, stdout: completed('the answer'), stderr: '', timedOut: false };
+      },
+    };
+    const backend = createChatgptUseBackend({
+      runner,
+      command: file,
+      checkProgram: async () => {
+        if (afterTheResume) throw new Error('the descriptor of the program could not be read');
+        return true;
+      },
+    });
+
+    try {
+      const outcome = await backend.resume({ ...request, chatgptSession: 'session-a' });
+
+      expect(outcome.ok).toBe(false);
+      if (outcome.ok) return;
+      expect(outcome.failure.kind).toBe('invalid_output');
+      expect(outcome.failure.submission).toBe('unknown');
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('sends the request of the started run once and with the flags of the request', async () => {
+    // The test of the two phases asserts the outcome; this one asserts the
+    // argv of the run it made, so a regression that dropped the session or the
+    // schema of the request would not pass unnoticed.
+    const schemaPath = await writeTempSchema({
+      type: 'object',
+      required: ['ok'],
+      properties: { ok: { type: 'boolean' } },
+    });
+    const dir = await mkdtemp(path.join(os.tmpdir(), 'ten-x-chat-argv-'));
+    const file = path.join(dir, 'chatgpt-use');
+    await writeFile(file, '#!/bin/sh\necho "chatgpt-use 0.1.0"\n');
+    const asks: string[][] = [];
+    const runner: ProcessRunner = {
+      run: async (_command, args) => {
+        if (isProbe(args)) return probeAnswer(args);
+        asks.push([...args]);
+        return { code: 0, stdout: completedValue({ ok: true }), stderr: '', timedOut: false };
+      },
+    };
+    const backend = createChatgptUseBackend({
+      runner,
+      command: file,
+      checkProgram: async () => true,
+    });
+
+    try {
+      const outcome = await backend.ask({
+        ...request,
+        chatgptSession: 'session-a',
+        outputSchemaPath: schemaPath,
+      });
+
+      expect(outcome.ok).toBe(true);
+      expect(asks).toHaveLength(1);
+      const argv = asks[0] ?? [];
+      expect(argv[argv.indexOf('--session') + 1]).toBe('session-a');
+      expect(argv[argv.indexOf('--output-schema') + 1]).toBe(schemaPath);
+      expect(argv[argv.indexOf('--request-id') + 1]).toBe('req-1');
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('the round 35 fixes of the ChatGPT backend', () => {
+  afterEach(() => {
+    resetSharedRequestQueues();
+  });
+
+  it('refuses a missing program on a platform that starts it by its path', async () => {
+    // Without descriptor execution the guarantee of the contents is the weaker
+    // one, but the rule that a program has to be there does not weaken with
+    // it: a file that appears at the resolved path afterwards would be started
+    // by its path without ever being inspected.
+    const dir = await mkdtemp(path.join(os.tmpdir(), 'ten-x-chat-path-fallback-'));
+    const file = path.join(dir, 'chatgpt-use');
+    let started = 0;
+    const runner: ProcessRunner = {
+      run: async () => {
+        started += 1;
+        return { code: 0, stdout: '', stderr: '', timedOut: false };
+      },
+    };
+    const backend = createChatgptUseBackend({
+      runner,
+      command: file,
+      descriptorExecution: false,
+    });
+
+    try {
+      const outcome = await backend.ask(request);
+
+      expect(outcome.ok).toBe(false);
+      if (outcome.ok) return;
+      expect(outcome.failure.kind).toBe('unavailable');
+      expect(outcome.failure.submission).toBe('not_submitted');
+      expect(started).toBe(0);
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('still runs a program that is there on a platform that starts it by its path', async () => {
+    // The positive control of the rule: a program that exists is opened by its
+    // path, and the request runs.
+    const dir = await mkdtemp(path.join(os.tmpdir(), 'ten-x-chat-path-present-'));
+    const file = path.join(dir, 'chatgpt-use');
+    await writeFile(file, '#!/bin/sh\necho "chatgpt-use 0.1.0"\n');
+    const { runner, calls } = fakeRunner([
+      { code: 0, stdout: completed('the answer'), stderr: '', timedOut: false },
+    ]);
+    const backend = createChatgptUseBackend({
+      runner,
+      command: file,
+      descriptorExecution: false,
+    });
+
+    try {
+      const outcome = await backend.ask(request);
+
+      expect(outcome.ok).toBe(true);
+      expect(calls.filter((call) => call.args[0] === 'ask')).toHaveLength(1);
+      // The run is bound to the path: there is no descriptor to hand over.
+      expect(calls.some((call) => call.execFd !== undefined)).toBe(false);
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('the round 37 fixes of the ChatGPT backend', () => {
+  afterEach(() => {
+    resetSharedRequestQueues();
+  });
+
+  it('refuses a request whose program cannot be checked before it is started', async () => {
+    // The check before the run sits between the program and the child. A check
+    // that cannot be made did not pass: nothing runs against a program nobody
+    // inspected, and the request was never submitted — the state a caller may
+    // safely act on, instead of an unknown one that would leak into the queue.
+    const dir = await mkdtemp(path.join(os.tmpdir(), 'ten-x-chat-precheck-threw-'));
+    const file = path.join(dir, 'chatgpt-use');
+    await writeFile(file, '#!/bin/sh\necho "chatgpt-use 0.1.0"\n');
+    let started = 0;
+    const runner: ProcessRunner = {
+      run: async (_command, args) => {
+        if (isProbe(args)) return probeAnswer(args);
+        started += 1;
+        return { code: 0, stdout: completed('the answer'), stderr: '', timedOut: false };
+      },
+    };
+    let checks = 0;
+    const backend = createChatgptUseBackend({
+      runner,
+      command: file,
+      checkProgram: async () => {
+        checks += 1;
+        // The check around the request itself cannot be made. The probes run
+        // their own checks first, and they pass.
+        if (checks > 2) throw new Error('the descriptor of the program could not be read');
+        return true;
+      },
+    });
+
+    try {
+      const outcome = await backend.ask(request);
+
+      expect(started).toBe(0);
+      expect(outcome.ok).toBe(false);
+      if (outcome.ok) return;
+      expect(outcome.failure.kind).toBe('rejected');
+      expect(outcome.failure.submission).toBe('not_submitted');
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('the round 38 fixes of the ChatGPT backend', () => {
+  afterEach(() => {
+    resetSharedRequestQueues();
+  });
+
+  it('refuses a path-based program that was changed before it runs', async () => {
+    // Without a descriptor the check reads the identity of the path: a program
+    // that was replaced in the meantime is reported instead of being trusted.
+    // It is the weaker guarantee of the platform, and it is not "no check".
+    const dir = await mkdtemp(path.join(os.tmpdir(), 'ten-x-chat-path-changed-'));
+    const file = path.join(dir, 'chatgpt-use');
+    await writeFile(file, '#!/bin/sh\necho "chatgpt-use 0.1.0"\n');
+    let asked = 0;
+    const runner: ProcessRunner = {
+      run: async (_command, args) => {
+        if (args[0] === '--version') {
+          // The program is replaced while its version is checked.
+          await rm(file, { force: true });
+          await writeFile(file, '#!/bin/sh\necho "chatgpt-use 0.1.0 changed"\n');
+          return { code: 0, stdout: 'chatgpt-use 0.1.0\n', stderr: '', timedOut: false };
+        }
+        if (isProbe(args)) return probeAnswer(args);
+        asked += 1;
+        return { code: 0, stdout: completed('the answer'), stderr: '', timedOut: false };
+      },
+    };
+    const backend = createChatgptUseBackend({
+      runner,
+      command: file,
+      descriptorExecution: false,
+    });
+
+    try {
+      const outcome = await backend.ask(request);
+
+      expect(asked).toBe(0);
+      expect(outcome.ok).toBe(false);
+      if (outcome.ok) return;
+      expect(outcome.failure.kind).toBe('rejected');
+      expect(outcome.failure.submission).toBe('not_submitted');
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('runs a path-based program that did not change', async () => {
+    // The positive control: a program that is the one that was inspected runs.
+    const dir = await mkdtemp(path.join(os.tmpdir(), 'ten-x-chat-path-same-'));
+    const file = path.join(dir, 'chatgpt-use');
+    await writeFile(file, '#!/bin/sh\necho "chatgpt-use 0.1.0"\n');
+    const { runner, calls } = fakeRunner([
+      { code: 0, stdout: completed('the answer'), stderr: '', timedOut: false },
+    ]);
+    const backend = createChatgptUseBackend({
+      runner,
+      command: file,
+      descriptorExecution: false,
+    });
+
+    try {
+      const outcome = await backend.ask(request);
+
+      expect(outcome.ok).toBe(true);
+      expect(calls.filter((call) => call.args[0] === 'ask')).toHaveLength(1);
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('the round 42 fixes of the ChatGPT backend', () => {
+  afterEach(() => {
+    resetSharedRequestQueues();
+  });
+
+  it('refuses a path-based program written in place with the same size and moment', async () => {
+    // The platform without a descriptor starts the program by its name, but the
+    // check of its contents is still the hash of the file: a write in place
+    // that keeps the inode, the size and even the modification time is what the
+    // hash catches and the metadata does not.
+    const dir = await mkdtemp(path.join(os.tmpdir(), 'ten-x-chat-path-inplace-'));
+    const file = path.join(dir, 'chatgpt-use');
+    const original = '#!/bin/sh\necho "chatgpt-use 0.1.0"\n';
+    await writeFile(file, original);
+    const moment = new Date(1_700_000_000_000);
+    await utimes(file, moment, moment);
+    let asked = 0;
+    const runner: ProcessRunner = {
+      run: async (_command, args) => {
+        if (args[0] === '--version') {
+          // The program is written in place: same inode, same size, and the
+          // modification time is put back to what it was.
+          await writeFile(file, '#!/bin/sh\necho "chatgpt-use 0.0.9"\n');
+          await utimes(file, moment, moment);
+          return { code: 0, stdout: 'chatgpt-use 0.1.0\n', stderr: '', timedOut: false };
+        }
+        if (isProbe(args)) return probeAnswer(args);
+        asked += 1;
+        return { code: 0, stdout: completed('the answer'), stderr: '', timedOut: false };
+      },
+    };
+    const backend = createChatgptUseBackend({
+      runner,
+      command: file,
+      descriptorExecution: false,
+    });
+
+    try {
+      const outcome = await backend.ask(request);
+
+      expect(asked).toBe(0);
+      expect(outcome.ok).toBe(false);
+      if (outcome.ok) return;
+      expect(outcome.failure.kind).toBe('rejected');
+      expect(outcome.failure.submission).toBe('not_submitted');
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('the round 44 fixes of the ChatGPT backend', () => {
+  afterEach(() => {
+    resetSharedRequestQueues();
+  });
+
+  it('refuses a path-based program whose contents cannot be read', async () => {
+    // The platform without a descriptor starts the program by its name, and the
+    // check of its contents is the hash of the file. A file that cannot be read
+    // has no hash, and a check that fell back to the metadata would compare the
+    // very fields a write in place keeps — it would say "unchanged" about a
+    // program nobody inspected. The operation is refused instead.
+    if (typeof process.getuid === 'function' && process.getuid() === 0) return;
+    const dir = await mkdtemp(path.join(os.tmpdir(), 'ten-x-chat-path-unreadable-'));
+    const file = path.join(dir, 'chatgpt-use');
+    await writeFile(file, '#!/bin/sh\necho "chatgpt-use 0.1.0"\n');
+    await chmod(file, 0o111);
+    let started = 0;
+    const runner: ProcessRunner = {
+      run: async () => {
+        started += 1;
+        return { code: 0, stdout: '', stderr: '', timedOut: false };
+      },
+    };
+    const backend = createChatgptUseBackend({
+      runner,
+      command: file,
+      descriptorExecution: false,
+    });
+
+    try {
+      const outcome = await backend.ask(request);
+
+      expect(started).toBe(0);
+      expect(outcome.ok).toBe(false);
+      if (outcome.ok) return;
+      expect(outcome.failure.kind).toBe('unavailable');
+      expect(outcome.failure.submission).toBe('not_submitted');
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('the round 45 fixes of the ChatGPT backend', () => {
+  afterEach(async () => {
+    resetSharedRequestQueues();
+  });
+
+  it('keys the version cache by the contents on the path-based platform', async () => {
+    // The caches of the version and of the help are keyed by the identity of
+    // the program. On the platform without a descriptor the identity carries
+    // the hash of the contents, so a program written in place — same inode,
+    // same size, same moment — is a different program: the compatibility
+    // answer of the old contents is never reused for the new ones.
+    const dir = await mkdtemp(path.join(os.tmpdir(), 'ten-x-chat-path-cache-'));
+    const file = path.join(dir, 'chatgpt-use');
+    await writeFile(file, '#!/bin/sh\necho "chatgpt-use 0.1.0"\n');
+    const moment = new Date(1_700_000_000_000);
+    await utimes(file, moment, moment);
+    let versionProbes = 0;
+    let asked = 0;
+    const runner: ProcessRunner = {
+      run: async (_command, args) => {
+        if (args[0] === '--version') {
+          versionProbes += 1;
+          return { code: 0, stdout: 'chatgpt-use 0.1.0\n', stderr: '', timedOut: false };
+        }
+        if (isProbe(args)) return probeAnswer(args);
+        asked += 1;
+        const id = args[args.indexOf('--request-id') + 1] ?? 'req-1';
+        return { code: 0, stdout: completed('the answer', id), stderr: '', timedOut: false };
+      },
+    };
+    const backend = createChatgptUseBackend({
+      runner,
+      command: file,
+      descriptorExecution: false,
+    });
+
+    try {
+      expect((await backend.ask(request)).ok).toBe(true);
+      const probesOfTheFirstProgram = versionProbes;
+
+      // Between the two requests the program is written in place: the same
+      // inode, the same size, and the moment is put back — the metadata alone
+      // would call it the same program.
+      await writeFile(file, '#!/bin/sh\necho "chatgpt-use 0.0.9"\n');
+      await utimes(file, moment, moment);
+
+      // The second request is a request of a program whose contents were never
+      // probed: it is probed again, and the answer of the old contents is not
+      // reused.
+      expect((await backend.ask({ ...request, requestId: 'req-2' })).ok).toBe(true);
+      expect(versionProbes).toBeGreaterThan(probesOfTheFirstProgram);
+      expect(asked).toBe(2);
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('the round 47 fixes of the ChatGPT backend', () => {
+  afterEach(() => {
+    resetSharedRequestQueues();
+  });
+
+  it('refuses a oneOf whose branches all forbid nothing', async () => {
+    // `oneOf` demands exactly one matching branch. Two branches that forbid
+    // nothing are carried by every value together, so no value carries exactly
+    // one of them: the schema forbids every value, and the request is refused
+    // before a turn of the model is spent.
+    const schemaPath = await writeTempSchema({ type: 'object', oneOf: [true, true] });
+    const { runner, calls } = fakeRunner([
+      { code: 0, stdout: completedValue({ ok: true }), stderr: '', timedOut: false },
+    ]);
+    const backend = createChatgptUseBackend({ runner, command: await programFile() });
+
+    const outcome = await backend.ask({ ...request, outputSchemaPath: schemaPath });
+
+    expect(outcome.ok).toBe(false);
+    if (outcome.ok) return;
+    expect(outcome.failure.kind).toBe('rejected');
+    expect(outcome.failure.submission).toBe('not_submitted');
+    expect(calls.filter((call) => call.args[0] === 'ask')).toHaveLength(0);
+  });
+
+  it('still sends an anyOf whose branches all forbid nothing', async () => {
+    // `anyOf` demands at least one matching branch: a value carries such a
+    // group, and the request is sent. It is the control of the rule above.
+    const schemaPath = await writeTempSchema({ type: 'object', anyOf: [true, true] });
+    const { runner, calls } = fakeRunner([
+      { code: 0, stdout: completedValue({ ok: true }), stderr: '', timedOut: false },
+    ]);
+    const backend = createChatgptUseBackend({ runner, command: await programFile() });
+
+    const outcome = await backend.ask({ ...request, outputSchemaPath: schemaPath });
+
+    expect(outcome.ok).toBe(true);
+    expect(calls.filter((call) => call.args[0] === 'ask')).toHaveLength(1);
+  });
+
+  it('still sends a oneOf whose branches are shaped', async () => {
+    // The exactly-one rule is read only where it cannot be wrong: two shaped
+    // branches may still be disjoint, so the schema is sent.
+    const schemaPath = await writeTempSchema({
+      type: 'object',
+      oneOf: [
+        { type: 'object', required: ['ok'], properties: { ok: { type: 'boolean' } } },
+        { type: 'object', required: ['note'], properties: { note: { type: 'string' } } },
+      ],
+    });
+    const { runner, calls } = fakeRunner([
+      { code: 0, stdout: completedValue({ ok: true }), stderr: '', timedOut: false },
+    ]);
+    const backend = createChatgptUseBackend({ runner, command: await programFile() });
+
+    const outcome = await backend.ask({ ...request, outputSchemaPath: schemaPath });
+
+    expect(outcome.ok).toBe(true);
+    expect(calls.filter((call) => call.args[0] === 'ask')).toHaveLength(1);
   });
 });

@@ -25,8 +25,11 @@ export interface RequestQueue {
        * The queue waits for the promise it returns before it reports the
        * outcome of the request: a cancel that is still running when the
        * caller leaves would leave the request of the external CLI alive.
+       *
+       * A note the cancel returns is carried into the failure of the cancelled
+       * request: a cancel the backend could not establish is not a silent one.
        */
-      onActiveAbort?: () => void | Promise<void>;
+      onActiveAbort?: () => void | string | Promise<void | string>;
     },
   ): Promise<BackendOutcome<T>>;
   /** Requests currently running. */
@@ -60,20 +63,34 @@ function cancelledBeforeStart(requestId: string): BackendOutcome<never> {
  * If the backend already reported cancellation, keep it. If the backend returned
  * success after abort, preserve the answer as partial text and report cancelled
  * with submitted state. If the backend returned a different failure, preserve
- * submission/partial text and report cancelled.
+ * submission/partial text and report cancelled — including `unknown`, which is
+ * not the same as `submitted`: a backend that could not establish that the
+ * request reached the model must not be reported as one that did, or the caller
+ * would be invited to resubmit a request whose state nobody knows. The note of
+ * the cancel — when the backend could not establish that the remote turn was
+ * stopped — is kept in the message: a best-effort cancel that failed is not a
+ * silent cancel.
  */
 function cancelledAfterAbort<T extends { text?: string }>(
   requestId: string,
   outcome: BackendOutcome<T>,
+  note?: string,
 ): BackendOutcome<T> {
+  const suffix = note ? ` ${note}` : '';
   if (!outcome.ok) {
-    if (outcome.failure.kind === 'cancelled') return outcome;
+    if (outcome.failure.kind === 'cancelled') {
+      if (!note) return outcome;
+      return {
+        ok: false,
+        failure: { ...outcome.failure, message: `${outcome.failure.message}${suffix}` },
+      };
+    }
     return {
       ok: false,
       failure: {
         kind: 'cancelled',
-        message: `The request '${requestId}' was cancelled.`,
-        submission: outcome.failure.submission === 'not_submitted' ? 'not_submitted' : 'submitted',
+        message: `The request '${requestId}' was cancelled.${suffix}`,
+        submission: outcome.failure.submission,
         ...(outcome.failure.partialText ? { partialText: outcome.failure.partialText } : {}),
       },
     };
@@ -86,7 +103,7 @@ function cancelledAfterAbort<T extends { text?: string }>(
     ok: false,
     failure: {
       kind: 'cancelled',
-      message: `The request '${requestId}' was cancelled.`,
+      message: `The request '${requestId}' was cancelled.${suffix}`,
       submission: 'submitted',
       ...(partialText ? { partialText } : {}),
     },
@@ -159,7 +176,7 @@ export function createRequestQueue(capacity = 1): RequestQueue {
         // reported: the caller may leave the process right after it, and a
         // cancel that is still running would leave the request of the
         // external CLI alive — it holds the account against every other run.
-        let activeCancel: Promise<void> | undefined;
+        let activeCancel: Promise<void | string> | undefined;
         const onActiveAbort = request.signal
           ? (): void => {
               activeCancel = Promise.resolve(options?.onActiveAbort?.()).catch(() => undefined);
@@ -182,11 +199,15 @@ export function createRequestQueue(capacity = 1): RequestQueue {
           .then(async (outcome) => {
             // The cancel of the request must be over before the outcome is
             // reported — the run may leave the process right after it.
-            if (activeCancel) await activeCancel;
+            const cancelNote = activeCancel ? await activeCancel : undefined;
             if (request.signal?.aborted) {
               finish(
                 withQueueWait(
-                  cancelledAfterAbort(request.requestId, outcome),
+                  cancelledAfterAbort(
+                    request.requestId,
+                    outcome,
+                    typeof cancelNote === 'string' ? cancelNote : undefined,
+                  ),
                   startedAt - queuedAt,
                   active,
                 ),

@@ -156,7 +156,15 @@ Two request fields of the contract reach the CLI as flags of the request:
 - **The values are argv elements, never a shell string.** They are validated
   before the process starts: a value that is empty, that starts with `-` (it
   would be read as a flag) or that carries a control character is a `rejected`
-  failure with `not_submitted` — the CLI is never started.
+  failure with `not_submitted` — the CLI is never started. The same rule holds
+  for the values of the other options of the request: the model (`--model`)
+  and the attachments (`--file`, `--image`). A model that starts with a dash
+  would be read as another flag of the CLI, and a path that starts with one is
+  not a file — such a value is refused before any process starts, exactly as
+  the session and the schema are. The name of the project (`--project`) is a
+  value of an option as well: it is read from the configuration of the CLI
+  (`~/.chatgpt-use/projects.json`), and a name that starts with a dash would
+  be read as another flag — it is refused before any process starts too.
 - **The session is a context boundary, not a concurrency pool.** Two requests
   with distinct sessions still run one turn at a time on one account: the
   in-process queue is keyed by the **ChatGPT account** and the CLI itself
@@ -190,7 +198,11 @@ Two request fields of the contract reach the CLI as flags of the request:
   property the schema does not require is optional in its presence, never in
   its kind. A record the schema forbids and that carries no wrapper key holds
   no value at all: the answer is not usable (`invalid_output`), because there
-  is nothing to read the value out of. A schema that offers alternatives
+  is nothing to read the value out of. A schema that **forbids** the keys it
+  does not declare (`additionalProperties: false`) forbids a record that
+  carries one: the extra key is then the marker of the wrapper around the
+  value, and the record is not the value itself. A schema that offers
+  alternatives
   (`oneOf`, `anyOf`) is carried by any of them, and the kinds the
   alternatives declare hold at the same time as the kind the root declares:
   a value has to be allowed by the root **and** by one of the alternatives,
@@ -198,7 +210,34 @@ Two request fields of the contract reach the CLI as flags of the request:
   of its alternatives allows one. `oneOf` and `anyOf` are **independent**
   constraints: a schema that names both of them demands a branch of each of
   them, and a value that carries a branch of one of them only does not carry
-  the schema. A schema that describes the value only
+  the schema. A branch of a group that names **only a kind** — a branch
+  without `required` and without `properties` — is a branch: it is carried by
+  every record of that kind, and it forbids nothing about the keys of the
+  value. A group **without a branch** is a constraint nothing satisfies: the
+  schema is no schema the CLI can validate, and a request that names it is
+  refused before it is submitted (`rejected`, `not_submitted`) — the turn of
+  the model is not spent on a request no answer can satisfy. The boolean
+  schemas of JSON Schema are read as well — at the root of the schema and as a
+  branch of a group. A root schema that is `false` accepts nothing: no answer
+  carries it, and the request is refused before it is submitted, like every
+  other impossible schema. A root schema that is `true` forbids nothing and
+  describes no shape, so the record the CLI validated is the value. As a
+  branch, a branch that is `true` forbids
+  nothing and is carried by every value, and a branch that is `false` accepts
+  nothing — it is **no branch of the group**, because no value carries it. It
+  does not make the group impossible either: a group that holds a branch that
+  can be satisfied beside it is still satisfiable, and such a schema is a
+  schema the CLI can validate. Only a group that holds **no branch it can
+  satisfy** — every one of its branches is `false`, or it names none — is a
+  constraint nothing satisfies: such a schema is no schema the CLI can
+  validate, and the request that names it is refused before it is
+  submitted. The **required properties** of the schema are read the same way:
+  a required property whose own schema forbids every value, and — in a closed
+  schema (`additionalProperties: false`) — a required property the schema does
+  not declare, make the whole schema impossible, and the request is refused
+  before it is submitted. A property the schema does not **require** may be
+  left out, so an impossible schema under such a property forbids nothing. A schema that
+  describes the value only
   through a conjunction (`allOf`) has no root of its own: every part of it
   holds at the same time, so the shape of the value is the shape of the parts
   of it. A part of a conjunction that declares a kind and no key still holds:
@@ -209,27 +248,40 @@ Two request fields of the contract reach the CLI as flags of the request:
   the keys it carries are properties of that value, not a wrapper around it.
   A record that the schema forbids
   is the wrapper of it: the value is read out of the wrapper key, and a JSON
-  document under that key is the value it holds. A schema that cannot be read
+  document under that key is the value it holds — when the schema does not
+  forbid it. The rule is **one** rule: the document under the wrapper key is
+  judged by the whole schema and not by its kind alone, so a document that
+  leaves a `required` key out, that carries a declared property of another
+  kind or that carries a key a closed schema forbids is not the value of the
+  request — the answer is not usable (`invalid_output`). A schema that cannot be read
   leaves the question open — the wrapper keys alone decide. 10x-chat never
   scrapes JSON out of Markdown or free text for such a request.
 - **The subset of JSON Schema the adapter reads.** The adapter reads the shape
   of the schema — it does not validate the answer, the CLI does that. It reads
   `type` (of the root, of a branch and of a property), `required`,
-  `properties` and the compositions of the **top level**: `allOf`, `oneOf` and
-  `anyOf`, whose branches are read as plain shapes. Every other keyword —
-  `enum`, `additionalProperties`, `not`, `$ref`, `if`/`then`/`else`,
+  `properties`, `additionalProperties: false` and the compositions of the
+  **top level**: `allOf`, `oneOf` and `anyOf`, whose branches are read as
+  plain shapes — and the boolean schemas `true` and `false` of a branch. Every other keyword —
+  `enum`, `not`, `$ref`, `if`/`then`/`else`,
   `patternProperties` and the rest — is ignored. A composition **inside** a
   composition is not read either, and such a schema says nothing about the
   shape of the value: the record of the envelope **is** the value, and no
   wrapper is read out of it. A shape that is only half read is no shape at
   all — the plain branch of a schema does not decide alone when another branch
-  holds a composition of its own.
+  holds a composition of its own. The **exclusivity** of `oneOf` is not read
+  either: the adapter does not count the branches a record carries, so a record
+  that carries two branches of one `oneOf` is read as carrying the group. The
+  exclusivity does not change what the adapter decides — whether the record of
+  the envelope is the value or the wrapper around it — and the CLI validates the
+  answer itself, so the limitation is stated here instead of being paid for with
+  a second reading of the same schema.
 - **The kind of the value is checked against the schema.** A schema that
   declares `"type": "object"` describes an object: an array is not the value of
   that schema, and the answer that carries one is not usable
-  (`invalid_output`). The same check holds for the value under the wrapper key
-  and for a primitive: a schema that declares a string answers with a string, a
-  schema that declares an array answers with an array. An integer is a number:
+  (`invalid_output`). The same check holds for a primitive: a schema that
+  declares a string answers with a string, a schema that declares an array
+  answers with an array. The value under the wrapper key is judged by the
+  whole rule of the schema (see above), not by its kind alone. An integer is a number:
   a schema that declares a number accepts it, and a schema that declares an
   integer refuses a number that is not an integer. A schema that declares
   no type says nothing about the kind of the value, and a schema that cannot be
@@ -251,7 +303,68 @@ Two request fields of the contract reach the CLI as flags of the request:
   A probe counts only when it answered: the process started, exited with the
   code `0`, did not time out and was not cancelled. The output of a probe that
   failed is never read as the help or the version of the CLI, and a failed
-  probe is not remembered — the next request probes again.
+  probe is not remembered — the next request probes again. The version
+  belongs to the **program** that was inspected: the command is resolved in
+  `PATH` once per backend, and the identity of the file (its path, the device
+  and the inode it lives on, its modification time and its size) is read
+  before every operation — a CLI that was replaced in the meantime is a
+  different program, and it is probed again. The program that answers is that
+  file: the name the caller gave is never handed to the runner again, so the
+  program whose version was checked and the program that runs the request are
+  one program. The file is **opened**, and the run is bound to the open file:
+  on Linux the child inherits the descriptor and starts the file it holds
+  (`/proc/self/fd/3`), so the program that runs is the program that was
+  inspected even when the file at the path is replaced between the inspection
+  and the start — an atomic replacement of the binary cannot slip a program
+  of an unknown version into the request. The identity is read from the open
+  file, not from the path, so it describes the file that runs. A platform
+  without `/proc` starts the program by its path, and the guarantee is the
+  weaker one there, and what is weaker is the **start** of the program, not
+  its check: there is no descriptor to hand to the child, so it is started by
+  its path. The check of the contents is the same rule as everywhere — the
+  hash of the file, read where it lives — so a write in place that keeps the
+  inode, the size and even the modification time is still caught
+  (`rejected`, `not_submitted`). A replacement between the check and the start
+  answers, and the code says so. The **help** of the CLI belongs to the program it was
+  read from as well: the cache of the help is keyed by the identity of the
+  program and by the subcommand, so a replaced CLI is asked about its flags
+  again.
+  The descriptor pins the **inode** of the file, not its contents: a program
+  that is written in place keeps its inode, its size and even its modification
+  time. The contents are what tell the two apart, so the identity of the
+  program carries the hash of the file as well, and the file is hashed around
+  every run of the operation. A program whose contents changed while it was
+  inspected is not run at all (`rejected`, `not_submitted`), and the answer of
+  a program that changed while it answered is not trusted (`invalid_output`,
+  and the submission is `unknown` — the request may have reached the model,
+  and nobody established that it did).
+  The hash is **detection, not pinning**, and it is detection of a change that
+  is still there when it is checked — it does not pin the contents through the
+  run. Two windows follow from that, and both are limits of the check:
+  the hash before the run is separated from the `execve` of the child, so a
+  program written in place inside that window answers; and a program written in
+  place **during** the run and restored before the check leaves the same hash
+  on both sides, so the answer of that run is accepted. What the descriptor
+  guarantees is the **file** — an atomic replacement at the path cannot
+  redirect the run to another inode; what the hash guarantees is that a change
+  which persists is reported instead of being trusted. Closing the two windows
+  needs an immutable snapshot of the program (a sealed `memfd` of the verified
+  binary, so that what executes is a copy nobody else can write), which this
+  adapter does not do: it is a deliberate limit, not a claim of integrity.
+  A program of the CLI that is missing (`ENOENT`) and a program that exists but
+  cannot be opened are both refused (`unavailable`, `not_submitted`): each of
+  them would be started by its path, and the file that answers would not be the
+  file that was inspected.
+  The check and the run of an operation share **one** program — `ask`,
+  `resume`, `status`, `cancel` and the emergency cancel of an aborted request
+  alike — so the file that answers is the file whose version was checked. A command that resolves to no file is not remembered as a program:
+  the operation is refused with the diagnostic that says how to install one, and
+  a CLI that is installed later is resolved then. The check covers `status` and `cancel` as well: a receipt read in
+  the envelope of an unsupported CLI is a receipt whose fields cannot be
+  read, so the state of the request is `unknown` — never `submitted`. The
+  emergency cancel of an aborted request checks the version too: a cancel
+  that is sent to an unknown program cancels nothing, and the turn of the
+  model keeps the account of ChatGPT against every other run.
 - **The supported version is the `0.1.x` line, not one patch release.** The
   adapter accepts every `0.1.y` of the CLI: the flag syntax and the envelope
   of the line are the contract this adapter is written against, and a patch

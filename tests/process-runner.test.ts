@@ -1,5 +1,5 @@
 import { spawn } from 'node:child_process';
-import { mkdtemp, readFile, rm } from 'node:fs/promises';
+import { mkdtemp, open, readFile, rename, rm, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { describe, expect, it } from 'vitest';
@@ -347,5 +347,49 @@ describe('the runner of the processes', () => {
     );
 
     expect(result.stdout).toBe('HELLO!');
+  });
+});
+
+describe('the program of a descriptor', () => {
+  it('starts the file the descriptor holds, not the file at the path', async () => {
+    // The program of the CLI is bound to the file that was inspected: the
+    // child inherits the descriptor and starts the file it holds, so a
+    // program that is replaced at its path in the meantime does not replace
+    // the program of the run.
+    const dir = await mkdtemp(path.join(os.tmpdir(), 'ten-x-chat-fd-'));
+    const file = path.join(dir, 'program.sh');
+    await writeFile(file, '#!/bin/sh\necho first\n', { mode: 0o755 });
+    const handle = await open(file, 'r');
+    try {
+      // The path is taken by another file: a new inode behind the same name.
+      const other = path.join(dir, 'other.sh');
+      await writeFile(other, '#!/bin/sh\necho second\n', { mode: 0o755 });
+      await rename(other, file);
+
+      const result = await nodeProcessRunner.run(file, [], { execFd: handle.fd });
+
+      expect(result.code).toBe(0);
+      expect(result.stdout.trim()).toBe('first');
+    } finally {
+      await handle.close();
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('starts the program at its path when no descriptor is given', async () => {
+    // The same program without a descriptor: the path decides which file
+    // runs, and the file at the path is the one that was replaced.
+    const dir = await mkdtemp(path.join(os.tmpdir(), 'ten-x-chat-fd-'));
+    const file = path.join(dir, 'program.sh');
+    await writeFile(file, '#!/bin/sh\necho first\n', { mode: 0o755 });
+    const other = path.join(dir, 'other.sh');
+    await writeFile(other, '#!/bin/sh\necho second\n', { mode: 0o755 });
+    await rename(other, file);
+
+    const result = await nodeProcessRunner.run(file, []);
+
+    expect(result.code).toBe(0);
+    expect(result.stdout.trim()).toBe('second');
+    await rm(dir, { recursive: true, force: true });
   });
 });
