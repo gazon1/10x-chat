@@ -2143,6 +2143,20 @@ function forbidsEveryValue(schema: unknown): boolean {
 async function schemaContractOf(schemaPath: string): Promise<SchemaContract | undefined> {
   try {
     const parsed: unknown = JSON.parse(await readFile(schemaPath, 'utf8'));
+    // A boolean schema of JSON Schema at the root. `true` forbids nothing and
+    // describes no shape, so the record the CLI validated is the value. `false`
+    // accepts nothing: no answer can carry it, and the request is refused
+    // before it is submitted — the same rule as every other impossible schema,
+    // and it must not be lost because the schema is not an object.
+    if (parsed === false) {
+      return {
+        groups: [],
+        conjunction: [],
+        types: [],
+        conjunctionTypes: [],
+        invalid: IMPOSSIBLE_SCHEMA,
+      };
+    }
     if (!isRecord(parsed)) return undefined;
     const types = declaredTypesOf(parsed);
     // A schema that forbids every value is refused before the request is

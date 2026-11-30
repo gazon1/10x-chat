@@ -1328,3 +1328,18 @@ of a request that reached the model as a state that should become `unknown`. The
 request did reach the model and it was the cancel that was not established, so
 the state is `submitted` — the most dangerous of the three, and the one a caller
 must not resubmit. The resolution is recorded in the test that asserts it.
+
+## 23. Round 26 — the root schema that accepts nothing
+
+Round 26 read the head `551d103` with three roles. Role A found one **MAJOR**
+(and repeated the residual window of the hash, which the documentation states)
+and role C one **MINOR**; roles B and C gave the change **APPROVE**.
+
+| Item | State | Notes |
+|---|---|---|
+| A root schema of `false` escaped the impossible-schema check (MAJOR) | **verified (unit)** | `false` is not an object, and the interpreter returned before the check. The root boolean schema is read first now: `false` is refused (`rejected`, `not_submitted`), `true` is sent — it forbids nothing and describes no shape |
+| A resume from a program that cannot be inspected (MINOR) | **verified (unit)** | the test of the unreadable program covers `resume` as well as `ask` |
+| The residual window of the hash (MAJOR, repeated) | **stated, not closed** | the window between the last hash and the `execve` is real and documented as the limit of the guarantee; closing it needs an immutable snapshot, which is out of the scope of the Issue. Recorded as a remaining risk, not as a defect of the change |
+
+The check set: typecheck, lint (0 errors), knip, test (56 files / **1274 tests**),
+e2e (34 CLI scenarios, 10 live scenarios skipped) and build — all pass.

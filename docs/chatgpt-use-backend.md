@@ -217,7 +217,12 @@ Two request fields of the contract reach the CLI as flags of the request:
   schema is no schema the CLI can validate, and a request that names it is
   refused before it is submitted (`rejected`, `not_submitted`) — the turn of
   the model is not spent on a request no answer can satisfy. The boolean
-  schemas of JSON Schema are read as well: a branch that is `true` forbids
+  schemas of JSON Schema are read as well — at the root of the schema and as a
+  branch of a group. A root schema that is `false` accepts nothing: no answer
+  carries it, and the request is refused before it is submitted, like every
+  other impossible schema. A root schema that is `true` forbids nothing and
+  describes no shape, so the record the CLI validated is the value. As a
+  branch, a branch that is `true` forbids
   nothing and is carried by every value, and a branch that is `false` accepts
   nothing — it is **no branch of the group**, because no value carries it. It
   does not make the group impossible either: a group that holds a branch that

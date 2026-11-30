@@ -5021,3 +5021,82 @@ describe('the abort of a queued request', () => {
     expect(outcome.failure.submission).toBe('not_submitted');
   });
 });
+
+describe('the round 27 fixes of the ChatGPT backend', () => {
+  afterEach(() => {
+    resetSharedRequestQueues();
+  });
+
+  it('refuses a root schema that accepts nothing', async () => {
+    // `false` is a JSON Schema that no value carries. It is not an object, so
+    // it must be read before the interpreter decides that a schema which is
+    // not a record describes no shape: the request is refused before the turn
+    // of the model is spent.
+    const schemaPath = await writeTempSchema(false as unknown as Record<string, unknown>);
+    const { runner, calls } = fakeRunner([
+      { code: 0, stdout: completedValue({ ok: true }), stderr: '', timedOut: false },
+    ]);
+    const backend = createChatgptUseBackend({ runner });
+
+    const outcome = await backend.ask({ ...request, outputSchemaPath: schemaPath });
+
+    expect(outcome.ok).toBe(false);
+    if (outcome.ok) return;
+    expect(outcome.failure.kind).toBe('rejected');
+    expect(outcome.failure.submission).toBe('not_submitted');
+    expect(calls.filter((call) => call.args[0] === 'ask')).toHaveLength(0);
+  });
+
+  it('still sends a root schema that forbids nothing', async () => {
+    // `true` forbids nothing and describes no shape: the record the CLI
+    // validated is the value, and the request is sent.
+    const schemaPath = await writeTempSchema(true as unknown as Record<string, unknown>);
+    const { runner, calls } = fakeRunner([
+      { code: 0, stdout: completedValue({ ok: true }), stderr: '', timedOut: false },
+    ]);
+    const backend = createChatgptUseBackend({ runner });
+
+    const outcome = await backend.ask({ ...request, outputSchemaPath: schemaPath });
+
+    expect(outcome.ok).toBe(true);
+    expect(calls.filter((call) => call.args[0] === 'ask')).toHaveLength(1);
+  });
+});
+
+describe('the round 28 fixes of the ChatGPT backend', () => {
+  afterEach(() => {
+    resetSharedRequestQueues();
+  });
+
+  it('refuses a resume from a program that cannot be inspected', async () => {
+    // The refusal of the program is the refusal of every operation that starts
+    // a process, and `resume` starts one. A program that exists but cannot be
+    // read would be started by its path, so the operation refuses itself
+    // instead — with the same failure `ask` reports.
+    if (typeof process.getuid === 'function' && process.getuid() === 0) return;
+    const dir = await mkdtemp(path.join(os.tmpdir(), 'ten-x-chat-resume-unreadable-'));
+    const file = path.join(dir, 'chatgpt-use');
+    await writeFile(file, 'the program of the CLI');
+    await chmod(file, 0o111);
+    let started = 0;
+    const runner: ProcessRunner = {
+      run: async () => {
+        started += 1;
+        return { code: 0, stdout: '', stderr: '', timedOut: false };
+      },
+    };
+    const backend = createChatgptUseBackend({ runner, command: file });
+
+    try {
+      const outcome = await backend.resume({ ...request, chatgptSession: 'session-a' });
+
+      expect(outcome.ok).toBe(false);
+      if (outcome.ok) return;
+      expect(outcome.failure.kind).toBe('unavailable');
+      expect(outcome.failure.submission).toBe('not_submitted');
+      expect(started).toBe(0);
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+});
