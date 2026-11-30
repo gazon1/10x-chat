@@ -96,6 +96,17 @@ chatgpt-use ask --json --request-id <id> --busy fail [--session <name>] \
 
 - The process is started **without a shell**, so a prompt or a path is never
   interpolated into a command line.
+- **The cleanup of a run takes the process tree**: the process is started as the
+  leader of a process group of its own, so a timeout or a cancellation signals
+  the group and takes down the subprocesses the CLI spawned — the browser of a
+  session — with it, and no one else; the forced kill follows the grace period.
+  The reach of the cleanup is the group: a descendant that leaves it — a session
+  of its own — is out of reach.
+  The group outlives its leader: the escalation follows the group and not the
+  leader, and the run is over only when the group is gone — the next invocation
+  never starts next to a live subprocess of the previous one. A group that
+  outlives the forced kill is reported as such (`orphaned`): the cleanup is not
+  confirmed.
 - **stdout is machine-readable**: it carries exactly one JSON envelope. The
   diagnostics of the CLI come from stderr and are only used in the message of
   a failure.

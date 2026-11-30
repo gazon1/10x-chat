@@ -23,6 +23,13 @@ export interface ProcessResult {
   truncated?: boolean;
   /** The stderr was cut off: the process wrote more than the limit. */
   stderrTruncated?: boolean;
+  /**
+   * The process group was still alive when the run ended.
+   *
+   * The cleanup of the invocation is not confirmed: a subprocess of it may
+   * still be running, even though the SIGKILL was sent to the group.
+   */
+  orphaned?: boolean;
 }
 
 /** How the adapter starts a process — the seam the unit tests replace. */
@@ -36,6 +43,12 @@ export interface ProcessRunner {
 
 /** The grace period between SIGTERM and SIGKILL. */
 const KILL_GRACE_MS = 2_000;
+
+/** How long the completion waits for the group to be gone after the SIGKILL. */
+const CLEANUP_WAIT_MS = 5_000;
+
+/** How often the group is checked while the completion waits for it. */
+const GROUP_POLL_MS = 50;
 
 /**
  * How much output of a process is kept.
@@ -123,8 +136,14 @@ export const nodeProcessRunner: ProcessRunner = {
         resolve({ code: null, stdout: '', stderr: 'aborted', timedOut: false, cancelled: true });
         return;
       }
+      // The child leads a process group of its own (a session of its own on
+      // POSIX): the group is the unit of the cleanup of the invocation, so a
+      // termination takes the subprocesses the CLI spawned — the browser of a
+      // session — and no one else with it.
+      const detached = process.platform !== 'win32';
       const child = spawn(command, args, {
         stdio: [options.input === undefined ? 'ignore' : 'pipe', 'pipe', 'pipe'],
+        detached,
       });
       let stdout: Capture = { text: '', bytes: 0 };
       let stderr: Capture = { text: '', bytes: 0 };
@@ -142,20 +161,88 @@ export const nodeProcessRunner: ProcessRunner = {
       let stdoutBytes = 0;
       let stderrBytes = 0;
       let killTimer: NodeJS.Timeout | undefined;
+      /** The SIGKILL of the group was sent — the group is on its way down. */
+      let escalated = false;
+      /** When the wait for the group ends, if it is still there. */
+      let cleanupDeadline = 0;
+      /** The run failed: nothing waits for the group any more. */
+      let failed = false;
+      /**
+       * Whether the invocation is still alive.
+       *
+       * The group outlives its leader: a descendant that ignores the first
+       * signal keeps the group alive after the leader is gone. The group —
+       * not the leader — is therefore the unit of the check.
+       */
+      const invocationAlive = (): boolean => {
+        const pid = child.pid;
+        if (pid === undefined) return false;
+        if (!detached) return child.exitCode === null && child.signalCode === null;
+        try {
+          process.kill(-pid, 0);
+          return true;
+        } catch (error) {
+          // EPERM: the group is there, but this process may not signal it.
+          return (error as NodeJS.ErrnoException).code === 'EPERM';
+        }
+      };
+      /**
+       * Signal the whole tree of the invocation.
+       *
+       * The child leads a group of its own, so signalling the group takes down
+       * every subprocess the CLI spawned (the browser of a session) with it —
+       * and no one else.
+       */
+      const kill = (signal: NodeJS.Signals): void => {
+        const pid = child.pid;
+        if (pid === undefined) return;
+        if (detached) {
+          // The group of the child is the invocation: it holds every descendant
+          // the CLI spawned and no one else, so it is the unit of the cleanup.
+          try {
+            process.kill(-pid, signal);
+            return;
+          } catch {
+            // The group may be already gone: the child is then the last of it.
+          }
+        }
+        try {
+          child.kill(signal);
+        } catch {
+          // The process may already be gone.
+        }
+      };
+      /**
+       * The last signal of the group: the SIGKILL.
+       *
+       * It is sent once — a group that is still there after it is a group the
+       * kernel has not cleaned up yet.
+       */
+      const escalate = (): void => {
+        if (escalated) return;
+        escalated = true;
+        cleanupDeadline = Date.now() + CLEANUP_WAIT_MS;
+        if (!invocationAlive()) return;
+        kill('SIGKILL');
+      };
+      /**
+       * Signal the whole tree of the invocation, then escalate to SIGKILL.
+       *
+       * The grace period between the two signals is kept: a process that
+       * ignores the first one must not keep the run pending.
+       */
+      const killTree = (signal: NodeJS.Signals): void => {
+        kill(signal);
+        // The escalation follows the group, not the leader: the leader may
+        // exit while a descendant of the group is still running, and the
+        // descendant must not outlive the invocation.
+        killTimer ??= setTimeout(() => {
+          escalate();
+        }, KILL_GRACE_MS);
+      };
       const onAbort = (): void => {
         cancelled = true;
-        try {
-          child.kill('SIGTERM');
-        } catch {
-          // process may already be gone
-        }
-        killTimer ??= setTimeout(() => {
-          try {
-            child.kill('SIGKILL');
-          } catch {
-            // ignore
-          }
-        }, KILL_GRACE_MS);
+        killTree('SIGTERM');
       };
       if (options.signal) {
         options.signal.addEventListener('abort', onAbort, { once: true });
@@ -171,20 +258,7 @@ export const nodeProcessRunner: ProcessRunner = {
       const timer = options.timeoutMs
         ? setTimeout(() => {
             timedOut = true;
-            try {
-              child.kill('SIGTERM');
-            } catch {
-              // ignore
-            }
-            // A process that ignores SIGTERM must not keep the run pending
-            // forever: it is killed after the grace period.
-            killTimer ??= setTimeout(() => {
-              try {
-                child.kill('SIGKILL');
-              } catch {
-                // ignore
-              }
-            }, KILL_GRACE_MS);
+            killTree('SIGTERM');
           }, options.timeoutMs)
         : undefined;
       child.stdout?.on('data', (chunk: Buffer) => {
@@ -203,13 +277,12 @@ export const nodeProcessRunner: ProcessRunner = {
       });
       child.on('error', (error) => {
         if (timer) clearTimeout(timer);
-        if (killTimer) clearTimeout(killTimer);
         if (options.signal) options.signal.removeEventListener('abort', onAbort);
+        failed = true;
         reject(error);
       });
       child.on('close', (code) => {
         if (timer) clearTimeout(timer);
-        if (killTimer) clearTimeout(killTimer);
         if (options.signal) options.signal.removeEventListener('abort', onAbort);
         // The end of the stream flushes the decoder: a character that never
         // arrived whole is a replacement character, not a silent loss.
@@ -217,7 +290,7 @@ export const nodeProcessRunner: ProcessRunner = {
         stderr = append(stderr, stderrDecoder.end());
         // The diagnostics of the CLI may hold a secret: they are redacted
         // before they leave the runner.
-        resolve({
+        const result: ProcessResult = {
           code,
           stdout: stdout.text,
           stderr: redactSecrets(stderr.text),
@@ -225,8 +298,60 @@ export const nodeProcessRunner: ProcessRunner = {
           ...(cancelled ? { cancelled: true } : {}),
           ...(stdoutTruncated ? { truncated: true } : {}),
           ...(stderrTruncated ? { stderrTruncated: true } : {}),
-        });
+        };
+        // The group outlives its leader: a descendant that ignores the first
+        // signal is still running when the leader is gone. The invocation is
+        // over only when the group is gone — the caller must not start
+        // another invocation while a subprocess of this one is alive.
+        if (!invocationAlive()) {
+          if (killTimer) {
+            clearTimeout(killTimer);
+            killTimer = undefined;
+          }
+          resolve(result);
+          return;
+        }
+        // A process that ended on its own leaves its group behind on purpose
+        // (the browser of a session, for instance): the invocation is over.
+        if (!timedOut && !cancelled) {
+          resolve(result);
+          return;
+        }
+        waitForGroupGone(result);
       });
+      /**
+       * Wait for the group of the invocation to be gone.
+       *
+       * The escalation brings the group down; the completion waits for it, so
+       * the caller never starts another invocation while a subprocess of this
+       * one is alive. The wait is bounded: a group that outlives the SIGKILL
+       * is reported as such — the run is over, but its cleanup is not
+       * confirmed.
+       */
+      const waitForGroupGone = (result: ProcessResult): void => {
+        const poll = (): void => {
+          if (failed) return;
+          if (!invocationAlive()) {
+            resolve(result);
+            return;
+          }
+          if (!escalated) {
+            if (killTimer) {
+              // The escalation is pending: the grace period is still running.
+              setTimeout(poll, GROUP_POLL_MS);
+              return;
+            }
+            // The group was never signalled: it is signalled now.
+            escalate();
+          }
+          if (Date.now() > cleanupDeadline) {
+            resolve({ ...result, orphaned: true });
+            return;
+          }
+          setTimeout(poll, GROUP_POLL_MS);
+        };
+        poll();
+      };
     });
   },
 };
