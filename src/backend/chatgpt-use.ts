@@ -199,6 +199,15 @@ export interface ChatgptUseBackendOptions {
    * without ever reporting the request as one that never ran.
    */
   checkProgram?: (program: OpenedProgram) => Promise<boolean>;
+  /**
+   * Whether a program may be started through the descriptor of its open file.
+   *
+   * The real answer is the platform's (`/proc/self/fd` on Linux). A test
+   * injects `false` to reach the platform without descriptor execution, whose
+   * guarantee is the weaker one and whose refusal of a missing program is the
+   * same rule as everywhere else.
+   */
+  descriptorExecution?: boolean;
 }
 
 /** The name of the backend in the registry. */
@@ -399,6 +408,7 @@ export function createChatgptUseBackend(options: ChatgptUseBackendOptions = {}):
   // file again; a test injects its own to make the check fail.
   const checkProgram =
     options.checkProgram ?? ((program: OpenedProgram): Promise<boolean> => program.unchanged());
+  const descriptorExecution = options.descriptorExecution ?? supportsFdExec;
   const projectsPath = options.projectsPath ?? chatgptUseProjectsPath();
   const capacity = CHATGPT_USE_CAPABILITIES.maxConcurrentRequests ?? 1;
   // Session boundary: the ChatGPT account, not the command. The account runs
@@ -654,12 +664,15 @@ export function createChatgptUseBackend(options: ChatgptUseBackendOptions = {}):
    * atomic replacement from the file that was there before — a program that
    * was replaced keeps neither its inode nor its modification time.
    */
-  const identityOfPath = async (program: string): Promise<string> => {
+  const identityOfPath = async (program: string): Promise<string | undefined> => {
     try {
       const info = await stat(program);
       return `${program}:${info.dev}:${info.ino}:${info.mtimeMs}:${info.size}`;
     } catch {
-      return program;
+      // The file the path names is not there: the caller decides whether that
+      // is a refusal or a program that is resolved later, and a bare path is
+      // never an identity of a file that was read.
+      return undefined;
     }
   };
 
@@ -693,11 +706,22 @@ export function createChatgptUseBackend(options: ChatgptUseBackendOptions = {}):
     // A platform without `/proc` starts the program by its path: there is no
     // descriptor to hold, and the guarantee is the weaker one — documented in
     // docs/chatgpt-use-backend.md, and the identity is read from the path.
-    if (!supportsFdExec) {
+    // What does not change with the platform is that a program has to be
+    // **there** before an operation runs it: a file that appears at that path
+    // afterwards would be started without ever being inspected, and the
+    // refusal of a missing program is not a feature of `O_NOFOLLOW` — it is
+    // the rule of the operation.
+    if (!descriptorExecution) {
+      const present = await identityOfPath(program);
+      if (present === undefined) {
+        return refused(
+          `The program of chatgpt-use ('${program}') is not there — install a supported chatgpt-use 0.1.x release and re-run.`,
+        );
+      }
       return {
         opened: true,
         path: program,
-        identity: await identityOfPath(program),
+        identity: present,
         unchanged: async () => true,
         close: async () => {},
       };

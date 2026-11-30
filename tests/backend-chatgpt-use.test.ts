@@ -5240,3 +5240,69 @@ describe('the round 33 fixes of the ChatGPT backend', () => {
     }
   });
 });
+
+describe('the round 35 fixes of the ChatGPT backend', () => {
+  afterEach(() => {
+    resetSharedRequestQueues();
+  });
+
+  it('refuses a missing program on a platform that starts it by its path', async () => {
+    // Without descriptor execution the guarantee of the contents is the weaker
+    // one, but the rule that a program has to be there does not weaken with
+    // it: a file that appears at the resolved path afterwards would be started
+    // by its path without ever being inspected.
+    const dir = await mkdtemp(path.join(os.tmpdir(), 'ten-x-chat-path-fallback-'));
+    const file = path.join(dir, 'chatgpt-use');
+    let started = 0;
+    const runner: ProcessRunner = {
+      run: async () => {
+        started += 1;
+        return { code: 0, stdout: '', stderr: '', timedOut: false };
+      },
+    };
+    const backend = createChatgptUseBackend({
+      runner,
+      command: file,
+      descriptorExecution: false,
+    });
+
+    try {
+      const outcome = await backend.ask(request);
+
+      expect(outcome.ok).toBe(false);
+      if (outcome.ok) return;
+      expect(outcome.failure.kind).toBe('unavailable');
+      expect(outcome.failure.submission).toBe('not_submitted');
+      expect(started).toBe(0);
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('still runs a program that is there on a platform that starts it by its path', async () => {
+    // The positive control of the rule: a program that exists is opened by its
+    // path, and the request runs.
+    const dir = await mkdtemp(path.join(os.tmpdir(), 'ten-x-chat-path-present-'));
+    const file = path.join(dir, 'chatgpt-use');
+    await writeFile(file, '#!/bin/sh\necho "chatgpt-use 0.1.0"\n');
+    const { runner, calls } = fakeRunner([
+      { code: 0, stdout: completed('the answer'), stderr: '', timedOut: false },
+    ]);
+    const backend = createChatgptUseBackend({
+      runner,
+      command: file,
+      descriptorExecution: false,
+    });
+
+    try {
+      const outcome = await backend.ask(request);
+
+      expect(outcome.ok).toBe(true);
+      expect(calls.filter((call) => call.args[0] === 'ask')).toHaveLength(1);
+      // The run is bound to the path: there is no descriptor to hand over.
+      expect(calls.some((call) => call.execFd !== undefined)).toBe(false);
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+});

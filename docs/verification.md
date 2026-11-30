@@ -1400,3 +1400,16 @@ test-coverage and resource-cleanup improvements.
 
 The check set: typecheck, lint (0 errors), knip, test (56 files / **1277 tests**),
 e2e (34 CLI scenarios, 10 live scenarios skipped) and build — all pass.
+
+## 27. Round 34 — the missing program on every platform
+
+Round 34 read the head `a16c8a6` — the head that round 32 approved — and role A
+found one **MAJOR** in the platform without descriptor execution.
+
+| Item | State | Notes |
+|---|---|---|
+| A missing program was opened on the platform that starts it by its path (MAJOR, role A) | **verified (unit)** | without `/proc` the fallback returned an *opened* program whose identity was the bare path, so a file that appeared at that path afterwards would be started without ever being inspected. The missing program is refused (`unavailable`, `not_submitted`) on every platform now: the weaker guarantee of the path is about the **contents**, never about the presence of the program |
+| The fallback was unreachable from a test (role C, previous round) | **verified (unit)** | `descriptorExecution` of the backend options injects `false`, so both paths of `openProgram` are covered: a missing program is refused, and a program that is there runs by its path without a descriptor |
+
+The check set: typecheck, lint (0 errors), knip, test (56 files / **1279 tests**),
+e2e (34 CLI scenarios, 10 live scenarios skipped) and build — all pass.
