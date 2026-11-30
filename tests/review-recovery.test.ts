@@ -178,6 +178,25 @@ describe('the recovery of a review run', () => {
       expect(ask[ask.indexOf('--session') + 1]).toBe('session-issue-125');
       expect(stageSchemas).toContain(ask[ask.indexOf('--output-schema') + 1]);
     }
+    // Every ask of the run carries the schema of *its own* stage: the schema
+    // of the reviewers, the schema of the verification and the schema of the
+    // advisory assessment are three different contracts, and an ask that
+    // carried the schema of another stage would be judged against a contract
+    // it was never asked for.
+    const schemaOfStep = new Map<string, string>([
+      ['correctness', await schemaPathFor('reviewer')],
+      ['architecture', await schemaPathFor('reviewer')],
+      ['tests', await schemaPathFor('reviewer')],
+      ['verify', await schemaPathFor('verification')],
+      ['improvements', await schemaPathFor('assessment')],
+    ]);
+    for (const ask of asks) {
+      const id = ask[ask.indexOf('--request-id') + 1] ?? '';
+      const step = id.replace(/^run-recovery-/, '');
+      const expected = schemaOfStep.get(step);
+      expect(expected, `the ask of '${id}' names no known step`).toBeDefined();
+      expect(ask[ask.indexOf('--output-schema') + 1]).toBe(expected);
+    }
     // The ask of the stage of the record carries the schema of that stage.
     const reviewerAsk = asks.find(
       (ask) => ask[ask.indexOf('--request-id') + 1] === 'run-recovery-correctness',

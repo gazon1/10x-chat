@@ -76,8 +76,11 @@ request): the envelope of the adapter is written against the `0.1.x` line, and
 a receipt read in the envelope of another line cannot be read at all. The
 version is bound to the **program** that was inspected — the command is
 resolved in `PATH` once per backend, and the identity of the file (path,
-modification time, size) is read before every check, so a CLI that was
-replaced in the meantime is probed again instead of being trusted.
+device, inode, modification time, size) is read before every check, so a CLI
+that was replaced in the meantime is probed again instead of being trusted.
+The program that answers is that file: the name is never handed to the runner
+again, so the program whose version was checked and the program that runs the
+request are one program.
 
 ### `chrome-use`
 

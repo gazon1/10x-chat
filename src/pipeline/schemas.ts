@@ -109,7 +109,10 @@ export const VERIFICATION_OUTPUT_SCHEMA = {
         properties: {
           id: { type: 'string', minLength: 1, pattern: NON_EMPTY },
           verdict: { type: 'string', enum: ['confirmed', 'rejected', 'unverified'] },
-          evidence: { type: 'string' },
+          // The evidence is required, and the parser of the pipeline reads a
+          // text with its ends trimmed: an evidence of spaces is no evidence
+          // at all. The pattern says that upstream.
+          evidence: { type: 'string', minLength: 1, pattern: NON_EMPTY },
           note: { type: 'string' },
         },
       },

@@ -387,7 +387,11 @@ export function createChatgptUseBackend(options: ChatgptUseBackendOptions = {}):
     orphaned?: boolean;
   }> => {
     try {
-      const result = await runner.run(command, args, {
+      // The program is the file the backend resolved — the same file whose
+      // version was checked. The name the caller gave is never handed to the
+      // runner again: the program that answers and the program that was
+      // inspected are one program.
+      const result = await runner.run(await resolveProgram(), args, {
         ...(options.timeoutMs ? { timeoutMs: options.timeoutMs } : {}),
         ...(options.input !== undefined ? { input: options.input } : {}),
         ...(options.signal ? { signal: options.signal } : {}),
@@ -438,47 +442,63 @@ export function createChatgptUseBackend(options: ChatgptUseBackendOptions = {}):
   }): boolean => result.started && result.exitCode === 0 && !result.timedOut && !result.cancelled;
 
   /**
-   * The identity of the program the adapter runs.
+   * The program the adapter runs.
    *
    * The command is usually a name: the file it names in `PATH` is the program
-   * that answers. The file is looked up once per backend — the lookup of
-   * `PATH` does not change while the process lives — and the identity of the
-   * file is read every time: the version of the CLI is remembered for that
-   * file, and a CLI that was replaced in the meantime is a different program.
+   * that answers. The file is looked up once per backend, and **that file** is
+   * the program the runner is given — the name the caller gave is never
+   * handed to the runner again. The program whose version was checked is
+   * therefore the program that answers: a `PATH` that changes afterwards
+   * changes nothing, because the backend keeps the program it resolved.
+   *
+   * A command that resolves to no file is not remembered: the runner reports
+   * that the CLI could not be started, and a CLI that is installed later is
+   * found then.
    */
-  let resolvedExecutable: string | undefined;
-  const executableIdentity = async (): Promise<string> => {
-    if (resolvedExecutable === undefined) {
-      const candidates = command.includes(path.sep)
-        ? [command]
-        : (process.env.PATH ?? '')
-            .split(path.delimiter)
-            .filter((dir) => dir !== '')
-            .map((dir) => path.join(dir, command));
-      resolvedExecutable = candidates[0] ?? command;
-      for (const candidate of candidates) {
-        try {
-          const info = await stat(candidate);
-          if (info.isFile()) {
-            resolvedExecutable = candidate;
-            break;
-          }
-        } catch {
-          // The next candidate of `PATH` may be the program.
+  let resolvedProgram: string | undefined;
+  const resolveProgram = async (): Promise<string> => {
+    if (resolvedProgram !== undefined) return resolvedProgram;
+    if (command.includes(path.sep)) {
+      resolvedProgram = path.resolve(command);
+      return resolvedProgram;
+    }
+    for (const dir of (process.env.PATH ?? '').split(path.delimiter)) {
+      if (dir === '') continue;
+      const candidate = path.join(dir, command);
+      try {
+        const info = await stat(candidate);
+        if (info.isFile()) {
+          resolvedProgram = candidate;
+          return candidate;
         }
+      } catch {
+        // The next directory of `PATH` may hold the program.
       }
     }
+    return command;
+  };
+
+  /**
+   * The identity of the program the adapter runs.
+   *
+   * The identity is the file itself: its path, the device and the inode it
+   * lives on, its modification time and its size. The inode is what tells an
+   * atomic replacement from the file that was there before — a program that
+   * was replaced keeps neither its inode nor its modification time.
+   */
+  const programIdentity = async (): Promise<string> => {
+    const program = await resolveProgram();
     try {
-      const info = await stat(resolvedExecutable);
-      return `${resolvedExecutable}:${info.mtimeMs}:${info.size}`;
+      const info = await stat(program);
+      return `${program}:${info.dev}:${info.ino}:${info.mtimeMs}:${info.size}`;
     } catch {
-      return resolvedExecutable;
+      return program;
     }
   };
 
   const versionCache = new Map<string, Promise<string | null>>();
   const versionText = async (): Promise<string | null> => {
-    const identity = await executableIdentity();
+    const identity = await programIdentity();
     const cached = versionCache.get(identity);
     if (cached) return cached;
     const pending = (async () => {
@@ -875,12 +895,21 @@ export function createChatgptUseBackend(options: ChatgptUseBackendOptions = {}):
   /** The receipt id of the CLI for a request — the charset is checked below. */
   const effectiveId = (requestId: string): string => encodeId(requestId);
 
-  /** The model of the request as the level of the composer of ChatGPT. */
+  /**
+   * The model of the request as the level of the composer of ChatGPT.
+   *
+   * The model is a value of an option, so it is checked like every other
+   * value of an option: a value that starts with a dash would be read as
+   * another flag by the CLI, and a control character is not a model name. The
+   * check happens before the value is normalized, so the value that is checked
+   * is the value the caller gave.
+   */
   const modelArg = (model: string): string => {
-    const normalized = model.trim().toLowerCase().replace(/\s+/g, ' ');
+    const value = safeCliValue('model', model);
+    const normalized = value.trim().toLowerCase().replace(/\s+/g, ' ');
     if (MODEL_LEVELS.has(normalized)) return normalized;
     // A raw menu label of the picker ("GPT-5.5") is accepted as it is.
-    return model.trim();
+    return value.trim();
   };
 
   /**
@@ -921,12 +950,19 @@ export function createChatgptUseBackend(options: ChatgptUseBackendOptions = {}):
     failure: { kind: 'rejected', message, submission: 'not_submitted' },
   });
 
-  /** The attachments of the request: the images are uploaded, the rest is context. */
+  /**
+   * The attachments of the request: the images are uploaded, the rest is context.
+   *
+   * A path is a value of an option as well: a path that starts with a dash
+   * would be read as another flag by the CLI, and a control character is not a
+   * path. Such a path is refused before the process starts.
+   */
   const attachmentArgs = (attachments: string[]): string[] => {
     const args: string[] = [];
     for (const file of attachments) {
-      const extension = file.slice(file.lastIndexOf('.')).toLowerCase();
-      args.push(IMAGE_TYPES.has(extension) ? '--image' : '--file', file);
+      const value = safeCliValue('attachment', file);
+      const extension = value.slice(value.lastIndexOf('.')).toLowerCase();
+      args.push(IMAGE_TYPES.has(extension) ? '--image' : '--file', value);
     }
     return args;
   };
@@ -990,6 +1026,24 @@ export function createChatgptUseBackend(options: ChatgptUseBackendOptions = {}):
         };
       }
     }
+    // Every value that reaches an option of the CLI is checked before any
+    // process starts: a value that starts with a dash would be read as another
+    // flag, and a broken value is a mistake of the caller that must not cost a
+    // turn of the model.
+    let model: string | undefined;
+    if (request.model !== undefined) {
+      try {
+        model = modelArg(request.model);
+      } catch (error) {
+        return rejected(error instanceof Error ? error.message : String(error));
+      }
+    }
+    let attachments: string[];
+    try {
+      attachments = attachmentArgs(request.attachments ?? []);
+    } catch (error) {
+      return rejected(error instanceof Error ? error.message : String(error));
+    }
     let project: ResolvedChatgptProject | undefined;
     if (request.chatgptProject) {
       const resolved = await resolveChatgptProject(request.chatgptProject, projectsPath);
@@ -1036,10 +1090,10 @@ export function createChatgptUseBackend(options: ChatgptUseBackendOptions = {}):
       ...(throughStdin ? ['--stdin'] : ['--no-stdin']),
       ...(session ? ['--session', session] : []),
       ...(schema ? ['--output-schema', schema] : []),
-      ...(request.model ? ['--model', modelArg(request.model)] : []),
+      ...(model ? ['--model', model] : []),
       ...(project ? ['--project', project.name] : []),
       ...(request.timeoutMs ? ['--timeout', String(Math.ceil(request.timeoutMs / 1000))] : []),
-      ...attachmentArgs(request.attachments ?? []),
+      ...attachments,
       // The prompt is a positional argument: `--` keeps a prompt that starts
       // with a dash out of the options.
       '--',
@@ -1144,6 +1198,16 @@ export function createChatgptUseBackend(options: ChatgptUseBackendOptions = {}):
         };
       }
     }
+    // The model is a value of an option: it is checked before any process
+    // starts, exactly as in `ask`.
+    let model: string | undefined;
+    if (request.model !== undefined) {
+      try {
+        model = modelArg(request.model);
+      } catch (error) {
+        return rejected(error instanceof Error ? error.message : String(error));
+      }
+    }
     const resumeFlags = [...(session ? ['--session'] : []), ...(schema ? ['--output-schema'] : [])];
     const compat = await ensureFlagsSupported('resume', resumeFlags);
     if (compat) return { ok: false, failure: compat };
@@ -1158,7 +1222,7 @@ export function createChatgptUseBackend(options: ChatgptUseBackendOptions = {}):
         'fail',
         ...(session ? ['--session', session] : []),
         ...(schema ? ['--output-schema', schema] : []),
-        ...(request.model ? ['--model', modelArg(request.model)] : []),
+        ...(model ? ['--model', model] : []),
         ...(request.timeoutMs ? ['--timeout', String(Math.ceil(request.timeoutMs / 1000))] : []),
       ],
       {
@@ -1675,11 +1739,26 @@ async function schemaContractOf(schemaPath: string): Promise<SchemaContract | un
     // has to carry one branch of each of them.
     const groups: AlternativeGroup[] = [];
     const root = schemaVariantOf(parsed);
+    // A boolean schema of JSON Schema: `true` forbids nothing and `false`
+    // accepts nothing. A branch that is `true` is carried by every value, and a
+    // branch that is `false` is a constraint nothing satisfies — the schema
+    // is then no schema the CLI can validate.
+    let impossible = false;
     for (const key of ['oneOf', 'anyOf'] as const) {
       const branches = parsed[key];
       if (!Array.isArray(branches)) continue;
       const list: AlternativeBranch[] = [];
       for (const branch of branches) {
+        if (branch === true) {
+          // A branch that forbids nothing: it declares no kind, and a kind it
+          // does not declare is every kind.
+          list.push({ types: [] });
+          continue;
+        }
+        if (branch === false) {
+          impossible = true;
+          continue;
+        }
         if (!isRecord(branch)) continue;
         const variant = schemaVariantOf(branch);
         // A branch that names no key still names a kind — and a branch that
@@ -1710,13 +1789,18 @@ async function schemaContractOf(schemaPath: string): Promise<SchemaContract | un
     // schema is invalid, and a request that names it is refused before it is
     // submitted.
     const emptyGroup = groups.find((group) => group.branches.length === 0);
+    const invalid = impossible
+      ? 'a composition of the schema holds a branch that accepts nothing'
+      : emptyGroup
+        ? 'a composition of the schema holds no branch at all'
+        : undefined;
     return {
       ...(root ? { root } : {}),
       groups,
       conjunction,
       types,
       conjunctionTypes,
-      ...(emptyGroup ? { invalid: 'a composition of the schema holds no branch at all' } : {}),
+      ...(invalid ? { invalid } : {}),
     };
   } catch {
     return undefined;
@@ -1957,11 +2041,33 @@ function validatedValueOf(value: unknown, contract: SchemaContract | undefined):
     const parsed = parseJsonValue(candidate);
     if (parsed !== undefined && (isRecord(parsed) || Array.isArray(parsed))) {
       // The document under the wrapper key answers only when the schema
-      // allows its kind.
-      return allowsKind(contract, jsonTypeOf(parsed)) ? parsed : undefined;
+      // allows it — the whole rule, not only its kind.
+      return isValueOfSchema(parsed, contract) ? parsed : undefined;
     }
   }
-  return allowsKind(contract, jsonTypeOf(candidate)) ? candidate : undefined;
+  return isValueOfSchema(candidate, contract) ? candidate : undefined;
+}
+
+/**
+ * Whether a value is the value of a schema.
+ *
+ * The rule of the adapter is one rule: a record that the schema does not
+ * forbid **is** the value. It holds for the record of the envelope and for the
+ * document under a wrapper key alike — a document that the schema forbids
+ * is not the value, in whatever place it was found. A value that is not a
+ * record answers when the schema allows its kind.
+ *
+ * A schema that cannot be read says nothing: the value of the CLI is taken as
+ * it is.
+ */
+function isValueOfSchema(value: unknown, contract: SchemaContract | undefined): boolean {
+  if (contract === undefined) return true;
+  if (!isRecord(value)) return allowsKind(contract, jsonTypeOf(value));
+  if (carriesSchema(value, contract)) return true;
+  // A schema that declares no key describes the value with its kind alone: the
+  // record the CLI validated is the value itself, and the keys it carries are
+  // properties of that value.
+  return !describesShape(contract) && allowsKind(contract, 'object');
 }
 
 /** The kind of a JSON value — the type a schema declares for a value. */

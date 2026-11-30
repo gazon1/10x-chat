@@ -1162,3 +1162,41 @@ The check set of this round: typecheck, lint (0 errors), knip, test (56 files /
 all pass. The findings of the round are the ones of the roles A, B and C of the
 round; the decisions the roles named are not defects and are kept apart from them.
 
+
+## 16. Round 19 — the value under the wrapper key, the program of the CLI and the values of the options
+
+Round 19 read the head `f7f1c70` of the follow-up pull request
+[#137](https://github.com/gazon1/10x-chat/pull/137) against the base `a7a57f7`
+(the tip of `main`, the merge of #130) with three roles, each of them a separate
+run of `chatgpt-use ask --session session-issue-125`. The roles found nine
+findings: four **MAJOR** and five **MINOR**. All of them are closed in this
+round, and every finding of the round has a regression test.
+
+| Item | State | Notes |
+|---|---|---|
+| The value under the wrapper key (MAJOR) | **verified (unit)** | `tests/backend-chatgpt-use.test.ts` — the rule of the adapter is one rule: the document under the wrapper key is judged by the **whole** schema and not by its kind alone. A document that leaves a `required` key out, that carries a declared property of another kind or that carries a key a closed schema forbids is not the value of the request (`invalid_output`, `submitted`) |
+| The program of the CLI (MAJOR) | **verified (unit)** | the command is resolved in `PATH` once per backend and the **file** is handed to the runner: the name the caller gave is never handed to the runner again, so the program whose version was checked and the program that answers are one program. The identity of the file is its path, its device and inode, its modification time and its size |
+| The values of the options (MAJOR) | **verified (unit)** | the model (`--model`) and the attachments (`--file`, `--image`) are values of options and are checked like the session and the schema: empty, a leading `-` or a control character is a `rejected` failure with `not_submitted`, before any process starts |
+| The boolean branches of a composition (MINOR) | **verified (unit)** | a branch that is `true` forbids nothing and is carried by every value; a branch that is `false` accepts nothing — the schema is no schema the CLI can validate and the request is refused before it is submitted |
+| The evidence of a verdict (MAJOR) | **verified (unit)** | `tests/pipeline-schemas.test.ts` — `VERIFICATION_OUTPUT_SCHEMA` asks for a text that is not only whitespace (`pattern: "\\S"`), like the other texts of the stages |
+| The stage of a recovered request (MINOR) | **verified (unit)** | `tests/review-recovery.test.ts` — every `ask` of a recovered run carries the schema of **its own** stage: the schema of the reviewers, the schema of the verification and the schema of the advisory assessment are three different contracts |
+| The answer of the second probe (MINOR) | **verified (unit)** | the test of the replaced program proves that the answer of the **new** probe is the answer that counts: the replacement reports another version and the request is refused |
+| The version of `resume` (MINOR) | **verified (unit)** | a `resume` of an unsupported CLI is a `rejected` failure with `not_submitted` — nothing is resumed |
+| The emergency cancel of an interrupted request (MINOR) | **verified (unit)** | the cancel of an aborted request checks the version too: a program that is not supported any more cancels nothing |
+
+The check set of this round: typecheck, lint (0 errors), knip, test (56 files /
+**1242 tests**), e2e (**33 CLI scenarios**, 10 live scenarios skipped) and build —
+all pass. The regression coverage of the round was proved by reverting the
+sources to the head of the round: the new tests of the round fail on it.
+
+Two behaviors of the adapter changed with this round, and both are recorded in
+[docs/chatgpt-use-backend.md](chatgpt-use-backend.md):
+
+- the value under a wrapper key is judged by the whole schema (before, only its
+  kind was checked), so a value that the schema forbids is no longer accepted;
+- the boolean branches `true` and `false` of a composition are read (before, a
+  branch that is neither was skipped, and a group that held only such a branch
+  was read as a group without a branch).
+
+The findings of the round are the ones of the roles A, B and C of the round; the
+decisions the roles named are not defects and are kept apart from them.

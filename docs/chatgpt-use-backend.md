@@ -156,7 +156,12 @@ Two request fields of the contract reach the CLI as flags of the request:
 - **The values are argv elements, never a shell string.** They are validated
   before the process starts: a value that is empty, that starts with `-` (it
   would be read as a flag) or that carries a control character is a `rejected`
-  failure with `not_submitted` — the CLI is never started.
+  failure with `not_submitted` — the CLI is never started. The same rule holds
+  for the values of the other options of the request: the model (`--model`)
+  and the attachments (`--file`, `--image`). A model that starts with a dash
+  would be read as another flag of the CLI, and a path that starts with one is
+  not a file — such a value is refused before any process starts, exactly as
+  the session and the schema are.
 - **The session is a context boundary, not a concurrency pool.** Two requests
   with distinct sessions still run one turn at a time on one account: the
   in-process queue is keyed by the **ChatGPT account** and the CLI itself
@@ -208,7 +213,12 @@ Two request fields of the contract reach the CLI as flags of the request:
   value. A group **without a branch** is a constraint nothing satisfies: the
   schema is no schema the CLI can validate, and a request that names it is
   refused before it is submitted (`rejected`, `not_submitted`) — the turn of
-  the model is not spent on a request no answer can satisfy. A schema that
+  the model is not spent on a request no answer can satisfy. The boolean
+  schemas of JSON Schema are read as well: a branch that is `true` forbids
+  nothing and is carried by every value, and a branch that is `false` accepts
+  nothing — a constraint no value satisfies, so such a schema is no schema
+  the CLI can validate and the request that names it is refused before it is
+  submitted. A schema that
   describes the value only
   through a conjunction (`allOf`) has no root of its own: every part of it
   holds at the same time, so the shape of the value is the shape of the parts
@@ -220,7 +230,12 @@ Two request fields of the contract reach the CLI as flags of the request:
   the keys it carries are properties of that value, not a wrapper around it.
   A record that the schema forbids
   is the wrapper of it: the value is read out of the wrapper key, and a JSON
-  document under that key is the value it holds. A schema that cannot be read
+  document under that key is the value it holds — when the schema does not
+  forbid it. The rule is **one** rule: the document under the wrapper key is
+  judged by the whole schema and not by its kind alone, so a document that
+  leaves a `required` key out, that carries a declared property of another
+  kind or that carries a key a closed schema forbids is not the value of the
+  request — the answer is not usable (`invalid_output`). A schema that cannot be read
   leaves the question open — the wrapper keys alone decide. 10x-chat never
   scrapes JSON out of Markdown or free text for such a request.
 - **The subset of JSON Schema the adapter reads.** The adapter reads the shape
@@ -228,7 +243,7 @@ Two request fields of the contract reach the CLI as flags of the request:
   `type` (of the root, of a branch and of a property), `required`,
   `properties`, `additionalProperties: false` and the compositions of the
   **top level**: `allOf`, `oneOf` and `anyOf`, whose branches are read as
-  plain shapes. Every other keyword —
+  plain shapes — and the boolean schemas `true` and `false` of a branch. Every other keyword —
   `enum`, `not`, `$ref`, `if`/`then`/`else`,
   `patternProperties` and the rest — is ignored. A composition **inside** a
   composition is not read either, and such a schema says nothing about the
@@ -245,9 +260,10 @@ Two request fields of the contract reach the CLI as flags of the request:
 - **The kind of the value is checked against the schema.** A schema that
   declares `"type": "object"` describes an object: an array is not the value of
   that schema, and the answer that carries one is not usable
-  (`invalid_output`). The same check holds for the value under the wrapper key
-  and for a primitive: a schema that declares a string answers with a string, a
-  schema that declares an array answers with an array. An integer is a number:
+  (`invalid_output`). The same check holds for a primitive: a schema that
+  declares a string answers with a string, a schema that declares an array
+  answers with an array. The value under the wrapper key is judged by the
+  whole rule of the schema (see above), not by its kind alone. An integer is a number:
   a schema that declares a number accepts it, and a schema that declares an
   integer refuses a number that is not an integer. A schema that declares
   no type says nothing about the kind of the value, and a schema that cannot be
@@ -271,10 +287,15 @@ Two request fields of the contract reach the CLI as flags of the request:
   failed is never read as the help or the version of the CLI, and a failed
   probe is not remembered — the next request probes again. The version
   belongs to the **program** that was inspected: the command is resolved in
-  `PATH` once per backend, and the identity of the file (its path, its
-  modification time and its size) is read before every operation — a CLI that
-  was replaced in the meantime is a different program, and it is probed
-  again. The check covers `status` and `cancel` as well: a receipt read in
+  `PATH` once per backend, and the identity of the file (its path, the device
+  and the inode it lives on, its modification time and its size) is read
+  before every operation — a CLI that was replaced in the meantime is a
+  different program, and it is probed again. The program that answers is that
+  file: the name the caller gave is never handed to the runner again, so the
+  program whose version was checked and the program that runs the request are
+  one program. A command that resolves to no file is not remembered: the
+  runner reports that the CLI could not be started, and a CLI that is installed
+  later is found then. The check covers `status` and `cancel` as well: a receipt read in
   the envelope of an unsupported CLI is a receipt whose fields cannot be
   read, so the state of the request is `unknown` — never `submitted`. The
   emergency cancel of an aborted request checks the version too: a cancel

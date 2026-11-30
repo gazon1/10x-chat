@@ -170,6 +170,9 @@ describe('the texts of the stage schemas', () => {
       items: { properties: Record<string, { pattern?: string }> };
     };
     expect(verdicts.items.properties.id?.pattern).toBe('\\S');
+    // The evidence of a verdict is a text the parser reads: it is required,
+    // and a text of spaces is no evidence at all.
+    expect(verdicts.items.properties.evidence?.pattern).toBe('\\S');
 
     const recommendations = ASSESSMENT_OUTPUT_SCHEMA.properties.recommendations as {
       items: { properties: Record<string, { pattern?: string }> };

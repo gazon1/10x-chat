@@ -184,7 +184,9 @@ describe('the ChatGPT backend of chatgpt-use', () => {
     expect(outcome.value.truncated).toBe(false);
     expect(outcome.value.requestId).toBe('req-1');
     // The CLI is called without a shell: the prompt is a plain argument.
-    expect(calls[0]?.command).toBe('chatgpt-use');
+    // The program that answers is the file the backend resolved from `PATH`
+    // — the name alone is never handed to the runner.
+    expect(calls[0]?.command).toMatch(/(^|\/)chatgpt-use$/);
     expect(calls[0]?.args).toContain('--json');
     expect(calls[0]?.args).toContain('req-1');
     // The default request names neither a session nor a schema: a request
@@ -936,8 +938,8 @@ describe('the ChatGPT backend of chatgpt-use', () => {
 
   it('carries the root of the schema and one of its alternatives at the same time', async () => {
     // The constraints of the root and the constraints of the alternative hold
-    // at the same time: a record that carries the root alone is a wrapper of
-    // the value, not the value.
+    // at the same time: the value carries the root *and* one of the
+    // alternatives.
     const schemaPath = await writeTempSchema({
       type: 'object',
       required: ['kind'],
@@ -957,9 +959,9 @@ describe('the ChatGPT backend of chatgpt-use', () => {
           status: 'completed',
           request_id: 'req-1',
           conversation_id: 'conv-1',
-          // The CLI wrapped the value: the root of the schema is carried by
-          // the wrapper, the alternative is not.
-          result: { kind: 'wrapper', value: { payload: { ok: true } } },
+          // The CLI wrapped the value: the value under the wrapper key carries
+          // the root of the schema and the alternative at the same time.
+          result: { value: { kind: 'answer', payload: { ok: true } } },
         }),
         stderr: '',
         timedOut: false,
@@ -971,7 +973,45 @@ describe('the ChatGPT backend of chatgpt-use', () => {
 
     expect(outcome.ok).toBe(true);
     if (!outcome.ok) return;
-    expect(outcome.value.structured).toEqual({ payload: { ok: true } });
+    expect(outcome.value.structured).toEqual({ kind: 'answer', payload: { ok: true } });
+  });
+
+  it('refuses a value that carries the root of the schema and none of its alternatives', async () => {
+    // The value under a wrapper key is judged by the whole schema: a value
+    // that carries the root alone does not carry the schema, and it is not
+    // the value of the request.
+    const schemaPath = await writeTempSchema({
+      type: 'object',
+      required: ['kind'],
+      properties: { kind: { type: 'string' } },
+      anyOf: [
+        {
+          type: 'object',
+          required: ['payload'],
+          properties: { payload: { type: 'object' } },
+        },
+      ],
+    });
+    const { runner } = fakeRunner([
+      {
+        code: 0,
+        stdout: JSON.stringify({
+          status: 'completed',
+          request_id: 'req-1',
+          conversation_id: 'conv-1',
+          result: { value: { kind: 'answer' } },
+        }),
+        stderr: '',
+        timedOut: false,
+      },
+    ]);
+    const backend = createChatgptUseBackend({ runner });
+
+    const outcome = await backend.ask({ ...request, outputSchemaPath: schemaPath });
+
+    expect(outcome.ok).toBe(false);
+    if (outcome.ok) return;
+    expect(outcome.failure.kind).toBe('invalid_output');
   });
 
   it('keeps a value that carries the root of the schema and one of its alternatives', async () => {
@@ -1010,8 +1050,8 @@ describe('the ChatGPT backend of chatgpt-use', () => {
   });
 
   it('holds every part of a conjunction at the same time', async () => {
-    // A part of `allOf` holds at the same time as the root: a record that
-    // carries the root alone is a wrapper of the value.
+    // A part of `allOf` holds at the same time as the root: the value carries
+    // the root and every part of the conjunction.
     const schemaPath = await writeTempSchema({
       type: 'object',
       required: ['kind'],
@@ -1031,7 +1071,7 @@ describe('the ChatGPT backend of chatgpt-use', () => {
           status: 'completed',
           request_id: 'req-1',
           conversation_id: 'conv-1',
-          result: { kind: 'wrapper', value: { payload: { ok: true } } },
+          result: { value: { kind: 'answer', payload: { ok: true } } },
         }),
         stderr: '',
         timedOut: false,
@@ -1043,7 +1083,42 @@ describe('the ChatGPT backend of chatgpt-use', () => {
 
     expect(outcome.ok).toBe(true);
     if (!outcome.ok) return;
-    expect(outcome.value.structured).toEqual({ payload: { ok: true } });
+    expect(outcome.value.structured).toEqual({ kind: 'answer', payload: { ok: true } });
+  });
+
+  it('refuses a value that carries the root of the schema and not every part of the conjunction', async () => {
+    const schemaPath = await writeTempSchema({
+      type: 'object',
+      required: ['kind'],
+      properties: { kind: { type: 'string' } },
+      allOf: [
+        {
+          type: 'object',
+          required: ['payload'],
+          properties: { payload: { type: 'object' } },
+        },
+      ],
+    });
+    const { runner } = fakeRunner([
+      {
+        code: 0,
+        stdout: JSON.stringify({
+          status: 'completed',
+          request_id: 'req-1',
+          conversation_id: 'conv-1',
+          result: { value: { kind: 'answer' } },
+        }),
+        stderr: '',
+        timedOut: false,
+      },
+    ]);
+    const backend = createChatgptUseBackend({ runner });
+
+    const outcome = await backend.ask({ ...request, outputSchemaPath: schemaPath });
+
+    expect(outcome.ok).toBe(false);
+    if (outcome.ok) return;
+    expect(outcome.failure.kind).toBe('invalid_output');
   });
 
   it('accepts the kind an alternative of the schema declares', async () => {
@@ -1612,7 +1687,7 @@ describe('the ChatGPT backend of chatgpt-use', () => {
           status: 'completed',
           request_id: 'req-1',
           conversation_id: 'conv-1',
-          result: { text: '{"text":"validated answer"}' },
+          result: { text: '{"text":{"answer":"validated answer"}}' },
         }),
         stderr: '',
         timedOut: false,
@@ -1624,7 +1699,7 @@ describe('the ChatGPT backend of chatgpt-use', () => {
 
     expect(outcome.ok).toBe(true);
     if (!outcome.ok) return;
-    expect(outcome.value.structured).toEqual({ text: 'validated answer' });
+    expect(outcome.value.structured).toEqual({ text: { answer: 'validated answer' } });
   });
 
   const CANCELLATION_STATES: {
@@ -2229,8 +2304,10 @@ describe('the ChatGPT backend of chatgpt-use', () => {
     const first = backend.ask({ ...request, chatgptSession: 'session-a' });
     const second = backend.ask({ ...request, requestId: 'req-2', chatgptSession: 'session-b' });
     // The second request waits behind the first turn: while the first one is
-    // held open, nothing else runs.
-    await until(() => queue.waiting === 1);
+    // held open, nothing else runs. The barrier waits for the turn itself and
+    // not for the queue alone: the program of the CLI is resolved before the
+    // turn starts, and a barrier that stopped earlier would measure nothing.
+    await until(() => queue.waiting === 1 && peak >= 1);
     expect(peak).toBe(1);
     release?.();
     await Promise.all([first, second]);
@@ -3690,6 +3767,362 @@ describe('the round 18 fixes of the ChatGPT backend', () => {
     const second = await backend.ask(request);
     expect(second.ok).toBe(true);
     expect(versionCalls).toHaveLength(2);
+
+    await rm(dir, { recursive: true, force: true });
+  });
+});
+
+describe('the round 19 fixes of the ChatGPT backend', () => {
+  afterEach(() => {
+    resetSharedRequestQueues();
+  });
+
+  it('refuses a document under a wrapper key that misses a required key', async () => {
+    // The wrapper key holds a document that the schema forbids: the rule of
+    // the adapter is one rule — a record that the schema does not forbid is
+    // the value — and it holds for the document under a wrapper key as well.
+    // Before the fix the document was accepted because its kind was allowed.
+    const schemaPath = await writeTempSchema({
+      type: 'object',
+      additionalProperties: false,
+      required: ['ok'],
+      properties: { ok: { type: 'boolean' } },
+    });
+    const { runner } = fakeRunner([
+      {
+        code: 0,
+        stdout: JSON.stringify({
+          status: 'completed',
+          request_id: 'req-1',
+          conversation_id: 'conv-1',
+          result: { text: '{"other":1}' },
+        }),
+        stderr: '',
+        timedOut: false,
+      },
+    ]);
+    const backend = createChatgptUseBackend({ runner });
+
+    const outcome = await backend.ask({ ...request, outputSchemaPath: schemaPath });
+
+    expect(outcome.ok).toBe(false);
+    if (outcome.ok) return;
+    expect(outcome.failure.kind).toBe('invalid_output');
+    expect(outcome.failure.submission).toBe('submitted');
+  });
+
+  it('refuses a document under a wrapper key that carries a key a closed schema forbids', async () => {
+    // The same rule, another side of it: a closed schema forbids a key it does
+    // not declare, and the document under the wrapper key is judged by the
+    // whole rule — not by its kind alone.
+    const schemaPath = await writeTempSchema({
+      type: 'object',
+      additionalProperties: false,
+      required: ['ok'],
+      properties: { ok: { type: 'boolean' } },
+    });
+    const { runner } = fakeRunner([
+      {
+        code: 0,
+        stdout: JSON.stringify({
+          status: 'completed',
+          request_id: 'req-1',
+          conversation_id: 'conv-1',
+          result: { value: { ok: true, extra: 1 } },
+        }),
+        stderr: '',
+        timedOut: false,
+      },
+    ]);
+    const backend = createChatgptUseBackend({ runner });
+
+    const outcome = await backend.ask({ ...request, outputSchemaPath: schemaPath });
+
+    expect(outcome.ok).toBe(false);
+    if (outcome.ok) return;
+    expect(outcome.failure.kind).toBe('invalid_output');
+  });
+
+  it('runs the program it resolved from PATH and not the name of it', async () => {
+    // The program that answers and the program whose version was checked are
+    // one program: the backend resolves the name in `PATH` once and hands the
+    // file itself to the runner.
+    const dir = await mkdtemp(path.join(os.tmpdir(), 'ten-x-chat-path-'));
+    const file = path.join(dir, 'chatgpt-use');
+    await writeFile(file, '#!/bin/sh\nexit 0\n');
+    const previousPath = process.env.PATH;
+    process.env.PATH = dir;
+    try {
+      const { runner, calls } = fakeRunner([
+        { code: 0, stdout: completed('the answer'), stderr: '', timedOut: false },
+      ]);
+      const backend = createChatgptUseBackend({ runner });
+
+      const outcome = await backend.ask(request);
+
+      expect(outcome.ok).toBe(true);
+      expect(calls[0]?.command).toBe(file);
+    } finally {
+      if (previousPath === undefined) delete process.env.PATH;
+      else process.env.PATH = previousPath;
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('checks the version of the program it runs', async () => {
+    // The probe of the version and the request go to the same file: the
+    // compatibility that was established is the compatibility of the program
+    // that answers.
+    const dir = await mkdtemp(path.join(os.tmpdir(), 'ten-x-chat-path-'));
+    const file = path.join(dir, 'chatgpt-use');
+    await writeFile(file, '#!/bin/sh\nexit 0\n');
+    const previousPath = process.env.PATH;
+    process.env.PATH = dir;
+    try {
+      const commands: string[] = [];
+      const runner: ProcessRunner = {
+        run: async (command, args) => {
+          commands.push(command);
+          if (args[0] === '--version') {
+            return { code: 0, stdout: 'chatgpt-use 0.1.0\n', stderr: '', timedOut: false };
+          }
+          if (args[0] === 'ask' && args.includes('--help')) {
+            return {
+              code: 0,
+              stdout: helpFor('ask', ['--session', '--output-schema', '--json']),
+              stderr: '',
+              timedOut: false,
+            };
+          }
+          return { code: 0, stdout: completed('the answer'), stderr: '', timedOut: false };
+        },
+      };
+      const backend = createChatgptUseBackend({ runner });
+
+      const outcome = await backend.ask(request);
+
+      expect(outcome.ok).toBe(true);
+      expect(commands.length).toBeGreaterThan(1);
+      expect(new Set(commands)).toEqual(new Set([file]));
+    } finally {
+      if (previousPath === undefined) delete process.env.PATH;
+      else process.env.PATH = previousPath;
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('refuses a model that would be read as another flag', async () => {
+    // A value of an option is checked like every other value of an option: a
+    // value that starts with a dash would be read as another flag by the CLI.
+    const { runner, calls } = fakeRunner([]);
+    const backend = createChatgptUseBackend({ runner });
+
+    const outcome = await backend.ask({ ...request, model: '--busy' });
+
+    expect(outcome.ok).toBe(false);
+    if (outcome.ok) return;
+    expect(outcome.failure.kind).toBe('rejected');
+    expect(outcome.failure.submission).toBe('not_submitted');
+    expect(calls.some((call) => call.args[0] === 'ask')).toBe(false);
+  });
+
+  it('refuses a model that carries a control character', async () => {
+    const { runner, calls } = fakeRunner([]);
+    const backend = createChatgptUseBackend({ runner });
+
+    const outcome = await backend.ask({ ...request, model: 'gpt\n5' });
+
+    expect(outcome.ok).toBe(false);
+    if (outcome.ok) return;
+    expect(outcome.failure.kind).toBe('rejected');
+    expect(outcome.failure.submission).toBe('not_submitted');
+    expect(calls.some((call) => call.args[0] === 'ask')).toBe(false);
+  });
+
+  it('refuses an attachment that would be read as another flag', async () => {
+    // The path of an attachment is a value of an option as well: a path that
+    // starts with a dash is a flag for the CLI, not a file.
+    const { runner, calls } = fakeRunner([]);
+    const backend = createChatgptUseBackend({ runner });
+
+    const outcome = await backend.ask({ ...request, attachments: ['--busy'] });
+
+    expect(outcome.ok).toBe(false);
+    if (outcome.ok) return;
+    expect(outcome.failure.kind).toBe('rejected');
+    expect(outcome.failure.submission).toBe('not_submitted');
+    expect(calls.some((call) => call.args[0] === 'ask')).toBe(false);
+  });
+
+  it('refuses a resume whose model would be read as another flag', async () => {
+    const { runner, calls } = fakeRunner([]);
+    const backend = createChatgptUseBackend({ runner });
+
+    const outcome = await backend.resume({ ...request, model: '--busy' });
+
+    expect(outcome.ok).toBe(false);
+    if (outcome.ok) return;
+    expect(outcome.failure.kind).toBe('rejected');
+    expect(outcome.failure.submission).toBe('not_submitted');
+    expect(calls.some((call) => call.args[0] === 'resume')).toBe(false);
+  });
+
+  it('accepts a schema whose branch forbids nothing', async () => {
+    // `true` is a schema of JSON Schema that forbids nothing: the branch is
+    // carried by every value, and the request is sent.
+    const schemaPath = await writeTempSchema({ anyOf: [true] });
+    const { runner } = fakeRunner([
+      {
+        code: 0,
+        stdout: completedValue({ ok: true }),
+        stderr: '',
+        timedOut: false,
+      },
+    ]);
+    const backend = createChatgptUseBackend({ runner });
+
+    const outcome = await backend.ask({ ...request, outputSchemaPath: schemaPath });
+
+    expect(outcome.ok).toBe(true);
+    if (!outcome.ok) return;
+    expect(outcome.value.structured).toEqual({ ok: true });
+  });
+
+  it('refuses a schema whose branch accepts nothing', async () => {
+    // `false` is a schema of JSON Schema that accepts nothing: the schema is
+    // no schema the CLI can validate, and the request is refused before it is
+    // sent.
+    const schemaPath = await writeTempSchema({ anyOf: [false] });
+    const { runner, calls } = fakeRunner([]);
+    const backend = createChatgptUseBackend({ runner });
+
+    const outcome = await backend.ask({ ...request, outputSchemaPath: schemaPath });
+
+    expect(outcome.ok).toBe(false);
+    if (outcome.ok) return;
+    expect(outcome.failure.kind).toBe('rejected');
+    expect(outcome.failure.submission).toBe('not_submitted');
+    expect(calls).toHaveLength(0);
+  });
+
+  it('uses the answer of the probe of the program that replaced the old one', async () => {
+    // The version belongs to the program that was inspected: a CLI that was
+    // replaced in the meantime is a different program, it is probed again, and
+    // the answer of the new probe is the answer that counts.
+    const dir = await mkdtemp(path.join(os.tmpdir(), 'ten-x-chat-cli-'));
+    const file = path.join(dir, 'chatgpt-use');
+    await writeFile(file, 'the first program');
+    let version = 'chatgpt-use 0.1.0\n';
+    const versionCalls: string[] = [];
+    const runner: ProcessRunner = {
+      run: async (_command, args) => {
+        if (args[0] === '--version') {
+          versionCalls.push(args.join(' '));
+          return { code: 0, stdout: version, stderr: '', timedOut: false };
+        }
+        if (args[0] === 'ask' && args.includes('--help')) {
+          return {
+            code: 0,
+            stdout: helpFor('ask', ['--session', '--output-schema', '--json']),
+            stderr: '',
+            timedOut: false,
+          };
+        }
+        return { code: 0, stdout: completed('the answer'), stderr: '', timedOut: false };
+      },
+    };
+    const backend = createChatgptUseBackend({ runner, command: file });
+
+    const first = await backend.ask(request);
+    expect(first.ok).toBe(true);
+    expect(versionCalls).toHaveLength(1);
+
+    // The program is replaced by another one — another file, another version.
+    await writeFile(file, 'the second program, another version');
+    version = 'chatgpt-use 0.0.9\n';
+
+    const second = await backend.ask(request);
+
+    expect(second.ok).toBe(false);
+    if (second.ok) return;
+    expect(second.failure.kind).toBe('rejected');
+    expect(second.failure.submission).toBe('not_submitted');
+    expect(versionCalls).toHaveLength(2);
+
+    await rm(dir, { recursive: true, force: true });
+  });
+
+  it('refuses a resume whose version of the CLI is not supported', async () => {
+    // The version is checked for every operation: a resume that is sent to an
+    // unknown program continues nothing.
+    const { runner, calls } = fakeRunner(
+      [{ code: 0, stdout: 'chatgpt-use 0.0.9\n', stderr: '', timedOut: false }],
+      { probes: 'manual' },
+    );
+    const backend = createChatgptUseBackend({ runner });
+
+    const outcome = await backend.resume(request);
+
+    expect(outcome.ok).toBe(false);
+    if (outcome.ok) return;
+    expect(outcome.failure.kind).toBe('rejected');
+    expect(outcome.failure.submission).toBe('not_submitted');
+    expect(calls.some((call) => call.args[0] === 'resume')).toBe(false);
+  });
+
+  it('refuses the emergency cancel of an interrupted request when the program is not supported', async () => {
+    // The cancel of an interrupted request is sent to the program of the CLI:
+    // a program that is not supported any more cancels nothing, and the turn
+    // of the model keeps the account of ChatGPT against every other run.
+    const dir = await mkdtemp(path.join(os.tmpdir(), 'ten-x-chat-cli-'));
+    const file = path.join(dir, 'chatgpt-use');
+    await writeFile(file, 'the first program');
+    let version = 'chatgpt-use 0.1.0\n';
+    let release: (() => void) | undefined;
+    let started: (() => void) | undefined;
+    const held = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const askStarted = new Promise<void>((resolve) => {
+      started = resolve;
+    });
+    const calls: string[][] = [];
+    const runner: ProcessRunner = {
+      run: async (_command, args) => {
+        if (args[0] === '--version') {
+          return { code: 0, stdout: version, stderr: '', timedOut: false };
+        }
+        if (args[0] === 'ask' && args.includes('--help')) {
+          return {
+            code: 0,
+            stdout: helpFor('ask', ['--session', '--output-schema', '--json']),
+            stderr: '',
+            timedOut: false,
+          };
+        }
+        calls.push(args);
+        if (args[0] === 'ask') {
+          started?.();
+          await held;
+        }
+        return { code: 0, stdout: completed('the answer'), stderr: '', timedOut: false };
+      },
+    };
+    const backend = createChatgptUseBackend({ runner, command: file });
+    const controller = new AbortController();
+
+    const pending = backend.ask({ ...request, signal: controller.signal });
+    await askStarted;
+    // The program of the CLI is replaced by one that is not supported.
+    await writeFile(file, 'the second program, another version');
+    version = 'chatgpt-use 0.0.9\n';
+    controller.abort();
+    release?.();
+    const outcome = await pending;
+
+    expect(outcome.ok).toBe(false);
+    // The cancel was not sent to a program that cannot cancel anything.
+    expect(calls.some((args) => args[0] === 'cancel')).toBe(false);
 
     await rm(dir, { recursive: true, force: true });
   });
