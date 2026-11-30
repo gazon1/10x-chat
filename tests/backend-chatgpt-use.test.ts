@@ -75,6 +75,28 @@ function fakeRunner(
   return { runner, calls };
 }
 
+/**
+ * A real program file for the CLI, in a private directory.
+ *
+ * The backend opens the program and reads the identity of the file before it
+ * runs anything, so the command has to name a file that exists — installing
+ * the real `chatgpt-use` is not a precondition of a unit test, and a test that
+ * injects a fake runner only needs the file to be there. The directory is
+ * removed when the test ends.
+ */
+const programDirs: string[] = [];
+async function programFile(): Promise<string> {
+  const dir = await mkdtemp(path.join(os.tmpdir(), 'ten-x-chat-fixture-cli-'));
+  programDirs.push(dir);
+  const file = path.join(dir, 'chatgpt-use');
+  await writeFile(file, '#!/bin/sh\necho "chatgpt-use 0.1.0"\n');
+  return file;
+}
+
+afterEach(async () => {
+  await Promise.all(programDirs.splice(0).map((dir) => rm(dir, { recursive: true, force: true })));
+});
+
 /** The envelope of a completed answer. */
 function completed(text: string, requestId = 'req-1'): string {
   return JSON.stringify({
@@ -172,7 +194,7 @@ describe('the ChatGPT backend of chatgpt-use', () => {
     const { runner, calls } = fakeRunner([
       { code: 0, stdout: completed('the answer'), stderr: '', timedOut: false },
     ]);
-    const backend = createChatgptUseBackend({ runner });
+    const backend = createChatgptUseBackend({ runner, command: await programFile() });
 
     const outcome = await backend.ask(request);
 
@@ -200,7 +222,7 @@ describe('the ChatGPT backend of chatgpt-use', () => {
     const { runner } = fakeRunner([
       { code: 7, stdout: failed('busy', 'no'), stderr: '', timedOut: false },
     ]);
-    const backend = createChatgptUseBackend({ runner });
+    const backend = createChatgptUseBackend({ runner, command: await programFile() });
 
     const outcome = await backend.ask(request);
 
@@ -228,7 +250,7 @@ describe('the ChatGPT backend of chatgpt-use', () => {
         timedOut: false,
       },
     ]);
-    const backend = createChatgptUseBackend({ runner });
+    const backend = createChatgptUseBackend({ runner, command: await programFile() });
 
     const outcome = await backend.ask(request);
 
@@ -255,7 +277,7 @@ describe('the ChatGPT backend of chatgpt-use', () => {
         timedOut: false,
       },
     ]);
-    const backend = createChatgptUseBackend({ runner });
+    const backend = createChatgptUseBackend({ runner, command: await programFile() });
 
     const outcome = await backend.ask(request);
 
@@ -270,7 +292,7 @@ describe('the ChatGPT backend of chatgpt-use', () => {
     const { runner } = fakeRunner([
       { code: 1, stdout: failed('login_required', 'no'), stderr: '', timedOut: false },
     ]);
-    const backend = createChatgptUseBackend({ runner });
+    const backend = createChatgptUseBackend({ runner, command: await programFile() });
 
     const outcome = await backend.ask(request);
 
@@ -284,7 +306,7 @@ describe('the ChatGPT backend of chatgpt-use', () => {
     const { runner } = fakeRunner([
       { code: 5, stdout: failed('incomplete', 'yes'), stderr: '', timedOut: false },
     ]);
-    const backend = createChatgptUseBackend({ runner });
+    const backend = createChatgptUseBackend({ runner, command: await programFile() });
 
     const outcome = await backend.ask(request);
 
@@ -298,7 +320,7 @@ describe('the ChatGPT backend of chatgpt-use', () => {
     const { runner, calls } = fakeRunner([
       { code: 9, stdout: failed('duplicate_request', 'yes'), stderr: '', timedOut: false },
     ]);
-    const backend = createChatgptUseBackend({ runner });
+    const backend = createChatgptUseBackend({ runner, command: await programFile() });
 
     const outcome = await backend.ask(request);
 
@@ -312,7 +334,7 @@ describe('the ChatGPT backend of chatgpt-use', () => {
     const { runner, calls } = fakeRunner([
       { code: 1, stdout: failed('submit_unknown', 'unknown'), stderr: '', timedOut: false },
     ]);
-    const backend = createChatgptUseBackend({ runner });
+    const backend = createChatgptUseBackend({ runner, command: await programFile() });
 
     const outcome = await backend.ask(request);
 
@@ -327,7 +349,7 @@ describe('the ChatGPT backend of chatgpt-use', () => {
     const { runner } = fakeRunner([
       { code: 0, stdout: 'not json', stderr: 'it broke', timedOut: false },
     ]);
-    const backend = createChatgptUseBackend({ runner });
+    const backend = createChatgptUseBackend({ runner, command: await programFile() });
 
     const outcome = await backend.ask(request);
 
@@ -340,7 +362,7 @@ describe('the ChatGPT backend of chatgpt-use', () => {
     const { runner } = fakeRunner([
       { code: 0, stdout: JSON.stringify({ request_id: 'req-1' }), stderr: '', timedOut: false },
     ]);
-    const backend = createChatgptUseBackend({ runner });
+    const backend = createChatgptUseBackend({ runner, command: await programFile() });
 
     const outcome = await backend.ask(request);
 
@@ -358,7 +380,7 @@ describe('the ChatGPT backend of chatgpt-use', () => {
         timedOut: false,
       },
     ]);
-    const backend = createChatgptUseBackend({ runner });
+    const backend = createChatgptUseBackend({ runner, command: await programFile() });
 
     const outcome = await backend.ask(request);
 
@@ -371,7 +393,7 @@ describe('the ChatGPT backend of chatgpt-use', () => {
     const { runner } = fakeRunner([
       { code: 0, stdout: completed('the answer', 'other-request'), stderr: '', timedOut: false },
     ]);
-    const backend = createChatgptUseBackend({ runner });
+    const backend = createChatgptUseBackend({ runner, command: await programFile() });
 
     const outcome = await backend.ask(request);
 
@@ -382,7 +404,7 @@ describe('the ChatGPT backend of chatgpt-use', () => {
 
   it('reports a CLI that cannot be started as unavailable', async () => {
     const { runner } = fakeRunner([new Error('spawn chatgpt-use ENOENT')]);
-    const backend = createChatgptUseBackend({ runner });
+    const backend = createChatgptUseBackend({ runner, command: await programFile() });
 
     const outcome = await backend.ask(request);
 
@@ -396,7 +418,7 @@ describe('the ChatGPT backend of chatgpt-use', () => {
     const { runner, calls } = fakeRunner([
       { code: 0, stdout: completed('ok'), stderr: '', timedOut: false },
     ]);
-    const backend = createChatgptUseBackend({ runner });
+    const backend = createChatgptUseBackend({ runner, command: await programFile() });
 
     await backend.ask({
       ...request,
@@ -419,7 +441,7 @@ describe('the ChatGPT backend of chatgpt-use', () => {
     const { runner, calls } = fakeRunner([
       { code: 0, stdout: completed('the rest'), stderr: '', timedOut: false },
     ]);
-    const backend = createChatgptUseBackend({ runner });
+    const backend = createChatgptUseBackend({ runner, command: await programFile() });
 
     const outcome = await backend.resume(request);
 
@@ -434,7 +456,7 @@ describe('the ChatGPT backend of chatgpt-use', () => {
     const { runner, calls } = fakeRunner([
       { code: 0, stdout: completedValue({ ok: true }), stderr: '', timedOut: false },
     ]);
-    const backend = createChatgptUseBackend({ runner });
+    const backend = createChatgptUseBackend({ runner, command: await programFile() });
 
     const outcome = await backend.resume({
       ...request,
@@ -460,7 +482,7 @@ describe('the ChatGPT backend of chatgpt-use', () => {
       { code: 0, stdout: completed('the answer'), stderr: '', timedOut: false },
       { code: 0, stdout: completed('the rest'), stderr: '', timedOut: false },
     ]);
-    const backend = createChatgptUseBackend({ runner });
+    const backend = createChatgptUseBackend({ runner, command: await programFile() });
 
     await backend.ask(request);
     await backend.resume(request);
@@ -475,7 +497,7 @@ describe('the ChatGPT backend of chatgpt-use', () => {
     const { runner, calls } = fakeRunner([
       { code: 0, stdout: completed('ok'), stderr: '', timedOut: false },
     ]);
-    const backend = createChatgptUseBackend({ runner });
+    const backend = createChatgptUseBackend({ runner, command: await programFile() });
 
     const outcome = await backend.ask(request);
 
@@ -493,7 +515,7 @@ describe('the ChatGPT backend of chatgpt-use', () => {
         timedOut: false,
       },
     ]);
-    const backend = createChatgptUseBackend({ runner });
+    const backend = createChatgptUseBackend({ runner, command: await programFile() });
 
     const outcome = await backend.ask({
       ...request,
@@ -517,7 +539,7 @@ describe('the ChatGPT backend of chatgpt-use', () => {
     const { runner, calls } = fakeRunner([
       { code: 0, stdout: completed('ok'), stderr: '', timedOut: false },
     ]);
-    const backend = createChatgptUseBackend({ runner });
+    const backend = createChatgptUseBackend({ runner, command: await programFile() });
 
     const outcome = await backend.ask({ ...request, chatgptSession: 's1' });
 
@@ -536,7 +558,7 @@ describe('the ChatGPT backend of chatgpt-use', () => {
     const { runner } = fakeRunner([
       { code: 0, stdout: completedStructured({ verdict: 'ok' }), stderr: '', timedOut: false },
     ]);
-    const backend = createChatgptUseBackend({ runner });
+    const backend = createChatgptUseBackend({ runner, command: await programFile() });
 
     const outcome = await backend.ask(request);
 
@@ -551,7 +573,7 @@ describe('the ChatGPT backend of chatgpt-use', () => {
     const { runner, calls } = fakeRunner([
       { code: 0, stdout: completedValue({ verdict: 'ok' }), stderr: '', timedOut: false },
     ]);
-    const backend = createChatgptUseBackend({ runner });
+    const backend = createChatgptUseBackend({ runner, command: await programFile() });
 
     const outcome = await backend.ask({ ...request, outputSchemaPath: schemaPath });
 
@@ -584,7 +606,7 @@ describe('the ChatGPT backend of chatgpt-use', () => {
         timedOut: false,
       },
     ]);
-    const backend = createChatgptUseBackend({ runner });
+    const backend = createChatgptUseBackend({ runner, command: await programFile() });
 
     const outcome = await backend.ask({
       ...request,
@@ -615,7 +637,7 @@ describe('the ChatGPT backend of chatgpt-use', () => {
           timedOut: false,
         },
       ]);
-      const backend = createChatgptUseBackend({ runner });
+      const backend = createChatgptUseBackend({ runner, command: await programFile() });
 
       const outcome = await backend.ask({
         ...request,
@@ -653,7 +675,7 @@ describe('the ChatGPT backend of chatgpt-use', () => {
         timedOut: false,
       },
     ]);
-    const backend = createChatgptUseBackend({ runner });
+    const backend = createChatgptUseBackend({ runner, command: await programFile() });
 
     const outcome = await backend.ask({
       ...request,
@@ -684,7 +706,7 @@ describe('the ChatGPT backend of chatgpt-use', () => {
         timedOut: false,
       },
     ]);
-    const backend = createChatgptUseBackend({ runner });
+    const backend = createChatgptUseBackend({ runner, command: await programFile() });
 
     const outcome = await backend.ask({ ...request, outputSchemaPath: schemaPath });
 
@@ -711,7 +733,7 @@ describe('the ChatGPT backend of chatgpt-use', () => {
         timedOut: false,
       },
     ]);
-    const backend = createChatgptUseBackend({ runner });
+    const backend = createChatgptUseBackend({ runner, command: await programFile() });
 
     const outcome = await backend.ask({ ...request, outputSchemaPath: schemaPath });
 
@@ -737,7 +759,7 @@ describe('the ChatGPT backend of chatgpt-use', () => {
         timedOut: false,
       },
     ]);
-    const backend = createChatgptUseBackend({ runner });
+    const backend = createChatgptUseBackend({ runner, command: await programFile() });
 
     const outcome = await backend.ask({ ...request, outputSchemaPath: schemaPath });
 
@@ -763,7 +785,7 @@ describe('the ChatGPT backend of chatgpt-use', () => {
         timedOut: false,
       },
     ]);
-    const backend = createChatgptUseBackend({ runner });
+    const backend = createChatgptUseBackend({ runner, command: await programFile() });
 
     const outcome = await backend.ask({ ...request, outputSchemaPath: schemaPath });
 
@@ -789,7 +811,7 @@ describe('the ChatGPT backend of chatgpt-use', () => {
         timedOut: false,
       },
     ]);
-    const backend = createChatgptUseBackend({ runner });
+    const backend = createChatgptUseBackend({ runner, command: await programFile() });
 
     const outcome = await backend.ask({ ...request, outputSchemaPath: schemaPath });
 
@@ -815,7 +837,7 @@ describe('the ChatGPT backend of chatgpt-use', () => {
         timedOut: false,
       },
     ]);
-    const backend = createChatgptUseBackend({ runner });
+    const backend = createChatgptUseBackend({ runner, command: await programFile() });
 
     const outcome = await backend.ask({ ...request, outputSchemaPath: schemaPath });
 
@@ -840,7 +862,7 @@ describe('the ChatGPT backend of chatgpt-use', () => {
         timedOut: false,
       },
     ]);
-    const backend = createChatgptUseBackend({ runner });
+    const backend = createChatgptUseBackend({ runner, command: await programFile() });
 
     const outcome = await backend.ask({ ...request, outputSchemaPath: schemaPath });
 
@@ -866,7 +888,7 @@ describe('the ChatGPT backend of chatgpt-use', () => {
         timedOut: false,
       },
     ]);
-    const backend = createChatgptUseBackend({ runner });
+    const backend = createChatgptUseBackend({ runner, command: await programFile() });
 
     const outcome = await backend.ask({ ...request, outputSchemaPath: schemaPath });
 
@@ -897,7 +919,7 @@ describe('the ChatGPT backend of chatgpt-use', () => {
         timedOut: false,
       },
     ]);
-    const backend = createChatgptUseBackend({ runner });
+    const backend = createChatgptUseBackend({ runner, command: await programFile() });
 
     const outcome = await backend.ask({ ...request, outputSchemaPath: schemaPath });
 
@@ -927,7 +949,7 @@ describe('the ChatGPT backend of chatgpt-use', () => {
         timedOut: false,
       },
     ]);
-    const backend = createChatgptUseBackend({ runner });
+    const backend = createChatgptUseBackend({ runner, command: await programFile() });
 
     const outcome = await backend.ask({ ...request, outputSchemaPath: schemaPath });
 
@@ -967,7 +989,7 @@ describe('the ChatGPT backend of chatgpt-use', () => {
         timedOut: false,
       },
     ]);
-    const backend = createChatgptUseBackend({ runner });
+    const backend = createChatgptUseBackend({ runner, command: await programFile() });
 
     const outcome = await backend.ask({ ...request, outputSchemaPath: schemaPath });
 
@@ -1005,7 +1027,7 @@ describe('the ChatGPT backend of chatgpt-use', () => {
         timedOut: false,
       },
     ]);
-    const backend = createChatgptUseBackend({ runner });
+    const backend = createChatgptUseBackend({ runner, command: await programFile() });
 
     const outcome = await backend.ask({ ...request, outputSchemaPath: schemaPath });
 
@@ -1040,7 +1062,7 @@ describe('the ChatGPT backend of chatgpt-use', () => {
         timedOut: false,
       },
     ]);
-    const backend = createChatgptUseBackend({ runner });
+    const backend = createChatgptUseBackend({ runner, command: await programFile() });
 
     const outcome = await backend.ask({ ...request, outputSchemaPath: schemaPath });
 
@@ -1077,7 +1099,7 @@ describe('the ChatGPT backend of chatgpt-use', () => {
         timedOut: false,
       },
     ]);
-    const backend = createChatgptUseBackend({ runner });
+    const backend = createChatgptUseBackend({ runner, command: await programFile() });
 
     const outcome = await backend.ask({ ...request, outputSchemaPath: schemaPath });
 
@@ -1112,7 +1134,7 @@ describe('the ChatGPT backend of chatgpt-use', () => {
         timedOut: false,
       },
     ]);
-    const backend = createChatgptUseBackend({ runner });
+    const backend = createChatgptUseBackend({ runner, command: await programFile() });
 
     const outcome = await backend.ask({ ...request, outputSchemaPath: schemaPath });
 
@@ -1138,7 +1160,7 @@ describe('the ChatGPT backend of chatgpt-use', () => {
         timedOut: false,
       },
     ]);
-    const backend = createChatgptUseBackend({ runner });
+    const backend = createChatgptUseBackend({ runner, command: await programFile() });
 
     const outcome = await backend.ask({ ...request, outputSchemaPath: schemaPath });
 
@@ -1164,7 +1186,7 @@ describe('the ChatGPT backend of chatgpt-use', () => {
         timedOut: false,
       },
     ]);
-    const backend = createChatgptUseBackend({ runner });
+    const backend = createChatgptUseBackend({ runner, command: await programFile() });
 
     const outcome = await backend.ask({ ...request, outputSchemaPath: schemaPath });
 
@@ -1188,7 +1210,7 @@ describe('the ChatGPT backend of chatgpt-use', () => {
         timedOut: false,
       },
     ]);
-    const backend = createChatgptUseBackend({ runner });
+    const backend = createChatgptUseBackend({ runner, command: await programFile() });
 
     const outcome = await backend.ask({ ...request, outputSchemaPath: schemaPath });
 
@@ -1220,7 +1242,7 @@ describe('the ChatGPT backend of chatgpt-use', () => {
         timedOut: false,
       },
     ]);
-    const backend = createChatgptUseBackend({ runner });
+    const backend = createChatgptUseBackend({ runner, command: await programFile() });
 
     const outcome = await backend.ask({ ...request, outputSchemaPath: schemaPath });
 
@@ -1251,7 +1273,7 @@ describe('the ChatGPT backend of chatgpt-use', () => {
         timedOut: false,
       },
     ]);
-    const backend = createChatgptUseBackend({ runner });
+    const backend = createChatgptUseBackend({ runner, command: await programFile() });
 
     const outcome = await backend.ask({ ...request, outputSchemaPath: schemaPath });
 
@@ -1281,7 +1303,7 @@ describe('the ChatGPT backend of chatgpt-use', () => {
           timedOut: false,
         },
       ]);
-      const backend = createChatgptUseBackend({ runner });
+      const backend = createChatgptUseBackend({ runner, command: await programFile() });
 
       const outcome = await backend.ask({ ...request, outputSchemaPath: schemaPath });
 
@@ -1312,7 +1334,7 @@ describe('the ChatGPT backend of chatgpt-use', () => {
         timedOut: false,
       },
     ]);
-    const backend = createChatgptUseBackend({ runner });
+    const backend = createChatgptUseBackend({ runner, command: await programFile() });
 
     const outcome = await backend.ask({ ...request, outputSchemaPath: schemaPath });
 
@@ -1342,7 +1364,7 @@ describe('the ChatGPT backend of chatgpt-use', () => {
         timedOut: false,
       },
     ]);
-    const backend = createChatgptUseBackend({ runner });
+    const backend = createChatgptUseBackend({ runner, command: await programFile() });
 
     const outcome = await backend.ask({ ...request, outputSchemaPath: schemaPath });
 
@@ -1369,7 +1391,7 @@ describe('the ChatGPT backend of chatgpt-use', () => {
         timedOut: false,
       },
     ]);
-    const backend = createChatgptUseBackend({ runner });
+    const backend = createChatgptUseBackend({ runner, command: await programFile() });
 
     const outcome = await backend.ask({ ...request, outputSchemaPath: schemaPath });
 
@@ -1397,7 +1419,7 @@ describe('the ChatGPT backend of chatgpt-use', () => {
         timedOut: false,
       },
     ]);
-    const backend = createChatgptUseBackend({ runner });
+    const backend = createChatgptUseBackend({ runner, command: await programFile() });
 
     const outcome = await backend.ask({ ...request, outputSchemaPath: schemaPath });
 
@@ -1422,7 +1444,7 @@ describe('the ChatGPT backend of chatgpt-use', () => {
         timedOut: false,
       },
     ]);
-    const backend = createChatgptUseBackend({ runner });
+    const backend = createChatgptUseBackend({ runner, command: await programFile() });
 
     const outcome = await backend.ask({ ...request, outputSchemaPath: schemaPath });
 
@@ -1456,7 +1478,7 @@ describe('the ChatGPT backend of chatgpt-use', () => {
         timedOut: false,
       },
     ]);
-    const backend = createChatgptUseBackend({ runner });
+    const backend = createChatgptUseBackend({ runner, command: await programFile() });
 
     const outcome = await backend.ask({ ...request, outputSchemaPath: schemaPath });
 
@@ -1487,7 +1509,7 @@ describe('the ChatGPT backend of chatgpt-use', () => {
         timedOut: false,
       },
     ]);
-    const backend = createChatgptUseBackend({ runner });
+    const backend = createChatgptUseBackend({ runner, command: await programFile() });
 
     const outcome = await backend.ask({ ...request, outputSchemaPath: schemaPath });
 
@@ -1518,7 +1540,7 @@ describe('the ChatGPT backend of chatgpt-use', () => {
         timedOut: false,
       },
     ]);
-    const backend = createChatgptUseBackend({ runner });
+    const backend = createChatgptUseBackend({ runner, command: await programFile() });
 
     const outcome = await backend.ask({ ...request, outputSchemaPath: schemaPath });
 
@@ -1549,7 +1571,7 @@ describe('the ChatGPT backend of chatgpt-use', () => {
         timedOut: false,
       },
     ]);
-    const backend = createChatgptUseBackend({ runner });
+    const backend = createChatgptUseBackend({ runner, command: await programFile() });
 
     const outcome = await backend.ask({ ...request, outputSchemaPath: schemaPath });
 
@@ -1576,7 +1598,7 @@ describe('the ChatGPT backend of chatgpt-use', () => {
         timedOut: false,
       },
     ]);
-    const backend = createChatgptUseBackend({ runner });
+    const backend = createChatgptUseBackend({ runner, command: await programFile() });
 
     const outcome = await backend.ask({ ...request, outputSchemaPath: schemaPath });
 
@@ -1603,7 +1625,7 @@ describe('the ChatGPT backend of chatgpt-use', () => {
         timedOut: false,
       },
     ]);
-    const backend = createChatgptUseBackend({ runner });
+    const backend = createChatgptUseBackend({ runner, command: await programFile() });
 
     const outcome = await backend.ask({ ...request, outputSchemaPath: schemaPath });
 
@@ -1635,7 +1657,7 @@ describe('the ChatGPT backend of chatgpt-use', () => {
         timedOut: false,
       },
     ]);
-    const backend = createChatgptUseBackend({ runner });
+    const backend = createChatgptUseBackend({ runner, command: await programFile() });
 
     const outcome = await backend.ask({ ...request, outputSchemaPath: schemaPath });
 
@@ -1664,7 +1686,7 @@ describe('the ChatGPT backend of chatgpt-use', () => {
         timedOut: false,
       },
     ]);
-    const backend = createChatgptUseBackend({ runner });
+    const backend = createChatgptUseBackend({ runner, command: await programFile() });
 
     const outcome = await backend.ask({ ...request, outputSchemaPath: schemaPath });
 
@@ -1693,7 +1715,7 @@ describe('the ChatGPT backend of chatgpt-use', () => {
         timedOut: false,
       },
     ]);
-    const backend = createChatgptUseBackend({ runner });
+    const backend = createChatgptUseBackend({ runner, command: await programFile() });
 
     const outcome = await backend.ask({ ...request, outputSchemaPath: schemaPath });
 
@@ -1734,7 +1756,7 @@ describe('the ChatGPT backend of chatgpt-use', () => {
           timedOut: false,
         },
       ]);
-      const backend = createChatgptUseBackend({ runner });
+      const backend = createChatgptUseBackend({ runner, command: await programFile() });
 
       const outcome = await backend.ask(request);
 
@@ -1747,7 +1769,7 @@ describe('the ChatGPT backend of chatgpt-use', () => {
 
   it('rejects invalid session values before spawning ask', async () => {
     const { runner, calls } = fakeRunner([]);
-    const backend = createChatgptUseBackend({ runner });
+    const backend = createChatgptUseBackend({ runner, command: await programFile() });
 
     const outcome = await backend.ask({ ...request, chatgptSession: '--evil' });
 
@@ -1771,7 +1793,7 @@ describe('the ChatGPT backend of chatgpt-use', () => {
       ],
       { probes: 'manual' },
     );
-    const backend = createChatgptUseBackend({ runner });
+    const backend = createChatgptUseBackend({ runner, command: await programFile() });
 
     const outcome = await backend.ask({ ...request, outputSchemaPath: schemaPath });
 
@@ -1802,7 +1824,7 @@ describe('the ChatGPT backend of chatgpt-use', () => {
       ],
       { probes: 'manual' },
     );
-    const backend = createChatgptUseBackend({ runner });
+    const backend = createChatgptUseBackend({ runner, command: await programFile() });
 
     const first = await backend.ask({ ...request, chatgptSession: 's1' });
 
@@ -1838,7 +1860,7 @@ describe('the ChatGPT backend of chatgpt-use', () => {
       ],
       { probes: 'manual' },
     );
-    const backend = createChatgptUseBackend({ runner });
+    const backend = createChatgptUseBackend({ runner, command: await programFile() });
 
     const outcome = await backend.ask({ ...request, chatgptSession: 's1' });
 
@@ -1864,7 +1886,7 @@ describe('the ChatGPT backend of chatgpt-use', () => {
       ],
       { probes: 'manual' },
     );
-    const backend = createChatgptUseBackend({ runner });
+    const backend = createChatgptUseBackend({ runner, command: await programFile() });
 
     const outcome = await backend.ask({ ...request, outputSchemaPath: schemaPath });
 
@@ -1885,7 +1907,7 @@ describe('the ChatGPT backend of chatgpt-use', () => {
       [{ code: 0, stdout: 'chatgpt-use 0.0.9\n', stderr: '', timedOut: false }],
       { probes: 'manual' },
     );
-    const backend = createChatgptUseBackend({ runner });
+    const backend = createChatgptUseBackend({ runner, command: await programFile() });
 
     const outcome = await backend.ask(request);
 
@@ -1908,7 +1930,7 @@ describe('the ChatGPT backend of chatgpt-use', () => {
       ],
       { probes: 'manual' },
     );
-    const backend = createChatgptUseBackend({ runner });
+    const backend = createChatgptUseBackend({ runner, command: await programFile() });
 
     const outcome = await backend.ask(request);
 
@@ -1932,7 +1954,7 @@ describe('the ChatGPT backend of chatgpt-use', () => {
         timedOut: false,
       },
     ]);
-    const backend = createChatgptUseBackend({ runner });
+    const backend = createChatgptUseBackend({ runner, command: await programFile() });
     const outcome = await backend.ask({ ...request, outputSchemaPath: schemaPath });
     expect(outcome.ok).toBe(false);
     if (outcome.ok) return;
@@ -1955,7 +1977,7 @@ describe('the ChatGPT backend of chatgpt-use', () => {
         timedOut: false,
       },
     ]);
-    const backend = createChatgptUseBackend({ runner });
+    const backend = createChatgptUseBackend({ runner, command: await programFile() });
     const outcome = await backend.ask({ ...request, outputSchemaPath: schemaPath });
     expect(outcome.ok).toBe(false);
     if (outcome.ok) return;
@@ -1980,7 +2002,7 @@ describe('the ChatGPT backend of chatgpt-use', () => {
         timedOut: false,
       },
     ]);
-    const backend = createChatgptUseBackend({ runner });
+    const backend = createChatgptUseBackend({ runner, command: await programFile() });
     const outcome = await backend.ask({ ...request, outputSchemaPath: schemaPath });
     expect(outcome.ok).toBe(false);
     if (outcome.ok) return;
@@ -2010,7 +2032,7 @@ describe('the ChatGPT backend of chatgpt-use', () => {
         timedOut: false,
       },
     ]);
-    const backend = createChatgptUseBackend({ runner, projectsPath });
+    const backend = createChatgptUseBackend({ runner, projectsPath, command: await programFile() });
 
     const outcome = await backend.ask({ ...request, chatgptProject: 'chatgpt-use' });
 
@@ -2028,7 +2050,7 @@ describe('the ChatGPT backend of chatgpt-use', () => {
       'utf8',
     );
     const { runner, calls } = fakeRunner([]);
-    const backend = createChatgptUseBackend({ runner, projectsPath });
+    const backend = createChatgptUseBackend({ runner, projectsPath, command: await programFile() });
 
     const outcome = await backend.ask({ ...request, chatgptProject: 'typo-project' });
 
@@ -2072,7 +2094,7 @@ describe('the ChatGPT backend of chatgpt-use', () => {
         timedOut: false,
       },
     ]);
-    const backend = createChatgptUseBackend({ runner });
+    const backend = createChatgptUseBackend({ runner, command: await programFile() });
 
     const state = await backend.status('req-1');
 
@@ -2090,7 +2112,7 @@ describe('the ChatGPT backend of chatgpt-use', () => {
         timedOut: false,
       },
     ]);
-    const backend = createChatgptUseBackend({ runner });
+    const backend = createChatgptUseBackend({ runner, command: await programFile() });
 
     const state = await backend.status('req-1');
 
@@ -2112,7 +2134,7 @@ describe('the ChatGPT backend of chatgpt-use', () => {
         timedOut: false,
       },
     ]);
-    const backend = createChatgptUseBackend({ runner });
+    const backend = createChatgptUseBackend({ runner, command: await programFile() });
 
     const cancelled = await backend.cancel('req-1');
     expect(cancelled.ok).toBe(true);
@@ -2132,7 +2154,7 @@ describe('the ChatGPT backend of chatgpt-use', () => {
         timedOut: false,
       },
     ]);
-    const backend = createChatgptUseBackend({ runner });
+    const backend = createChatgptUseBackend({ runner, command: await programFile() });
     const outcome = await backend.cancel('req-1', { ...request, chatgptSession: 's1' });
     expect(outcome.ok).toBe(true);
     const cancelCall = calls.find((c) => c.args[0] === 'cancel' && !c.args.includes('--help'));
@@ -2147,7 +2169,7 @@ describe('the ChatGPT backend of chatgpt-use', () => {
       [{ code: 0, stdout: completed('the rest'), stderr: '', timedOut: false }],
       { probes: 'auto' },
     );
-    const backend = createChatgptUseBackend({ runner });
+    const backend = createChatgptUseBackend({ runner, command: await programFile() });
 
     await backend.resume({ ...request, chatgptSession: 'issue-127' });
 
@@ -2169,7 +2191,7 @@ describe('the ChatGPT backend of chatgpt-use', () => {
       ],
       { probes: 'auto' },
     );
-    const backend = createChatgptUseBackend({ runner });
+    const backend = createChatgptUseBackend({ runner, command: await programFile() });
 
     await backend.cancel('req-1', { ...request, chatgptSession: 'issue-127' });
 
@@ -2203,7 +2225,7 @@ describe('the ChatGPT backend of chatgpt-use', () => {
       },
     };
     const queue = createRequestQueue(1);
-    const backend = createChatgptUseBackend({ runner, queue, command: 'chatgpt-use' });
+    const backend = createChatgptUseBackend({ runner, queue, command: await programFile() });
 
     const first = backend.ask(request);
     const second = backend.ask({ ...request, requestId: 'req-2' });
@@ -2243,8 +2265,8 @@ describe('the ChatGPT backend of chatgpt-use', () => {
     };
     // Same command/session boundary, different instances, same injected queue.
     const queue = createRequestQueue(1);
-    const a = createChatgptUseBackend({ runner, queue, command: 'chatgpt-use' });
-    const b = createChatgptUseBackend({ runner, queue, command: 'chatgpt-use' });
+    const a = createChatgptUseBackend({ runner, queue, command: await programFile() });
+    const b = createChatgptUseBackend({ runner, queue, command: await programFile() });
 
     const first = a.ask(request);
     const second = b.ask({ ...request, requestId: 'req-2' });
@@ -2299,7 +2321,7 @@ describe('the ChatGPT backend of chatgpt-use', () => {
       },
     };
     const queue = createRequestQueue(1);
-    const backend = createChatgptUseBackend({ runner, queue });
+    const backend = createChatgptUseBackend({ runner, queue, command: await programFile() });
 
     const first = backend.ask({ ...request, chatgptSession: 'session-a' });
     const second = backend.ask({ ...request, requestId: 'req-2', chatgptSession: 'session-b' });
@@ -2346,7 +2368,7 @@ describe('the ChatGPT backend of chatgpt-use', () => {
         return { code: 0, stdout: completed(prompt, id), stderr: '', timedOut: false };
       },
     };
-    const backend = createChatgptUseBackend({ runner });
+    const backend = createChatgptUseBackend({ runner, command: await programFile() });
     // The default backend falls back to the queue of the account: it is the
     // boundary of the concurrency, not the instance of the backend.
     const account = getSharedRequestQueue(CHATGPT_USE_ACCOUNT_KEY);
@@ -2401,7 +2423,7 @@ describe('the ChatGPT backend of chatgpt-use', () => {
         return answer;
       },
     };
-    const backend = createChatgptUseBackend({ runner });
+    const backend = createChatgptUseBackend({ runner, command: await programFile() });
 
     const first = backend.ask(request);
     const second = backend.ask({ ...request, requestId: 'req-2' });
@@ -2422,7 +2444,7 @@ describe('the ChatGPT backend of chatgpt-use', () => {
     const { runner, calls } = fakeRunner([
       { code: 0, stdout: completed('ok'), stderr: '', timedOut: false },
     ]);
-    const backend = createChatgptUseBackend({ runner });
+    const backend = createChatgptUseBackend({ runner, command: await programFile() });
 
     await backend.ask({
       requestId: 'req-1',
@@ -2464,7 +2486,7 @@ describe('the ChatGPT backend of chatgpt-use', () => {
     const { runner, calls } = fakeRunner([
       { code: 0, stdout: completed('ok'), stderr: '', timedOut: false },
     ]);
-    const backend = createChatgptUseBackend({ runner });
+    const backend = createChatgptUseBackend({ runner, command: await programFile() });
     const prompt = 'x'.repeat(200_000);
 
     const outcome = await backend.ask({ requestId: 'req-1', prompt });
@@ -2479,7 +2501,7 @@ describe('the ChatGPT backend of chatgpt-use', () => {
     const { runner, calls } = fakeRunner([
       { code: 0, stdout: completed('ok'), stderr: '', timedOut: false },
     ]);
-    const backend = createChatgptUseBackend({ runner });
+    const backend = createChatgptUseBackend({ runner, command: await programFile() });
     const prompt = 'x'.repeat(29_000);
 
     await backend.ask({ requestId: 'req-1', prompt });
@@ -2506,7 +2528,7 @@ describe('the ChatGPT backend of chatgpt-use', () => {
       { code: 0, stdout: completed('ok', 'task_3Fa'), stderr: '', timedOut: false },
       { code: 0, stdout: completed('ok'), stderr: '', timedOut: false },
     ]);
-    const backend = createChatgptUseBackend({ runner });
+    const backend = createChatgptUseBackend({ runner, command: await programFile() });
 
     await backend.ask({ requestId: 'task/a', prompt: 'hello' });
     await backend.ask({ requestId: 'task?a', prompt: 'hello' });
@@ -2525,7 +2547,7 @@ describe('the ChatGPT backend of chatgpt-use', () => {
         timedOut: false,
       },
     ]);
-    const backend = createChatgptUseBackend({ runner });
+    const backend = createChatgptUseBackend({ runner, command: await programFile() });
 
     const outcome = await backend.ask(request);
 
@@ -2543,7 +2565,7 @@ describe('the ChatGPT backend of chatgpt-use', () => {
         timedOut: false,
       },
     ]);
-    const backend = createChatgptUseBackend({ runner });
+    const backend = createChatgptUseBackend({ runner, command: await programFile() });
 
     const outcome = await backend.ask(request);
 
@@ -2561,7 +2583,7 @@ describe('the ChatGPT backend of chatgpt-use', () => {
         timedOut: false,
       },
     ]);
-    const backend = createChatgptUseBackend({ runner });
+    const backend = createChatgptUseBackend({ runner, command: await programFile() });
 
     const outcome = await backend.cancel('req-1');
 
@@ -2579,7 +2601,7 @@ describe('the ChatGPT backend of chatgpt-use', () => {
         timedOut: false,
       },
     ]);
-    const backend = createChatgptUseBackend({ runner });
+    const backend = createChatgptUseBackend({ runner, command: await programFile() });
 
     const outcome = await backend.cancel('req-1');
 
@@ -2601,7 +2623,7 @@ describe('the ChatGPT backend of chatgpt-use', () => {
         timedOut: false,
       },
     ]);
-    const backend = createChatgptUseBackend({ runner });
+    const backend = createChatgptUseBackend({ runner, command: await programFile() });
 
     const state = await backend.status('req-1');
 
@@ -2617,7 +2639,7 @@ describe('the ChatGPT backend of chatgpt-use', () => {
         timedOut: false,
       },
     ]);
-    const backend = createChatgptUseBackend({ runner });
+    const backend = createChatgptUseBackend({ runner, command: await programFile() });
 
     const outcome = await backend.resume(request);
 
@@ -2632,7 +2654,7 @@ describe('the ChatGPT backend of chatgpt-use', () => {
       { code: 0, stdout: completed('ok'), stderr: '', timedOut: false },
       { code: 0, stdout: completed('ok'), stderr: '', timedOut: false },
     ]);
-    const backend = createChatgptUseBackend({ runner });
+    const backend = createChatgptUseBackend({ runner, command: await programFile() });
 
     await backend.ask({ requestId: '', prompt: 'hello' });
     await backend.ask({ requestId: 'request', prompt: 'hello' });
@@ -2643,7 +2665,7 @@ describe('the ChatGPT backend of chatgpt-use', () => {
 
   it('reports a CLI that does not finish in time as an unknown submission', async () => {
     const { runner, calls } = fakeRunner([{ code: null, stdout: '', stderr: '', timedOut: true }]);
-    const backend = createChatgptUseBackend({ runner });
+    const backend = createChatgptUseBackend({ runner, command: await programFile() });
 
     const outcome = await backend.ask(request);
 
@@ -2659,7 +2681,7 @@ describe('the ChatGPT backend of chatgpt-use', () => {
     const { runner } = fakeRunner([
       { code: 1, stdout: failed('something_new', 'yes'), stderr: '', timedOut: false },
     ]);
-    const backend = createChatgptUseBackend({ runner });
+    const backend = createChatgptUseBackend({ runner, command: await programFile() });
 
     const outcome = await backend.ask(request);
 
@@ -2715,7 +2737,7 @@ describe('the ChatGPT backend of chatgpt-use', () => {
     const projectsPath = path.join(dir, 'projects.json');
     await writeFile(projectsPath, JSON.stringify({}), 'utf8');
     const { runner, calls } = fakeRunner([]);
-    const backend = createChatgptUseBackend({ runner, projectsPath });
+    const backend = createChatgptUseBackend({ runner, projectsPath, command: await programFile() });
 
     const outcome = await backend.ask({ ...request, chatgptProject: 'constructor' });
 
@@ -2757,7 +2779,7 @@ describe('the ChatGPT backend of chatgpt-use', () => {
         return { code: 0, stdout: completed('ok', id), stderr: '', timedOut: false };
       },
     };
-    const backend = createChatgptUseBackend({ runner, queue });
+    const backend = createChatgptUseBackend({ runner, queue, command: await programFile() });
 
     const first = backend.ask(request);
     const second = backend.ask({ ...request, requestId: 'req-2' });
@@ -2819,7 +2841,7 @@ describe('the ChatGPT backend of chatgpt-use', () => {
         return { code: 0, stdout: completed('ok', id), stderr: '', timedOut: false };
       },
     };
-    const backend = createChatgptUseBackend({ runner, queue });
+    const backend = createChatgptUseBackend({ runner, queue, command: await programFile() });
 
     const first = backend.ask({ ...request, chatgptSession: 'session-a' });
     const second = backend.ask({
@@ -2962,8 +2984,8 @@ describe('the ChatGPT backend of chatgpt-use', () => {
         return { code: 0, stdout: completed('ok', id), stderr: '', timedOut: false };
       },
     };
-    const a = createChatgptUseBackend({ runner });
-    const b = createChatgptUseBackend({ runner });
+    const a = createChatgptUseBackend({ runner, command: await programFile() });
+    const b = createChatgptUseBackend({ runner, command: await programFile() });
     const account = getSharedRequestQueue(CHATGPT_USE_ACCOUNT_KEY);
 
     const first = a.ask({ ...request, chatgptSession: 'session-a' });
@@ -3006,7 +3028,7 @@ describe('the ChatGPT backend of chatgpt-use', () => {
         return { code: 0, stdout: completed('ok', id), stderr: '', timedOut: false };
       },
     };
-    const backend = createChatgptUseBackend({ runner, queue });
+    const backend = createChatgptUseBackend({ runner, queue, command: await programFile() });
     const controller = new AbortController();
 
     const first = backend.ask(request);
@@ -3058,7 +3080,7 @@ describe('the ChatGPT backend of chatgpt-use', () => {
         };
       },
     };
-    const backend = createChatgptUseBackend({ runner });
+    const backend = createChatgptUseBackend({ runner, command: await programFile() });
     const controller = new AbortController();
 
     const pending = backend.ask({ ...request, signal: controller.signal });
@@ -3098,7 +3120,7 @@ describe('the ChatGPT backend of chatgpt-use', () => {
         return { code: 0, stdout: completed('ok', id), stderr: '', timedOut: false };
       },
     };
-    const backend = createChatgptUseBackend({ runner });
+    const backend = createChatgptUseBackend({ runner, command: await programFile() });
     const controller = new AbortController();
 
     const pending = backend.ask({ ...request, signal: controller.signal });
@@ -3126,7 +3148,7 @@ describe('the ChatGPT backend of chatgpt-use', () => {
         };
       },
     };
-    const backend = createChatgptUseBackend({ runner });
+    const backend = createChatgptUseBackend({ runner, command: await programFile() });
 
     await backend.status('req-1');
     await backend.cancel('req-1', request);
@@ -3156,7 +3178,7 @@ describe('the ChatGPT backend of chatgpt-use', () => {
         return { code: 0, stdout: completed('ok', id), stderr: '', timedOut: false };
       },
     };
-    const backend = createChatgptUseBackend({ runner });
+    const backend = createChatgptUseBackend({ runner, command: await programFile() });
     const controller = new AbortController();
 
     const pending = backend.ask({ ...request, signal: controller.signal });
@@ -3169,7 +3191,7 @@ describe('the ChatGPT backend of chatgpt-use', () => {
 
   it('reports a cancel that did not answer in time as a timeout', async () => {
     const { runner } = fakeRunner([{ code: 0, stdout: '', stderr: '', timedOut: true }]);
-    const backend = createChatgptUseBackend({ runner });
+    const backend = createChatgptUseBackend({ runner, command: await programFile() });
 
     const outcome = await backend.cancel('req-1', request);
 
@@ -3187,7 +3209,7 @@ describe('the ChatGPT backend of chatgpt-use', () => {
       { code: 0, stdout: completed('ok'), stderr: '', timedOut: false },
       { code: 0, stdout: completed('ok'), stderr: '', timedOut: false },
     ]);
-    const backend = createChatgptUseBackend({ runner });
+    const backend = createChatgptUseBackend({ runner, command: await programFile() });
 
     await backend.ask({ requestId: '', prompt: 'hello' });
     await backend.ask({ requestId: digest, prompt: 'hello' });
@@ -3215,7 +3237,7 @@ describe('the ChatGPT session and the output schema of chatgpt-use', () => {
       [{ code: 0, stdout: completed('the answer'), stderr: '', timedOut: false }],
       { probes: 'auto' },
     );
-    const backend = createChatgptUseBackend({ runner });
+    const backend = createChatgptUseBackend({ runner, command: await programFile() });
 
     const outcome = await backend.ask({ ...request, chatgptSession: '10x-review-abc-i42' });
 
@@ -3228,7 +3250,7 @@ describe('the ChatGPT session and the output schema of chatgpt-use', () => {
     const { runner, calls } = fakeRunner([
       { code: 0, stdout: completed('the answer'), stderr: '', timedOut: false },
     ]);
-    const backend = createChatgptUseBackend({ runner });
+    const backend = createChatgptUseBackend({ runner, command: await programFile() });
 
     await backend.ask(request);
 
@@ -3237,7 +3259,7 @@ describe('the ChatGPT session and the output schema of chatgpt-use', () => {
 
   it('refuses a session name the CLI cannot take without spending a turn', async () => {
     const { runner, calls } = fakeRunner([]);
-    const backend = createChatgptUseBackend({ runner });
+    const backend = createChatgptUseBackend({ runner, command: await programFile() });
 
     const outcome = await backend.ask({ ...request, chatgptSession: '--not-a-session' });
 
@@ -3262,7 +3284,7 @@ describe('the ChatGPT session and the output schema of chatgpt-use', () => {
       ],
       { probes: 'auto' },
     );
-    const backend = createChatgptUseBackend({ runner });
+    const backend = createChatgptUseBackend({ runner, command: await programFile() });
 
     await backend.resume({ ...request, chatgptSession: 'session-a' });
     await backend.cancel('req-1', { ...request, chatgptSession: 'session-a' });
@@ -3294,7 +3316,7 @@ describe('the ChatGPT session and the output schema of chatgpt-use', () => {
       ],
       { probes: 'auto' },
     );
-    const backend = createChatgptUseBackend({ runner });
+    const backend = createChatgptUseBackend({ runner, command: await programFile() });
 
     const outcome = await backend.ask({ ...request, outputSchemaPath: schema });
 
@@ -3323,7 +3345,7 @@ describe('the ChatGPT session and the output schema of chatgpt-use', () => {
       ],
       { probes: 'auto' },
     );
-    const backend = createChatgptUseBackend({ runner });
+    const backend = createChatgptUseBackend({ runner, command: await programFile() });
 
     const outcome = await backend.ask({ ...request, outputSchemaPath: schema });
 
@@ -3344,7 +3366,7 @@ describe('the ChatGPT session and the output schema of chatgpt-use', () => {
         truncated: true,
       },
     ]);
-    const backend = createChatgptUseBackend({ runner });
+    const backend = createChatgptUseBackend({ runner, command: await programFile() });
 
     const outcome = await backend.ask(request);
 
@@ -3366,7 +3388,7 @@ describe('the ChatGPT session and the output schema of chatgpt-use', () => {
         stderrTruncated: true,
       },
     ]);
-    const backend = createChatgptUseBackend({ runner });
+    const backend = createChatgptUseBackend({ runner, command: await programFile() });
 
     const outcome = await backend.ask(request);
 
@@ -3380,7 +3402,7 @@ describe('the ChatGPT session and the output schema of chatgpt-use', () => {
     // bigger before it sends it: the request is refused here, with the
     // reason, and no turn is spent.
     const { runner, calls } = fakeRunner([]);
-    const backend = createChatgptUseBackend({ runner });
+    const backend = createChatgptUseBackend({ runner, command: await programFile() });
 
     const outcome = await backend.ask({ ...request, prompt: 'x'.repeat(512 * 1024 + 1) });
 
@@ -3409,7 +3431,7 @@ describe('the ChatGPT session and the output schema of chatgpt-use', () => {
         truncated: true,
       },
     ]);
-    const backend = createChatgptUseBackend({ runner });
+    const backend = createChatgptUseBackend({ runner, command: await programFile() });
 
     const state = await backend.status('req-1');
     expect(state.submission).toBe('unknown');
@@ -3422,7 +3444,7 @@ describe('the ChatGPT session and the output schema of chatgpt-use', () => {
 
   it('refuses a schema that cannot be read without spending a turn', async () => {
     const { runner, calls } = fakeRunner([]);
-    const backend = createChatgptUseBackend({ runner });
+    const backend = createChatgptUseBackend({ runner, command: await programFile() });
 
     const outcome = await backend.ask({
       ...request,
@@ -3464,7 +3486,7 @@ describe('the ChatGPT session and the output schema of chatgpt-use', () => {
         };
       },
     };
-    const backend = createChatgptUseBackend({ runner });
+    const backend = createChatgptUseBackend({ runner, command: await programFile() });
 
     const outcome = await backend.ask({ ...request, outputSchemaPath: schemaPath });
 
@@ -3501,7 +3523,7 @@ describe('the ChatGPT session and the output schema of chatgpt-use', () => {
         };
       },
     };
-    const backend = createChatgptUseBackend({ runner });
+    const backend = createChatgptUseBackend({ runner, command: await programFile() });
 
     const outcome = await backend.ask({ ...request, outputSchemaPath: schemaPath });
 
@@ -3527,7 +3549,7 @@ describe('the ChatGPT session and the output schema of chatgpt-use', () => {
         timedOut: false,
       },
     ]);
-    const backend = createChatgptUseBackend({ runner });
+    const backend = createChatgptUseBackend({ runner, command: await programFile() });
 
     const outcome = await backend.ask(request);
 
@@ -3553,7 +3575,7 @@ describe('the ChatGPT session and the output schema of chatgpt-use', () => {
         timedOut: false,
       },
     ]);
-    const backend = createChatgptUseBackend({ runner });
+    const backend = createChatgptUseBackend({ runner, command: await programFile() });
 
     const outcome = await backend.ask(request);
 
@@ -3599,7 +3621,7 @@ describe('the round 18 fixes of the ChatGPT backend', () => {
         timedOut: false,
       },
     ]);
-    const backend = createChatgptUseBackend({ runner });
+    const backend = createChatgptUseBackend({ runner, command: await programFile() });
 
     const outcome = await backend.ask({ ...request, outputSchemaPath: schemaPath });
 
@@ -3627,7 +3649,7 @@ describe('the round 18 fixes of the ChatGPT backend', () => {
         timedOut: false,
       },
     ]);
-    const backend = createChatgptUseBackend({ runner });
+    const backend = createChatgptUseBackend({ runner, command: await programFile() });
 
     const outcome = await backend.ask({ ...request, outputSchemaPath: schemaPath });
 
@@ -3653,7 +3675,7 @@ describe('the round 18 fixes of the ChatGPT backend', () => {
         timedOut: false,
       },
     ]);
-    const backend = createChatgptUseBackend({ runner });
+    const backend = createChatgptUseBackend({ runner, command: await programFile() });
 
     const outcome = await backend.ask({ ...request, outputSchemaPath: schemaPath });
 
@@ -3676,7 +3698,7 @@ describe('the round 18 fixes of the ChatGPT backend', () => {
         timedOut: false,
       },
     ]);
-    const backend = createChatgptUseBackend({ runner });
+    const backend = createChatgptUseBackend({ runner, command: await programFile() });
 
     const outcome = await backend.ask({ ...request, outputSchemaPath: schemaPath });
 
@@ -3690,7 +3712,7 @@ describe('the round 18 fixes of the ChatGPT backend', () => {
     // request is refused before it is sent, and the CLI is never started.
     const schemaPath = await writeTempSchema({ oneOf: [] });
     const { runner, calls } = fakeRunner([]);
-    const backend = createChatgptUseBackend({ runner });
+    const backend = createChatgptUseBackend({ runner, command: await programFile() });
 
     const outcome = await backend.ask({ ...request, outputSchemaPath: schemaPath });
 
@@ -3704,7 +3726,7 @@ describe('the round 18 fixes of the ChatGPT backend', () => {
   it('refuses a resume whose schema holds a composition without a branch', async () => {
     const schemaPath = await writeTempSchema({ anyOf: [] });
     const { runner, calls } = fakeRunner([]);
-    const backend = createChatgptUseBackend({ runner });
+    const backend = createChatgptUseBackend({ runner, command: await programFile() });
 
     const outcome = await backend.resume({ ...request, outputSchemaPath: schemaPath });
 
@@ -3723,7 +3745,7 @@ describe('the round 18 fixes of the ChatGPT backend', () => {
       [{ code: 0, stdout: 'chatgpt-use 0.0.9\n', stderr: '', timedOut: false }],
       { probes: 'manual' },
     );
-    const backend = createChatgptUseBackend({ runner });
+    const backend = createChatgptUseBackend({ runner, command: await programFile() });
 
     const state = await backend.status('req-1');
 
@@ -3738,7 +3760,7 @@ describe('the round 18 fixes of the ChatGPT backend', () => {
       [{ code: 0, stdout: 'chatgpt-use 0.0.9\n', stderr: '', timedOut: false }],
       { probes: 'manual' },
     );
-    const backend = createChatgptUseBackend({ runner });
+    const backend = createChatgptUseBackend({ runner, command: await programFile() });
 
     const outcome = await backend.cancel('req-1');
 
@@ -3819,7 +3841,7 @@ describe('the round 19 fixes of the ChatGPT backend', () => {
         timedOut: false,
       },
     ]);
-    const backend = createChatgptUseBackend({ runner });
+    const backend = createChatgptUseBackend({ runner, command: await programFile() });
 
     const outcome = await backend.ask({ ...request, outputSchemaPath: schemaPath });
 
@@ -3852,7 +3874,7 @@ describe('the round 19 fixes of the ChatGPT backend', () => {
         timedOut: false,
       },
     ]);
-    const backend = createChatgptUseBackend({ runner });
+    const backend = createChatgptUseBackend({ runner, command: await programFile() });
 
     const outcome = await backend.ask({ ...request, outputSchemaPath: schemaPath });
 
@@ -3874,7 +3896,7 @@ describe('the round 19 fixes of the ChatGPT backend', () => {
       const { runner, calls } = fakeRunner([
         { code: 0, stdout: completed('the answer'), stderr: '', timedOut: false },
       ]);
-      const backend = createChatgptUseBackend({ runner });
+      const backend = createChatgptUseBackend({ runner, command: 'chatgpt-use' });
 
       const outcome = await backend.ask(request);
 
@@ -3915,7 +3937,7 @@ describe('the round 19 fixes of the ChatGPT backend', () => {
           return { code: 0, stdout: completed('the answer'), stderr: '', timedOut: false };
         },
       };
-      const backend = createChatgptUseBackend({ runner });
+      const backend = createChatgptUseBackend({ runner, command: 'chatgpt-use' });
 
       const outcome = await backend.ask(request);
 
@@ -3933,7 +3955,7 @@ describe('the round 19 fixes of the ChatGPT backend', () => {
     // A value of an option is checked like every other value of an option: a
     // value that starts with a dash would be read as another flag by the CLI.
     const { runner, calls } = fakeRunner([]);
-    const backend = createChatgptUseBackend({ runner });
+    const backend = createChatgptUseBackend({ runner, command: await programFile() });
 
     const outcome = await backend.ask({ ...request, model: '--busy' });
 
@@ -3946,7 +3968,7 @@ describe('the round 19 fixes of the ChatGPT backend', () => {
 
   it('refuses a model that carries a control character', async () => {
     const { runner, calls } = fakeRunner([]);
-    const backend = createChatgptUseBackend({ runner });
+    const backend = createChatgptUseBackend({ runner, command: await programFile() });
 
     const outcome = await backend.ask({ ...request, model: 'gpt\n5' });
 
@@ -3961,7 +3983,7 @@ describe('the round 19 fixes of the ChatGPT backend', () => {
     // The path of an attachment is a value of an option as well: a path that
     // starts with a dash is a flag for the CLI, not a file.
     const { runner, calls } = fakeRunner([]);
-    const backend = createChatgptUseBackend({ runner });
+    const backend = createChatgptUseBackend({ runner, command: await programFile() });
 
     const outcome = await backend.ask({ ...request, attachments: ['--busy'] });
 
@@ -3974,7 +3996,7 @@ describe('the round 19 fixes of the ChatGPT backend', () => {
 
   it('refuses a resume whose model would be read as another flag', async () => {
     const { runner, calls } = fakeRunner([]);
-    const backend = createChatgptUseBackend({ runner });
+    const backend = createChatgptUseBackend({ runner, command: await programFile() });
 
     const outcome = await backend.resume({ ...request, model: '--busy' });
 
@@ -3997,7 +4019,7 @@ describe('the round 19 fixes of the ChatGPT backend', () => {
         timedOut: false,
       },
     ]);
-    const backend = createChatgptUseBackend({ runner });
+    const backend = createChatgptUseBackend({ runner, command: await programFile() });
 
     const outcome = await backend.ask({ ...request, outputSchemaPath: schemaPath });
 
@@ -4012,7 +4034,7 @@ describe('the round 19 fixes of the ChatGPT backend', () => {
     // sent.
     const schemaPath = await writeTempSchema({ anyOf: [false] });
     const { runner, calls } = fakeRunner([]);
-    const backend = createChatgptUseBackend({ runner });
+    const backend = createChatgptUseBackend({ runner, command: await programFile() });
 
     const outcome = await backend.ask({ ...request, outputSchemaPath: schemaPath });
 
@@ -4077,7 +4099,7 @@ describe('the round 19 fixes of the ChatGPT backend', () => {
       [{ code: 0, stdout: 'chatgpt-use 0.0.9\n', stderr: '', timedOut: false }],
       { probes: 'manual' },
     );
-    const backend = createChatgptUseBackend({ runner });
+    const backend = createChatgptUseBackend({ runner, command: await programFile() });
 
     const outcome = await backend.resume(request);
 
@@ -4195,7 +4217,7 @@ describe('the round 20 fixes of the ChatGPT backend', () => {
     const { runner, calls } = fakeRunner([
       { code: 0, stdout: completedValue({ ok: true }), stderr: '', timedOut: false },
     ]);
-    const backend = createChatgptUseBackend({ runner });
+    const backend = createChatgptUseBackend({ runner, command: await programFile() });
 
     const outcome = await backend.ask({ ...request, outputSchemaPath: schemaPath });
 
@@ -4213,7 +4235,7 @@ describe('the round 20 fixes of the ChatGPT backend', () => {
     const projectsPath = path.join(dir, 'projects.json');
     await writeFile(projectsPath, JSON.stringify({ '-help': 'g-p-1' }));
     const { runner, calls } = fakeRunner([]);
-    const backend = createChatgptUseBackend({ runner, projectsPath });
+    const backend = createChatgptUseBackend({ runner, projectsPath, command: await programFile() });
 
     const outcome = await backend.ask({ ...request, chatgptProject: '-help' });
 
@@ -4288,7 +4310,7 @@ describe('the round 20 fixes of the ChatGPT backend', () => {
         return { code: 0, stdout: completed('ok', id), stderr: '', timedOut: false };
       },
     };
-    const backend = createChatgptUseBackend({ runner });
+    const backend = createChatgptUseBackend({ runner, command: await programFile() });
     const account = getSharedRequestQueue(CHATGPT_USE_ACCOUNT_KEY);
 
     const first = backend.ask({ ...request, chatgptSession: 'session-a' });
@@ -4507,7 +4529,7 @@ describe('the round 21 fixes of the ChatGPT backend', () => {
     // is not spent on it.
     const schemaPath = await writeTempSchema({ type: 'object', allOf: [false] });
     const { runner, calls } = fakeRunner([]);
-    const backend = createChatgptUseBackend({ runner });
+    const backend = createChatgptUseBackend({ runner, command: await programFile() });
 
     const outcome = await backend.ask({ ...request, outputSchemaPath: schemaPath });
 
@@ -4527,7 +4549,7 @@ describe('the round 21 fixes of the ChatGPT backend', () => {
       properties: { ok: { oneOf: [] } },
     });
     const { runner, calls } = fakeRunner([]);
-    const backend = createChatgptUseBackend({ runner });
+    const backend = createChatgptUseBackend({ runner, command: await programFile() });
 
     const outcome = await backend.ask({ ...request, outputSchemaPath: schemaPath });
 
@@ -4548,7 +4570,7 @@ describe('the round 21 fixes of the ChatGPT backend', () => {
     const { runner } = fakeRunner([
       { code: 0, stdout: completedValue({ ok: true }), stderr: '', timedOut: false },
     ]);
-    const backend = createChatgptUseBackend({ runner });
+    const backend = createChatgptUseBackend({ runner, command: await programFile() });
 
     const outcome = await backend.ask({ ...request, outputSchemaPath: schemaPath });
 
@@ -4790,7 +4812,7 @@ describe('the round 23 fixes of the ChatGPT backend', () => {
     const { runner, calls } = fakeRunner([
       { code: 0, stdout: completedValue({ ok: true }), stderr: '', timedOut: false },
     ]);
-    const backend = createChatgptUseBackend({ runner });
+    const backend = createChatgptUseBackend({ runner, command: await programFile() });
 
     const outcome = await backend.ask({ ...request, outputSchemaPath: schemaPath });
 
@@ -4811,7 +4833,7 @@ describe('the round 23 fixes of the ChatGPT backend', () => {
     const { runner, calls } = fakeRunner([
       { code: 0, stdout: completedValue({ ok: true }), stderr: '', timedOut: false },
     ]);
-    const backend = createChatgptUseBackend({ runner });
+    const backend = createChatgptUseBackend({ runner, command: await programFile() });
 
     const outcome = await backend.ask({ ...request, outputSchemaPath: schemaPath });
 
@@ -4888,7 +4910,7 @@ describe('the round 25 fixes of the ChatGPT backend', () => {
     const { runner, calls } = fakeRunner([
       { code: 0, stdout: completedValue({ ok: true }), stderr: '', timedOut: false },
     ]);
-    const backend = createChatgptUseBackend({ runner });
+    const backend = createChatgptUseBackend({ runner, command: await programFile() });
 
     const outcome = await backend.ask({ ...request, outputSchemaPath: schemaPath });
 
@@ -4909,7 +4931,7 @@ describe('the round 25 fixes of the ChatGPT backend', () => {
     const { runner, calls } = fakeRunner([
       { code: 0, stdout: completedValue({ ok: true }), stderr: '', timedOut: false },
     ]);
-    const backend = createChatgptUseBackend({ runner });
+    const backend = createChatgptUseBackend({ runner, command: await programFile() });
 
     const outcome = await backend.ask({ ...request, outputSchemaPath: schemaPath });
 
@@ -4929,7 +4951,7 @@ describe('the round 25 fixes of the ChatGPT backend', () => {
     const { runner, calls } = fakeRunner([
       { code: 0, stdout: completedValue({ ok: true }), stderr: '', timedOut: false },
     ]);
-    const backend = createChatgptUseBackend({ runner });
+    const backend = createChatgptUseBackend({ runner, command: await programFile() });
 
     const outcome = await backend.ask({ ...request, outputSchemaPath: schemaPath });
 
@@ -5036,7 +5058,7 @@ describe('the round 27 fixes of the ChatGPT backend', () => {
     const { runner, calls } = fakeRunner([
       { code: 0, stdout: completedValue({ ok: true }), stderr: '', timedOut: false },
     ]);
-    const backend = createChatgptUseBackend({ runner });
+    const backend = createChatgptUseBackend({ runner, command: await programFile() });
 
     const outcome = await backend.ask({ ...request, outputSchemaPath: schemaPath });
 
@@ -5054,7 +5076,7 @@ describe('the round 27 fixes of the ChatGPT backend', () => {
     const { runner, calls } = fakeRunner([
       { code: 0, stdout: completedValue({ ok: true }), stderr: '', timedOut: false },
     ]);
-    const backend = createChatgptUseBackend({ runner });
+    const backend = createChatgptUseBackend({ runner, command: await programFile() });
 
     const outcome = await backend.ask({ ...request, outputSchemaPath: schemaPath });
 

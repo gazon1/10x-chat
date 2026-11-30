@@ -1434,3 +1434,20 @@ the descriptor-platform pair from the previous round.
 
 The check set: typecheck, lint (0 errors), knip, test (56 files / **1282 tests**),
 e2e (34 CLI scenarios, 10 live scenarios skipped) and build — all pass.
+
+## 29. The tests do not need the installed CLI
+
+CI failed on the head `2745b03` while the suite passed on the developer machine:
+the tests that inject a fake `ProcessRunner` still named the command
+`chatgpt-use`, and the backend now **opens** the program and reads the identity
+of the file before it runs anything. A machine with the CLI installed has the
+file; a clean CI runner does not, and the backend answered `unavailable`
+instead of the answer the fake runner was written to give.
+
+| Item | State | Notes |
+|---|---|---|
+| A unit test needs an installed CLI (CI failure) | **fixed** | every test that injects a fake runner names a **fixture program file** (`programFile()` — a small executable in a private directory, removed after the test). The two tests that are *about* the resolution of `PATH` keep the bare name and build their own program in the directory they put on `PATH` |
+| The suite passes without the CLI | **verified** | the whole unit suite was run with `~/.local/bin` removed from `PATH`: 56 files, **1282 tests**, pass |
+
+The check set: typecheck, lint (0 errors), knip, test (56 files / **1282 tests**),
+e2e (34 CLI scenarios, 10 live scenarios skipped) and build — all pass.

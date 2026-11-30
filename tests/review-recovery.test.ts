@@ -114,7 +114,12 @@ describe('the recovery of a review run', () => {
         };
       },
     };
-    const backend = createChatgptUseBackend({ runner });
+    // The program of the CLI is opened and its identity is read, so the command
+    // has to name a real file even when the fake runner answers the traffic.
+    const programDir = await mkdtemp(path.join(os.tmpdir(), 'ten-x-chat-recovery-cli-'));
+    const program = path.join(programDir, 'chatgpt-use');
+    await writeFile(program, '#!/bin/sh\necho "chatgpt-use 0.1.0"\n');
+    const backend = createChatgptUseBackend({ runner, command: program });
 
     const run = await runReviewPipeline({
       backend,
