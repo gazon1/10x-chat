@@ -1,10 +1,15 @@
 /**
  * The seam between the application and whatever answers the prompt.
  *
- * Nothing in this file knows about a browser, a page, a selector or a
- * session: a backend is anything that can take a request and answer it — the
- * browser providers of today, an HTTP API, a CLI tool, or a fake for the
- * tests.
+ * Nothing in this file knows how a backend is implemented — no browser, no
+ * page, no selector: a backend is anything that can take a request and answer
+ * it — the browser providers of today, an HTTP API, a CLI tool, or a fake for
+ * the tests.
+ *
+ * A request may still carry options that belong to one kind of backend (the
+ * `chatgptSession` of the ChatGPT CLI, for instance). The contract knows the
+ * name and the meaning of such an option, never the implementation behind it:
+ * a backend that does not drive ChatGPT sessions rejects the request.
  */
 
 /**
@@ -87,11 +92,15 @@ export interface BackendFailure {
   /**
    * Whether the request reached the model.
    *
-   * The state follows the kind: `busy` and `unavailable` never sent the
-   * request (`not_submitted`), `timeout` and `cancelled` did (`submitted`),
-   * and `unknown_submission` does not know (`unknown`). An `invalid_output`
-   * reports what the backend claimed. A failure that contradicts itself
-   * cannot be used.
+   * The state follows the kind, and `SUBMISSIONS_OF_FAILURE` is the
+   * authoritative map: `unavailable` and `rejected` never sent the request
+   * (`not_submitted`), `timeout` did (`submitted`), `unknown_submission` does
+   * not know (`unknown`), while `busy`, `cancelled` and `invalid_output` may
+   * be either — a busy backend may still be running the request, a cancelled
+   * one may have been removed from a queue before it started, and an unusable
+   * answer may or may not have reached the model. An `invalid_output` reports
+   * what the backend claimed. A failure that contradicts itself cannot be
+   * used.
    */
   submission: BackendSubmission;
   /** The output the backend produced before it failed. */

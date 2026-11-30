@@ -1344,18 +1344,38 @@ describe('the ChatGPT backend of chatgpt-use', () => {
   it('runs one ask at a time', async () => {
     let running = 0;
     let peak = 0;
+    const events: string[] = [];
+    // The first turn is held open by the test itself, so the second request
+    // is provably waiting while the first one runs — no wall-clock sleep: a
+    // fixed delay is a guess about the scheduler of the machine the test runs
+    // on, and a guess that breaks under load.
+    let release: (() => void) | undefined;
+    const held = new Promise<void>((resolve) => {
+      release = resolve;
+    });
     const runner: ProcessRunner = {
-      run: async () => {
+      run: async (_command, args) => {
+        const id = args[args.indexOf('--request-id') + 1] ?? 'req';
         running += 1;
         peak = Math.max(peak, running);
-        await new Promise((resolve) => setTimeout(resolve, 5));
+        events.push(`start:${id}`);
+        if (id === 'req-1') await held;
         running -= 1;
-        return { code: 0, stdout: completed('ok'), stderr: '', timedOut: false };
+        events.push(`end:${id}`);
+        return { code: 0, stdout: completed('ok', id), stderr: '', timedOut: false };
       },
     };
-    const backend = createChatgptUseBackend({ runner });
+    const queue = createRequestQueue(1);
+    const backend = createChatgptUseBackend({ runner, queue, command: 'chatgpt-use' });
 
-    await Promise.all([backend.ask(request), backend.ask({ ...request, requestId: 'req-2' })]);
+    const first = backend.ask(request);
+    const second = backend.ask({ ...request, requestId: 'req-2' });
+    // The second ask is behind the first one: the queue says so, and the
+    // second turn has not started while the first one is held open.
+    await until(() => queue.waiting === 1);
+    expect(events).toEqual(['start:req-1']);
+    release?.();
+    await Promise.all([first, second]);
 
     expect(peak).toBe(1);
   });
