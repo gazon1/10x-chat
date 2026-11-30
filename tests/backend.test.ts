@@ -309,6 +309,69 @@ describe('Fake backend', () => {
     await rm(dir, { recursive: true, force: true });
   });
 
+  it('answers a schema with the length and the items it requires', async () => {
+    // A schema may declare that a string has to be longer than nothing and
+    // that an array has to hold items: the answer of such a schema carries
+    // them, or it is not a value the schema accepts.
+    const dir = await mkdtemp(path.join(os.tmpdir(), 'ten-x-chat-fake-constraints-'));
+    const schemaPath = path.join(dir, 'schema.json');
+    await writeFile(
+      schemaPath,
+      JSON.stringify({
+        type: 'object',
+        required: ['name', 'tags'],
+        properties: {
+          name: { type: 'string', minLength: 3 },
+          tags: { type: 'array', minItems: 2, items: { type: 'string' } },
+        },
+        additionalProperties: false,
+      }),
+    );
+    const backend = createFakeBackend();
+
+    const outcome = await backend.ask({
+      requestId: 'req-1',
+      prompt: 'a prompt no rule matches',
+      outputSchema: schemaPath,
+    });
+
+    expect(outcome.ok).toBe(true);
+    if (!outcome.ok) return;
+    expect(outcome.value.structured).toEqual({ name: 'xxx', tags: ['', ''] });
+    await rm(dir, { recursive: true, force: true });
+  });
+
+  it('leaves an optional property of a schema out of the answer', async () => {
+    // A property the schema does not require is optional: the answer does not
+    // have to carry it, and the parsers of a stage read the keys they need.
+    const dir = await mkdtemp(path.join(os.tmpdir(), 'ten-x-chat-fake-optional-'));
+    const schemaPath = path.join(dir, 'schema.json');
+    await writeFile(
+      schemaPath,
+      JSON.stringify({
+        type: 'object',
+        required: ['id'],
+        properties: {
+          id: { type: 'string' },
+          note: { type: 'string', minLength: 2 },
+        },
+        additionalProperties: false,
+      }),
+    );
+    const backend = createFakeBackend();
+
+    const outcome = await backend.ask({
+      requestId: 'req-1',
+      prompt: 'a prompt no rule matches',
+      outputSchema: schemaPath,
+    });
+
+    expect(outcome.ok).toBe(true);
+    if (!outcome.ok) return;
+    expect(outcome.value.structured).toEqual({ id: '' });
+    await rm(dir, { recursive: true, force: true });
+  });
+
   it('reports an unknown submission when it cannot resume a request', async () => {
     const backend = createFakeBackend();
     const outcome = await backend.resume({ requestId: 'nope', prompt: 'hello' });

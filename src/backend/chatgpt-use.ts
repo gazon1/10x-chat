@@ -64,6 +64,8 @@ export const CHATGPT_USE_CAPABILITIES: BackendCapabilities = Object.freeze({
   // The CLI validates the answer against the schema of the request and
   // returns the validated value.
   structuredOutput: true,
+  // The CLI drives the session the request names.
+  sessionSelection: true,
   // One ChatGPT session/window at a time per configured account/session.
   maxConcurrentRequests: 1,
 });
@@ -1411,9 +1413,11 @@ function parseJsonValue(text: string): unknown {
  * question open; the shape is then decided by the wrapper keys alone.
  */
 interface SchemaVariant {
-  /** The keys the value must carry. */
+  /** The keys the value must carry — the keys the schema requires. */
   required: string[];
-  /** The declared type of every required key — a list, because a schema may allow several. */
+  /** The keys the schema declares — the required keys and the optional ones. */
+  properties: string[];
+  /** The declared type of every declared key — a list, because a schema may allow several. */
   types: Record<string, string[]>;
 }
 
@@ -1427,29 +1431,38 @@ interface SchemaVariant {
  * The contract holds the types the schema declares for the value itself as
  * well: a schema may describe a primitive (`"ok"`, `42`, `true`) or an empty
  * object, and a value of that kind is as valid as a record with keys.
+ *
+ * The kinds the alternatives declare are kept apart from the kinds the root
+ * declares: both constraints hold at the same time, so the kinds of a value
+ * are in the root *and* in one of the alternatives — the union of the two
+ * would accept a kind that the schema refuses.
  */
 interface SchemaContract {
   /** The alternatives of the schema. */
   variants: SchemaVariant[];
-  /** The types the schema declares for the value itself — empty means it declares none. */
+  /** The types the root of the schema declares for the value itself — empty means it declares none. */
   types: string[];
+  /** The types every alternative declares — one list per alternative. */
+  alternatives: string[][];
 }
 
 /**
  * The shape of one alternative of a schema.
  *
- * The keys of the shape are the required keys of the schema, and the
- * properties of the schema when it requires nothing: a schema that requires
- * nothing still describes the value, and its properties are the keys the value
- * carries. A schema that names neither describes nothing — it has no shape.
+ * The keys the value must carry are the required keys of the schema: a
+ * property that the schema does not require is optional, and a value that
+ * leaves it out still carries the schema. The properties are kept apart from
+ * the required keys, because a schema that requires nothing still describes
+ * the value with its properties — the value carries at least one of them.
+ * A schema that names neither describes nothing — it has no shape.
  */
 function schemaVariantOf(schema: Record<string, unknown>): SchemaVariant | undefined {
   const required = Array.isArray(schema.required)
     ? schema.required.filter((key): key is string => typeof key === 'string')
     : [];
   const properties = isRecord(schema.properties) ? schema.properties : {};
-  const keys = required.length > 0 ? required : Object.keys(properties);
-  if (keys.length === 0) return undefined;
+  const keys = Object.keys(properties);
+  if (keys.length === 0 && required.length === 0) return undefined;
   const types: Record<string, string[]> = {};
   for (const key of keys) {
     const property = isRecord(properties[key]) ? properties[key] : undefined;
@@ -1459,7 +1472,7 @@ function schemaVariantOf(schema: Record<string, unknown>): SchemaVariant | undef
       types[key] = type.filter((entry): entry is string => typeof entry === 'string');
     }
   }
-  return { required: keys, types };
+  return { required, properties: keys, types };
 }
 
 /**
@@ -1484,9 +1497,12 @@ async function schemaContractOf(schemaPath: string): Promise<SchemaContract | un
     if (!isRecord(parsed)) return undefined;
     const variants: SchemaVariant[] = [];
     const types = declaredTypesOf(parsed);
+    const alternatives: string[][] = [];
     const shape = schemaVariantOf(parsed);
     if (shape) variants.push(shape);
     // A schema that offers alternatives describes the value with any of them.
+    // The kinds of an alternative are kept apart from the kinds of the root:
+    // both constraints hold at the same time.
     for (const key of ['oneOf', 'anyOf'] as const) {
       const branches = parsed[key];
       if (!Array.isArray(branches)) continue;
@@ -1494,12 +1510,12 @@ async function schemaContractOf(schemaPath: string): Promise<SchemaContract | un
         if (!isRecord(branch)) continue;
         const variant = schemaVariantOf(branch);
         if (variant) variants.push(variant);
-        types.push(...declaredTypesOf(branch));
+        alternatives.push(declaredTypesOf(branch));
       }
     }
     // A schema that describes a primitive or an empty object has no shape of
     // keys — the contract still holds, because it holds the types.
-    return { variants, types: [...new Set(types)] };
+    return { variants, types: [...new Set(types)], alternatives };
   } catch {
     return undefined;
   }
@@ -1534,12 +1550,25 @@ function fitsType(value: unknown, types: string[] | undefined): boolean {
  * Whether a record carries the value of a schema.
  *
  * A record carries it when it carries one of the alternatives of the schema:
- * every key of the alternative is there, with the type the schema declares.
+ * every required key of the alternative is there, with the type the schema
+ * declares. A property that the schema does not require is optional — a
+ * record that leaves it out still carries the schema.
+ *
+ * A schema that requires nothing describes the value with its properties: the
+ * record has to carry at least one of them, or it is not the value of that
+ * schema — it is something else that wraps a value.
  */
 function carriesSchema(record: Record<string, unknown>, contract: SchemaContract): boolean {
-  return contract.variants.some((variant) =>
-    variant.required.every((key) => key in record && fitsType(record[key], variant.types[key])),
-  );
+  return contract.variants.some((variant) => {
+    const carriesRequired = variant.required.every(
+      (key) => key in record && fitsType(record[key], variant.types[key]),
+    );
+    if (!carriesRequired) return false;
+    if (variant.required.length > 0) return true;
+    return variant.properties.some(
+      (key) => key in record && fitsType(record[key], variant.types[key]),
+    );
+  });
 }
 
 /**
@@ -1557,7 +1586,8 @@ function carriesSchema(record: Record<string, unknown>, contract: SchemaContract
  *   rewritten, not even when one of its properties holds a JSON document. The
  *   schema decides this: a schema that requires nothing describes the value
  *   with its properties, and a schema that offers alternatives describes it
- *   with any of them;
+ *   with any of them. A property that the schema does not require is
+ *   optional: a record that leaves it out still carries the schema;
  * - a record that does not carry the value of the schema is the wrapper of it:
  *   the value is read out of the wrapper key, and a JSON document under that
  *   key is the value it holds. A key the schema declares as a property of the
@@ -1582,7 +1612,7 @@ function validatedValueOf(value: unknown, contract: SchemaContract | undefined):
   // A schema may describe a primitive or an array — the value is then itself,
   // but only when the schema allows that kind of value.
   if (!isRecord(value)) {
-    return acceptsType(contract, jsonTypeOf(value)) ? value : undefined;
+    return allowsKind(contract, jsonTypeOf(value)) ? value : undefined;
   }
   const result = value;
   const keys = Object.keys(result);
@@ -1591,7 +1621,7 @@ function validatedValueOf(value: unknown, contract: SchemaContract | undefined):
   // An empty record is the value of a schema that asks for an object without
   // required keys.
   if (keys.length === 0) {
-    return acceptsType(contract, 'object') ? result : undefined;
+    return allowsKind(contract, 'object') ? result : undefined;
   }
   // The record does not carry the value of the schema: it is the wrapper.
   const wrapperKey = keys.find((key) => (VALUE_KEYS as readonly string[]).includes(key));
@@ -1599,7 +1629,7 @@ function validatedValueOf(value: unknown, contract: SchemaContract | undefined):
     // A record without a wrapper key is the value itself — when the schema
     // allows an object. A schema that describes another kind of value does
     // not accept a record, and the answer is not usable.
-    return acceptsType(contract, 'object') ? result : undefined;
+    return allowsKind(contract, 'object') ? result : undefined;
   }
   const candidate = result[wrapperKey];
   if (typeof candidate === 'string') {
@@ -1610,10 +1640,10 @@ function validatedValueOf(value: unknown, contract: SchemaContract | undefined):
     if (parsed !== undefined && (isRecord(parsed) || Array.isArray(parsed))) {
       // The document under the wrapper key answers only when the schema
       // allows its kind.
-      return acceptsType(contract, jsonTypeOf(parsed)) ? parsed : undefined;
+      return allowsKind(contract, jsonTypeOf(parsed)) ? parsed : undefined;
     }
   }
-  return acceptsType(contract, jsonTypeOf(candidate)) ? candidate : undefined;
+  return allowsKind(contract, jsonTypeOf(candidate)) ? candidate : undefined;
 }
 
 /** The kind of a JSON value — the type a schema declares for a value. */
@@ -1634,14 +1664,26 @@ function jsonTypeOf(value: unknown): string {
  * read says nothing about the value either, and the value of the CLI is taken
  * as it is.
  *
- * An integer is a number: a schema that declares `number` accepts it, and a
- * schema that declares `integer` refuses a number that is not an integer.
+ * An integer is a number: a schema that declares a number accepts it, and a
+ * schema that declares an integer refuses a number that is not an integer.
+ *
+ * The kinds the alternatives of the schema declare hold at the same time as
+ * the kinds of the root: a value has to be allowed by the root *and* by one
+ * of the alternatives. The union of the two would accept a kind that the
+ * schema refuses.
  */
-function acceptsType(contract: SchemaContract | undefined, type: string): boolean {
-  if (contract === undefined || contract.types.length === 0) return true;
-  return contract.types.some(
-    (declared) => declared === type || (declared === 'number' && type === 'integer'),
-  );
+function allowsKind(contract: SchemaContract | undefined, kind: string): boolean {
+  if (contract === undefined) return true;
+  if (!acceptsDeclared(contract.types, kind)) return false;
+  if (contract.alternatives.length === 0) return true;
+  return contract.alternatives.some((declared) => acceptsDeclared(declared, kind));
+}
+
+/** Whether a list of declared types allows a kind of a value. */
+function acceptsDeclared(declared: string[], kind: string): boolean {
+  // A list that names no type says nothing about the kind of the value.
+  if (declared.length === 0) return true;
+  return declared.some((type) => type === kind || (type === 'number' && kind === 'integer'));
 }
 
 /**
@@ -1652,7 +1694,9 @@ function acceptsType(contract: SchemaContract | undefined, type: string): boolea
  * a string, not a document to parse.
  */
 function declaresString(contract: SchemaContract | undefined): boolean {
-  return contract !== undefined && contract.types.includes('string');
+  if (contract === undefined) return false;
+  if (contract.types.includes('string')) return true;
+  return contract.alternatives.some((declared) => declared.includes('string'));
 }
 
 /** The last line of the stderr of the CLI — the diagnostic of a failure. */

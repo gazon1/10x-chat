@@ -445,6 +445,67 @@ describe('the review pipeline', () => {
     expect(requests).toHaveLength(0);
   });
 
+  it('refuses a backend that cannot honour the session of a request', async () => {
+    // The session of a run is the isolation of its stages: a backend that
+    // ignores it answers in a history nobody chose. The run is refused before
+    // it asks anything — an explicit session is refused before the context is
+    // even collected.
+    const requests: any[] = [];
+    const base = createFakeBackend();
+    const backend = {
+      ...base,
+      capabilities: { ...base.capabilities, sessionSelection: false },
+      ask: async (r: any) => {
+        requests.push(r);
+        return base.ask(r);
+      },
+    };
+    await expect(
+      runReviewPipeline({
+        backend,
+        target: { cwd: repo },
+        collect: async () => contextOf(),
+        chatgptSession: 'session-nobody-honours',
+      }),
+    ).rejects.toThrow(/does not honour the session/);
+    expect(requests).toHaveLength(0);
+  });
+
+  it('refuses a backend that cannot honour the generated session of an Issue', async () => {
+    // The generated session of an Issue is a session like any other: the run
+    // is refused before the first stage is asked, not in the middle of it.
+    const requests: any[] = [];
+    const base = createFakeBackend();
+    const backend = {
+      ...base,
+      capabilities: { ...base.capabilities, sessionSelection: false },
+      ask: async (r: any) => {
+        requests.push(r);
+        return base.ask(r);
+      },
+    };
+    await expect(
+      runReviewPipeline({
+        backend,
+        target: { cwd: repo, issue: 125 },
+        collect: async () =>
+          contextOf({
+            requirements: {
+              repository: 'owner/name',
+              number: 125,
+              url: 'u',
+              title: 't',
+              body: 'b',
+              hash: 'h',
+              status: 'initial',
+              observedAt: new Date().toISOString(),
+            },
+          }),
+      }),
+    ).rejects.toThrow(/does not honour the session/);
+    expect(requests).toHaveLength(0);
+  });
+
   it('uses the session as it was given, without trimming it', async () => {
     // A session is an identifier: a trimmed copy is a different session.
     const requests: any[] = [];

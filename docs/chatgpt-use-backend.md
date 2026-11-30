@@ -141,9 +141,14 @@ Two request fields of the contract reach the CLI as flags of the request:
   with the type the schema declares for it, **is** the value — the
   validated answer is never rewritten, not even when one of its properties
   holds a JSON document. The schema decides what the value carries: the
-  `required` keys of the schema, the `properties` of a schema that requires
-  nothing, or any of the alternatives of a schema that offers them (`oneOf`,
-  `anyOf`). A record that does not carry the value of the schema
+  `required` keys of the schema — a property the schema does not require is
+  optional and may be left out — or, for a schema that requires nothing, at
+  least one of its `properties`. A schema that offers alternatives
+  (`oneOf`, `anyOf`) is carried by any of them, and the kinds the
+  alternatives declare hold at the same time as the kind the root declares:
+  a value has to be allowed by the root **and** by one of the alternatives,
+  so a schema with a root of `type: "object"` refuses an array even when one
+  of its alternatives allows one. A record that does not carry the value of the schema
   is the wrapper of it: the value is read out of the wrapper key, and a JSON
   document under that key is the value it holds. A schema that cannot be read
   leaves the question open — the wrapper keys alone decide. 10x-chat never

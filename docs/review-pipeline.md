@@ -609,6 +609,15 @@ of another one.
   still runs one turn at a time (see
   [chatgpt-use-backend.md](chatgpt-use-backend.md#the-session-and-the-output-schema)).
 
+A run whose stages must not share a history needs a backend that honours the
+session of a request, and the run refuses the ones that do not: the backend
+declares `sessionSelection: true` in `BackendCapabilities`
+([src/backend/contract.ts](../src/backend/contract.ts)), and a backend that
+leaves the capability out refuses the request — before the context is
+collected and before the first request is issued — instead of answering in a
+history nobody chose. The check mirrors the one of `structuredOutput`: a
+capability the pipeline cannot work without is enforced, not assumed.
+
 ### The session is a tab, the conversation is the history
 
 The session of the CLI is a **chrome-use session** — the tab of the browser it
@@ -674,9 +683,12 @@ says so — the failure kind is `unknown_submission`, the state of the request i
 state of the request is unknown, so the flag is the conservative truth: the
 request may have reached the model, and the stage stays a part of the audit —
 its history is unknown, and the audit says that it could not be checked. The
-assessment is not a step and its record carries no kind and no id of a
-request: it keeps the flag and the status of the failed assessment, and it
-stays a part of the audit in the same way.
+assessment is not a step — its request is not recovered by the recovery of a
+step — but its record is no poorer than the record of a step: it carries the
+kind of the failure, the state of the submission and the id of the request
+(`failureKind`, `submission`, `requestId`), so a failed assessment says what
+happened to it and names the request that ran. It stays a part of the audit
+in the same way.
 
 ## The structured answers of the stages
 
@@ -871,8 +883,10 @@ result. It is additive: the *Checks* table keeps the shape of
 
 The advisory follow-up assessment is **not a step** and never gates the
 verdict, but it is a request to the backend like the others: it carries its own
-`durationMs` and `queueWaitMs` in `improvements`, and it is a row of the Timing
-table marked *not a step*. Without it a third of the wall clock of a run was
+`durationMs` and `queueWaitMs` in `improvements`, it is a row of the Timing
+table marked *not a step*, and a failure of it is recorded like the failure of a
+step — the kind of the failure, the state of the submission and the id of the
+request (`failureKind`, `submission`, `requestId`). Without it a third of the wall clock of a run was
 unaccounted for — up to 13 minutes in the store of this machine. The total of
 the section includes it, so the rows add up to the total.
 

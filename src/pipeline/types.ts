@@ -465,6 +465,31 @@ export interface ReviewImprovements {
    * own.
    */
   conversationId?: string;
+  /**
+   * The kind of the failure of the assessment, when it failed.
+   *
+   * The assessment is not a step, but it is a request to the backend like the
+   * others: the kind says what happened to it — `timeout` is an answer that
+   * never came back, `unknown_submission` is a request the backend cannot say
+   * anything about.
+   */
+  failureKind?: BackendFailureKind;
+  /**
+   * The state of the submission of the assessment — how far it got.
+   *
+   * It follows the kind of the failure: a request that was never submitted
+   * can be sent again, a submitted one must not, and an unknown one has to be
+   * treated like a submitted one.
+   */
+  submission?: BackendSubmission;
+  /**
+   * The id of the request of the assessment.
+   *
+   * The assessment is not a step and its request is not recovered by the
+   * recovery of a step, but the id names the request that ran — a failure
+   * that cannot name it is a failure nobody can look up.
+   */
+  requestId?: string;
 }
 
 /**

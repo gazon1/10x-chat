@@ -844,6 +844,114 @@ describe('the ChatGPT backend of chatgpt-use', () => {
     expect(outcome.failure.kind).toBe('invalid_output');
   });
 
+  it('keeps a value that leaves an optional property out', async () => {
+    // A property that the schema does not require is optional: the record
+    // carries the value of the schema even when it is missing, and the value
+    // is not rewritten — a property that holds a JSON document stays a
+    // string.
+    const schemaPath = await writeTempSchema({
+      type: 'object',
+      properties: { text: { type: 'string' }, other: { type: 'boolean' } },
+    });
+    const { runner } = fakeRunner([
+      {
+        code: 0,
+        stdout: helpFor('ask', ['--session', '--output-schema', '--json']),
+        stderr: '',
+        timedOut: false,
+      },
+      { code: 0, stdout: 'chatgpt-use 0.1.0\n', stderr: '', timedOut: false },
+      {
+        code: 0,
+        stdout: JSON.stringify({
+          status: 'completed',
+          request_id: 'req-1',
+          conversation_id: 'conv-1',
+          result: { text: '{"foo":true}' },
+        }),
+        stderr: '',
+        timedOut: false,
+      },
+    ]);
+    const backend = createChatgptUseBackend({ runner });
+
+    const outcome = await backend.ask({ ...request, outputSchema: schemaPath });
+
+    expect(outcome.ok).toBe(true);
+    if (!outcome.ok) return;
+    expect(outcome.value.structured).toEqual({ text: '{"foo":true}' });
+  });
+
+  it('refuses a kind the root of the schema and its alternatives do not share', async () => {
+    // The type of the root and the alternatives hold at the same time: a
+    // schema that describes an object does not accept an array, not even when
+    // one of its alternatives describes an array.
+    const schemaPath = await writeTempSchema({
+      type: 'object',
+      anyOf: [{ type: 'array' }, { type: 'object' }],
+    });
+    const { runner } = fakeRunner([
+      {
+        code: 0,
+        stdout: helpFor('ask', ['--session', '--output-schema', '--json']),
+        stderr: '',
+        timedOut: false,
+      },
+      { code: 0, stdout: 'chatgpt-use 0.1.0\n', stderr: '', timedOut: false },
+      {
+        code: 0,
+        stdout: JSON.stringify({
+          status: 'completed',
+          request_id: 'req-1',
+          conversation_id: 'conv-1',
+          result: [],
+        }),
+        stderr: '',
+        timedOut: false,
+      },
+    ]);
+    const backend = createChatgptUseBackend({ runner });
+
+    const outcome = await backend.ask({ ...request, outputSchema: schemaPath });
+
+    expect(outcome.ok).toBe(false);
+    if (outcome.ok) return;
+    expect(outcome.failure.kind).toBe('invalid_output');
+  });
+
+  it('accepts the kind an alternative of the schema declares', async () => {
+    // A schema that offers alternatives and names no type of its own: the
+    // kinds of the alternatives are the kinds of the value.
+    const schemaPath = await writeTempSchema({ oneOf: [{ type: 'string' }, { type: 'null' }] });
+    const { runner } = fakeRunner([
+      {
+        code: 0,
+        stdout: helpFor('ask', ['--session', '--output-schema', '--json']),
+        stderr: '',
+        timedOut: false,
+      },
+      { code: 0, stdout: 'chatgpt-use 0.1.0\n', stderr: '', timedOut: false },
+      {
+        code: 0,
+        stdout: JSON.stringify({
+          status: 'completed',
+          request_id: 'req-1',
+          conversation_id: 'conv-1',
+          result: 'ok',
+        }),
+        stderr: '',
+        timedOut: false,
+      },
+    ]);
+    const backend = createChatgptUseBackend({ runner });
+
+    const outcome = await backend.ask({ ...request, outputSchema: schemaPath });
+
+    expect(outcome.ok).toBe(true);
+    if (!outcome.ok) return;
+    expect(outcome.value.structured).toBe('ok');
+  });
+
   it('keeps a string that the schema declares a string', async () => {
     // A string that holds a JSON document is the value of a schema that asks
     // for a string: it is never rewritten into a document.

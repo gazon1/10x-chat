@@ -293,6 +293,17 @@ export interface BackendCapabilities {
    */
   readonly structuredOutput?: boolean;
   /**
+   * The backend honours the session of a request.
+   *
+   * A session is a boundary of the application, not a detail of one backend:
+   * a run whose stages must not share a history asks for a session, and a
+   * backend that ignores the field answers in a history nobody chose. Absent
+   * or `false` means the backend cannot: the caller has to know that before
+   * it asks, and a backend that cannot honour the session of a request has to
+   * refuse the request instead of answering as if it had honoured it.
+   */
+  readonly sessionSelection?: boolean;
+  /**
    * How many requests the backend can run at the same time.
    *
    * Absent or `1` means the backend is serial: the caller must not issue

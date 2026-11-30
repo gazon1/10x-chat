@@ -63,6 +63,9 @@ export const FAKE_BACKEND_CAPABILITIES: BackendCapabilities = Object.freeze({
   imageOutput: false,
   // The double answers a request with a structured value.
   structuredOutput: true,
+  // The double keeps the session of a request apart: every request of a
+  // session answers in a conversation of its own.
+  sessionSelection: true,
 });
 
 /** The state of a request the fake backend knows. */
@@ -85,10 +88,11 @@ interface KnownRequest {
  *
  * The value is built from the schema itself: the required keys hold a value of
  * the type the schema declares for them, an enumeration answers with its first
- * value, an alternative answers with its first branch. A backend that answers
- * with a value the schema refuses is not a backend with a structured answer —
- * the default of the fake has to fit the schema of the request, like the
- * answer of a real backend does.
+ * value, an alternative answers with its first branch, and the constraints the
+ * schema declares are honoured as far as the fake understands them. A backend
+ * that answers with a value the schema refuses is not a backend with a
+ * structured answer — the default of the fake has to fit the schema of the
+ * request, like the answer of a real backend does.
  *
  * A schema that cannot be read — or one that describes a value the fake cannot
  * build — answers with the keys of every structured stage of a review: the
@@ -114,6 +118,22 @@ function defaultStructuredFor(schemaPath: string): unknown {
 function valueForSchema(schema: Record<string, unknown>): unknown {
   // An enumeration: its first value is a value the schema accepts.
   if (Array.isArray(schema.enum) && schema.enum.length > 0) return schema.enum[0];
+  // Every part of a conjunction holds at the same time: the parts are merged
+  // into one schema, and the value has to fit all of them.
+  if (Array.isArray(schema.allOf) && schema.allOf.length > 0) {
+    const merged: Record<string, unknown> = { ...schema };
+    const required: string[] = [];
+    const properties: Record<string, unknown> = {};
+    for (const part of schema.allOf) {
+      if (!isRecord(part)) continue;
+      required.push(...requiredKeysOf(part));
+      const partProperties = isRecord(part.properties) ? part.properties : {};
+      for (const [key, value] of Object.entries(partProperties)) properties[key] = value;
+    }
+    merged.required = [...new Set([...requiredKeysOf(schema), ...required])];
+    merged.properties = properties;
+    return valueForSchema(merged);
+  }
   // An alternative: the first branch of it describes a value of its own.
   for (const key of ['oneOf', 'anyOf'] as const) {
     const branches = schema[key];
@@ -164,16 +184,28 @@ function requiredKeysOf(schema: Record<string, unknown>): string[] {
 /**
  * The empty value of a type — the value a schema of that type accepts.
  *
+ * The constraints of the schema are honoured as far as the fake understands
+ * them: a string that has to be longer than nothing is longer, a number that
+ * has to be at least a bound is that bound, and an array that has to hold
+ * items holds them.
+ *
  * An object is built from its own schema: the required keys hold a value of
  * the type the schema declares for them.
  */
 function emptyValueOfType(type: unknown, schema: Record<string, unknown> = {}): unknown {
   switch (type) {
-    case 'string':
-      return '';
+    case 'string': {
+      const minLength = numberConstraint(schema.minLength) ?? 0;
+      return minLength > 0 ? 'x'.repeat(minLength) : '';
+    }
     case 'number':
-    case 'integer':
+    case 'integer': {
+      const minimum = numberConstraint(schema.minimum);
+      if (minimum !== undefined) return minimum;
+      const exclusive = numberConstraint(schema.exclusiveMinimum);
+      if (exclusive !== undefined) return exclusive + (type === 'integer' ? 1 : 0.5);
       return 0;
+    }
     case 'boolean':
       return false;
     case 'null':
@@ -188,11 +220,22 @@ function emptyValueOfType(type: unknown, schema: Record<string, unknown> = {}): 
       }
       return value;
     }
-    case 'array':
-      return [];
+    case 'array': {
+      const minItems = numberConstraint(schema.minItems) ?? 0;
+      if (minItems <= 0) return [];
+      const items = isRecord(schema.items) ? schema.items : {};
+      const item = valueForSchema(items);
+      if (item === undefined) return [];
+      return Array.from({ length: minItems }, () => item);
+    }
     default:
       return undefined;
   }
+}
+
+/** A numeric constraint of a schema — absent when the schema declares none. */
+function numberConstraint(value: unknown): number | undefined {
+  return typeof value === 'number' && Number.isFinite(value) ? value : undefined;
 }
 
 /** Whether a value is a record — an object that is not an array. */

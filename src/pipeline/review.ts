@@ -3,7 +3,13 @@ import { constants } from 'node:fs';
 import type { FileHandle } from 'node:fs/promises';
 import { chmod, link, lstat, mkdir, open, rename, rm, writeFile } from 'node:fs/promises';
 import path from 'node:path';
-import type { AiBackend, BackendOutcome, BackendResponse } from '../backend/contract.js';
+import type {
+  AiBackend,
+  BackendFailureKind,
+  BackendOutcome,
+  BackendResponse,
+  BackendSubmission,
+} from '../backend/contract.js';
 import { fenceFor } from '../core/bundle.js';
 import { getReviewDir } from '../paths.js';
 import { inspectReviewCatalog, type ReviewCatalog, type ReviewCatalogError } from './catalog.js';
@@ -1677,6 +1683,16 @@ export async function runReviewPipeline(options: ReviewPipelineOptions): Promise
       `The backend '${backend.name}' does not return a validated structured result — the review cannot run on it. Use the 'chatgpt-use' backend.`,
     );
   }
+  // The session of a run is the isolation of its stages: a backend that
+  // ignores it answers in a history nobody chose. The run is refused here —
+  // before the context is collected and before a single request is issued.
+  const requireSession = (session: string | undefined): void => {
+    if (!session || backend.capabilities.sessionSelection) return;
+    throw new Error(
+      `The backend '${backend.name}' does not honour the session of a request — the review cannot run on it. Use the 'chatgpt-use' backend.`,
+    );
+  };
+  requireSession(options.chatgptSession);
   const runId = options.runId ?? randomUUID();
   const now = options.now ?? Date.now;
   const startedAt = new Date(now()).toISOString();
@@ -1809,6 +1825,9 @@ export async function runReviewPipeline(options: ReviewPipelineOptions): Promise
       : context?.requirements
         ? reviewIssueSessionId(runId, context.requirements.repository, context.requirements.number)
         : undefined;
+  // The generated session is a session like any other: a backend that cannot
+  // honour it cannot run a review whose stages must not share a history.
+  requireSession(assignedChatgptSession);
 
   // ── the stages of the run ──────────────────────────────────────
   // The plan is executed, not interpreted: every stage of it is run by the
@@ -2027,6 +2046,8 @@ async function assessImprovements(options: {
   // request to the backend: without its duration the time of the run would
   // not be accounted for, and a slow assessment would look like a slow review.
   const startedAt = options.now();
+  /** The id of the request of the assessment — it names the request that ran. */
+  const assessmentRequestId = `${options.runId}-improvements`;
   /** The assessment with its timing — every way it can end. */
   const timed = (value: ReviewImprovements): ReviewImprovements => {
     const durationMs = options.now() - startedAt;
@@ -2037,12 +2058,18 @@ async function assessImprovements(options: {
       ...(activeSlots !== undefined ? { activeSlots } : {}),
       ...(answered !== undefined ? { answered } : {}),
       ...(conversationId ? { conversationId } : {}),
+      ...(failureKind ? { failureKind } : {}),
+      ...(submission ? { submission } : {}),
+      ...(requestId ? { requestId } : {}),
     };
   };
   let queueWaitMs: number | undefined;
   let activeSlots: number | undefined;
   let answered: boolean | undefined;
   let conversationId: string | undefined;
+  let failureKind: BackendFailureKind | undefined;
+  let submission: BackendSubmission | undefined;
+  let requestId: string | undefined;
   let outputSchema: string | undefined;
   try {
     outputSchema = await schemaPathFor('assessment');
@@ -2060,7 +2087,7 @@ async function assessImprovements(options: {
   } else {
     try {
       outcome = await options.backend.ask({
-        requestId: `${options.runId}-improvements`,
+        requestId: assessmentRequestId,
         prompt,
         ...(options.model ? { model: options.model } : {}),
         ...(options.timeoutMs !== undefined ? { timeoutMs: options.timeoutMs } : {}),
@@ -2070,10 +2097,15 @@ async function assessImprovements(options: {
         ...(options.signal ? { signal: options.signal } : {}),
       });
     } catch (error) {
-      // The request may have reached the model: the assessment is a part of
-      // the history of the conversation either way, and the audit of the
-      // isolation has to see it.
+      // A throw is not a typed outcome: the backend cannot say whether the
+      // request ran. The record says so — the state is unknown, and the
+      // request is named. The request may have reached the model, and a
+      // prompt that reached the model is a part of the history of the
+      // conversation, whether it answered or not.
       answered = true;
+      failureKind = 'unknown_submission';
+      submission = 'unknown';
+      requestId = assessmentRequestId;
       return timed({
         status: 'failed',
         recommendations: [],
@@ -2093,6 +2125,11 @@ async function assessImprovements(options: {
   answered = answer.answered;
   conversationId = answer.conversationId;
   if (!outcome.ok) {
+    // The failure of the assessment is a typed outcome: the record names its
+    // kind and the state of the request, like the record of a step does.
+    failureKind = outcome.failure.kind;
+    submission = outcome.failure.submission;
+    requestId = assessmentRequestId;
     return timed({
       status:
         outcome.failure.kind === 'timeout' || outcome.failure.kind === 'unavailable'
