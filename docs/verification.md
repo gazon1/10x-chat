@@ -1273,3 +1273,58 @@ The findings of the round are the ones of the roles A, B and C of the round; the
 decisions the roles named are not defects and are kept apart from them. The three
 roles agreed on the substance: the guarantee of the program had to be stated as
 what it is, and every operation had to apply the same rule.
+
+## 20. Round 23 — one rule for the changed program, the missing program and the honest guarantee
+
+Round 23 closed the findings of round 22 (four **MAJOR**, twelve **MINOR**, one
+**INFO**) — the four MAJOR ones and the substantive MINOR ones:
+
+| Item | State | Notes |
+|---|---|---|
+| `resume` accepted the answer of a changed program (MAJOR) | **verified (unit)** | `resume` reads `mutated` like every other operation |
+| The submission of a changed answer (MAJOR) | **verified (unit)** | `invalid_output` with `unknown`, never `submitted`: the adapter cannot read the receipt of a program it does not trust |
+| The emergency cancel ignored its result (MAJOR) | **verified (unit)** | the note of a cancel that was not established reaches the failure of the cancelled request through the queue |
+| The guarantee was stronger than the code (MAJOR) | **verified (docs)** | the hash **detects** a change; it does not pin the contents, and the window before `execve` stays open |
+| A missing program was started by its path (MINOR) | **verified (unit)** | `ENOENT` is `unavailable`, `not_submitted` |
+| The duplicated block of `ask` (MINOR) | **verified (code)** | one `mutatedFailure()` |
+| The failure inside the handle (MINOR) | **verified (code)** | `ProgramHandle` is a union of `opened` and `refused`; `run()` takes only an opened program |
+
+The check set: typecheck, lint (0 errors), knip, test (56 files / **1265 tests**),
+e2e (34 CLI scenarios, 10 live scenarios skipped) and build — all pass.
+
+## 21. Round 24 — the window between the probe and the run, and the closed schema
+
+Round 24 read the head `5335a43` with three roles. They found one **MAJOR**, one
+**MINOR** of correctness and five **MINOR** of maintainability; role B gave the
+change **APPROVE** and the two other roles **REQUEST CHANGES**.
+
+| Item | State | Notes |
+|---|---|---|
+| A skipped pre-run check widened the window to the whole probe (MAJOR) | **verified (unit)** | the `verified` optimization was **reverted**: the check of the contents sits after the probe of the version and before the start of the child, and it is not skipped because an earlier run already checked |
+| A closed schema that requires a key it does not declare (MINOR) | **verified (unit)** | such a schema forbids every record: the request is refused before it is submitted. An **open** schema that requires an undeclared key is still sent — the positive control |
+| `cancel` kept its own mutation branch (MINOR) | **verified (code)** | `mutatedFailure()` is the one rule of the four operations |
+| `OpenedProgram` carried state nobody read (MINOR) | **verified (code)** | `file` and `contentHash` are held by the closures that need them |
+
+Round 24 was closed before the commit that carries these fixes; the round 24
+findings are the ones the three roles of the round named.
+
+## 22. Round 25 — the submission state of an aborted request
+
+The round 24 role C found one **MAJOR** in the queue: `cancelledAfterAbort()`
+rewrote the state of an aborted request to `submitted` or `not_submitted`,
+collapsing the `unknown` a backend reports when it could not establish that the
+request reached the model.
+
+| Item | State | Notes |
+|---|---|---|
+| The queue collapsed `unknown` into `submitted` (MAJOR) | **verified (unit)** | the queue rewrites the **kind** of the outcome, never the state: a request whose backend did not establish the submission stays `unknown`, and one that never ran stays `not_submitted` |
+| The emergency cancel test did not assert the state (MINOR) | **verified (unit)** | the test asserts the state as well as the diagnostic |
+
+The check set: typecheck, lint (0 errors), knip, test (56 files / **1271 tests**),
+e2e (34 CLI scenarios, 10 live scenarios skipped) and build — all pass.
+
+One finding of the round was **not** accepted: role C named the emergency cancel
+of a request that reached the model as a state that should become `unknown`. The
+request did reach the model and it was the cancel that was not established, so
+the state is `submitted` — the most dangerous of the three, and the one a caller
+must not resubmit. The resolution is recorded in the test that asserts it.

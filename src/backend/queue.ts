@@ -63,9 +63,13 @@ function cancelledBeforeStart(requestId: string): BackendOutcome<never> {
  * If the backend already reported cancellation, keep it. If the backend returned
  * success after abort, preserve the answer as partial text and report cancelled
  * with submitted state. If the backend returned a different failure, preserve
- * submission/partial text and report cancelled. The note of the cancel — when
- * the backend could not establish that the remote turn was stopped — is kept in
- * the message: a best-effort cancel that failed is not a silent cancel.
+ * submission/partial text and report cancelled — including `unknown`, which is
+ * not the same as `submitted`: a backend that could not establish that the
+ * request reached the model must not be reported as one that did, or the caller
+ * would be invited to resubmit a request whose state nobody knows. The note of
+ * the cancel — when the backend could not establish that the remote turn was
+ * stopped — is kept in the message: a best-effort cancel that failed is not a
+ * silent cancel.
  */
 function cancelledAfterAbort<T extends { text?: string }>(
   requestId: string,
@@ -86,7 +90,7 @@ function cancelledAfterAbort<T extends { text?: string }>(
       failure: {
         kind: 'cancelled',
         message: `The request '${requestId}' was cancelled.${suffix}`,
-        submission: outcome.failure.submission === 'not_submitted' ? 'not_submitted' : 'submitted',
+        submission: outcome.failure.submission,
         ...(outcome.failure.partialText ? { partialText: outcome.failure.partialText } : {}),
       },
     };

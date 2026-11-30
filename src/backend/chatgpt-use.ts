@@ -335,32 +335,6 @@ interface OpenedProgram extends ProgramHandleBase {
   opened: true;
   /** The descriptor of the open file — absent when the program is run by its path. */
   fd?: number;
-  /**
-   * The handle of the open file.
-   *
-   * The handle is kept alive by this program: a `FileHandle` that is dropped
-   * closes its descriptor when the garbage collector comes, and the program of
-   * the run would lose the file it is bound to.
-   */
-  file?: FileHandle;
-  /**
-   * The hash of the contents of the file when it was opened.
-   *
-   * The descriptor pins the inode of the file, not its contents: a program
-   * that is written in place keeps its inode. The hash is what tells the
-   * contents that were inspected from the contents that answer.
-   */
-  contentHash?: string;
-  /**
-   * Whether the contents were already checked since the last run of this
-   * handle.
-   *
-   * Every run ends with a check of the contents, so a run that follows another
-   * one does not have to check them again: the check of the previous run is
-   * the check of this one. Only the first run of a handle — and a run that
-   * follows a check that found the program changed — pays for the read.
-   */
-  verified?: boolean;
 }
 
 interface RefusedProgram extends ProgramHandleBase {
@@ -528,21 +502,18 @@ export function createChatgptUseBackend(options: ChatgptUseBackendOptions = {}):
   }> => {
     // The file that was inspected must still hold the contents it held: a
     // program that was written in place is not the program that was checked,
-    // and nothing is run against it. Every run ends with the same check, so
-    // only the first run of the handle — and a run that follows a check which
-    // found the program changed — reads the file here.
-    if (program.verified !== true) {
-      if (!(await program.unchanged())) {
-        return {
-          stdout: '',
-          stderr: 'the program of chatgpt-use was changed while it was inspected',
-          timedOut: false,
-          exitCode: null,
-          started: false,
-          mutated: true,
-        };
-      }
-      program.verified = true;
+    // and nothing is run against it. The check sits as close to the start of
+    // the child as the adapter can put it — the window it leaves open is the
+    // `execve` itself, and it is never widened to save a read.
+    if (!(await program.unchanged())) {
+      return {
+        stdout: '',
+        stderr: 'the program of chatgpt-use was changed while it was inspected',
+        timedOut: false,
+        exitCode: null,
+        started: false,
+        mutated: true,
+      };
     }
     try {
       // The program is the file the backend opened — the same file whose
@@ -558,10 +529,8 @@ export function createChatgptUseBackend(options: ChatgptUseBackendOptions = {}):
         ...(program.fd !== undefined ? { execFd: program.fd } : {}),
       });
       // The program is checked once more: a file that was changed while the
-      // run was going answers a question nobody asked. The check is also the
-      // check of the run that follows this one.
+      // run was going answers a question nobody asked.
       const mutated = !(await program.unchanged());
-      program.verified = !mutated;
       return {
         stdout: result.stdout,
         stderr: result.stderr,
@@ -733,6 +702,10 @@ export function createChatgptUseBackend(options: ChatgptUseBackendOptions = {}):
     try {
       const info = await handle.stat();
       const contentHash = await contentHashOf(handle);
+      // The closures hold the handle and the hash: they are the only ones that
+      // need them, and a `FileHandle` that is dropped closes its descriptor
+      // when the garbage collector comes — so the handle is held here, for as
+      // long as the program lives.
       return {
         opened: true,
         path: program,
@@ -742,8 +715,6 @@ export function createChatgptUseBackend(options: ChatgptUseBackendOptions = {}):
         // inspected, and the program is probed again.
         identity: `${program}:${info.dev}:${info.ino}:${info.mtimeMs}:${info.size}:${contentHash}`,
         fd: handle.fd,
-        file: handle,
-        contentHash,
         unchanged: async () => (await contentHashOf(handle)) === contentHash,
         close: async () => {
           await handle.close();
@@ -1747,17 +1718,10 @@ export function createChatgptUseBackend(options: ChatgptUseBackendOptions = {}):
       });
       if (checked.failure) return { ok: false, failure: checked.failure };
       const result = checked.result;
-      if (result.mutated) {
-        return {
-          ok: false,
-          failure: {
-            kind: 'invalid_output',
-            message:
-              'The program of chatgpt-use was changed while it answered — its answer is not trusted.',
-            submission: 'unknown',
-          },
-        };
-      }
+      // One rule for the changed program, and it is the rule of the other
+      // operations: a cancel that a program nobody checked reported is not a
+      // cancel anybody established.
+      if (result.mutated) return mutatedFailure(result.started);
       if (!result.started) {
         return { ok: false, failure: { ...UNAVAILABLE, message: result.stderr } };
       }
@@ -2157,12 +2121,20 @@ function forbidsEveryValue(schema: unknown): boolean {
   // every value makes the whole schema impossible.
   const properties = schema.properties;
   const required = schema.required;
-  if (isRecord(properties) && Array.isArray(required)) {
+  if (Array.isArray(required)) {
+    // A closed schema forbids every key it does not declare. A required
+    // property that is not declared is then a key that has to be there and
+    // cannot be there — no record satisfies it. An open schema declares
+    // nothing about such a key, so it is left alone.
+    const closed = schema.additionalProperties === false;
     for (const name of required) {
       if (typeof name !== 'string') continue;
-      const property = properties[name];
-      if (property === undefined) continue;
-      if (forbidsEveryValue(property)) return true;
+      const declared = isRecord(properties) ? properties[name] : undefined;
+      if (declared === undefined) {
+        if (closed) return true;
+        continue;
+      }
+      if (forbidsEveryValue(declared)) return true;
     }
   }
   return false;

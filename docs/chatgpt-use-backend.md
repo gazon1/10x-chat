@@ -226,7 +226,12 @@ Two request fields of the contract reach the CLI as flags of the request:
   satisfy** — every one of its branches is `false`, or it names none — is a
   constraint nothing satisfies: such a schema is no schema the CLI can
   validate, and the request that names it is refused before it is
-  submitted. A schema that
+  submitted. The **required properties** of the schema are read the same way:
+  a required property whose own schema forbids every value, and — in a closed
+  schema (`additionalProperties: false`) — a required property the schema does
+  not declare, make the whole schema impossible, and the request is refused
+  before it is submitted. A property the schema does not **require** may be
+  left out, so an impossible schema under such a property forbids nothing. A schema that
   describes the value only
   through a conjunction (`allOf`) has no root of its own: every part of it
   holds at the same time, so the shape of the value is the shape of the parts

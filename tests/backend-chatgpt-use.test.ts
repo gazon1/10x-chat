@@ -4730,12 +4730,20 @@ describe('the round 23 fixes of the ChatGPT backend', () => {
           return { code: 0, stdout: '', stderr: '', timedOut: false };
         }
         askStarted?.();
-        // The turn of the model runs until the abort of the request — the
-        // runner of the process kills it, and this fake runner reports it.
-        return new Promise<ProcessResult>((_resolve, reject) => {
+        // The turn of the model runs until the abort of the request. The runner
+        // of the process reports a cancelled run the way the real one does: the
+        // process started and was killed, so the report is `cancelled`.
+        return new Promise<ProcessResult>((resolve) => {
           options?.signal?.addEventListener(
             'abort',
-            () => reject(new Error('the request was aborted')),
+            () =>
+              resolve({
+                code: null,
+                stdout: '',
+                stderr: 'aborted',
+                timedOut: false,
+                cancelled: true,
+              }),
             { once: true },
           );
         });
@@ -4759,6 +4767,10 @@ describe('the round 23 fixes of the ChatGPT backend', () => {
       if (outcome.ok) return;
       expect(outcome.failure.kind).toBe('cancelled');
       expect(outcome.failure.message).toContain('was not established');
+      // The request did reach the model and the cancel that was supposed to
+      // stop it is not established: the state is `submitted`, the strongest
+      // and the most dangerous of the three — a caller must not resubmit it.
+      expect(outcome.failure.submission).toBe('submitted');
       // The cancel itself was attempted; its answer is what is not trusted.
       expect(cancelled).toBe(true);
     } finally {
@@ -4809,5 +4821,203 @@ describe('the round 23 fixes of the ChatGPT backend', () => {
     const asks = calls.filter((call) => call.args[0] === 'ask');
     expect(asks).toHaveLength(1);
     expect(asks[0]?.args[asks[0].args.indexOf('--output-schema') + 1]).toBe(schemaPath);
+  });
+});
+
+describe('the round 24 fixes of the ChatGPT backend', () => {
+  afterEach(() => {
+    resetSharedRequestQueues();
+  });
+
+  it('inspects the program between the probe of the version and the run', async () => {
+    // The check of the contents sits as close to the start of the child as the
+    // adapter can put it — after the probe of the version, not before it. A
+    // check that is skipped because an earlier probe already passed would
+    // widen the window between the last check and the `execve` to the whole of
+    // that probe, and a program written in place in that window would answer.
+    const dir = await mkdtemp(path.join(os.tmpdir(), 'ten-x-chat-window-'));
+    const file = path.join(dir, 'chatgpt-use');
+    await writeFile(file, '#!/bin/sh\necho "chatgpt-use 0.1.0"\n');
+    let asked = 0;
+    const runner: ProcessRunner = {
+      run: async (_command, args) => {
+        if (args[0] === '--version') {
+          // The program is written in place while its version is checked: the
+          // probe passed, and the program that is about to answer is not the
+          // program that was checked.
+          await writeFile(file, '#!/bin/sh\necho "chatgpt-use 0.1.0 changed"\n');
+          return { code: 0, stdout: 'chatgpt-use 0.1.0\n', stderr: '', timedOut: false };
+        }
+        if (isProbe(args)) return probeAnswer(args);
+        asked += 1;
+        return { code: 0, stdout: completed('the answer'), stderr: '', timedOut: false };
+      },
+    };
+    const backend = createChatgptUseBackend({ runner, command: file });
+
+    try {
+      const outcome = await backend.ask(request);
+
+      expect(outcome.ok).toBe(false);
+      if (outcome.ok) return;
+      expect(outcome.failure.kind).toBe('rejected');
+      expect(outcome.failure.submission).toBe('not_submitted');
+      // The changed program never received the request.
+      expect(asked).toBe(0);
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('the round 25 fixes of the ChatGPT backend', () => {
+  afterEach(() => {
+    resetSharedRequestQueues();
+  });
+
+  it('refuses a closed schema that requires a key it does not declare', async () => {
+    // A closed schema forbids every key it does not declare. A required
+    // property it does not declare is a key that has to be there and cannot be
+    // there: no answer can carry such a schema, and the request is refused
+    // before the turn of the model is spent.
+    const schemaPath = await writeTempSchema({
+      type: 'object',
+      additionalProperties: false,
+      required: ['result'],
+    });
+    const { runner, calls } = fakeRunner([
+      { code: 0, stdout: completedValue({ ok: true }), stderr: '', timedOut: false },
+    ]);
+    const backend = createChatgptUseBackend({ runner });
+
+    const outcome = await backend.ask({ ...request, outputSchemaPath: schemaPath });
+
+    expect(outcome.ok).toBe(false);
+    if (outcome.ok) return;
+    expect(outcome.failure.kind).toBe('rejected');
+    expect(outcome.failure.submission).toBe('not_submitted');
+    expect(calls.filter((call) => call.args[0] === 'ask')).toHaveLength(0);
+  });
+
+  it('still sends a schema that requires an undeclared key beside declared ones', async () => {
+    // An open schema declares nothing about a key it does not name, so a
+    // required key it does not name is not a key the schema forbids.
+    const schemaPath = await writeTempSchema({
+      type: 'object',
+      required: ['ok'],
+    });
+    const { runner, calls } = fakeRunner([
+      { code: 0, stdout: completedValue({ ok: true }), stderr: '', timedOut: false },
+    ]);
+    const backend = createChatgptUseBackend({ runner });
+
+    const outcome = await backend.ask({ ...request, outputSchemaPath: schemaPath });
+
+    expect(outcome.ok).toBe(true);
+    expect(calls.filter((call) => call.args[0] === 'ask')).toHaveLength(1);
+  });
+
+  it('still sends a closed schema whose required key is declared', async () => {
+    // The positive control: a closed schema whose required key it declares is
+    // a schema an answer can carry, and it is sent.
+    const schemaPath = await writeTempSchema({
+      type: 'object',
+      additionalProperties: false,
+      required: ['ok'],
+      properties: { ok: { type: 'boolean' } },
+    });
+    const { runner, calls } = fakeRunner([
+      { code: 0, stdout: completedValue({ ok: true }), stderr: '', timedOut: false },
+    ]);
+    const backend = createChatgptUseBackend({ runner });
+
+    const outcome = await backend.ask({ ...request, outputSchemaPath: schemaPath });
+
+    expect(outcome.ok).toBe(true);
+    if (!outcome.ok) return;
+    expect(outcome.value.structured).toEqual({ ok: true });
+    expect(calls.filter((call) => call.args[0] === 'ask')).toHaveLength(1);
+  });
+});
+
+describe('the abort of a queued request', () => {
+  afterEach(() => {
+    resetSharedRequestQueues();
+  });
+
+  it('keeps the unknown submission of a request whose backend did not establish it', async () => {
+    // The queue rewrites the outcome of an aborted request into `cancelled`. It
+    // rewrites the kind, never the state of the request: a backend that could
+    // not establish that the request reached the model leaves it `unknown`, and
+    // the queue must not upgrade it to `submitted` — that would tell a caller
+    // the request was sent when nobody knows it was.
+    const queue = createRequestQueue(1);
+    const controller = new AbortController();
+    let started: (() => void) | undefined;
+    const running = new Promise<void>((resolve) => {
+      started = resolve;
+    });
+    const pending = queue.enqueue(
+      { requestId: 'req-1', prompt: 'hello', signal: controller.signal },
+      async () => {
+        started?.();
+        // The backend answers with a failure whose state it did not establish.
+        await new Promise((resolve) => setTimeout(resolve, 5));
+        return {
+          ok: false as const,
+          failure: {
+            kind: 'invalid_output' as const,
+            message: 'the answer of the CLI is not usable',
+            submission: 'unknown' as const,
+          },
+        };
+      },
+      { onActiveAbort: async () => undefined },
+    );
+    await running;
+    controller.abort();
+
+    const outcome = await pending;
+
+    expect(outcome.ok).toBe(false);
+    if (outcome.ok) return;
+    expect(outcome.failure.kind).toBe('cancelled');
+    expect(outcome.failure.submission).toBe('unknown');
+  });
+
+  it('keeps the not_submitted state of a request that never ran', async () => {
+    // The other end of the same rule: a request the backend reports as never
+    // submitted stays `not_submitted`, and a caller may send it again.
+    const queue = createRequestQueue(1);
+    const controller = new AbortController();
+    let started: (() => void) | undefined;
+    const running = new Promise<void>((resolve) => {
+      started = resolve;
+    });
+    const pending = queue.enqueue(
+      { requestId: 'req-1', prompt: 'hello', signal: controller.signal },
+      async () => {
+        started?.();
+        await new Promise((resolve) => setTimeout(resolve, 5));
+        return {
+          ok: false as const,
+          failure: {
+            kind: 'rejected' as const,
+            message: 'the request was refused before it ran',
+            submission: 'not_submitted' as const,
+          },
+        };
+      },
+      { onActiveAbort: async () => undefined },
+    );
+    await running;
+    controller.abort();
+
+    const outcome = await pending;
+
+    expect(outcome.ok).toBe(false);
+    if (outcome.ok) return;
+    expect(outcome.failure.kind).toBe('cancelled');
+    expect(outcome.failure.submission).toBe('not_submitted');
   });
 });
