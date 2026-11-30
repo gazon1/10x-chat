@@ -1,11 +1,11 @@
 ---
 name: 10x-chat
-description: Ask another AI model (ChatGPT) from the terminal using your logged-in browser — no API key. Use for a second opinion on a bug, code review, PR review, gated Helix-style development, deep research, or image generation. Load when the user mentions 10x-chat or asks how to use it.
+description: Ask another AI model (ChatGPT) from the terminal using your logged-in browser — no API key. Use for a second opinion on a bug, cross-model code review, PR review, gated Helix-style development, or grounded questions over your notebooks. Load when the user mentions 10x-chat or asks how to use it.
 ---
 
 # 10x-chat
 
-10x-chat sends a prompt to a web AI chat through a real, logged-in browser. It is a CLI over Playwright/CloakBrowser, not an API client. The model reads the code itself — from the GitHub coordinates in the prompt, not from files you send it.
+10x-chat sends a prompt to a web AI chat through a real, logged-in browser. It is a CLI over the `chatgpt-use` backend — the browser belongs to that CLI, 10x-chat never drives a page itself. The model reads the code itself — from the GitHub coordinates in the prompt, not from files you send it.
 
 ## Why it exists
 
@@ -38,47 +38,36 @@ npm install -g @gazon1/10x-chat
 10x-chat --version
 ```
 
-The published package contains the compiled CLI — no build step on install. The install downloads the CloakBrowser build (`postinstall`); if that fails, run `npx cloakbrowser install` once by hand.
-
-With npm 11.20+, allow the install script once: `npm install -g @gazon1/10x-chat --allow-scripts=@gazon1/10x-chat` (or run `npx cloakbrowser install` by hand).
+The published package contains the compiled CLI — no TypeScript build, no devDependencies and no `postinstall` step on install. The package downloads nothing.
 
 The fork is published under the scoped name `@gazon1/10x-chat`, because the unscoped `10x-chat` on npm belongs to the upstream project.
+
+The CLI drives three external programs: `chatgpt-use` (the ChatGPT backend), `chrome-use` (the browser it drives) and `notebooklm` (the knowledge provider). Their tested versions are in [docs/external-clis.md](https://github.com/gazon1/10x-chat/blob/main/docs/external-clis.md).
 
 ## First run — check before you send anything
 
 ```bash
-10x-chat --version
-10x-chat login chatgpt --status   # login state of the provider
+10x-chat doctor              # the state of every external CLI, in one run
+10x-chat login --status      # which Chrome profile is signed in to ChatGPT
 ```
 
-- If ChatGPT is **not logged in**, stop and ask the user to run `10x-chat login chatgpt`. It opens a browser window that needs a human. Never try to type credentials, solve a CAPTCHA, or reuse the user's cookies yourself.
-- The ChatGPT browser path runs **headed** by default; on a headless machine wrap the command: `xvfb-run -a 10x-chat ...`. The ChatGPT backend (`chatgpt-use`) runs headless.
-- `chatgpt` is Cloudflare-protected. An `antibot` failure means a human must solve the challenge in the window that stays open — tell the user, don't retry in a loop.
+- If ChatGPT is **not logged in**, stop and ask the user to run `10x-chat login` (it writes the token of `chatgpt-use`) and to sign in to ChatGPT in the Chrome of `chrome-use`. Never try to type credentials, solve a CAPTCHA, or reuse the user's cookies yourself.
+- A Cloudflare challenge is solved by the user in the window of Chrome that is already open — tell the user, don't retry in a loop.
 
 ## Core commands
 
 ```bash
 # The reviewer reads the repository on GitHub itself — point it at the URLs
-10x-chat chat --provider chatgpt --new-chat \
-  -p "Review https://github.com/owner/repo/pull/42 (base <sha>, head <sha>). Report only real problems."
+10x-chat chat --provider chatgpt -p "Review https://github.com/owner/repo/pull/42 (base <sha>, head <sha>). Report only real problems."
 
-# Fresh conversation (the chatgpt backend starts a new chat on every run)
-10x-chat chat --provider chatgpt --new-chat -p "..."
-
-# Preview exactly what will be sent (no browser)
+# Preview exactly what will be sent (no model is called)
 10x-chat chat -p "..." --dry-run
 
-# Deep research (minutes, not seconds)
-10x-chat research --provider chatgpt --timeout 900000 \
-  -p "..." --save-dir ./notes
+# The review pipeline: three isolated reviewers, a verification, a report
+10x-chat review --pr 42 --issue 17 --profile deep
 
-# Image generation
-10x-chat image --provider chatgpt --save-dir ./assets -p "..."
-
-# History and past sessions
-10x-chat history --provider chatgpt --limit 10
-10x-chat status
-10x-chat session <id> --render
+# Grounded questions over your notebooks
+10x-chat knowledge ask --notebook <notebook-id> --question "…" --json
 
 # The development workflow of a GitHub Issue (needs the Orca runtime)
 10x-chat workflow start --issue 59
@@ -111,7 +100,7 @@ Ready-made workflows live next to this file. They are provider-neutral and langu
 
 Load the playbook file before starting one of these tasks — it carries the reviewer roles, the finding schema, the evidence rules and the report template.
 
-**Which one:** an external source and the question "what of this should we build, and in what Issues?" is the [idea adoption playbook](workflows/idea-adoption.md) — it ends before any code, with approved Issue drafts. Building an approved Issue is [helix-development.md](workflows/helix-development.md); judging a change is [workflows/pr-review.md](workflows/pr-review.md); `research` and `knowledge` only feed a stage here when a source is long or out of reach, and are never required.
+**Which one:** an external source and the question "what of this should we build, and in what Issues?" is the [idea adoption playbook](workflows/idea-adoption.md) — it ends before any code, with approved Issue drafts. Building an approved Issue is [helix-development.md](workflows/helix-development.md); judging a change is [workflows/pr-review.md](workflows/pr-review.md); the `knowledge` provider only feeds a stage here when a source is long or out of reach, and is never required.
 
 ## Workflow recipes
 
@@ -138,7 +127,7 @@ HEAD=$(git rev-parse HEAD)
 PR=$(gh pr view --json number,url -q '"#\(.number) \(.url)"' 2>/dev/null || echo "")
 ```
 
-If the repository has no default branch, take the base from the pull request the branch would open (`gh pr view <branch> --json baseRefName -q .baseRefName`), and if there is none, from `git symbolic-ref --short refs/remotes/origin/HEAD`. An empty `BASE_REF` makes the fetch fail with an error that looks like a network problem.
+If the repository has no default branch, take the base from the branch the pull request would open (`gh pr view <branch> --json baseRefName -q .baseRefName`), and if there is none, from `git symbolic-ref --short refs/remotes/origin/HEAD`. An empty `BASE_REF` makes the fetch fail with an error that looks like a network problem.
 
 Publication — **only after the user's word**, and only when the change is not on `origin` yet:
 
@@ -151,7 +140,7 @@ HEAD=$(git rev-parse HEAD)
 Then ask for the review — the brief carries the PR coordinates, or the compare coordinates when the branch has no pull request:
 
 ```bash
-10x-chat chat --provider chatgpt --new-chat --timeout 1800000 \
+10x-chat chat --provider chatgpt --timeout 1800000 \
   -p "You are reviewing a change of https://github.com/$REPO. Read the code on GitHub yourself:
        Repository:   https://github.com/$REPO
        Pull request: $PR
@@ -167,14 +156,14 @@ Then ask for the review — the brief carries the PR coordinates, or the compare
 - **The read-only review and the publication are separate procedures.** A request to *review* is not a request to *publish*: a request that only asks for a review commits and pushes nothing. Ask the user first — *"The change is not on `origin` yet — may I commit and push it?"* — and run the publication block only after the answer.
 - **A pull request is opened only with the user's word — and it is optional.** If the user wants one, ask: *"The branch `<branch>` has no pull request — may I open one?"* Only after the answer comes `gh pr create --base "$BASE_REF" --head <branch> --title "<title>" --body "<what changed>"`. Without that answer nothing is created — and the review still runs on the branch.
 - **Never commit what you did not read.** Adding everything at once (the all-files flag of `git add`) sweeps in a leftover file, a local config, a `.env` with credentials. Read `git status --short`, add the paths of the change by name, and read the staged diff before the commit.
-- Use `--new-chat` for every independent review; otherwise the same conversation continues and the model remembers the previous verdict. With `--provider chatgpt` the flag is harmless but unnecessary: the ChatGPT backend starts a new chat on every run and cannot continue one (`docs/capability-matrix.md`).
+- **Every run is a new conversation.** The `chatgpt-use` backend cannot continue a chat, so `--new-chat` is a no-op: the run always starts a new conversation (`docs/capability-matrix.md`).
 - Only ChatGPT is a chat provider now: the reviewer passes of a review all run through the `chatgpt-use` backend, one provider, one backend. A cross-model second opinion is no longer available; a grounded cross-check goes through the `knowledge` provider (`10x-chat knowledge ask`).
 - The reviewer sees what is pushed to `origin`, so the branch must be pushed before asking — when the user asked for the publication. Nothing is attached to the prompt — the reviewer reads the repository itself.
 
 ### 2. Second opinion on a failure
 
 ```bash
-10x-chat chat --provider chatgpt --new-chat --timeout 600000 \
+10x-chat chat --provider chatgpt --timeout 600000 \
   -p "In https://github.com/<owner>/<name> (branch <branch>, commit <sha>) the tests fail like this:
 
 <the failing output, pasted into the prompt>
@@ -195,62 +184,35 @@ The reviewer opens the failing file on GitHub itself — paste only the failing 
 
 ### 4. Long-form research
 
+`chatgpt-use` has a research mode of its own — a delegation packet with a sourced
+summary:
+
 ```bash
-10x-chat research --provider chatgpt --timeout 900000 \
-  -p "State of the art in browser automation anti-bot evasion in 2026" --save-dir ./docs/notes
+chatgpt-use ask --mode research --json --request-id <id> --busy fail -- "State of the art in browser automation anti-bot evasion in 2026"
 ```
 
 ## Agent rules
 
 - **Never send files in the playbooks.** No `--file` (inlined into the prompt), no `--attach` (uploaded). Give the model the GitHub coordinates (repository URL, the target — pull request URL or compare URL — and the commit SHAs) and it reads the code, the conventions and the CI run itself. A pull request is the best entry point, but it is not the only one: a pushed branch without a pull request is reviewed by its base and head SHA, and a change that is not on `origin` at all (uncommitted work, a pasted patch) is reviewed **locally** by the coding agent — with the same roles and the same finding schema — and the report says that no independent check on GitHub happened. The review target has to be committed and pushed to `origin` first when the user asked for that publication — nothing that is not on GitHub can be reviewed by a remote reviewer. In an ordinary chat, `--file` and `--attach` are still the way to show a local file to the model.
-- **Check login first.** `login --status` before a batch of runs; a failed run wastes minutes.
+- **Check the login first.** `10x-chat doctor` before a batch of runs; a failed run wastes minutes.
 - **Keep the brief short.** The prompt carries coordinates, the role and the expected output format — not the code. Use `--dry-run` when unsure what will be sent.
-- **Timeout deliberately.** Defaults are in seconds-to-minutes; research and reasoning models need `--timeout 600000`–`900000`. A truncated answer prints a warning — re-run with a larger timeout rather than trusting it.
-- **Conversation reuse is a feature.** Within the same git repo + branch + provider, follow-ups land in the same chat. Use that for "now fix it"; use `--new-chat` for independent judgments.
-- **Exit code 1 means failure**, with a hint printed. `antibot` → ask the user to solve it; `unauthorized` → `10x-chat login chatgpt`; `unavailable` → retry later or check the backend.
+- **Timeout deliberately.** The default is 30 minutes; a reasoning model needs the time. A truncated answer prints a warning — re-run with a larger timeout rather than trusting it.
+- **Every run is a new chat.** The backend cannot continue a conversation, so a follow-up is a new chat with the context you put into it.
+- **Exit code 1 means failure**, with a hint printed. `busy` → another request holds the account; `unavailable` → retry later or check the backend; `unknown_submission` → look the request up (`chatgpt-use status <id>`), never send it again.
 - **Never send secrets.** Do not bundle `.env`, keys, tokens, or private customer data. Treat the session like the user's own browser — it is.
 
 ## Providers
 
-| Provider | Chat | Image | Research | Default mode | Notes |
-|---|---|---|---|---|---|
-| chatgpt | yes (`chatgpt-use` backend) | DALL-E | yes | the CLI's own window | Cloudflare-protected; strongest general model. `chat` drives the backend, so no conversation is reused and `--headed/--headless` switch to the browser path |
-
-`--headed` / `--headless` override the default. Parallel runs share one Chromium daemon (tabs, ref-counted), so backgrounded runs are safe.
-
-## Delegate (advanced)
-
-For multi-step scripted control from another program, `delegate chatgpt` keeps one tab alive and speaks JSONL over stdin/stdout:
-
-```bash
-10x-chat delegate chatgpt <<'EOF'
-{"id":1,"action":"status"}
-{"id":2,"action":"chat","prompt":"Review this plan."}
-{"id":3,"action":"close"}
-EOF
-```
-
-Actions: `status`, `goto`, `selectModel`, `attach`, `submit`, `capture`, `chat`, `eval`, `close`.
-
-## ChatGPT file helper
-
-`scripts/chatgpt-files.mjs` (same directory as this skill) lists ChatGPT chats, inspects a conversation, downloads artifacts, and uploads files:
-
-```bash
-SKILL_DIR=~/.agents/skills/10x-chat   # wherever the skill was installed
-xvfb-run -a node "$SKILL_DIR/scripts/chatgpt-files.mjs" list --limit 12
-xvfb-run -a node "$SKILL_DIR/scripts/chatgpt-files.mjs" inspect --url "https://chatgpt.com/c/<id>"
-xvfb-run -a node "$SKILL_DIR/scripts/chatgpt-files.mjs" download --url "https://chatgpt.com/c/<id>" --label "..." --out-dir ./downloads
-xvfb-run -a node "$SKILL_DIR/scripts/chatgpt-files.mjs" upload --file ./x.zip --prompt "Summarize this."
-```
-
-Verify any downloaded ZIP before reporting success: `sha256sum file.zip && unzip -t file.zip`.
+| Provider | Chat | Knowledge | Notes |
+|---|---|---|---|
+| chatgpt | yes (`chatgpt-use` backend) | — | Cloudflare-protected; the browser belongs to `chatgpt-use`, and 10x-chat never drives a page |
+| — (notebooklm) | no | yes (`10x-chat knowledge`) | a knowledge provider, not a chat provider |
 
 ## Troubleshooting
 
-- **"Not logged in"** → `10x-chat login chatgpt` (human required).
-- **Bot challenge** → leave the window open and ask the user to solve it; the clearance is saved for the next run.
-- **Empty or truncated answer** → raise `--timeout`, retry with `--headed`.
-- **Flaky UI** → retry `--headed`; if it persists, the selectors changed — report it.
-- **Debug artifacts** → `TEN_X_CHAT_BROWSER_DEBUG=1` before the command writes to `~/.10x-chat/debug/`.
-- **Proxy** → `HTTPS_PROXY` / `HTTP_PROXY` / `NO_PROXY`, or the `proxy` section of `~/.10x-chat/config.json`.
+- **"Not logged in"** → `10x-chat login` and sign in to ChatGPT in the Chrome of `chrome-use` (a human is required).
+- **Bot challenge** → leave the window of Chrome open and ask the user to solve it.
+- **"busy"** → another request holds the ChatGPT account; wait for it. The concurrency is 1 by design.
+- **Empty or truncated answer** → raise `--timeout`, run again.
+- **The CLIs are missing or too old** → `10x-chat doctor` says which one and what range is supported.
+- **Proxy** → the proxy of ChatGPT is the setting of Chrome, the proxy of NotebookLM is the environment of its CLI. 10x-chat has no proxy setting any more.

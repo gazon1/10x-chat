@@ -24,25 +24,25 @@ describe('Config Loading', () => {
     writeFile(path.join(tempHome, 'config.json'), content, 'utf8');
 
   it('loads JSON config from disk', async () => {
-    await writeConfig(JSON.stringify({ profileMode: 'isolated', headless: false }, null, 2));
+    await writeConfig(JSON.stringify({ defaultModel: 'pro', defaultTimeoutMs: 30_000 }, null, 2));
 
     const { loadConfig } = await import('../src/config.js');
     const config = await loadConfig();
 
-    expect(config.profileMode).toBe('isolated');
-    expect(config.headless).toBe(false);
+    expect(config.defaultModel).toBe('pro');
+    expect(config.defaultTimeoutMs).toBe(30_000);
   });
 
   it('loads JSON5 config from disk', async () => {
     await writeConfig(
-      '{\n        // provider profile mode\n        profileMode: "isolated",\n        headless: false,\n      }',
+      '{\n        // the model of the run\n        defaultModel: "pro",\n        defaultTimeoutMs: 30000,\n      }',
     );
 
     const { loadConfig } = await import('../src/config.js');
     const config = await loadConfig();
 
-    expect(config.profileMode).toBe('isolated');
-    expect(config.headless).toBe(false);
+    expect(config.defaultModel).toBe('pro');
+    expect(config.defaultTimeoutMs).toBe(30_000);
   });
 
   it('falls back to the defaults without a config file', async () => {
@@ -50,10 +50,25 @@ describe('Config Loading', () => {
     const config = await loadConfig();
 
     expect(config.defaultProvider).toBe('chatgpt');
-    expect(config.profileMode).toBe('shared');
-    expect(config.headless).toBe(true);
     expect(config.defaultTimeoutMs).toBeUndefined();
     expect(CONFIG_KEYS).toContain('profileMode');
+  });
+
+  it('drops the keys of the browser runtime and persists the migration', async () => {
+    // The headless mode, the profile mode and the proxy belong to the browser
+    // runtime that was removed: the config of a previous version keeps loading
+    // and the values are dropped.
+    await writeConfig(JSON.stringify({ profileMode: 'isolated', headless: false }));
+
+    const { loadConfig } = await import('../src/config.js');
+    const config = await loadConfig();
+
+    expect(config.profileMode).toBeUndefined();
+    expect(config.headless).toBeUndefined();
+
+    const persisted = await readFile(path.join(tempHome, 'config.json'), 'utf8');
+    expect(persisted).not.toContain('profileMode');
+    expect(persisted).not.toContain('headless');
   });
 
   it('reports an unparsable config file with its path', async () => {
@@ -81,15 +96,12 @@ describe('Config Loading', () => {
     // A config of a previous version may still name a provider that this
     // build removed: the default becomes the supported provider instead of
     // making the whole config file unusable.
-    await writeConfig(
-      JSON.stringify({ defaultProvider: 'gemini', defaultModel: 'pro', headless: false }),
-    );
+    await writeConfig(JSON.stringify({ defaultProvider: 'gemini', defaultModel: 'pro' }));
 
     const { loadConfig } = await import('../src/config.js');
     const config = await loadConfig();
 
     expect(config.defaultProvider).toBe('chatgpt');
-    expect(config.headless).toBe(false);
   });
 
   it('migrates a defaultModel of a removed provider away with it', async () => {
@@ -155,15 +167,12 @@ describe('Config Loading', () => {
       defaultProvider: 'chatgpt',
       defaultModel: 'pro',
       defaultTimeoutMs: 60_000,
-      headless: false,
-      profileMode: 'isolated',
     });
 
     const config = await loadConfig();
     expect(config.defaultProvider).toBe('chatgpt');
     expect(config.defaultModel).toBe('pro');
     expect(config.defaultTimeoutMs).toBe(60_000);
-    expect(config.profileMode).toBe('isolated');
   });
 
   it('loads and trims chatgptProject', async () => {
@@ -190,14 +199,12 @@ describe('Config Loading', () => {
     await expect(
       saveConfig({
         defaultProvider: 'nope',
-        headless: true,
-        profileMode: 'shared',
       }),
     ).rejects.toThrow(/"defaultProvider" must be one of/);
   });
 });
 
-describe('The proxy section of the config', () => {
+describe('The proxy section of a config of a previous version', () => {
   const originalEnv = process.env;
   let tempHome = '';
 
@@ -214,7 +221,9 @@ describe('The proxy section of the config', () => {
   const writeConfig = (content: string) =>
     writeFile(path.join(tempHome, 'config.json'), content, 'utf8');
 
-  it('loads a proxy section', async () => {
+  it('drops the proxy section', async () => {
+    // The proxy of the browser is gone with the browser: the section is
+    // checked and dropped, so the config of a previous version keeps loading.
     await writeConfig(
       JSON.stringify({
         proxy: {
@@ -228,20 +237,16 @@ describe('The proxy section of the config', () => {
     const { loadConfig } = await import('../src/config.js');
     const config = await loadConfig();
 
-    expect(config.proxy).toEqual({
-      enabled: true,
-      server: 'http://proxy.example.com:3128',
-      bypass: ['localhost'],
-    });
+    expect(config.proxy).toBeUndefined();
   });
 
-  it('loads a proxy that is switched off', async () => {
+  it('drops a proxy that is switched off', async () => {
     await writeConfig(JSON.stringify({ proxy: { enabled: false } }));
 
     const { loadConfig } = await import('../src/config.js');
     const config = await loadConfig();
 
-    expect(config.proxy).toEqual({ enabled: false });
+    expect(config.proxy).toBeUndefined();
   });
 
   it('reports an unknown key in the proxy section', async () => {
@@ -276,7 +281,7 @@ describe('The proxy section of the config', () => {
       (reason: unknown) => reason as Error,
     );
 
-    expect(error?.message).toMatch(/Unsupported proxy scheme "ftp"/);
+    expect(error?.message).toMatch(/unsupported proxy scheme "ftp"/);
     expect(error?.message).not.toContain('proxy.example.com');
   });
 

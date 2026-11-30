@@ -83,7 +83,6 @@ describe('the --backend option of chat (CLI)', () => {
   it('refuses the options that a backend cannot honour', async () => {
     const home = await tempHome();
     const cases: [string[], RegExp][] = [
-      [['--headed'], /browser flags/i],
       [['--dry-run'], /--dry-run or --copy/i],
       [['--copy'], /--dry-run or --copy/i],
     ];
@@ -106,15 +105,6 @@ describe('the --backend option of chat (CLI)', () => {
     expect(res.code).toBe(0);
     expect(res.stdout).toContain('Backend: chatgpt-use');
     expect(res.stdout).toContain('the answer of the stub');
-  });
-
-  it('refuses to save the images a backend does not produce', async () => {
-    const res = await runCli(
-      ['chat', '-p', 'hi', '--backend', 'chatgpt-use', '--save-images', '/tmp/images'],
-      await stubEnv(),
-    );
-    expect(res.code).toBe(1);
-    expect(res.output).toMatch(/does not support image output/);
   });
 
   it('does not tell the user to send a request that may have reached ChatGPT again', async () => {

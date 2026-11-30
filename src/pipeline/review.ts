@@ -88,6 +88,40 @@ const NO_FOLLOW = process.platform === 'win32' ? 0 : constants.O_NOFOLLOW;
 
 export const REQUIREMENTS_STEP_IDS = [CHECK_REQUIREMENTS_STEP, UPDATE_REQUIREMENTS_STEP] as const;
 
+/**
+ * The longest session name the CLI of ChatGPT accepts.
+ *
+ * The name reaches the command line of `chatgpt-use`, which takes at most 64
+ * characters. A longer name is refused by the CLI, and a refused session is a
+ * refused request.
+ */
+const MAX_SESSION_NAME_LENGTH = 64;
+
+/**
+ * The name of the ChatGPT session of an Issue.
+ *
+ * The session is a group of tabs of the browser `chatgpt-use` drives: one
+ * session per Issue keeps the conversations of two Issues apart, and every
+ * stage of one Issue of one run shares it.
+ *
+ * The name is derived from the run and the Issue, so two runs of one Issue
+ * never share a session and two Issues of one run never share one. A run id
+ * that is not a plain name is hashed, and a name that does not fit the
+ * session name of the CLI is hashed too: the name has to fit.
+ */
+export function sessionForIssue(runId: string, issue: number | undefined): string | undefined {
+  if (issue === undefined) return undefined;
+  const digest = createHash('sha256').update(runId).digest('hex').slice(0, 16);
+  const safe = /^[A-Za-z0-9-]{1,36}$/.test(runId) ? runId : digest;
+  const name = `10x-review-${safe}-i${issue}`;
+  // The name has to fit the session name of the CLI: a long run id and a
+  // long Issue number can make it longer than the CLI accepts, and a name
+  // the CLI refuses is a refused request. The hashed run id is short enough
+  // for every Issue number.
+  if (name.length <= MAX_SESSION_NAME_LENGTH) return name;
+  return `10x-review-${digest}-i${issue}`;
+}
+
 /** What the pipeline needs to run a review. */
 export interface ReviewPipelineOptions {
   /** The backend that answers — never a provider, never a browser. */
@@ -127,7 +161,11 @@ export interface ReviewPipelineOptions {
    */
   chatgptProject?: string;
   /**
-   * Explicit ChatGPT session override for every request in this run.
+   * The ChatGPT session of the run — the tab the conversations of the Issue
+   * live in.
+   *
+   * The default is a session of its own for the Issue of the run; an explicit
+   * name of the caller wins.
    *
    * When absent, a review with an Issue generates one stable, deterministic
    * session per Issue and reuses it across all reviewer/verification/assessment
@@ -179,14 +217,22 @@ function throwIfAborted(signal: AbortSignal | undefined): void {
  * Deterministic, collision-resistant ChatGPT session id for one Issue in one
  * review run. Different Issues and different runs get different sessions by
  * default. The format is readable but the hash makes collisions impractical.
+ *
+ * The name has to fit the session name of the CLI: a name that is longer than
+ * the CLI accepts is a refused request, and a run id of a UUID is longer than
+ * the room that is left for it. The run id is shortened to what fits — the
+ * hash of the run, the repository and the Issue keeps the name unique.
  */
 export function reviewIssueSessionId(runId: string, repository: string, issue: number): string {
-  const safeRun = runId.replace(/[^A-Za-z0-9._-]+/g, '-').slice(0, 48) || 'run';
   const digest = createHash('sha256')
     .update(`${runId}\n${repository}\n${issue}`)
     .digest('hex')
     .slice(0, 16);
-  return `10x-review-${safeRun}-i${issue}-${digest}`;
+  const suffix = `-i${issue}-${digest}`;
+  const room = MAX_SESSION_NAME_LENGTH - '10x-review-'.length - suffix.length;
+  const safeRun =
+    room > 0 ? runId.replace(/[^A-Za-z0-9._-]+/g, '-').slice(0, room) || 'run' : 'run';
+  return `10x-review-${safeRun}${suffix}`;
 }
 
 /** The clock of the pipeline — the seam the tests replace to read the timings. */
@@ -816,6 +862,7 @@ async function verifyCandidates(options: {
   model?: string;
   timeoutMs?: number;
   chatgptProject?: string;
+  /** The session of the run — the verification happens in the session of the Issue. */
   chatgptSession?: string;
   /** Abort the verification: queued work must not start after abort. */
   signal?: AbortSignal;
@@ -967,9 +1014,9 @@ async function verifyCandidates(options: {
     };
   }
 
-  let outputSchema: string | undefined;
+  let outputSchemaPath: string | undefined;
   try {
-    outputSchema = await schemaPathFor('verification');
+    outputSchemaPath = await schemaPathFor('verification');
   } catch (error) {
     return {
       findings: candidates,
@@ -997,7 +1044,7 @@ async function verifyCandidates(options: {
     ...(options.timeoutMs !== undefined ? { timeoutMs: options.timeoutMs } : {}),
     ...(options.chatgptProject ? { chatgptProject: options.chatgptProject } : {}),
     ...(options.chatgptSession ? { chatgptSession: options.chatgptSession } : {}),
-    outputSchema,
+    outputSchemaPath,
     ...(options.signal ? { signal: options.signal } : {}),
   };
 
@@ -1251,9 +1298,9 @@ async function runReviewerStage(
       decisions: [],
     };
   }
-  let outputSchema: string | undefined;
+  let outputSchemaPath: string | undefined;
   try {
-    outputSchema = await schemaPathFor('reviewer');
+    outputSchemaPath = await schemaPathFor('reviewer');
   } catch (error) {
     return {
       step: step(
@@ -1277,7 +1324,7 @@ async function runReviewerStage(
     ...(options.timeoutMs !== undefined ? { timeoutMs: options.timeoutMs } : {}),
     ...(options.chatgptProject ? { chatgptProject: options.chatgptProject } : {}),
     ...(run.chatgptSession ? { chatgptSession: run.chatgptSession } : {}),
-    outputSchema,
+    outputSchemaPath,
     ...(options.signal ? { signal: options.signal } : {}),
   };
   let outcome: BackendOutcome<BackendResponse>;
@@ -1694,6 +1741,10 @@ export async function runReviewPipeline(options: ReviewPipelineOptions): Promise
   };
   requireSession(options.chatgptSession);
   const runId = options.runId ?? randomUUID();
+  // The session of the run: one session per Issue, so the conversations of
+  // two Issues never share a tab. An explicit session of the caller wins, and
+  // a run without an Issue uses the shared session of the CLI.
+  const effectiveOptions: ReviewPipelineOptions = { ...options };
   const now = options.now ?? Date.now;
   const startedAt = new Date(now()).toISOString();
   const steps: StepOutcome[] = [];
@@ -1824,17 +1875,20 @@ export async function runReviewPipeline(options: ReviewPipelineOptions): Promise
       ? explicitChatgptSession
       : context?.requirements
         ? reviewIssueSessionId(runId, context.requirements.repository, context.requirements.number)
-        : undefined;
+        : sessionForIssue(runId, target.issue);
   // The generated session is a session like any other: a backend that cannot
   // honour it cannot run a review whose stages must not share a history.
   requireSession(assignedChatgptSession);
+  // Every stage of the run asks in the session of the run — the reviewers,
+  // the verification and the assessment alike.
+  if (assignedChatgptSession) effectiveOptions.chatgptSession = assignedChatgptSession;
 
   // ── the stages of the run ──────────────────────────────────────
   // The plan is executed, not interpreted: every stage of it is run by the
   // handler the application registered for its kind, and the stages a profile
   // omits keep their id in the record.
   const state: StageRun = {
-    options,
+    options: effectiveOptions,
     runId,
     now,
     steps,
@@ -2022,6 +2076,7 @@ async function assessImprovements(options: {
   model?: string;
   timeoutMs?: number;
   chatgptProject?: string;
+  /** The session of the run — the assessment happens in the session of the Issue. */
   chatgptSession?: string;
   signal?: AbortSignal;
   /** The clock of the run — the duration of the assessment. */
@@ -2070,9 +2125,9 @@ async function assessImprovements(options: {
   let failureKind: BackendFailureKind | undefined;
   let submission: BackendSubmission | undefined;
   let requestId: string | undefined;
-  let outputSchema: string | undefined;
+  let outputSchemaPath: string | undefined;
   try {
-    outputSchema = await schemaPathFor('assessment');
+    outputSchemaPath = await schemaPathFor('assessment');
   } catch (error) {
     return timed({
       status: 'failed',
@@ -2093,7 +2148,7 @@ async function assessImprovements(options: {
         ...(options.timeoutMs !== undefined ? { timeoutMs: options.timeoutMs } : {}),
         ...(options.chatgptProject ? { chatgptProject: options.chatgptProject } : {}),
         ...(options.chatgptSession ? { chatgptSession: options.chatgptSession } : {}),
-        outputSchema,
+        outputSchemaPath,
         ...(options.signal ? { signal: options.signal } : {}),
       });
     } catch (error) {

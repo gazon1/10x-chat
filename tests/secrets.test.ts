@@ -3,7 +3,7 @@ import { access, chmod, mkdtemp, readdir, readFile, rm, stat, writeFile } from '
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { loadConfig, resolveEffectiveProxy } from '../src/config.js';
+import { loadConfig } from '../src/config.js';
 import {
   CREDENTIAL_STORAGE_ENV,
   getSecretStore,
@@ -383,53 +383,6 @@ describe('redaction of secret values', () => {
 
   it('replaces the longest value first', () => {
     expect(redactSecretValues('abc', ['c', 'abc'])).toBe('***');
-  });
-});
-
-describe('the proxy of the config file', () => {
-  const originalEnv = process.env;
-  let tempHome = '';
-
-  beforeEach(async () => {
-    tempHome = await mkdtemp(path.join(os.tmpdir(), 'ten-x-chat-secrets-'));
-    process.env = { ...originalEnv, TEN_X_CHAT_HOME: tempHome };
-  });
-
-  afterEach(async () => {
-    process.env = originalEnv;
-    if (tempHome) await rm(tempHome, { recursive: true, force: true });
-  });
-
-  const writeConfig = (content: string) =>
-    writeFile(path.join(tempHome, 'config.json'), content, 'utf8');
-
-  it('takes the credentials from the secrets store', async () => {
-    await writeConfig(
-      JSON.stringify({ proxy: { enabled: true, server: 'http://proxy.example:3128' } }),
-    );
-    await getSecretStore().set(PROXY_USERNAME_SECRET, 'proxy-user');
-    await getSecretStore().set(PROXY_PASSWORD_SECRET, 'proxy-pass');
-
-    const proxy = await resolveEffectiveProxy({ HTTPS_PROXY: 'http://env.example:3128' });
-
-    expect(proxy?.server).toBe('http://proxy.example:3128');
-    expect(proxy?.username).toBe('proxy-user');
-    expect(proxy?.password).toBe('proxy-pass');
-  });
-
-  it('falls back to the environment without a proxy section', async () => {
-    const proxy = await resolveEffectiveProxy({ HTTPS_PROXY: 'http://env.example:3128' });
-    expect(proxy?.server).toBe('http://env.example:3128');
-  });
-
-  it('works without a secrets file at all', async () => {
-    await writeConfig(
-      JSON.stringify({ proxy: { enabled: true, server: 'http://proxy.example:3128' } }),
-    );
-
-    const proxy = await resolveEffectiveProxy({});
-    expect(proxy?.server).toBe('http://proxy.example:3128');
-    expect(proxy?.username).toBeUndefined();
   });
 });
 

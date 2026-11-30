@@ -1,98 +1,78 @@
 # AGENTS.md — 10x-chat
 
-> Chat with web AI agents from the terminal via Playwright browser automation.
+> Chat with web AI agents from the terminal — the browser belongs to `chatgpt-use`.
 
 ## Quick Orientation
 
 | Path | What |
 |------|------|
-| `src/providers/` | The AI provider of the product: ChatGPT (`chatgpt`) |
-| `src/providers/registry.ts` | Provider name → config + actions mapping |
-| `src/providers/submit.ts` | Shared prompt submission helper (composer → type → send) |
-| `src/core/orchestrator.ts` | The chat execution (`runChat`) — the plain ChatGPT chat runs through the `chatgpt-use` backend |
+| `src/provider-name.ts` | The supported provider names (`chatgpt`) and the names of the removed ones |
+| `src/core/backend-runner.ts` | The chat execution (`runChat`) — the chat runs through the `chatgpt-use` backend |
 | `src/backend/contract.ts` | The provider-independent backend contract (`AiBackend`: `ask`/`status`/`resume`/`cancel`) |
 | `src/backend/fake.ts` | The deterministic backend of the tests (`createFakeBackend`) |
 | `src/backend/chatgpt-use.ts` | The ChatGPT backend, driven by the `chatgpt-use` CLI (see [docs/chatgpt-use-backend.md](docs/chatgpt-use-backend.md)) |
 | `src/backend/registry.ts` | Backend name → backend mapping, the injection point of the contract |
-| `src/core/failures.ts` | Bot-challenge detection, failure kinds (`antibot`/`unauthorized`/`unavailable`) |
-| `src/core/polling.ts` | `pollUntilStable` — waits for streamed response to stop changing |
-| `src/core/conversations.ts` | Conversation reuse per git repo + branch: URL extraction, git context, `~/.10x-chat/conversations.json` |
+| `src/core/failures.ts` | The hint of a failed backend (`busy`/`unavailable`/`timeout`/…) |
+| `src/core/doctor.ts` | The diagnostics of the external CLIs: versions, flags, login |
 | `src/core/bundle.ts` | Assembles prompt + file context into a markdown bundle |
-| `src/pipeline/` | The review pipeline: context, findings, verification, report — no Playwright, no provider modules ([docs/review-pipeline.md](docs/review-pipeline.md)) |
+| `src/pipeline/` | The review pipeline: context, findings, verification, report — no browser, no provider modules ([docs/review-pipeline.md](docs/review-pipeline.md)) |
 | `src/pipeline/catalog.ts` | The catalog of the review definitions: the packaged YAML and the YAML of the user, validated against a strict schema ([docs/review-custom-pipelines.md](docs/review-custom-pipelines.md)) |
 | `src/pipeline/snapshot.ts` | The resolved configuration of a run: the canonical hashes of the definitions, the pipeline and the prompts |
 | `src/workflow/` | The development workflow: state, store, transitions, orchestration — the loop of an Issue ([docs/workflow.md](docs/workflow.md)) |
 | `src/orca/` | The narrow adapter of the Orca CLI: the worktrees and the agents ([docs/workflow.md](docs/workflow.md)) |
-| `src/knowledge/` | The knowledge seam: the `KnowledgeProvider` contract and the NotebookLM provider — no Playwright, no browser ([docs/knowledge.md](docs/knowledge.md)) |
-| `src/browser/manager.ts` | Browser launch: shared (daemon), shared-persistent (login), isolated modes |
-| `src/browser/daemon.ts` | Long-running Chromium server for cross-invocation reuse |
-| `src/browser/state.ts` | `saveStorageState` / `loadStorageState` for cookie persistence |
-| `src/cli/` | Commander subcommands: chat, login, status, config, secrets, skill, migrate, review, workflow, knowledge |
-| `src/types.ts` | Core types: `ProviderName`, `ProviderConfig`, `ProviderActions`, `ChatOptions` |
+| `src/knowledge/` | The knowledge seam: the `KnowledgeProvider` contract and the NotebookLM provider — no browser ([docs/knowledge.md](docs/knowledge.md)) |
+| `src/backend/process-runner.ts` | The single subprocess boundary: bounded output, redacted stderr |
+| `src/cli/` | Commander subcommands: chat, login, doctor, status, session, config, secrets, skill, review, workflow, knowledge |
+| `src/types.ts` | Core types: `ProviderName`, `AppConfig`, `ChatOptions` |
 | `src/secrets.ts` | The secrets store: named values in the system keyring or in the file (`0600` on Unix) |
 | `src/keyring.ts` | The adapter of the system keyring (Linux: the Secret Service) |
-| `src/config.ts` | The config file and the effective proxy of a run: config file, environment, secrets (`proxy.username` / `proxy.password`) |
+| `src/config.ts` | The config file and its migration (the keys of a previous version are dropped) |
 | `src/session/` | Session storage (metadata, bundles, responses) |
 | `tests/` | Vitest unit tests |
 | `tests/e2e/` | End-to-end scenarios: CLI flows (always) and live provider round trips (opt-in) |
 | `docs/verification.md` | The result of the last full check run and the documented exceptions |
 | `docs/secrets.md` | The secrets store: CLI, permissions, backup, rotation |
-| `docs/usage.md` | Practical setup: proxy, models, headless/Xvfb, conversation reuse |
-| `docs/playwright-inventory.md` | The consumers of the browser runtime and the migrate/retain decision per provider |
+| `docs/usage.md` | Practical setup: login, models, sessions, timeouts |
+| `docs/external-clis.md` | The external CLIs: tested versions, the capability audit, the upgrade process, the decision per consumer of the old browser runtime |
 
 ## Architecture
 
 ```text
 CLI (Commander)
-  └── orchestrator.ts
-        ├── bundle.ts          ← assemble prompt + files
-        ├── browser/manager.ts ← launch browser (shared daemon or persistent)
-        ├── provider.isLoggedIn()
-        ├── provider.submitPrompt()
-        └── provider.captureResponse() ← pollUntilStable()
+  └── core/backend-runner.ts (runChat)
+        ├── bundle.ts           ← assemble prompt + files
+        └── backend/registry.ts ← the backend of the provider
+              └── backend/chatgpt-use.ts ← the `chatgpt-use` CLI (owns the browser)
 ```
+
+There is **one** chat path: the backend contract. The browser runtime of
+10x-chat is gone — the browser belongs to `chatgpt-use` (see
+[docs/external-clis.md](docs/external-clis.md)).
 
 ## Adding a New Provider
 
-1. Create `src/providers/<name>.ts` with `ProviderConfig` + `ProviderActions`
-2. Add the name to `ProviderName` union in `src/types.ts`
-3. Register in `src/providers/registry.ts`
-4. Export from `src/providers/index.ts`
-5. If Cloudflare-protected: set `botProtected: true` in config; if the provider only
-   works in a visible browser: set `requiresHeaded: true`
+A provider is a **name** and a **backend**:
 
-Provider actions implement:
-
-- `isLoggedIn(page)` — detect auth state
-- `selectModel?(page, model)` — optional; switch model/mode via the provider's UI picker before sending
-- `submitPrompt(page, prompt)` — type and send
-- `captureResponse(page, opts)` — poll until stable, return text + markdown
+1. Add the name to `ProviderName` in `src/types.ts` and to `src/provider-name.ts`
+   (the supported names and the names of the removed ones)
+2. Implement the backend contract (`src/backend/contract.ts`) for it — the
+   browser is not an option: a provider that only works in a page needs a CLI
+   that owns the page, like `chatgpt-use` does
+3. Register the backend in `src/backend/registry.ts` and map the provider to it
+4. Extend `src/core/doctor.ts` with the version, the range and the flags of the
+   new CLI, and record the decision in [docs/external-clis.md](docs/external-clis.md)
 
 ## Key Patterns
 
-- **requiresHeaded**: A provider that only works in a visible browser runs headed — the
-  decision comes from `ProviderConfig`, not from a list of provider names
-- **botProtected**: A Cloudflare challenge is a state of its own (`src/core/failures.ts`),
-  not "not logged in": the user is asked to solve it in the window that is already open
-  (one attempt, 120 s), and the clearance cookie is saved for the next run
-- **One session check**: `checkProviderSession()` — chat, research, image, delegate and
-  history all go through it, so a challenge is solved and the session is saved everywhere;
-  only a shared run writes `storage-state.json` (`BrowserSession.sharedState`) — an isolated
-  or named profile keeps its cookies in its own directory
-- **A challenge that appears during the check**: `checkSession()` asks the page for a challenge
-  again after `isLoggedIn()` answered "not logged in" — most providers report a late interstitial
-  as a lost session, and it must stay an antibot failure, not an `unauthorized` one
-- **Failure kinds**: `antibot` / `unauthorized` / `unavailable` — `failureKind()` and
-  `failureHint()` turn them into a message the user can act on; `printFailureHint()` prints
-  it in every command
-- **Shared profile mode** (default): All providers share `~/.10x-chat/profiles/default/storage-state.json`
-- **Browser daemon**: `chromium.launchServer` persisted to disk for cross-CLI reuse
-- **Tab ref-counting**: Multiple CLI invocations share one Chromium; last tab stops the daemon
-- **Force-click**: Some providers need `click({ force: true })` to bypass overlay interception
+- **Failure kinds**: `busy` / `unavailable` / `timeout` / `invalid_output` / `cancelled` /
+  `unknown_submission` / `rejected` — `backendFailureHint()` turns them into a message the
+  user can act on; `printFailureHint()` prints it in every command
+- **The subprocess boundary**: `src/backend/process-runner.ts` is the only place that starts a
+  process — no shell, a bounded capture (8 MiB per stream, `truncated?`) and a redacted stderr
 - **Secrets**: credentials live in the secrets store — the system keyring (the Secret Service of the
   desktop session) or, as a fallback, `~/.10x-chat/secrets.json` (`0600` on Unix), a map of names
-  to values. The credentials of the proxy are the two secrets `proxy.username` and
-  `proxy.password`; the config file never carries a credential. The value is never an
+  to values. The names are free (`proxy.username` of a previous version is still decoded, so an old
+  file is not "corrupt"); the config file never carries a credential. The value is never an
   argument of a command, never in a log and never in the config file — see `docs/secrets.md`
 - **The backend of the secrets store**: `credentialStorage` in the config file (`auto` — the
   keyring when it is reachable, the file otherwise; `keyring` — the keyring only; `file` — the
@@ -116,12 +96,14 @@ Provider actions implement:
   and every write — a directory that cannot be made private refuses the read and the write
 - **The input of a secret**: a piped stdin is read as is, a terminal asks with the echo switched
   off (`@inquirer/prompts`, `password()`) — no patching of the private fields of `readline`
-- **Conversation reuse**: `runChat` opens the conversation stored for the current git repo + branch + provider (`~/.10x-chat/conversations.json`), or a new chat when the provider no longer serves it. The repository is identified by its origin URL, so worktrees and clones of one repo share the chat; without a remote the git common dir is used. `--new-chat` forces a new conversation. Every provider baselines its existing turns in `submitPrompt` so the capture does not return the previous answer
-- **Model selection**: Orchestrator calls `selectModel()` before `submitPrompt()` if the provider implements it. Model resolved from `--model` flag → `defaultModel` of the config file → `provider.config.defaultModel` (chat commands only). ChatGPT's current UI has no picker; `selectModel` probes briefly and keeps the current model
-- **The chat path**: the browser is the default; the plain ChatGPT chat is served by the `chatgpt-use` backend (`plainChatBackend()` in the registry maps `chatgpt` → `chatgpt-use`, and `runChat` takes that path unless the run asks for the browser itself (`wantsBrowser()`: `--headed`/`--headless`/`--profile`/`--isolated-profile`/`--save-images`). No other provider is routed this way — a new one is an entry in that map, never "any registered backend". The cost is deliberate: the backend cannot continue a conversation (`conversationReuse: false`), so a stored conversation is named and **kept** (`announceUncontinuableConversation`: the browser path still reopens it) and a request that names one is `rejected` with `not_submitted` — never a silent new chat. The gain is `cancellation: true`, which no browser provider has. Recorded in `docs/capability-matrix.md` and `docs/playwright-inventory.md`
+- **No conversation reuse**: the backend cannot continue a chat, so every run starts a new one. `--new-chat` is an accepted no-op. The file `~/.10x-chat/conversations.json` of a previous version is left on the disk and is neither read nor written
+- **Model selection**: the model is resolved from `--model` → `defaultModel` of the config file → the default of the backend (`CHATGPT_DEFAULT_MODEL`) and passed to the CLI — 10x-chat never opens a picker of ChatGPT
+- **The chat path**: there is **one** — the backend. `plainChatBackend()` in the registry maps `chatgpt` → `chatgpt-use`, and `runChat` runs it. The browser flags (`--headed`/`--headless`/`--profile`/`--isolated-profile`/`--save-images`) and the commands of the browser runtime (`daemon`, `delegate`, `history`, `image`, `research`, `migrate`) are **gone** — a public break of the CLI. The cost is deliberate: the backend cannot continue a conversation (`conversationReuse: false`), so a request that names one is `rejected` with `not_submitted` — never a silent new chat. The gain is `cancellation: true`. Recorded in `docs/capability-matrix.md` and `docs/external-clis.md`
 - **The ChatGPT backend**: `src/backend/chatgpt-use.ts` drives the `chatgpt-use` CLI instead of a browser: the CLI owns the window of ChatGPT, its JSON envelope is validated, and the receipt of the CLI (`--request-id`) is the record of a request — an unknown submission state is never a retry. The busy policy: the asks of one process run one after the other, another process is refused by the CLI (`--busy fail`) and becomes a `busy` failure. See [docs/chatgpt-use-backend.md](docs/chatgpt-use-backend.md)
-- **The backend contract**: `src/backend/contract.ts` is the provider-independent seam — `ask`, `status`, `resume`, `cancel` over typed requests, responses and failures, without a page or a selector. A request may carry the two ChatGPT-specific fields of the next paragraph (`chatgptSession`, `outputSchema`); nothing else of the contract knows about ChatGPT. A failure is never an empty answer: the submission state (`not_submitted`/`submitted`/`unknown`) and the failure kind (`busy`/`unavailable`/`timeout`/`invalid_output`/`cancelled`/`unknown_submission`/`rejected`) say what happened. An empty answer is not a success either — it is `invalid_output`. `runChat(options, { backend })` runs a chat through it instead of a browser. Only the plain ChatGPT chat is migrated so far (`plainChatBackend`); every other provider still runs through the browser — the capabilities of each are in `docs/capability-matrix.md`. A backend declares `structuredOutput: true` when it answers a schema-requesting request with a **validated** structured result; the review pipeline refuses a backend without it before it asks anything. A backend declares `sessionSelection: true` when it honours the session of a request; the review pipeline refuses a backend without it before it asks anything, because a backend that ignores the field answers in a history nobody chose
-- **The session and the schema of a request**: the contract of the backend carries two request fields for ChatGPT — `chatgptSession` (the chrome-use session, passed as `chatgpt-use --session <id>`) and `outputSchema` (a JSON Schema file, passed as `chatgpt-use --output-schema <path>`). The values are argv elements, never a shell string, and they are validated before the process starts (not empty, no leading `-`, no control character). The session is **context isolation, not a throughput pool**: the queue is keyed by the **account** (`accountKey`, by default `chatgpt-use:account`), not by the CLI command — two instances of one account share one queue and the account still runs one turn at a time. The schema is the upstream contract — the CLI validates the answer of the model, and the adapter hands the validated value over as `BackendResponse.structured`; 10x-chat never scrapes JSON out of free text for such a request. The compatibility of the installed CLI is checked before a request that needs a flag: a flag the CLI does not advertise, or a version outside the supported `0.1.x` line, is a `rejected` failure that names the flag and the version. A schema failure upstream is an explicit `invalid_output` (the upstream kind is kept in `BackendFailure.upstreamKind`) and is never resubmitted. See [docs/chatgpt-use-backend.md](docs/chatgpt-use-backend.md)
+- **The backend contract**: `src/backend/contract.ts` is the provider-independent seam — `ask`, `status`, `resume`, `cancel` over typed requests, responses and failures, without a page or a selector. A request may carry the two ChatGPT-specific fields of the next paragraph (`chatgptSession`, `outputSchemaPath`); nothing else of the contract knows about ChatGPT. A failure is never an empty answer: the submission state (`not_submitted`/`submitted`/`unknown`) and the failure kind (`busy`/`unavailable`/`timeout`/`invalid_output`/`cancelled`/`unknown_submission`/`rejected`) say what happened. An empty answer is not a success either — it is `invalid_output`. `runChat(options, { backend })` runs a chat through it. The capabilities of the backend are in `docs/capability-matrix.md`. A backend declares `structuredOutput: true` when it answers a schema-requesting request with a **validated** structured result; the review pipeline refuses a backend without it before it asks anything. A backend declares `sessionSelection: true` when it honours the session of a request; the review pipeline refuses a backend without it before it asks anything, because a backend that ignores the field answers in a history nobody chose
+- **The interrupt of the process** (`src/core/interrupt.ts`): a Ctrl+C cancels the request that is running and waits for the cancel (bounded) before the process leaves — a request that keeps running holds the account of ChatGPT against every other run. The grace of the interrupt covers the bound of the cancel of the backend (twice it: the cancel itself and the run that settles after it), so the process never leaves while the cancel is still on its way. The cancel is **explicit** and not a listener of the signal: Node calls the listeners in the order they were registered, and the listener of the command line is registered first, so a listener that exits there cancels nothing. The chat path installs the handler while the request runs (`src/core/backend-runner.ts`), the review path aborts the run instead (`src/cli/review.ts`) and waits for the run to end — the queue waits for the cancel of an active request before it reports its outcome (`src/backend/queue.ts`), so the cancel is over before the process leaves
+- **The session of a run**: a named group of tabs in the Chrome of the user (`--session` of `chrome-use`), and the only isolation there is. A review gives every stage of one run the same session — `10x-review-<runId>-i<issue>` (`sessionForIssue()` in `src/pipeline/review.ts`), overridable with `review --chatgpt-session`; the name fits the 64 characters the CLI accepts, so a long run id is hashed. The sessions isolate, they do not parallelize: the concurrency of ChatGPT stays 1 — the busy gate of `chatgpt-use` is account-wide (`--busy fail`), not per session
+- **The session and the schema of a request**: the contract of the backend carries two request fields for ChatGPT — `chatgptSession` (the chrome-use session, passed as `chatgpt-use --session <id>`) and `outputSchemaPath` (a JSON Schema file, passed as `chatgpt-use --output-schema <path>`). The values are argv elements, never a shell string, and they are validated before the process starts (not empty, no leading `-`, no control character). The session is **context isolation, not a throughput pool**: the queue is keyed by the **account** (`accountKey`, by default `chatgpt-use:account`), not by the CLI command — two instances of one account share one queue and the account still runs one turn at a time. The schema is the upstream contract — the CLI validates the answer of the model, and the adapter hands the validated value over as `BackendResponse.structured`; 10x-chat never scrapes JSON out of free text for such a request. The compatibility of the installed CLI is checked before a request that needs a flag: a flag the CLI does not advertise, or a version outside the supported `0.1.x` line, is a `rejected` failure that names the flag and the version. A schema failure upstream is an explicit `invalid_output` (the upstream kind is kept in `BackendFailure.upstreamKind`) and is never resubmitted. See [docs/chatgpt-use-backend.md](docs/chatgpt-use-backend.md)
 - **The session of a review run**: a review with a governing Issue gets one stable, deterministic ChatGPT session per Issue (`10x-review-<run-id>-i<issue>-<sha256-prefix>`), reused by every stage of that Issue; different Issues and different runs get different sessions. The session is the **tab** of the browser of the CLI, not a conversation: every request of the run opens its own chat, so the roles of the review never see each other's history even though they share the tab. The record names the conversation of every step that reached the backend (`conversationId`) — every stage that got an answer records it, the reviewers, the verification and the advisory assessment alike; a failure is not an empty answer, so a stage whose answer the backend could not use keeps its conversation too (`BackendFailure.conversationId`) — but only when the request reached the model: a request that was never submitted has no answer and no conversation. A stage that reached the model and answered in a conversation that nobody named is a stage whose answer is unknown, so the check says that it could not be carried out instead of passing a check it did not carry out. The step `check-isolation` has three outcomes: `passed` (every answered stage named its own conversation and no two share one), `failed` (two stages answered in one conversation) and `unavailable` (the backend named no conversation, or not for every answered stage). A check that could not be carried out is not a passed check: `unavailable` leaves the step with the note `unverified` and the report shows `UNAVAILABLE` and says that the check could not be carried out, but the verdict of the run stays the verdict of the change — the independence of the roles is checked, not promised, and it never gates the merge. The advisory assessment is audited too, but it never gates the verdict: a note in the step says that it shares its history with a stage of the run. The session is written into the run metadata, so a resume or a cancel targets the original one. The record names the request of every step that reached the backend and the stage it was, so `recoveryRequestOf()` (`src/pipeline/recovery.ts`) rebuilds the request of a step — its id, the session of the run and the path of the schema of its stage — from the persisted `review.json`; the record never holds a prompt. The record also carries the identity of the schema of every request (`schemaHash`, the hash of the schema of the stage): a recovery is refused when the schema of the stage is not the schema the request was made with, and when the record names no identity at all — the check fails closed, because the answer of the model would be judged against a contract it was never asked for. `--chatgpt-session <id>` overrides it for the whole run — an explicit override of the session, not a review profile. The stages of the review ask for a **structured** answer: the request carries a stage-specific JSON Schema (`src/pipeline/schemas.ts`), and the pipeline reads the validated value instead of extracting JSON from text. See [docs/review-pipeline.md](docs/review-pipeline.md)
 - **The review pipeline** (`src/pipeline/`): the owner of a review — it collects the context, asks three isolated reviewers for findings, verifies every finding against the source and writes the report of `skills/10x-chat/workflows/report-format.md`. The reviewers get the **page of the change on GitHub** (the pull request or the comparison of the commits) and never the diff: a pasted diff is a snapshot that also has to fit into the window of the model, a change that is too long is refused by the chat UI. A change that is not on `origin` is refused (`collect-context`), and a repository whose remote is not a URL is the only case that sends a diff. It depends on the backend contract and on the repository only: no Playwright, no provider module. A finding is **not** confirmed because its JSON validates — only the verification pass with evidence confirms it. The verdict is a field of the run (`verdict` of `review.json`) and the exit code of the command: `REQUEST CHANGES` is not a clean exit. The steps have stable ids and their outcomes are persisted in `~/.10x-chat/reviews/<id>/`. Every step carries its wall-clock duration, its bounds, its queue wait and — when it failed — the kind of the failure and whether the request reached the model: the queue wait is stamped by the backend that queues (only it knows when a request reached the front), so `durationMs - queueWaitMs` is the time the provider really worked, and a backend without a queue leaves the field absent instead of claiming zero. The run names its backend, provider and model. The record holds durations, identifiers and outcomes — never a prompt, a diff or a credential. The measurements are the runs themselves: `scripts/review-latency.mjs` reduces them to p50/p95 per size bucket and per stage, and the baseline lives in `docs/review-pipeline.md`. The pipeline never publishes to GitHub. A run has a cost/coverage **profile** (`src/pipeline/profiles.ts`): `quick` (correctness only — the verification and the advisory assessment do not run), `standard` (the full review, and what an omitted profile means), `deep` (the same stages, and no unverified finding of any severity passes the gate) and `critical` (that gate, and the governing Issue is required — a critical run without one is refused at the command line, in the pipeline (which asks the model nothing: every stage of the plan is recorded as `skipped`, with the reason) and in `verdictOf`). A profile decides which stages run and how strict the gate is; it never changes a stage, and no profile merges two reviewer roles into one prompt. The stages are **declarative**: `resolveReviewProfile()` (`src/pipeline/stages.ts`) turns a profile of the validated catalog into a frozen plan — the reviewer passes in the order of `coverage.roles`, then the verification, the merge and the advisory assessment — before the first request of the backend, so an unknown profile or a missing prompt fails the run without asking anything. The kinds of a stage are closed and owned by the application (`reviewer`/`verification`/`normalize`/`assessment`): a definition of the catalog selects among them, it never supplies one, and the id of a step is always the id of the application. The gate of the verdict stays out of the stages — `gateOf()` in `src/pipeline/profiles.ts` maps the coverage of a profile to what it may approve, so a profile that does not verify the findings never approves a change. A stage a profile omits keeps its id and is `skipped` with the reason, so the skip is visible — and an omitted stage is the coverage of the profile, not unfinished work: `verdictOf` refuses a run that did not pass every step it ran (`unfinishedSteps()` in `src/pipeline/stages.ts` is the one notion of it), so a partial profile that verifies its findings may approve, while `quick` still can never approve, because its own coverage has no verification. `deep` and `critical` run every stage and can approve a change: their strictness is the gate (an *unverified* finding of any severity asks for changes; a confirmed MINOR stays below it), not fewer stages. The profile is written to `review.json` and to the report, and a record without it is read as `standard`. See [docs/review-pipeline.md](docs/review-pipeline.md)
 - **The catalog of the review definitions** (`src/pipeline/catalog.ts`): the profiles and the prompts are YAML — the packaged ones (`src/pipeline/builtin/`) and the ones of the user (`~/.10x-chat/review/{profiles,prompts}/`). `--profile` is resolved against that catalog, not against a closed union: the four packaged ids stay the same and stay stable, and the ids of the user are names of the catalog too. The catalog is read **tolerantly** by a run — a broken definition of the user does not break a review of a profile that does not use it — but the profile the run asked for is resolved strictly and refuses the run by the name of its file. An id that two files declare is **ambiguous**: the definition of that id leaves the catalog, the profile that names it is refused and the run that asks for it is refused — whichever of the two files is read first. The **packaged** definitions are not tolerated like the ones of the user: a packaged file that is broken, or a package without its definitions, is a broken installation — the load refuses it and every command that reads the catalog says so. The listings (`profiles list`, `prompts list`) warn on stderr when the catalog holds a problem — the list above is not the whole catalog — and `profiles validate` stays the authoritative diagnostic. The commands `review profiles list|show|validate` and `review prompts list|show` are read-only and never write the definitions of the user. The YAML configures the **instructions of a stage** and nothing else: it cannot run code, change the schema of an answer or weaken the gate of the verdict. The loader holds the boundary of the trust: a directory of definitions that is replaced by a link while it is read is refused — the identity of the directory that was inspected is compared with the identity of the directory that was resolved, because the containment test would otherwise hold the directory of the link. The guide is [docs/review-custom-pipelines.md](docs/review-custom-pipelines.md)
@@ -150,6 +132,7 @@ The end-to-end scenarios of the CLI flows run in CI as well:
 bun run test:e2e                           # CLI flows; the live provider scenarios are opt-in
 TEN_X_CHAT_E2E_PROVIDERS=1 bun run test:e2e   # live provider scenarios (needs a logged-in profile)
 TEN_X_CHAT_E2E_CHATGPT_USE=1 bun run test:e2e   # live scenario of the ChatGPT backend of chatgpt-use
+TEN_X_CHAT_E2E_NOTEBOOKLM=1 bun run test:e2e     # live scenario of the knowledge provider
 ```
 
 If biome reports fixable issues:
@@ -171,21 +154,18 @@ git push origin main --tags
 
 CI pipeline (GitHub Actions): checkout → install → typecheck → lint → **test** → end-to-end → build → publish to npm → GitHub Release. The live provider scenarios are a separate, opt-in workflow (`.github/workflows/e2e.yml`) that needs a runner with a logged-in profile.
 
-## Browser runtime
+## The external CLIs
 
-CloakBrowser (a patched Chromium) is the only supported engine — see `src/browser/engine.ts`. The Camoufox/Firefox migration was measured and rejected ([docs/refactor-3-8-camoufox.md](docs/refactor-3-8-camoufox.md), [docs/refactor-4-9-camoufox-production-readiness.md](docs/refactor-4-9-camoufox-production-readiness.md)).
+The browser belongs to `chatgpt-use` (and to `chrome-use`): 10x-chat starts no browser, keeps no profile and drives no page. The tested versions of `chatgpt-use`, `chrome-use` and `notebooklm`, the capability audit, the upgrade process and the decision per consumer of the old browser runtime are in [docs/external-clis.md](docs/external-clis.md). The Camoufox/Firefox measurement of the old runtime is historical ([docs/refactor-3-8-camoufox.md](docs/refactor-3-8-camoufox.md), [docs/refactor-4-9-camoufox-production-readiness.md](docs/refactor-4-9-camoufox-production-readiness.md)).
 
 ## Config
 
-`~/.10x-chat/config.json` — user preferences (default provider, headless, profile mode, timeout, proxy).
+`~/.10x-chat/config.json` — user preferences (default provider, model, timeout, credential storage, ChatGPT Project).
 
-The order of the settings (CLI flag > config file > built-in default), the
-rules of the profiles and sessions and the proxy contract live in
-[docs/config-contract.md](docs/config-contract.md). A broken config file is an
-error, not a fallback — only a *missing* file falls back to the defaults.
+The order of the settings (CLI flag > config file > built-in default), the rules of the sessions and the migration of the keys of a previous version (`headless`, `profileMode`, `providerKeys` and `proxy` are dropped, and refused when they are written) live in [docs/config-contract.md](docs/config-contract.md). A broken config file is an error, not a fallback — only a *missing* file falls back to the defaults.
 
 ## Data
 
 `~/.10x-chat/sessions/<uuid>/` — per-session metadata, prompt bundle, captured response.
-`~/.10x-chat/profiles/` — browser profiles (shared default + per-provider isolated).
-`~/.10x-chat/secrets.json` — the credentials of the proxy (mode 600, never in the config file); the file store is the fallback of the system keyring.
+`~/.10x-chat/profiles/` — left over from the browser runtime; no longer read.
+`~/.10x-chat/secrets.json` — the credentials of the user (mode 600, never in the config file); the file store is the fallback of the system keyring.

@@ -177,7 +177,14 @@ export interface BackendRequest {
    */
   chatgptProject?: string;
   /**
-   * The ChatGPT session the CLI drives for this request.
+   * The named ChatGPT session the request runs in.
+   *
+   * A session is a named tab of the browser `chatgpt-use` drives: two
+   * sessions keep two conversations apart. It is ChatGPT-only — a backend
+   * without sessions ignores it.
+   *
+   * The name is a trust boundary: it reaches a command line, so the backend
+   * checks it before it is passed on.
    *
    * Passed as `chatgpt-use --session <id>`. It is a session boundary, not a
    * concurrency pool: distinct sessions on one account still run at most one
@@ -186,14 +193,19 @@ export interface BackendRequest {
    */
   chatgptSession?: string;
   /**
-   * JSON Schema file the upstream CLI uses for structured output validation.
+   * The path of a JSON Schema file the answer has to satisfy.
+   *
+   * The schema is the contract of the answer: the backend asks the provider
+   * for one JSON value and validates it, so the answer of a run is a value
+   * and never JSON scraped out of free text. A backend without structured
+   * output refuses the request.
    *
    * Passed as `chatgpt-use --output-schema <path>`. The value is a file path,
    * consistent with the upstream CLI contract; 10x-chat does not introduce a
    * second schema DSL. When present, the structured result comes from the
    * upstream envelope and must not be scraped from free-form text.
    */
-  outputSchema?: string;
+  outputSchemaPath?: string;
   /**
    * Cancel the request before it starts or while it is waiting in a queue.
    *
@@ -340,10 +352,16 @@ export interface AiBackend {
   status(requestId: string): Promise<BackendStatus>;
   /** Continue a request that was cut off — the prompt is not sent again. */
   resume(request: BackendRequest): Promise<BackendOutcome<BackendResponse>>;
-  /** Stop a running request. */
+  /**
+   * Stop a running request.
+   *
+   * The request is optional: a backend that needs the session (or the schema)
+   * of the request reads it there — the caller has it, and a cancel that
+   * loses the session would look for the conversation in the wrong place.
+   */
   cancel(
     requestId: string,
-    options?: { chatgptSession?: string },
+    request?: BackendRequest,
   ): Promise<BackendOutcome<{ cancelled: boolean }>>;
 }
 

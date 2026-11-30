@@ -578,13 +578,17 @@ export interface ReviewRun {
    */
   backend?: ReviewBackend;
   /**
-   * The ChatGPT session assigned to this review run's requests.
+   * The ChatGPT session assigned to this review run's requests — the tab the
+   * conversations of the Issue live in.
    *
    * When the run has a governing Issue, the pipeline generates one stable,
    * deterministic session per Issue and reuses it across all reviewer,
    * verification and assessment requests. An explicit `chatgptSession`
    * override takes precedence. Persisted so resume/cancel can target the
    * original session.
+   *
+   * Additive: a run of an older version has none. The record keeps it, so a
+   * resume or a cancel of the run targets the session it was started in.
    */
   chatgptSession?: string;
   startedAt: string;

@@ -196,7 +196,8 @@ async function fakeGh(dir: string, script: string): Promise<string> {
 
 describe('the review pipeline', () => {
   it('assigns one stable session per Issue and reuses it across reviewer/verification/assessment requests', async () => {
-    const requests: Array<{ prompt: string; chatgptSession?: string; outputSchema?: string }> = [];
+    const requests: Array<{ prompt: string; chatgptSession?: string; outputSchemaPath?: string }> =
+      [];
     const base = createFakeBackend([
       { prompt: '# Role: correctness', answer: answerWith([FINDING]) },
       { prompt: '# Role: architecture', answer: answerWith([]) },
@@ -224,7 +225,7 @@ describe('the review pipeline', () => {
         requests.push({
           prompt: String(request.prompt),
           chatgptSession: request.chatgptSession,
-          outputSchema: request.outputSchema,
+          outputSchemaPath: request.outputSchemaPath,
         });
         return base.ask(request);
       },
@@ -257,7 +258,7 @@ describe('the review pipeline', () => {
     expect(reviewRequests.length).toBeGreaterThanOrEqual(5);
     for (const req of reviewRequests) {
       expect(req.chatgptSession).toBe(session);
-      expect(req.outputSchema).toMatch(/\.schema\.json$/);
+      expect(req.outputSchemaPath).toMatch(/\.schema\.json$/);
     }
     // Every stage is asked with its own schema: a reviewer that answered
     // against the schema of the verification would be judged against a
@@ -271,7 +272,7 @@ describe('the review pipeline', () => {
     const schemasOf = new Map<string, string>();
     for (const req of reviewRequests) {
       const stage = stageOf(req.prompt);
-      const written = await readFile(req.outputSchema, 'utf8');
+      const written = await readFile(req.outputSchemaPath, 'utf8');
       schemasOf.set(stage, written);
       expect(written).toBe(await readFile(await schemaPathFor(stage), 'utf8'));
     }
@@ -531,12 +532,12 @@ describe('the review pipeline', () => {
     // The record of a run is what a later resume or a cancel reads: the
     // session of the run and the schema of its stage must survive the write,
     // otherwise a resumed request would reach another session.
-    const requests: Array<{ chatgptSession?: string; outputSchema?: string }> = [];
+    const requests: Array<{ chatgptSession?: string; outputSchemaPath?: string }> = [];
     const base = createFakeBackend();
     const backend = {
       ...base,
       ask: async (r: any) => {
-        requests.push({ chatgptSession: r.chatgptSession, outputSchema: r.outputSchema });
+        requests.push({ chatgptSession: r.chatgptSession, outputSchemaPath: r.outputSchemaPath });
         return base.ask(r);
       },
     };
@@ -558,7 +559,7 @@ describe('the review pipeline', () => {
     const reviewerSchema = await schemaPathFor('reviewer');
     expect(requests.length).toBeGreaterThan(0);
     expect(requests.every((r) => r.chatgptSession === 'session-issue-125')).toBe(true);
-    expect(requests.some((r) => r.outputSchema === reviewerSchema)).toBe(true);
+    expect(requests.some((r) => r.outputSchemaPath === reviewerSchema)).toBe(true);
   });
 
   it('runs against the fake backend and reports every step', async () => {

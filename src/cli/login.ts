@@ -1,183 +1,297 @@
 import chalk from 'chalk';
 import { Command } from 'commander';
-import { launchBrowser } from '../browser/index.js';
-import { resolveHeadlessMode } from '../browser/mode.js';
-import { loadConfig } from '../config.js';
-import {
-  AntibotChallengeError,
-  isChallengeVisible,
-  waitForChallengeToPass,
-} from '../core/failures.js';
-import { getProvider, isValidProvider, listProviders } from '../providers/index.js';
-import type { ProfileMode, ProviderName } from '../types.js';
+import { nodeProcessRunner, type ProcessRunner } from '../backend/process-runner.js';
+import { isValidProvider, listProviders } from '../provider-name.js';
 
-export function createLoginCommand(): Command {
+/**
+ * The login of the ChatGPT session.
+ *
+ * The browser belongs to `chatgpt-use` (and to `chrome-use` behind it): this
+ * command does not open a browser of its own any more. It sets the token of
+ * the CLI up and it tells the user where the sign-in happens — in the Chrome
+ * profile that `chrome-use` drives.
+ */
+
+/** How long the call of a CLI may take. */
+const DEFAULT_TIMEOUT_MS = 60_000;
+
+interface CliResult {
+  code: number | null;
+  stdout: string;
+  stderr: string;
+  /** The CLI is not installed. */
+  missing: boolean;
+}
+
+async function callCli(
+  runner: ProcessRunner,
+  command: string,
+  args: string[],
+  timeoutMs: number,
+): Promise<CliResult> {
+  try {
+    const result = await runner.run(command, args, { timeoutMs });
+    return { code: result.code, stdout: result.stdout, stderr: result.stderr, missing: false };
+  } catch (error) {
+    const details = error as { code?: unknown; syscall?: unknown } | null;
+    const message = error instanceof Error ? error.message : String(error);
+    const missing =
+      details?.code === 'ENOENT' ||
+      (typeof details?.syscall === 'string' && details.syscall.startsWith('spawn')) ||
+      message.includes('ENOENT');
+    return { code: null, stdout: '', stderr: message, missing };
+  }
+}
+
+/**
+ * The account of ChatGPT that a profile is signed in as.
+ *
+ * `chrome-use` can name it: the adapter `chatgpt/me` reads the session of the
+ * profile. The cookies of a profile only prove that a session exists — the
+ * account is what receives the requests.
+ */
+interface ChatgptAccount {
+  email?: string;
+  name?: string;
+}
+
+/** What the probe of the profiles found. */
+type LoginProbe = 'confirmed' | 'none' | 'unknown';
+
+/** What the adapter of one profile answered. */
+type AccountProbe = 'confirmed' | 'signed-out' | 'unknown';
+
+/** The answer of the probe of the profiles. */
+interface LoginStatus {
+  probe: LoginProbe;
+  account?: ChatgptAccount;
+  profile?: string;
+}
+
+export function createLoginCommand(options: { runner?: ProcessRunner } = {}): Command {
   const cmd = new Command('login')
-    .description('Login to an AI provider (opens browser for authentication)')
-    .argument('[provider]', 'Provider to login to (chatgpt)')
-    .option('--status', 'Check login status for the provider')
-    .option('--profile <name>', 'Use named browser profile')
-    .option('--isolated-profile', 'Use per-provider browser profiles (backward compat)')
-    .action(
-      async (
-        providerArg?: string,
-        options?: {
-          status?: boolean;
-          profile?: string;
-          isolatedProfile?: boolean;
-        },
-      ) => {
-        const config = await loadConfig();
-        const profile = options?.profile;
-        const profileMode: ProfileMode =
-          profile || options?.isolatedProfile ? 'isolated' : config.profileMode;
+    .description('Set up the login of a provider (the browser belongs to chatgpt-use)')
+    .argument('[provider]', 'Provider to log in to (chatgpt)')
+    .option('--status', 'Check the login status of the provider')
+    .action(async (providerArg?: string, opts?: { status?: boolean }) => {
+      if (providerArg && !isValidProvider(providerArg)) {
+        console.error(chalk.red(`Unknown provider: ${providerArg}`));
+        console.log(chalk.dim(`Available: ${listProviders().join(', ')}`));
+        process.exit(1);
+      }
 
-        if (options?.status) {
-          await checkLoginStatus(profileMode, config.headless, profile);
-          return;
-        }
+      const runner = options.runner ?? nodeProcessRunner;
 
-        if (profile) {
-          console.log(chalk.dim(`Using named profile: ${profile}`));
-        } else if (profileMode === 'shared') {
-          console.log(
-            chalk.dim(
-              'Using shared profile (all providers share one browser profile). Use --isolated-profile for per-provider.',
-            ),
-          );
-        }
+      if (opts?.status) {
+        await checkLoginStatus(runner);
+        return;
+      }
 
-        if (!providerArg) {
-          console.log(chalk.yellow('Usage: 10x-chat login <provider>'));
-          console.log(chalk.dim(`Available providers: ${listProviders().join(', ')}`));
-          if (profileMode === 'shared') {
-            console.log(
-              chalk.dim('Tip: In shared mode, login to one provider and all share the session.'),
-            );
-          }
-          return;
-        }
-
-        if (!isValidProvider(providerArg)) {
-          console.log(chalk.red(`Unknown provider: ${providerArg}`));
-          console.log(chalk.dim(`Available: ${listProviders().join(', ')}`));
-          process.exit(1);
-        }
-
-        await loginToProvider(providerArg, profileMode, profile);
-      },
-    );
+      await setupToken(runner);
+    });
 
   return cmd;
 }
 
-async function loginToProvider(
-  providerName: ProviderName,
-  profileMode: ProfileMode = 'shared',
-  profile?: string,
-): Promise<void> {
-  const provider = getProvider(providerName);
-  console.log(chalk.blue(`Opening ${provider.config.displayName} for login...`));
-  console.log(chalk.dim('Please login in the browser window. The session will be saved.'));
+/**
+ * The one-time setup of the token of `chatgpt-use`.
+ *
+ * The CLI prints the next steps itself — its output is passed through, because
+ * the token it prints belongs to the user.
+ */
+async function setupToken(runner: ProcessRunner): Promise<void> {
+  console.log(chalk.bold('ChatGPT login\n'));
+  const result = await callCli(runner, 'chatgpt-use', ['init'], DEFAULT_TIMEOUT_MS);
 
-  const browser = await launchBrowser({
-    provider: providerName,
-    headless: false, // Always headed for login
-    url: provider.config.loginUrl,
-    profileMode,
-    profile,
-    persistent: true, // Login needs persistent context to auto-save cookies
-    operation: 'login',
-  });
-
-  try {
-    // Anti-bot providers can close when probed during login. Just hold the
-    // window open; cookies persist in the profile. Close it manually when done.
-    if (provider.config.botProtected) {
-      const timeoutMs = 10 * 60 * 1000;
-      console.log(chalk.dim('Anti-bot login: not probing the page; close the window when done.'));
-      if (await isChallengeVisible(browser.page)) {
-        console.log(chalk.yellow('Bot challenge detected — complete it in the browser window.'));
-      }
-      await browser.page.waitForTimeout(timeoutMs).catch(() => {});
-      return;
-    }
-
-    // Wait for the user to login — poll until logged in or timeout
-    const timeoutMs = 5 * 60 * 1000; // 5 minutes to login
-    const startTime = Date.now();
-    let challengeNoted = false;
-
-    while (Date.now() - startTime < timeoutMs) {
-      try {
-        const loggedIn = await provider.actions.isLoggedIn(browser.page);
-        if (loggedIn) {
-          console.log(chalk.green(`✓ Logged in to ${provider.config.displayName}`));
-          return;
-        }
-      } catch (error) {
-        if (error instanceof AntibotChallengeError) {
-          if (!challengeNoted) {
-            challengeNoted = true;
-            console.log(
-              chalk.yellow(
-                'Bot challenge detected. Please complete it manually in the browser window.',
-              ),
-            );
-          }
-          // One bounded wait for the challenge to be solved — no retry loop.
-          const remaining = startTime + timeoutMs - Date.now();
-          const passed = await waitForChallengeToPass(browser.page, Math.max(remaining, 0));
-          if (!passed) {
-            console.log(chalk.yellow('The bot challenge was not solved in time.'));
-            return;
-          }
-          continue;
-        }
-        throw error;
-      }
-      await browser.page.waitForTimeout(2000);
-    }
-
-    console.log(chalk.yellow('Login timed out. You can try again.'));
-  } finally {
-    await browser.close();
+  if (result.missing) {
+    console.error(
+      chalk.red(
+        "'chatgpt-use' is not on the PATH — install it and try again (see docs/external-clis.md).",
+      ),
+    );
+    process.exit(1);
   }
+
+  if (result.stdout.trim()) console.log(result.stdout.trim());
+  if (result.stderr.trim()) console.log(chalk.dim(result.stderr.trim()));
+
+  if (result.code !== 0) {
+    console.error(chalk.red('The setup of chatgpt-use failed.'));
+    process.exit(result.code ?? 1);
+  }
+
+  console.log();
+  console.log(
+    chalk.dim(
+      'The sign-in itself happens in the Chrome profile that chrome-use drives: open chatgpt.com there and sign in.',
+    ),
+  );
+  console.log(chalk.dim('Then run `10x-chat login --status` to see whether it worked.'));
 }
 
-async function checkLoginStatus(
-  profileMode: ProfileMode = 'shared',
-  configHeadless = true,
-  profile?: string,
-): Promise<void> {
+/**
+ * The status of the login.
+ *
+ * `chrome-use browsers --who chatgpt.com` lists the profiles of Chrome and
+ * the cookies of ChatGPT it finds in them — the names of the cookies only,
+ * never their values. The listing is a report for the user: the verdict does
+ * not come from its text. The CLI explains its own columns in a legend that
+ * always names "signed in" and "session cookies present", so a text that is
+ * read as a proof proves nothing. The proof is the adapter `chatgpt/me`: it
+ * answers whether the profile behind the cookies is signed in.
+ */
+async function checkLoginStatus(runner: ProcessRunner): Promise<void> {
   console.log(chalk.bold('Login Status\n'));
-  if (profileMode === 'shared') {
-    console.log(chalk.dim('(shared profile mode — all providers use the same browser profile)\n'));
+
+  const listing = await callCli(
+    runner,
+    'chrome-use',
+    ['browsers', '--who', 'chatgpt.com'],
+    DEFAULT_TIMEOUT_MS,
+  );
+
+  if (listing.missing) {
+    console.error(
+      chalk.red(
+        "'chrome-use' is not on the PATH — install it and try again (see docs/external-clis.md).",
+      ),
+    );
+    process.exit(1);
+    return;
   }
 
-  for (const name of listProviders()) {
-    const provider = getProvider(name);
-    try {
-      const browser = await launchBrowser({
-        provider: name,
-        headless: resolveHeadlessMode(provider.config, configHeadless),
-        url: provider.config.url,
-        profileMode,
-        profile,
-        operation: 'login-status',
-      });
+  const report = `${listing.stdout}${listing.stderr}`.trim();
+  if (report) console.log(report);
 
-      try {
-        // Give the page a moment to load
-        await browser.page.waitForTimeout(3000);
-        const loggedIn = await provider.actions.isLoggedIn(browser.page);
-        const status = loggedIn ? chalk.green('✓ logged in') : chalk.red('✗ not logged in');
-        console.log(`  ${provider.config.displayName}: ${status}`);
-      } finally {
-        await browser.close();
-      }
-    } catch {
-      console.log(`  ${provider.config.displayName}: ${chalk.dim('unable to check')}`);
+  console.log();
+  if (listing.code !== 0) {
+    // The check of the profiles did not finish: it neither proves a sign-in
+    // nor proves its absence.
+    console.log(
+      chalk.red('✗ the login status could not be established: the check of the profiles failed'),
+    );
+    process.exit(1);
+    return;
+  }
+
+  const status = await readAccount(runner);
+  if (status.probe === 'confirmed') {
+    const who = status.account?.email ?? status.account?.name;
+    console.log(chalk.green(`✓ signed in to chatgpt.com${who ? ` as ${who}` : ''}`));
+    if (status.profile) console.log(chalk.dim(`  The profile is '${status.profile}'.`));
+    if (!who) console.log(chalk.dim('The account of the profile is not named.'));
+    return;
+  }
+
+  if (status.probe === 'none') {
+    console.log(chalk.red('✗ no Chrome profile is signed in to chatgpt.com'));
+    process.exit(1);
+    return;
+  }
+
+  console.log(
+    chalk.red(
+      '✗ the login status could not be established: the session of the profiles could not be read',
+    ),
+  );
+  process.exit(1);
+}
+
+/**
+ * The account of ChatGPT that a connected profile is signed in as.
+ *
+ * `chrome-use` reads it with the adapter `chatgpt/me`. Every answer is
+ * checked: a profile that cannot be read is not a profile that is signed out.
+ */
+async function readAccount(runner: ProcessRunner): Promise<LoginStatus> {
+  const browsers = await callCli(runner, 'chrome-use', ['browsers', '--json'], DEFAULT_TIMEOUT_MS);
+  if (browsers.missing || browsers.code !== 0) return { probe: 'unknown' };
+  const listed = connectedProfiles(browsers.stdout);
+  // A listing that cannot be read is not a listing without profiles: an
+  // unreadable answer and an empty one are two different verdicts.
+  if (!listed) return { probe: 'unknown' };
+  if (listed.profiles.length === 0) return { probe: 'none' };
+
+  // Every connected profile has to be established as signed out before the
+  // verdict is "none": a profile whose probe failed or stayed unknown may
+  // still be signed in, so the whole answer stays unknown.
+  let everySignedOut = true;
+  let oneSignedOut = false;
+  for (const profile of listed.profiles) {
+    const probe = await callCli(
+      runner,
+      'chrome-use',
+      ['--browser', profile, 'site', 'chatgpt/me', '--json'],
+      DEFAULT_TIMEOUT_MS,
+    );
+    if (probe.missing || probe.code !== 0) {
+      everySignedOut = false;
+      continue;
     }
+    const answer = accountOf(probe.stdout);
+    if (answer.probe === 'confirmed') {
+      return { probe: 'confirmed', account: answer.account, profile };
+    }
+    if (answer.probe === 'signed-out') {
+      oneSignedOut = true;
+      continue;
+    }
+    everySignedOut = false;
+  }
+  return { probe: everySignedOut && oneSignedOut ? 'none' : 'unknown' };
+}
+
+/**
+ * The names of the profiles that are connected to Chrome.
+ *
+ * `null` means that the listing could not be read: the answer of the CLI was
+ * not JSON, or it did not have the shape of a listing. An empty list means
+ * that the listing was read and holds no connected profile.
+ */
+function connectedProfiles(stdout: string): { profiles: string[] } | null {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(stdout);
+  } catch {
+    return null;
+  }
+  if (typeof parsed !== 'object' || parsed === null) return null;
+  const data = (parsed as { data?: unknown }).data;
+  if (typeof data !== 'object' || data === null) return null;
+  const browsers = (data as { browsers?: unknown }).browsers;
+  if (!Array.isArray(browsers)) return null;
+  const profiles: string[] = [];
+  for (const browser of browsers) {
+    if (typeof browser !== 'object' || browser === null) return null;
+    const entry = browser as { name?: unknown; connected?: unknown };
+    if (entry.connected !== true) continue;
+    // A connected profile without a usable name is a listing of an unexpected
+    // shape: it cannot be asked, and dropping it would claim that it does
+    // not exist.
+    if (typeof entry.name !== 'string' || entry.name === '') return null;
+    profiles.push(entry.name);
+  }
+  return { profiles };
+}
+
+/** The answer of the envelope of the adapter `chatgpt/me`. */
+function accountOf(stdout: string): { probe: AccountProbe; account?: ChatgptAccount } {
+  try {
+    const parsed = JSON.parse(stdout) as {
+      data?: { result?: { email?: unknown; name?: unknown; signed_in?: unknown } };
+    };
+    const result = parsed.data?.result;
+    if (!result) return { probe: 'unknown' };
+    // A missing flag is not a sign-out: only a flag that says so is one.
+    if (typeof result.signed_in !== 'boolean') return { probe: 'unknown' };
+    if (result.signed_in !== true) return { probe: 'signed-out' };
+    const email = typeof result.email === 'string' && result.email ? result.email : undefined;
+    const name = typeof result.name === 'string' && result.name ? result.name : undefined;
+    return {
+      probe: 'confirmed',
+      account: { ...(email ? { email } : {}), ...(name ? { name } : {}) },
+    };
+  } catch {
+    return { probe: 'unknown' };
   }
 }

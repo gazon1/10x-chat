@@ -148,14 +148,16 @@ describe('the recovery of a review run', () => {
       requestId: recovery!.requestId,
       prompt: 'the interrupted request',
       chatgptSession: recovery!.chatgptSession,
-      outputSchema: recovery!.outputSchema,
+      outputSchemaPath: recovery!.outputSchemaPath,
     });
 
     expect(resumed.ok, JSON.stringify(resumed.ok ? '' : resumed.failure)).toBe(true);
     const resumeCall = calls.find((args) => args[0] === 'resume' && !args.includes('--help'));
     expect(resumeCall).toBeDefined();
     expect(resumeCall?.[resumeCall!.indexOf('--session') + 1]).toBe('session-issue-125');
-    expect(resumeCall?.[resumeCall!.indexOf('--output-schema') + 1]).toBe(recovery!.outputSchema);
+    expect(resumeCall?.[resumeCall!.indexOf('--output-schema') + 1]).toBe(
+      recovery!.outputSchemaPath,
+    );
     expect(resumeCall?.[resumeCall!.indexOf('--output-schema') + 1]).toBe(
       await schemaPathFor('reviewer'),
     );
@@ -307,8 +309,8 @@ describe('the recovery of a review run', () => {
     // The schema of the stage is written again — the file of the schema is
     // rebuilt from the definitions of the stage, and the identity of the
     // schema of the record is the identity of those definitions.
-    expect(recovery?.outputSchema).toBe(await schemaPathFor('reviewer'));
-    const written = JSON.parse(await readFile(recovery!.outputSchema, 'utf-8')) as {
+    expect(recovery?.outputSchemaPath).toBe(await schemaPathFor('reviewer'));
+    const written = JSON.parse(await readFile(recovery!.outputSchemaPath, 'utf-8')) as {
       required?: string[];
     };
     expect(written.required).toEqual(['findings', 'decisions']);

@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto';
-import { readFile } from 'node:fs/promises';
+import { constants } from 'node:fs';
+import { access, readFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import type {
@@ -51,6 +52,52 @@ const MAX_ARGUMENT_BYTES = 30_000;
 const CONTEXT_PROMPT =
   'The request is in the context of this message. Follow it exactly: answer in the format it asks for, and nothing else.';
 
+/**
+ * The biggest prompt the CLI of ChatGPT reads from its stdin.
+ *
+ * The README of `chatgpt-use` 0.1.0 says it plainly: "Over 512 KiB also
+ * fails before anything is sent." A prompt that is bigger is refused here,
+ * with the reason in the message — the CLI would refuse it too, but as a
+ * broken answer instead of as an input that never fits.
+ */
+const MAX_STDIN_BYTES = 512 * 1024;
+
+/**
+ * The name of a ChatGPT session.
+ *
+ * The name reaches the command line of the CLI, so it is checked here: an
+ * empty name, a name that starts with a dash and a name with a space are read
+ * as an option by the CLI, not as a session.
+ */
+const SESSION_NAME = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
+
+/** The name of a session, when the CLI can take it. */
+export function chatgptSessionName(session: string): string | undefined {
+  return SESSION_NAME.test(session) ? session : undefined;
+}
+
+/**
+ * The session of a request.
+ *
+ * `undefined` when the request asks for no session (the CLI uses its shared
+ * one), `null` when the name is not one the CLI can take.
+ */
+function sessionOf(request: BackendRequest): string | null | undefined {
+  const session = request.chatgptSession;
+  if (session === undefined) return undefined;
+  return chatgptSessionName(session) ?? null;
+}
+
+/** Whether a file can be read — the schema of a request is checked before the turn. */
+async function isReadableFile(filePath: string): Promise<boolean> {
+  try {
+    await access(filePath, constants.R_OK);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 /** What the ChatGPT backend of `chatgpt-use` supports. */
 export const CHATGPT_USE_CAPABILITIES: BackendCapabilities = Object.freeze({
   attachments: true,
@@ -70,6 +117,44 @@ export const CHATGPT_USE_CAPABILITIES: BackendCapabilities = Object.freeze({
   maxConcurrentRequests: 1,
 });
 
+/** The model a ChatGPT chat uses when nothing else is asked for. */
+export const CHATGPT_DEFAULT_MODEL = 'Pro';
+
+/**
+ * The timeout of a ChatGPT turn when nothing else is asked for.
+ *
+ * Pro and Thinking need minutes, not seconds: a full PR review takes
+ * ~11 min, and a shorter budget cuts the answer off mid-stream.
+ */
+export const CHATGPT_DEFAULT_TIMEOUT_MS = 30 * 60 * 1000;
+
+/**
+ * The timeout of the cancel of a request.
+ *
+ * The cancel is a request of its own, and it is bounded: the queue waits for
+ * it before it reports the outcome of the aborted request, so a cancel that
+ * never answers would keep the process alive forever.
+ */
+export const CHATGPT_CANCEL_TIMEOUT_MS = 30 * 1000;
+
+/**
+ * The timeout of the receipt of a request.
+ *
+ * `status` reads a file of the CLI: it is a short call, and a call that never
+ * answers would keep the process alive for nothing.
+ */
+export const CHATGPT_STATUS_TIMEOUT_MS = 30 * 1000;
+
+/**
+ * The whole bound of a turn of ChatGPT.
+ *
+ * The CLI has its own timeout for the turn; the bound of the process is that
+ * timeout plus a minute for the parts around it (opening the browser).
+ */
+function turnTimeout(timeoutMs: number | undefined): number | undefined {
+  return timeoutMs ? timeoutMs + 60_000 : undefined;
+}
+
 /** The resolved ChatGPT Project destination. */
 export interface ResolvedChatgptProject {
   /** The project name as the CLI accepts it. */
@@ -78,26 +163,12 @@ export interface ResolvedChatgptProject {
   id: string;
 }
 
-/** Verifies that a newly created conversation landed in the configured project. */
-export type ProjectMembershipVerifier = (
-  conversationId: string,
-  project: ResolvedChatgptProject,
-) => Promise<BackendFailure | undefined>;
-
 /** The options of the backend. */
 export interface ChatgptUseBackendOptions {
   /** The command of the CLI — the one on the PATH by default. */
   command?: string;
   /** The runner of the processes — the real one by default. */
   runner?: ProcessRunner;
-  /**
-   * Verifies that a newly created conversation is in the configured project.
-   *
-   * The default reads the project page through a browser and checks the
-   * project's Chats list — the primary membership signal from
-   * `docs/chatgpt-projects.md`. Tests inject a fake.
-   */
-  verifyProjectMembership?: ProjectMembershipVerifier;
   /** The `projects.json` of `chatgpt-use` — the name → id map. */
   projectsPath?: string;
   /**
@@ -240,7 +311,6 @@ export function createChatgptUseBackend(options: ChatgptUseBackendOptions = {}):
   const command = options.command ?? CHATGPT_USE_BACKEND_NAME;
   const runner = options.runner ?? nodeProcessRunner;
   const projectsPath = options.projectsPath ?? chatgptUseProjectsPath();
-  const verifyMembership = options.verifyProjectMembership ?? verifyChatgptProjectMembership;
   const capacity = CHATGPT_USE_CAPABILITIES.maxConcurrentRequests ?? 1;
   // Session boundary: the ChatGPT account, not the command. The account runs
   // one turn at a time, so two backend instances in one process that drive one
@@ -256,22 +326,27 @@ export function createChatgptUseBackend(options: ChatgptUseBackendOptions = {}):
     queue.enqueue(request, task, {
       onActiveAbort: () => {
         // Best-effort: chatgpt-use supports cancellation; the running CLI may
-        // also observe it. We never blindly retry unknown submissions.
-        const session =
-          request.chatgptSession !== undefined
-            ? (() => {
-                try {
-                  return safeCliValue('chatgptSession', request.chatgptSession);
-                } catch {
-                  return undefined;
-                }
-              })()
-            : undefined;
-        void run([
-          'cancel',
-          effectiveId(request.requestId),
-          ...(session ? ['--session', session] : []),
-        ]).catch(() => undefined);
+        // also observe it. We never blindly retry unknown submissions. The
+        // session of the request is kept — the conversation lives there.
+        // The promise is returned: the queue waits for the cancel before it
+        // reports the outcome, so the process may not leave while the cancel
+        // of the external CLI is still running.
+        const session = sessionOf(request);
+        return run(
+          [
+            'cancel',
+            effectiveId(request.requestId),
+            // The cancel waits for the window instead of refusing it: the
+            // abort kills the process of the request first, and the cancel
+            // needs that window to stop the generation behind it.
+            '--busy',
+            'wait',
+            ...(session ? ['--session', session] : []),
+          ],
+          { timeoutMs: CHATGPT_CANCEL_TIMEOUT_MS },
+        )
+          .then(() => undefined)
+          .catch(() => undefined);
       },
     });
 
@@ -280,12 +355,18 @@ export function createChatgptUseBackend(options: ChatgptUseBackendOptions = {}):
    *
    * `started` is false when the CLI could not be started at all — it is not
    * installed, or it cannot be executed.
+   *
+   * `timeoutMs` is the whole bound of the process: the runner kills the
+   * process when it is over.
    */
   const run = async (
     args: string[],
-    timeoutMs?: number,
-    input?: string,
-    signal?: AbortSignal,
+    options: {
+      /** The whole bound of the process. */
+      timeoutMs?: number;
+      input?: string;
+      signal?: AbortSignal;
+    } = {},
   ): Promise<{
     stdout: string;
     stderr: string;
@@ -293,14 +374,14 @@ export function createChatgptUseBackend(options: ChatgptUseBackendOptions = {}):
     started: boolean;
     exitCode: number | null;
     cancelled?: boolean;
+    /** The output of the CLI was cut off — it is not a whole answer. */
+    truncated?: boolean;
   }> => {
     try {
       const result = await runner.run(command, args, {
-        // The CLI has its own timeout for the turn; this one is the backstop
-        // for the parts around it (opening the browser).
-        ...(timeoutMs ? { timeoutMs: timeoutMs + 60_000 } : {}),
-        ...(input !== undefined ? { input } : {}),
-        ...(signal ? { signal } : {}),
+        ...(options.timeoutMs ? { timeoutMs: options.timeoutMs } : {}),
+        ...(options.input !== undefined ? { input: options.input } : {}),
+        ...(options.signal ? { signal: options.signal } : {}),
       });
       return {
         stdout: result.stdout,
@@ -309,6 +390,7 @@ export function createChatgptUseBackend(options: ChatgptUseBackendOptions = {}):
         exitCode: result.code,
         started: true,
         ...(result.cancelled ? { cancelled: true } : {}),
+        ...(result.truncated ? { truncated: true } : {}),
       };
     } catch (error) {
       return {
@@ -340,7 +422,7 @@ export function createChatgptUseBackend(options: ChatgptUseBackendOptions = {}):
   const versionText = async (): Promise<string | null> => {
     if (versionCache.promise) return versionCache.promise;
     const pending = (async () => {
-      const result = await run(['--version'], 15_000);
+      const result = await run(['--version'], { timeoutMs: 15_000 });
       if (!inspected(result)) return null;
       const text = `${result.stdout}\n${result.stderr}`.trim();
       return text === '' ? null : text;
@@ -391,7 +473,7 @@ export function createChatgptUseBackend(options: ChatgptUseBackendOptions = {}):
     const cached = helpCache.get(subcommand);
     if (cached) return cached;
     const pending = (async () => {
-      const result = await run([subcommand, '--help'], 15_000);
+      const result = await run([subcommand, '--help'], { timeoutMs: 15_000 });
       if (!inspected(result)) return null;
       const text = `${result.stdout}\n${result.stderr}`;
       return text.trim() === '' ? null : text;
@@ -492,7 +574,11 @@ export function createChatgptUseBackend(options: ChatgptUseBackendOptions = {}):
         ...(conversationId ? { conversationId } : {}),
       };
     }
-    const kind = typeof error.kind === 'string' ? error.kind : '';
+    const named = typeof error.kind === 'string' ? error.kind : '';
+    // The status of the envelope is the fallback of the kind: a failure of
+    // `--output-schema` arrives as a status (`schema_violation`,
+    // `unparseable`, `schema_error`).
+    const kind = named !== '' ? named : typeof envelope.status === 'string' ? envelope.status : '';
     const mapped = FAILURE_KIND_OF[kind] ?? 'invalid_output';
     const reported = submissionOf(error.submitted);
     const message =
@@ -531,6 +617,24 @@ export function createChatgptUseBackend(options: ChatgptUseBackendOptions = {}):
     };
   };
 
+  /**
+   * The text of an answer.
+   *
+   * Without a schema the CLI answers with the text of the reply. With a
+   * schema it answers with the validated value itself — the text of the run
+   * is the JSON of that value. A value is never scraped out of free text.
+   */
+  const textOf = (result: unknown, structured: boolean): string | undefined => {
+    if (structured) {
+      // A value of the schema may be `null` — it is a value, not an empty
+      // answer. Only a missing result is no result.
+      if (result === undefined) return undefined;
+      return JSON.stringify(result);
+    }
+    if (isRecord(result) && typeof result.text === 'string') return result.text;
+    return undefined;
+  };
+
   /** The answer of a completed envelope. */
   const responseOf = async (
     envelope: Envelope,
@@ -545,8 +649,8 @@ export function createChatgptUseBackend(options: ChatgptUseBackendOptions = {}):
     // keys are accepted defensively for forward compatibility. When the
     // upstream-validated value arrives as a JSON string, decode it as
     // structured data; do not scrape/repair free-form markdown or prose.
-    if (request.outputSchema) {
-      const contract = await schemaContractOf(request.outputSchema);
+    if (request.outputSchemaPath) {
+      const contract = await schemaContractOf(request.outputSchemaPath);
       const raw = validatedValueOf(envelope.result, contract);
       if (raw === undefined) {
         return {
@@ -603,7 +707,7 @@ export function createChatgptUseBackend(options: ChatgptUseBackendOptions = {}):
       };
     }
 
-    const text = result?.text;
+    const text = textOf(result, false);
     const hasText = typeof text === 'string' && text.trim() !== '';
     const structured = hasResultRecord ? (result as Record<string, unknown>).structured : undefined;
     const hasStructured = structured !== undefined;
@@ -776,32 +880,47 @@ export function createChatgptUseBackend(options: ChatgptUseBackendOptions = {}):
         },
       };
     }
+    // The session and the schema are checked before the CLI is started: a
+    // mistake of the caller must not cost a turn of the model.
+    const session = sessionOf(request);
+    if (session === null) {
+      return {
+        ok: false,
+        failure: {
+          kind: 'rejected',
+          message: `The ChatGPT session '${request.chatgptSession}' is not a usable session name — it must start with a letter or a digit and hold only letters, digits, dots, dashes and underscores.`,
+          submission: 'not_submitted',
+        },
+      };
+    }
+    let schema = request.outputSchemaPath;
+    if (schema !== undefined) {
+      try {
+        schema = safeCliValue('outputSchemaPath', schema);
+      } catch (error) {
+        return rejected(error instanceof Error ? error.message : String(error));
+      }
+      if (!(await isReadableFile(schema))) {
+        return {
+          ok: false,
+          failure: {
+            kind: 'rejected',
+            message: `The JSON Schema '${schema}' cannot be read — the CLI would refuse the request anyway.`,
+            submission: 'not_submitted',
+          },
+        };
+      }
+    }
     let project: ResolvedChatgptProject | undefined;
     if (request.chatgptProject) {
       const resolved = await resolveChatgptProject(request.chatgptProject, projectsPath);
       if (!resolved.ok) return { ok: false, failure: resolved.failure };
       project = resolved.value;
     }
-    let session: string | undefined;
-    if (request.chatgptSession !== undefined) {
-      try {
-        session = safeCliValue('chatgptSession', request.chatgptSession);
-      } catch (error) {
-        return rejected(error instanceof Error ? error.message : String(error));
-      }
-    }
-    let outputSchema: string | undefined;
-    if (request.outputSchema !== undefined) {
-      try {
-        outputSchema = safeCliValue('outputSchema', request.outputSchema);
-      } catch (error) {
-        return rejected(error instanceof Error ? error.message : String(error));
-      }
-    }
     const id = effectiveId(request.requestId);
     const requiredFlags = [
       ...(session ? ['--session'] : []),
-      ...(outputSchema ? ['--output-schema'] : []),
+      ...(schema ? ['--output-schema'] : []),
     ];
     const compat = await ensureFlagsSupported('ask', requiredFlags);
     if (compat) return { ok: false, failure: compat };
@@ -809,6 +928,19 @@ export function createChatgptUseBackend(options: ChatgptUseBackendOptions = {}):
     // through the stdin of the CLI: the kernel refuses a bigger argument
     // with `E2BIG` before the CLI sees it.
     const throughStdin = Buffer.byteLength(request.prompt) > MAX_ARGUMENT_BYTES;
+    if (throughStdin && Buffer.byteLength(request.prompt) > MAX_STDIN_BYTES) {
+      // The CLI reads at most 512 KiB from its stdin and refuses anything
+      // bigger before it sends it: the request is refused here, with the
+      // reason, instead of being sent to fail as a broken answer.
+      return {
+        ok: false,
+        failure: {
+          kind: 'rejected',
+          message: `The prompt is ${Buffer.byteLength(request.prompt)} bytes — chatgpt-use reads at most 512 KiB (${MAX_STDIN_BYTES} bytes) from its stdin, and a bigger prompt is refused before anything is sent.`,
+          submission: 'not_submitted',
+        },
+      };
+    }
     const args = [
       'ask',
       '--json',
@@ -823,10 +955,10 @@ export function createChatgptUseBackend(options: ChatgptUseBackendOptions = {}):
       // The prompt is an argument: the stdin is never read as a context. A
       // prompt that is too big for an argument is read from the stdin.
       ...(throughStdin ? ['--stdin'] : ['--no-stdin']),
+      ...(session ? ['--session', session] : []),
+      ...(schema ? ['--output-schema', schema] : []),
       ...(request.model ? ['--model', modelArg(request.model)] : []),
       ...(project ? ['--project', project.name] : []),
-      ...(session ? ['--session', session] : []),
-      ...(outputSchema ? ['--output-schema', outputSchema] : []),
       ...(request.timeoutMs ? ['--timeout', String(Math.ceil(request.timeoutMs / 1000))] : []),
       ...attachmentArgs(request.attachments ?? []),
       // The prompt is a positional argument: `--` keeps a prompt that starts
@@ -834,12 +966,11 @@ export function createChatgptUseBackend(options: ChatgptUseBackendOptions = {}):
       '--',
       throughStdin ? CONTEXT_PROMPT : request.prompt,
     ];
-    const result = await run(
-      args,
-      request.timeoutMs,
-      throughStdin ? request.prompt : undefined,
-      request.signal,
-    );
+    const result = await run(args, {
+      timeoutMs: turnTimeout(request.timeoutMs),
+      ...(throughStdin ? { input: request.prompt } : {}),
+      ...(request.signal ? { signal: request.signal } : {}),
+    });
     if (!result.started) {
       return { ok: false, failure: { ...UNAVAILABLE, message: result.stderr } };
     }
@@ -860,6 +991,18 @@ export function createChatgptUseBackend(options: ChatgptUseBackendOptions = {}):
           kind: 'unknown_submission',
           message: 'chatgpt-use did not finish in time — the request may have reached ChatGPT.',
           submission: 'unknown',
+        },
+      };
+    }
+    // A cut output is not a whole envelope: the answer that was cut off may
+    // be half of one, and a half of an envelope is no answer.
+    if (result.truncated) {
+      return {
+        ok: false,
+        failure: {
+          kind: 'invalid_output',
+          message: 'The answer of chatgpt-use was cut off — it is not a whole envelope.',
+          submission: 'submitted',
         },
       };
     }
@@ -875,32 +1018,43 @@ export function createChatgptUseBackend(options: ChatgptUseBackendOptions = {}):
       };
     }
     const outcome = await outcomeOf(envelope, request, id);
-    if (project) return verifyProjectMembership(outcome, project, verifyMembership);
     return outcome;
   };
 
   const resume = async (request: BackendRequest): Promise<BackendOutcome<BackendResponse>> => {
     const id = effectiveId(request.requestId);
-    let session: string | undefined;
-    if (request.chatgptSession !== undefined) {
+    // A resume waits for the reply of the request in the session it was sent
+    // in: the session and the schema of the request are kept.
+    const session = sessionOf(request);
+    if (session === null) {
+      return {
+        ok: false,
+        failure: {
+          kind: 'rejected',
+          message: `The ChatGPT session '${request.chatgptSession}' is not a usable session name — it must start with a letter or a digit and hold only letters, digits, dots, dashes and underscores.`,
+          submission: 'not_submitted',
+        },
+      };
+    }
+    let schema = request.outputSchemaPath;
+    if (schema !== undefined) {
       try {
-        session = safeCliValue('chatgptSession', request.chatgptSession);
+        schema = safeCliValue('outputSchemaPath', schema);
       } catch (error) {
         return rejected(error instanceof Error ? error.message : String(error));
       }
-    }
-    let outputSchema: string | undefined;
-    if (request.outputSchema !== undefined) {
-      try {
-        outputSchema = safeCliValue('outputSchema', request.outputSchema);
-      } catch (error) {
-        return rejected(error instanceof Error ? error.message : String(error));
+      if (!(await isReadableFile(schema))) {
+        return {
+          ok: false,
+          failure: {
+            kind: 'rejected',
+            message: `The JSON Schema '${schema}' cannot be read — the CLI would refuse the request anyway.`,
+            submission: 'not_submitted',
+          },
+        };
       }
     }
-    const resumeFlags = [
-      ...(session ? ['--session'] : []),
-      ...(outputSchema ? ['--output-schema'] : []),
-    ];
+    const resumeFlags = [...(session ? ['--session'] : []), ...(schema ? ['--output-schema'] : [])];
     const compat = await ensureFlagsSupported('resume', resumeFlags);
     if (compat) return { ok: false, failure: compat };
     // `resume` waits for the reply of the request on the server — the prompt
@@ -913,13 +1067,14 @@ export function createChatgptUseBackend(options: ChatgptUseBackendOptions = {}):
         '--busy',
         'fail',
         ...(session ? ['--session', session] : []),
-        ...(outputSchema ? ['--output-schema', outputSchema] : []),
+        ...(schema ? ['--output-schema', schema] : []),
         ...(request.model ? ['--model', modelArg(request.model)] : []),
         ...(request.timeoutMs ? ['--timeout', String(Math.ceil(request.timeoutMs / 1000))] : []),
       ],
-      request.timeoutMs,
-      undefined,
-      request.signal,
+      {
+        timeoutMs: turnTimeout(request.timeoutMs),
+        ...(request.signal ? { signal: request.signal } : {}),
+      },
     );
     if (!result.started) {
       return { ok: false, failure: { ...UNAVAILABLE, message: result.stderr } };
@@ -941,6 +1096,18 @@ export function createChatgptUseBackend(options: ChatgptUseBackendOptions = {}):
           kind: 'unknown_submission',
           message: 'chatgpt-use did not finish in time — the request may have reached ChatGPT.',
           submission: 'unknown',
+        },
+      };
+    }
+    // A cut output is not a whole envelope: the answer that was cut off may
+    // be half of one, and a half of an envelope is no answer.
+    if (result.truncated) {
+      return {
+        ok: false,
+        failure: {
+          kind: 'invalid_output',
+          message: 'The answer of chatgpt-use was cut off — it is not a whole envelope.',
+          submission: 'submitted',
         },
       };
     }
@@ -980,8 +1147,10 @@ export function createChatgptUseBackend(options: ChatgptUseBackendOptions = {}):
 
     status: async (requestId: string): Promise<BackendStatus> => {
       const id = effectiveId(requestId);
-      const result = await run(['status', id]);
+      const result = await run(['status', id], { timeoutMs: CHATGPT_STATUS_TIMEOUT_MS });
       if (!result.started) return { requestId, submission: 'unknown' };
+      // A cut receipt is not a whole receipt: what it says is unknown.
+      if (result.truncated) return { requestId, submission: 'unknown' };
       const receipt = parseJson(result.stdout);
       if (!receipt) {
         // No receipt: the request was never submitted by this backend.
@@ -1012,24 +1181,54 @@ export function createChatgptUseBackend(options: ChatgptUseBackendOptions = {}):
 
     cancel: async (
       requestId: string,
-      options?: { chatgptSession?: string },
+      request?: BackendRequest,
     ): Promise<BackendOutcome<{ cancelled: boolean }>> => {
       const id = effectiveId(requestId);
-      let session: string | undefined;
-      if (options?.chatgptSession !== undefined) {
-        try {
-          session = safeCliValue('chatgptSession', options.chatgptSession);
-        } catch (error) {
-          return rejected(error instanceof Error ? error.message : String(error));
-        }
-      }
+      // The cancel looks for the conversation of the request: it needs the
+      // session the request was sent in.
+      const session = request ? sessionOf(request) : undefined;
       if (session) {
         const compat = await ensureFlagsSupported('cancel', ['--session']);
         if (compat) return { ok: false, failure: compat };
       }
-      const result = await run(['cancel', id, ...(session ? ['--session', session] : [])]);
+      const result = await run(
+        [
+          'cancel',
+          id,
+          // The cancel waits for the window instead of refusing it: it needs
+          // that window to stop the generation behind the request.
+          '--busy',
+          'wait',
+          ...(session ? ['--session', session] : []),
+        ],
+        { timeoutMs: CHATGPT_CANCEL_TIMEOUT_MS },
+      );
       if (!result.started) {
         return { ok: false, failure: { ...UNAVAILABLE, message: result.stderr } };
+      }
+      // A cancel that hangs is a cancel that did not happen: the answer of the
+      // CLI is unknown, and the request may still be alive.
+      if (result.timedOut) {
+        return {
+          ok: false,
+          failure: {
+            kind: 'timeout',
+            message: `chatgpt-use did not cancel the request '${id}' within ${CHATGPT_CANCEL_TIMEOUT_MS} ms.`,
+            submission: 'submitted',
+          },
+        };
+      }
+      // A cut output is not a whole envelope: the cancel that was cut off
+      // says nothing about the request.
+      if (result.truncated) {
+        return {
+          ok: false,
+          failure: {
+            kind: 'invalid_output',
+            message: 'The answer of chatgpt-use was cut off — it is not a whole envelope.',
+            submission: 'unknown',
+          },
+        };
       }
       const envelope = parseJson(result.stdout);
       if (!envelope) {
@@ -1146,212 +1345,6 @@ export async function resolveChatgptProject(
     };
   }
   return { ok: true, value: { name: trimmed, id } };
-}
-
-/**
- * The primary membership signal: the conversation is in the project's own Chats
- * list after a reload. A bare `/c/<id>` redirect is corroboration only and is
- * not enough on its own (docs/chatgpt-projects.md).
- *
- * This verifier opens the project page in a 10x-chat browser session. The
- * chatgpt-use CLI that created the conversation runs in its own browser, so
- * both profiles must be logged into the same ChatGPT account for this check to
- * observe the project list.
- */
-export async function verifyChatgptProjectMembership(
-  conversationId: string,
-  project: ResolvedChatgptProject,
-): Promise<BackendFailure | undefined> {
-  const { launchBrowser } = await import('../browser/index.js');
-  const { getProvider } = await import('../providers/index.js');
-  const projectUrl = `https://chatgpt.com/g/${project.id}/project`;
-  let browser: Awaited<ReturnType<typeof launchBrowser>> | undefined;
-  try {
-    browser = await launchBrowser({
-      provider: 'chatgpt',
-      url: projectUrl,
-      operation: 'chat',
-    });
-    await browser.page
-      .goto(projectUrl, { waitUntil: 'domcontentloaded', timeout: 30_000 })
-      .catch(() => {});
-
-    const provider = getProvider('chatgpt');
-    let loggedIn = false;
-    try {
-      loggedIn = await provider.actions.isLoggedIn(browser.page);
-    } catch (error) {
-      return {
-        kind: 'unavailable',
-        message:
-          `Could not verify ChatGPT Project "${project.name}" (${project.id}) membership for conversation ${conversationId}: ` +
-          `${error instanceof Error ? error.message : String(error)}. ` +
-          'Membership verification reads the project page through the 10x-chat browser profile; run `10x-chat login chatgpt` for that profile and ensure it uses the same ChatGPT account as chatgpt-use.',
-        submission: 'submitted',
-      };
-    }
-    if (!loggedIn) {
-      return {
-        kind: 'unavailable',
-        message:
-          `Cannot verify ChatGPT Project "${project.name}" (${project.id}) membership: the 10x-chat browser profile is not logged into ChatGPT. ` +
-          'Run `10x-chat login chatgpt` and ensure it uses the same ChatGPT account as chatgpt-use, then retry.',
-        submission: 'submitted',
-      };
-    }
-
-    // The project page paints a generic shell before the Chats list settles.
-    await browser.page.waitForTimeout(2_000);
-
-    // One reload: the primary membership signal is the project Chats list after
-    // reload (docs/chatgpt-projects.md). The initial check alone is not enough.
-    await browser.page.reload({ waitUntil: 'domcontentloaded', timeout: 30_000 }).catch(() => {});
-    await browser.page.waitForTimeout(2_000);
-    const inListAfterReload = await projectChatsListContains(browser.page, conversationId);
-    if (inListAfterReload) return undefined;
-
-    return {
-      kind: 'invalid_output',
-      message:
-        `The conversation ${conversationId} was not found in the Chats list of ChatGPT Project "${project.name}" ` +
-        `(${project.id}) after reload. The project destination could not be verified; the conversation may be outside the project. ` +
-        'Membership verification reads the project page through the 10x-chat browser profile, so that profile must be logged into the same ChatGPT account as chatgpt-use.',
-      submission: 'submitted',
-    };
-  } catch (error) {
-    return {
-      kind: 'unavailable',
-      message:
-        `Could not verify that conversation ${conversationId} landed in ChatGPT Project "${project.name}" (${project.id}): ` +
-        `${error instanceof Error ? error.message : String(error)}. ` +
-        'Membership verification reads the project page through the 10x-chat browser profile, so that profile must be logged into the same ChatGPT account as chatgpt-use.',
-      submission: 'submitted',
-    };
-  } finally {
-    await browser?.close().catch(() => {});
-  }
-}
-
-/**
- * True when `href` is a conversation URL for `conversationId`.
- *
- * The project page carries `/c/<id>` anchors in its Chats list and in global
- * navigation. This helper is the shared href matcher used by the DOM predicate.
- */
-export function conversationHrefMatches(
-  href: string,
-  conversationId: string,
-  origin: string,
-): boolean {
-  const needle = `/c/${conversationId}`;
-  const hasBoundary = (path: string, index: number): boolean => {
-    const next = path[index + needle.length];
-    return next === undefined || next === '/' || next === '?' || next === '#';
-  };
-  try {
-    const url = new URL(href, origin);
-    const index = url.pathname.indexOf(needle);
-    return index >= 0 && hasBoundary(url.pathname, index);
-  } catch {
-    const index = href.indexOf(needle);
-    return index >= 0 && hasBoundary(href, index);
-  }
-}
-
-/**
- * DOM predicate for project Chats list membership.
- *
- * The project's own Chats list is the primary signal. Global navigation anchors
- * (sidebar/nav/aside) can also link to conversations and must be ignored
- * (docs/chatgpt-projects.md: 61 anchors in document, 50 in the project list).
- *
- * Kept as a pure function so it can be unit-tested without a browser. The real
- * verifier calls it inside `page.evaluate`.
- */
-export function isProjectChatsListAnchor(
-  anchor: { href: string; insideGlobalNav: boolean },
-  conversationId: string,
-  origin: string,
-): boolean {
-  if (anchor.insideGlobalNav) return false;
-  return conversationHrefMatches(anchor.href, conversationId, origin);
-}
-
-/**
- * The in-browser predicate used by the default verifier.
- *
- * The project's own Chats list is the primary signal
- * (docs/chatgpt-projects.md). Global navigation/sidebar anchors are not evidence.
- * We scope to main content and exclude nav/sidebar/aside/header so a conversation
- * link elsewhere on the page cannot satisfy membership by accident.
- *
- * Self-contained: `page.evaluate` serializes this function, so it must not
- * reference module-scope helpers.
- */
-export function projectChatsListDomPredicate(conversationId: string): boolean {
-  const needle = `/c/${conversationId}`;
-  const hrefMatches = (href: string): boolean => {
-    const hasBoundary = (path: string, index: number): boolean => {
-      const next = path[index + needle.length];
-      return next === undefined || next === '/' || next === '?' || next === '#';
-    };
-    try {
-      const url = new URL(href, window.location.origin);
-      const index = url.pathname.indexOf(needle);
-      return index >= 0 && hasBoundary(url.pathname, index);
-    } catch {
-      const index = href.indexOf(needle);
-      return index >= 0 && hasBoundary(href, index);
-    }
-  };
-  const roots = Array.from(document.querySelectorAll('main, [role="main"]')) as HTMLElement[];
-  const anchors =
-    roots.length > 0
-      ? roots.flatMap(
-          (root) => Array.from(root.querySelectorAll('a[href*="/c/"]')) as HTMLAnchorElement[],
-        )
-      : (Array.from(document.querySelectorAll('a[href*="/c/"]')) as HTMLAnchorElement[]);
-  return anchors.some((a) => {
-    if (a.closest('nav, [data-testid*="sidebar"], aside, header, [role="navigation"]'))
-      return false;
-    return hrefMatches(a.href);
-  });
-}
-
-/**
- * Whether the project's Chats list contains the conversation.
- *
- * The project page's own list is the primary membership signal. Sidebar/global
- * `/c/<id>` links are not evidence (docs/chatgpt-projects.md), so anchors inside
- * nav/sidebar containers are ignored.
- */
-async function projectChatsListContains(
-  page: Awaited<ReturnType<typeof import('../browser/index.js').launchBrowser>>['page'],
-  conversationId: string,
-): Promise<boolean> {
-  return page.evaluate(projectChatsListDomPredicate, conversationId);
-}
-
-async function verifyProjectMembership(
-  outcome: BackendOutcome<BackendResponse>,
-  project: ResolvedChatgptProject,
-  verify: ProjectMembershipVerifier = verifyChatgptProjectMembership,
-): Promise<BackendOutcome<BackendResponse>> {
-  if (!outcome.ok) return outcome;
-  const conversationId = outcome.value.conversationId;
-  if (!conversationId) {
-    return {
-      ok: false,
-      failure: {
-        kind: 'invalid_output',
-        message: `chatgpt-use answered without a conversation id, so membership in ChatGPT Project "${project.name}" (${project.id}) cannot be verified.`,
-        submission: 'submitted',
-      },
-    };
-  }
-  const failure = await verify(conversationId, project);
-  if (!failure) return outcome;
-  return { ok: false, failure };
 }
 
 /**

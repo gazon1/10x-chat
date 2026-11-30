@@ -7,7 +7,7 @@ Issues should say. The output is a plan and independent Issue drafts, not code: 
 
 **Division of labour.** The coding agent (you) reads the source, inspects the target repository,
 decides, plans and publishes. 10x-chat supplies the models when a second reading helps. No new
-command, no state machine, no storage: the stages run in one conversation and the artifacts are
+command, no state machine, no storage: the stages run as separate chats and the artifacts are
 Markdown files.
 
 **Manually guided.** The user reviews each stage and may correct, reject, pause or resume. Nothing is
@@ -42,9 +42,9 @@ published without an explicit approval of that draft.
 
 Input: one or more URLs, articles, proposals or other external material.
 
-- Read the source directly when possible. Use `10x-chat research` or `10x-chat knowledge` only when
-  they materially improve coverage of a source that is long or hard to reach — neither is required,
-  and neither is a dependency of this playbook.
+- Read the source directly when possible. Use `10x-chat knowledge` (or the research mode of
+  `chatgpt-use`) only when it materially improves coverage of a source that is long or hard to
+  reach — neither is required, and neither is a dependency of this playbook.
 - If direct access fails, report the limitation and say what is missing. A URL-to-Markdown extractor
   (Jina Reader and the like) may be tried as a fallback when it is available; it is never a required
   step.
@@ -58,7 +58,7 @@ Output `source-analysis.md`:
 # Source analysis — <title>
 - Source: <URL / citation> — read at <UTC timestamp>
 - Access: complete | partial (<what is missing>) | unavailable
-- Read with: direct | research | knowledge | extractor fallback
+- Read with: direct | knowledge | research mode | extractor fallback
 
 ## Summary
 <what the source claims, in a few sentences>

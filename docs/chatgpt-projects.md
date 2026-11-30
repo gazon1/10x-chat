@@ -1,5 +1,19 @@
 # ChatGPT Projects: creating a conversation inside a project
 
+> **Status: an investigation record, kept for the facts it measured.** The
+> browser path it describes is gone — the browser runtime of 10x-chat was
+> removed ([docs/external-clis.md](external-clis.md)), so the "browser UI
+> flow" below is no longer a path the product takes. 10x-chat files the
+> conversation with `--project` and does **not** verify the membership at
+> runtime: the receipt and the ledger of `chatgpt-use` record no project. The
+> filing itself is observable: the URL of the tab of the session names the
+> project of the conversation (`/g/g-p-<id>/c/<conversation>`), and the live
+> scenario of `tests/e2e/chatgpt-use.e2e.ts` proves it against a real
+> ChatGPT, with the plain chat of the same CLI as the contrast. The guard that
+> is left is the resolution of the name against `~/.chatgpt-use/projects.json`
+> before the CLI runs: an unknown name is refused, so no project is created by
+> accident.
+
 The investigation [#76](https://github.com/gazon1/10x-chat/issues/76) asked for
 before any Project routing is built: can 10x-chat reliably create a **new
 conversation inside an existing, user-created ChatGPT Project**, and which
@@ -38,9 +52,11 @@ CLI reaches for private endpoints on two paths.
 
 **The projection already happens for 10x-chat itself.** `10x-chat review` runs on
 this backend by default (`--backend` defaults to `chatgpt-use` in
-`src/cli/review.ts`), and the adapter (`src/backend/chatgpt-use.ts`, the `ask`
-argument list) never passes `--project`. What the CLI does with an omitted flag
-was measured directly, not assumed:
+`src/cli/review.ts`). When `chatgptProject` is configured in
+`~/.10x-chat/config.json`, the adapter (`src/backend/chatgpt-use.ts`) passes
+`--project <name>` — the name is resolved against `projects.json` first, so an
+unknown name is refused instead of creating a project. What the CLI does with an
+omitted flag was measured directly, not assumed:
 
 ```console
 $ chatgpt-use ask --request-id probe-default-... "Reply with exactly: DEFAULT-PROJECT-CHECK"
@@ -120,6 +136,13 @@ segment, and the project page did not list it. The button opens the composer, no
 the project. Use the project page, not that button.
 
 ## The membership signal
+
+> 10x-chat does **not** read the list of the project any more: it needs a page
+> of ChatGPT, and the page belongs to `chatgpt-use`. The signal that is left
+> is the **URL of the tab** of the session — the redirect this section
+> documents, read from the browser instead of from a page. The section is kept
+> because it documents what the signal was, and because a future backend that
+> can prove the membership in the list would use exactly it.
 
 Issue #76 warns that a URL shape alone is not proof, and requires confirming the
 conversation after a reload. So membership rests on **two observations of the same

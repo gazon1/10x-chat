@@ -15,16 +15,9 @@ const { fakeBackendAsk, loadConfigMock, buildBundleMock, resolveAttachPathsMock 
 
 vi.mock('../src/config.js', () => ({ loadConfig: loadConfigMock }));
 vi.mock('../src/core/bundle.js', () => ({ buildBundle: buildBundleMock }));
-vi.mock('../src/core/conversations.js', () => ({
-  getStoredConversation: vi.fn(async () => undefined),
-  resolveConversationContext: vi.fn(async () => ({ cwd: '/tmp', branch: 'main', repo: 'repo' })),
-}));
 vi.mock('../src/core/files.js', () => ({ resolveAttachPaths: resolveAttachPathsMock }));
 vi.mock('../src/core/model.js', () => ({ chatModel: () => undefined }));
 vi.mock('../src/paths.js', () => ({ getSessionDir: () => '/tmp/session-dir' }));
-vi.mock('../src/providers/index.js', () => ({
-  getProvider: () => ({ config: { defaultModel: undefined } }),
-}));
 vi.mock('../src/session/index.js', () => ({
   createSession: vi.fn(async () => ({ id: 'session-1' })),
   saveBundle: vi.fn(async () => undefined),
@@ -110,7 +103,6 @@ describe('runBackendChat chatgptProject', () => {
     const backend = createChatgptUseBackend({
       runner,
       projectsPath,
-      verifyProjectMembership: async () => undefined,
     });
 
     const result = await runBackendChat({ prompt: 'hello', provider: 'chatgpt' }, backend);

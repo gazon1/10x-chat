@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { mkdir, readdir, readFile, rename, rm, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { getSessionDir, getSessionsDir } from '../paths.js';
-import { isLegacyProviderName, isValidProvider } from '../providers/index.js';
+import { isLegacyProviderName, isValidProvider } from '../provider-name.js';
 import type { ProviderName, SessionMeta, SessionResult, SessionStatus } from '../types.js';
 
 const SESSION_STATUSES: readonly SessionStatus[] = [

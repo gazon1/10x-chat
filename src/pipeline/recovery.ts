@@ -27,7 +27,7 @@ export interface RecoveryRequest {
   /** The ChatGPT session of the run, when it had one. */
   chatgptSession?: string;
   /** The path of the schema the request asked for. */
-  outputSchema: string;
+  outputSchemaPath: string;
 }
 
 /**
@@ -66,6 +66,6 @@ export async function recoveryRequestOf(
   return {
     requestId: step.requestId,
     ...(run.chatgptSession ? { chatgptSession: run.chatgptSession } : {}),
-    outputSchema: await schemaPathFor(step.stage),
+    outputSchemaPath: await schemaPathFor(step.stage),
   };
 }

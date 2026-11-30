@@ -19,8 +19,14 @@ export interface RequestQueue {
     request: BackendRequest,
     task: () => Promise<BackendOutcome<T>>,
     options?: {
-      /** Best-effort backend cancellation when an active request is aborted. */
-      onActiveAbort?: () => void;
+      /**
+       * Best-effort backend cancellation when an active request is aborted.
+       *
+       * The queue waits for the promise it returns before it reports the
+       * outcome of the request: a cancel that is still running when the
+       * caller leaves would leave the request of the external CLI alive.
+       */
+      onActiveAbort?: () => void | Promise<void>;
     },
   ): Promise<BackendOutcome<T>>;
   /** Requests currently running. */
@@ -149,9 +155,14 @@ export function createRequestQueue(capacity = 1): RequestQueue {
           return;
         }
         const startedAt = Date.now();
+        // The cancel of an active request is awaited before the outcome is
+        // reported: the caller may leave the process right after it, and a
+        // cancel that is still running would leave the request of the
+        // external CLI alive — it holds the account against every other run.
+        let activeCancel: Promise<void> | undefined;
         const onActiveAbort = request.signal
           ? (): void => {
-              options?.onActiveAbort?.();
+              activeCancel = Promise.resolve(options?.onActiveAbort?.()).catch(() => undefined);
             }
           : undefined;
         if (onActiveAbort && request.signal) {
@@ -168,7 +179,10 @@ export function createRequestQueue(capacity = 1): RequestQueue {
               },
             }),
           )
-          .then((outcome) => {
+          .then(async (outcome) => {
+            // The cancel of the request must be over before the outcome is
+            // reported — the run may leave the process right after it.
+            if (activeCancel) await activeCancel;
             if (request.signal?.aborted) {
               finish(
                 withQueueWait(

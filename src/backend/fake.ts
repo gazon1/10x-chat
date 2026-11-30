@@ -36,7 +36,7 @@ export interface FakeBackendRule {
   prompt: string;
   /** The answer of the rule. */
   answer?: string;
-  /** Structured answer for outputSchema requests. */
+  /** Structured answer for outputSchemaPath requests. */
   structured?: unknown;
   /** The failure of the rule — the request fails instead of being answered. */
   failure?: BackendFailureKind;
@@ -262,7 +262,7 @@ export function createFakeBackend(rules: FakeBackendRule[] = []): AiBackend {
 
   const answer = (request: BackendRequest, rule?: FakeBackendOutcome): BackendResponse => {
     let structured = rule?.structured;
-    if (request.outputSchema && structured === undefined && rule?.answer !== undefined) {
+    if (request.outputSchemaPath && structured === undefined && rule?.answer !== undefined) {
       try {
         structured = JSON.parse(rule.answer) as unknown;
       } catch {
@@ -270,13 +270,13 @@ export function createFakeBackend(rules: FakeBackendRule[] = []): AiBackend {
         // exercises the backend's missing-structured-result failure path.
       }
     }
-    if (request.outputSchema && structured === undefined && rule?.answer === undefined) {
+    if (request.outputSchemaPath && structured === undefined && rule?.answer === undefined) {
       // Deterministic default for schema-driven tests that only stub the
       // prompts they care about: a value the schema of the request accepts.
       // A schema that cannot be read falls back to the union of the fields
       // of the structured stages — the parsers pick the field they need.
       structured =
-        defaultStructuredFor(request.outputSchema) ??
+        defaultStructuredFor(request.outputSchemaPath) ??
         ({
           findings: [],
           decisions: [],
