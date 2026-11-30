@@ -54,6 +54,33 @@ describe('Backend contract', () => {
     expect(outcome.value.conversationId).toBe('conv-9');
     expect(outcome.value.submission).toBe('submitted');
   });
+
+  it('names the submission state of every failure kind', async () => {
+    // The map is the contract: it says for every kind whether the request
+    // reached the model. A kind that is added without its state breaks the
+    // contract of the runner, and a kind whose states changed breaks every
+    // caller that reads the map.
+    expect(SUBMISSIONS_OF_FAILURE).toEqual({
+      busy: ['not_submitted', 'submitted'],
+      unavailable: ['not_submitted'],
+      timeout: ['submitted'],
+      cancelled: ['submitted', 'not_submitted'],
+      invalid_output: ['submitted', 'not_submitted', 'unknown'],
+      unknown_submission: ['unknown'],
+      rejected: ['not_submitted'],
+    });
+  });
+
+  it('never lets a kind report a state the contract does not allow', async () => {
+    // Every state of the map is a state of the contract, and every state the
+    // contract knows is allowed by some kind.
+    const states = new Set<string>();
+    for (const allowed of Object.values(SUBMISSIONS_OF_FAILURE)) {
+      expect(allowed.length).toBeGreaterThan(0);
+      for (const state of allowed) states.add(state);
+    }
+    expect([...states].sort()).toEqual(['not_submitted', 'submitted', 'unknown']);
+  });
 });
 
 describe('Fake backend', () => {

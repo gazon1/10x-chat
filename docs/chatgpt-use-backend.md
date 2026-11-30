@@ -196,6 +196,12 @@ The second envelope is the answer of a request with `--output-schema`: the
 record of `result` is the validated value itself. The first one is the answer
 of a plain `--json` request: `result.text` carries the text.
 
+The schema decides what the value is: a schema may describe a record with
+keys, an array, a primitive (`"ok"`, `42`) or an object without required keys,
+and the value the CLI validated against it is the answer of the request. A
+value of a kind the schema does not declare is not the value of that schema,
+and the answer is not usable.
+
 The envelope is validated, not trusted: a JSON that is not an object, a
 completed answer without a text, a completed answer without the id of the
 request and the answer of another request are all `invalid_output`.

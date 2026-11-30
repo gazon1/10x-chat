@@ -802,7 +802,7 @@ run — not a line of a log:
 | `queueWaitMs` | The part of the duration the step spent waiting for the backend to be free. Absent when nobody measured it. |
 | `activeSlots` | Backend slots active when the step outcome was reported, when reported by the backend. Completion-time snapshot, not peak concurrency. |
 | `failureKind`, `submission` | Why a failed step failed and whether the request reached the model: `not_submitted` can be sent again, `submitted` can only be resumed. |
-| `requestId`, `stage` | The id of the backend request of the step and the stage it was — the stage says which schema the request carried. They are what a recovery rebuilds the request from. |
+| `requestId`, `stage` | The id of the backend request of the step and the stage it was — the stage says which schema the request carried. They are what a recovery rebuilds the request from. The id is recorded only when the request reached the backend: a request that was never submitted has no answer and no request to look up, and a recovery never targets a request that does not exist. |
 | `schemaHash` | The identity of the schema of the request — the hash of its content. It tells the schema a request was made with apart from the schema of the same stage today. |
 | `conversationId` | The conversation the answer of the step came from. Two stages that share one share its history, and the run does not approve itself in that case. |
 
@@ -815,9 +815,16 @@ identity of the schema is recorded as well: a recovery is refused when the
 schema of the stage is not the schema the request was made with — the answer
 of the model would be judged against a contract it was never asked for. A
 record that names no identity is refused as well: the schema it was made with
-cannot be established, and the check fails closed. The record never holds a
-prompt: a recovery can look up the answer of the request it lost, but it never
-repeats the question.
+cannot be established, and the check fails closed. A record that names a stage
+the application does not own is refused for the same reason: the kinds of the
+stages are closed, and the schema of such a stage is unknown. The record never
+holds a prompt: a recovery can look up the answer of the request it lost, but
+it never repeats the question.
+
+The file of a schema carries the identity of the schema in its name
+(`<stage>-<hash>.schema.json`): two versions of the application on one machine
+write their own file and never read the schema of the other one, while the
+record of a run keeps the identity of the schema its request was made with.
 
 The helper is the **seam of a recovery workflow**, not one: the CLI exposes no
 `review resume` yet, so the record of a run can be read and a request of it

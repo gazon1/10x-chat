@@ -559,7 +559,10 @@ export function createChatgptUseBackend(options: ChatgptUseBackendOptions = {}):
         };
       }
       let structuredValue: unknown = raw;
-      if (typeof raw === 'string') {
+      // A string that holds a JSON document is the document — unless the
+      // schema declares the value to be a string, and then the string is the
+      // validated answer and is never rewritten.
+      if (typeof raw === 'string' && !declaresString(contract)) {
         const trimmed = raw.trim();
         if (trimmed.startsWith('{') || trimmed.startsWith('[')) {
           try {
@@ -1420,10 +1423,16 @@ interface SchemaVariant {
  * A schema may describe the value with one shape or with several — `oneOf`
  * and `anyOf` offer alternatives — so the contract holds the alternatives and
  * a value carries the schema when it carries one of them.
+ *
+ * The contract holds the types the schema declares for the value itself as
+ * well: a schema may describe a primitive (`"ok"`, `42`, `true`) or an empty
+ * object, and a value of that kind is as valid as a record with keys.
  */
 interface SchemaContract {
   /** The alternatives of the schema. */
   variants: SchemaVariant[];
+  /** The types the schema declares for the value itself — empty means it declares none. */
+  types: string[];
 }
 
 /**
@@ -1453,11 +1462,28 @@ function schemaVariantOf(schema: Record<string, unknown>): SchemaVariant | undef
   return { required: keys, types };
 }
 
+/**
+ * The types a schema declares for the value itself.
+ *
+ * A schema names one type (`"type": "string"`) or several (`"type": ["string",
+ * "null"]`), and an alternative of `oneOf`/`anyOf` may name its own. A schema
+ * that names none declares nothing about the kind of the value.
+ */
+function declaredTypesOf(schema: Record<string, unknown>): string[] {
+  const type = schema.type;
+  if (typeof type === 'string') return [type];
+  if (Array.isArray(type)) {
+    return type.filter((entry): entry is string => typeof entry === 'string');
+  }
+  return [];
+}
+
 async function schemaContractOf(schemaPath: string): Promise<SchemaContract | undefined> {
   try {
     const parsed: unknown = JSON.parse(await readFile(schemaPath, 'utf8'));
     if (!isRecord(parsed)) return undefined;
     const variants: SchemaVariant[] = [];
+    const types = declaredTypesOf(parsed);
     const shape = schemaVariantOf(parsed);
     if (shape) variants.push(shape);
     // A schema that offers alternatives describes the value with any of them.
@@ -1468,10 +1494,12 @@ async function schemaContractOf(schemaPath: string): Promise<SchemaContract | un
         if (!isRecord(branch)) continue;
         const variant = schemaVariantOf(branch);
         if (variant) variants.push(variant);
+        types.push(...declaredTypesOf(branch));
       }
     }
-    if (variants.length === 0) return undefined;
-    return { variants };
+    // A schema that describes a primitive or an empty object has no shape of
+    // keys — the contract still holds, because it holds the types.
+    return { variants, types: [...new Set(types)] };
   } catch {
     return undefined;
   }
@@ -1538,25 +1566,78 @@ function carriesSchema(record: Record<string, unknown>, contract: SchemaContract
  *
  * A schema that cannot be read leaves the question open: the wrapper keys
  * alone decide, and a JSON document under one of them is the value.
+ *
+ * A value that is not a record is the answer of the model too: a schema may
+ * describe a primitive or an empty object, and the CLI validates the value
+ * against the schema before 10x-chat sees it. Only a value that is not there
+ * at all — `undefined`, the key is absent — is no value.
  */
 function validatedValueOf(value: unknown, contract: SchemaContract | undefined): unknown {
+  // A value that is not there is the only "no value": JSON has no `undefined`.
+  if (value === undefined) return undefined;
   // A schema may describe an array — the value is then the array itself.
   if (Array.isArray(value)) return value;
-  if (!isRecord(value)) return undefined;
+  // A schema may describe a primitive — the value is then the primitive.
+  if (!isRecord(value)) {
+    return acceptsType(contract, jsonTypeOf(value)) ? value : undefined;
+  }
   const result = value;
   const keys = Object.keys(result);
-  if (keys.length === 0) return undefined;
   const carriesValue = contract !== undefined && carriesSchema(result, contract);
   if (carriesValue) return result;
+  // An empty record is the value of a schema that asks for an object without
+  // required keys.
+  if (keys.length === 0) {
+    return acceptsType(contract, 'object') ? result : undefined;
+  }
   // The record does not carry the value of the schema: it is the wrapper.
   const wrapperKey = keys.find((key) => (VALUE_KEYS as readonly string[]).includes(key));
-  if (wrapperKey === undefined) return result;
+  if (wrapperKey === undefined) {
+    // A record without a wrapper key is the value itself — when the schema
+    // allows an object. A schema that describes another kind of value does
+    // not accept a record, and the answer is not usable.
+    return acceptsType(contract, 'object') ? result : undefined;
+  }
   const candidate = result[wrapperKey];
   if (typeof candidate === 'string') {
+    // A string the schema declares is the value itself: a JSON document under
+    // a string schema is a string, not a document to parse.
+    if (declaresString(contract)) return candidate;
     const parsed = parseJsonValue(candidate);
     if (parsed !== undefined && (isRecord(parsed) || Array.isArray(parsed))) return parsed;
   }
   return candidate;
+}
+
+/** The kind of a JSON value — the type a schema declares for a value. */
+function jsonTypeOf(value: unknown): string {
+  if (value === null) return 'null';
+  if (Array.isArray(value)) return 'array';
+  if (isRecord(value)) return 'object';
+  return typeof value;
+}
+
+/**
+ * Whether a schema allows a value of a kind.
+ *
+ * A schema that declares no type allows every kind; a schema that cannot be
+ * read says nothing about the value either, and the value of the CLI is taken
+ * as it is.
+ */
+function acceptsType(contract: SchemaContract | undefined, type: string): boolean {
+  if (contract === undefined || contract.types.length === 0) return true;
+  return contract.types.includes(type);
+}
+
+/**
+ * Whether a schema declares the value to be a string.
+ *
+ * A string that the schema declares is the value itself and is never rewritten
+ * — a string that holds a JSON document is the value of a schema that asks for
+ * a string, not a document to parse.
+ */
+function declaresString(contract: SchemaContract | undefined): boolean {
+  return contract !== undefined && contract.types.includes('string');
 }
 
 /** The last line of the stderr of the CLI — the diagnostic of a failure. */

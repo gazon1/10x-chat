@@ -119,4 +119,52 @@ describe('runBackendChat chatgptProject', () => {
     expect(calls[0]).toContain('--project');
     expect(calls[0]?.[calls[0].indexOf('--project') + 1]).toBe('chatgpt-use');
   });
+
+  it('keeps the conversation and the upstream kind of a failure', async () => {
+    // A failure is not an empty answer: a request that reached the model and
+    // came back with an answer the backend could not use names the
+    // conversation it answered in. The runner checks the failure of a backend
+    // it does not trust, but it must not drop what the backend reported.
+    loadConfigMock.mockResolvedValue({});
+    const backend = {
+      name: 'failing-backend',
+      capabilities: {
+        attachments: false,
+        streaming: false,
+        cancellation: false,
+        conversationReuse: false,
+        modelSelection: false,
+        imageOutput: false,
+      },
+      ask: vi.fn(async () => ({
+        ok: false as const,
+        failure: {
+          kind: 'invalid_output' as const,
+          message: 'the answer is not usable',
+          submission: 'submitted' as const,
+          conversationId: 'conv-9',
+          upstreamKind: 'schema_mismatch',
+        },
+      })),
+      status: async () => ({ requestId: 'session-1', submission: 'unknown' as const }),
+      resume: async () => ({
+        ok: false as const,
+        failure: {
+          kind: 'unavailable' as const,
+          message: 'no',
+          submission: 'not_submitted' as const,
+        },
+      }),
+      cancel: async () => ({ ok: true as const, value: { cancelled: false } }),
+    };
+
+    const error = await runBackendChat({ prompt: 'hello', provider: 'chatgpt' }, backend).catch(
+      (thrown: unknown) => thrown,
+    );
+
+    expect(error).toBeInstanceOf(Error);
+    const failure = (error as { failure?: Record<string, unknown> }).failure;
+    expect(failure?.conversationId).toBe('conv-9');
+    expect(failure?.upstreamKind).toBe('schema_mismatch');
+  });
 });

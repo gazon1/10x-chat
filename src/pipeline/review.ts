@@ -277,6 +277,22 @@ function backendExtra(
 }
 
 /**
+ * The id of the request of a step — recorded only when the request reached the
+ * backend.
+ *
+ * A request that was never submitted has no answer and no request to look up:
+ * the record names the id of a request only when the request ran, so a
+ * recovery never targets a request that the backend refused before it sent
+ * it.
+ */
+function requestIdOf(
+  outcome: BackendOutcome<BackendResponse>,
+  requestId: string,
+): { requestId: string } | Record<string, never> {
+  return answerState(outcome).answered ? { requestId } : {};
+}
+
+/**
  * What an outcome of a request says about the answer it got.
  *
  * A request that reached the model answered, even when the answer was not
@@ -1007,7 +1023,7 @@ async function verifyCandidates(options: {
         startedAt,
         {
           ...backendExtra(outcome),
-          requestId: request.requestId,
+          ...requestIdOf(outcome, request.requestId),
           stage: 'verification',
           schemaHash: schemaHashOf('verification'),
         },
@@ -1273,7 +1289,7 @@ async function runReviewerStage(
         roleStart,
         {
           ...backendExtra(outcome),
-          requestId: request.requestId,
+          ...requestIdOf(outcome, request.requestId),
           stage: 'reviewer',
           schemaHash: schemaHashOf('reviewer'),
         },

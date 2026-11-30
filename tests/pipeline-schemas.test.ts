@@ -4,8 +4,10 @@ import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import {
   ASSESSMENT_OUTPUT_SCHEMA,
+  isStructuredStage,
   REVIEWER_OUTPUT_SCHEMA,
   resetSchemaPathCache,
+  schemaHashOf,
   schemaPathFor,
   VERIFICATION_OUTPUT_SCHEMA,
 } from '../src/pipeline/schemas.js';
@@ -29,7 +31,13 @@ afterEach(async () => {
 describe('the stage schemas of the review', () => {
   it('writes a readable JSON schema of the stage at a stable path', async () => {
     const file = await schemaPathFor('reviewer');
-    expect(file).toBe(path.join(home, 'review-schemas', 'reviewer.schema.json'));
+    expect(file).toBe(
+      path.join(
+        home,
+        'review-schemas',
+        `reviewer-${schemaHashOf('reviewer').slice(0, 16)}.schema.json`,
+      ),
+    );
     const written = JSON.parse(await readFile(file, 'utf8')) as Record<string, unknown>;
     expect(written).toEqual(JSON.parse(JSON.stringify(REVIEWER_OUTPUT_SCHEMA)));
     expect(written.required).toEqual(['findings', 'decisions']);
@@ -40,7 +48,9 @@ describe('the stage schemas of the review', () => {
     resetSchemaPathCache();
     expect(await schemaPathFor('verification')).toBe(file);
     const entries = await readdir(path.join(home, 'review-schemas'));
-    expect(entries).toEqual(['verification.schema.json']);
+    expect(entries).toEqual([
+      `verification-${schemaHashOf('verification').slice(0, 16)}.schema.json`,
+    ]);
   });
 
   it('writes the schema of every stage under the app dir', async () => {
@@ -56,6 +66,34 @@ describe('the stage schemas of the review', () => {
     );
   });
 
+  it('gives every stage its own schema, never the schema of another one', async () => {
+    // The file of a stage holds the schema of that stage: a reviewer that
+    // answered against the schema of the verification would be judged against
+    // a contract it was never asked for.
+    const reviewer = await schemaPathFor('reviewer');
+    const verification = await schemaPathFor('verification');
+    const assessment = await schemaPathFor('assessment');
+    expect(JSON.parse(await readFile(reviewer, 'utf8')) as unknown).toEqual(
+      JSON.parse(JSON.stringify(REVIEWER_OUTPUT_SCHEMA)),
+    );
+    expect(JSON.parse(await readFile(verification, 'utf8')) as unknown).toEqual(
+      JSON.parse(JSON.stringify(VERIFICATION_OUTPUT_SCHEMA)),
+    );
+    expect(JSON.parse(await readFile(assessment, 'utf8')) as unknown).toEqual(
+      JSON.parse(JSON.stringify(ASSESSMENT_OUTPUT_SCHEMA)),
+    );
+    expect(new Set([reviewer, verification, assessment]).size).toBe(3);
+  });
+
+  it('names the file of a stage after the identity of its schema', async () => {
+    // The identity of a schema is the hash of its content: two versions of
+    // the application on one machine write their own file and never read the
+    // schema of the other one.
+    const reviewer = await schemaPathFor('reviewer');
+    expect(path.basename(reviewer)).toContain(schemaHashOf('reviewer').slice(0, 16));
+    expect(reviewer).not.toBe(await schemaPathFor('verification'));
+  });
+
   it('leaves the schema complete when two processes write it at the same time', async () => {
     const [first, second] = await Promise.all([
       schemaPathFor('reviewer'),
@@ -69,7 +107,7 @@ describe('the stage schemas of the review', () => {
     // A truncated file would not parse: the atomic write never leaves one.
     expect(() => JSON.parse(written)).not.toThrow();
     const entries = await readdir(path.join(home, 'review-schemas'));
-    expect(entries).toEqual(['reviewer.schema.json']);
+    expect(entries).toEqual([`reviewer-${schemaHashOf('reviewer').slice(0, 16)}.schema.json`]);
   });
 
   it('keeps the schema and its directory private to the owner', async () => {
@@ -91,5 +129,20 @@ describe('the stage schemas of the review', () => {
     const file = await schemaPathFor('reviewer');
     expect((await stat(dir)).mode & 0o777).toBe(0o700);
     expect((await stat(file)).mode & 0o777).toBe(0o600);
+  });
+});
+
+describe('the names of the stages', () => {
+  it('knows the stages the application owns and refuses the others', () => {
+    // The kinds of the stages are closed and owned by the application: a name
+    // of another version is refused instead of being resolved into a schema
+    // that was never asked for.
+    expect(isStructuredStage('reviewer')).toBe(true);
+    expect(isStructuredStage('verification')).toBe(true);
+    expect(isStructuredStage('assessment')).toBe(true);
+    expect(isStructuredStage('normalize')).toBe(false);
+    expect(isStructuredStage('')).toBe(false);
+    expect(isStructuredStage(undefined)).toBe(false);
+    expect(isStructuredStage(42)).toBe(false);
   });
 });

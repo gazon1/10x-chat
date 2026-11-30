@@ -14,6 +14,18 @@ import { getAppDir } from '../paths.js';
 
 export type StructuredStage = 'reviewer' | 'verification' | 'assessment';
 
+/**
+ * Whether a name is one of the stages the application owns.
+ *
+ * A record that was written by another version of the application — or that was
+ * edited — may name a stage that does not exist. The kinds of the stages are
+ * closed and owned by the application, so such a name is refused instead of
+ * being resolved into a schema that was never asked for.
+ */
+export function isStructuredStage(stage: unknown): stage is StructuredStage {
+  return stage === 'reviewer' || stage === 'verification' || stage === 'assessment';
+}
+
 /** Finding schema shared by reviewer roles. */
 const FINDING_SCHEMA = {
   type: 'object',
@@ -166,7 +178,11 @@ export async function schemaPathFor(stage: StructuredStage): Promise<string> {
   // the schemas of the run live in a directory of the owner alone, like the
   // record of the run and the store of the requirements.
   if (process.platform !== 'win32') await chmod(dir, 0o700);
-  const file = path.join(dir, `${stage}.schema.json`);
+  // The name of the file carries the identity of the schema: two versions of
+  // the application on one machine write their own file and never read the
+  // schema of the other one, while the record of a run keeps the identity of
+  // the schema its request was made with.
+  const file = path.join(dir, `${stage}-${schemaHashOf(stage).slice(0, 16)}.schema.json`);
   const temp = path.join(dir, `.${stage}.schema.json.${randomUUID()}.tmp`);
   try {
     await writeFile(temp, JSON.stringify(SCHEMAS[stage]), { encoding: 'utf-8', mode: 0o600 });

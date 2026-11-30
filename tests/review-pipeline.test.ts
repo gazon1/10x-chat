@@ -259,6 +259,27 @@ describe('the review pipeline', () => {
       expect(req.chatgptSession).toBe(session);
       expect(req.outputSchema).toMatch(/\.schema\.json$/);
     }
+    // Every stage is asked with its own schema: a reviewer that answered
+    // against the schema of the verification would be judged against a
+    // contract it was never asked for.
+    const stageOf = (prompt: string): 'reviewer' | 'verification' | 'assessment' =>
+      prompt.startsWith('# Verification')
+        ? 'verification'
+        : prompt.startsWith('# Follow-up improvements')
+          ? 'assessment'
+          : 'reviewer';
+    const schemasOf = new Map<string, string>();
+    for (const req of reviewRequests) {
+      const stage = stageOf(req.prompt);
+      const written = await readFile(req.outputSchema, 'utf8');
+      schemasOf.set(stage, written);
+      expect(written).toBe(await readFile(await schemaPathFor(stage), 'utf8'));
+    }
+    // The three stages carry three different schemas.
+    expect(new Set(schemasOf.values()).size).toBe(3);
+    expect(schemasOf.get('reviewer')).toContain('findings');
+    expect(schemasOf.get('verification')).toContain('verdicts');
+    expect(schemasOf.get('assessment')).toContain('recommendations');
   });
 
   it('does not reuse generated session across different Issues/runs, honors explicit override', async () => {
@@ -6426,6 +6447,47 @@ describe('the review profiles', () => {
       expect(tests?.status).toBe('failed');
       expect(tests?.failureKind).toBe('cancelled');
       expect(tests?.submission).toBe('not_submitted');
+      // A request that was never submitted has no answer and no request to
+      // look up: the record names the id of a request only when the request
+      // ran, so a recovery never targets a request that does not exist.
+      expect(arch?.requestId).toBeUndefined();
+      expect(tests?.requestId).toBeUndefined();
+    });
+
+    it('names the request of a step that reached the backend', async () => {
+      // The mirror of the rule above: a request that reached the model is
+      // recorded, even when its answer was not usable — the recovery needs
+      // the id to look the answer up.
+      const backend = createFakeBackend(CLEAN);
+      const observed: typeof backend = {
+        ...backend,
+        ask: async (request) => {
+          if (request.prompt.startsWith('# Role: architecture')) {
+            return {
+              ok: false,
+              failure: {
+                kind: 'invalid_output',
+                message: 'the answer is not usable',
+                submission: 'submitted',
+                conversationId: 'conv-arch',
+              },
+            };
+          }
+          return backend.ask(request);
+        },
+      };
+
+      const run = await runReviewPipeline({
+        backend: observed,
+        target: { cwd: repo },
+        collect: async () => contextOf(),
+      });
+
+      const arch = run.steps.find((step) => step.id === 'review-architecture');
+      expect(arch?.status).toBe('failed');
+      expect(arch?.submission).toBe('submitted');
+      expect(arch?.requestId).toBeTruthy();
+      expect(arch?.conversationId).toBe('conv-arch');
     });
 
     it('passes run cancellation signal to backend requests', async () => {

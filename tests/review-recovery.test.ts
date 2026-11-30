@@ -214,6 +214,27 @@ describe('the recovery of a review run', () => {
     expect(await recoveryRequestOf(run, 'review-correctness')).toBeUndefined();
   });
 
+  it('refuses the recovery of a request whose stage is not a stage of the application', async () => {
+    // The kinds of the stages are closed and owned by the application: a
+    // record that names a stage of another version cannot resolve a schema
+    // for it, and the recovery fails closed instead of throwing.
+    const run = {
+      id: 'run-unknown-stage',
+      chatgptSession: 'session-issue-125',
+      steps: [
+        {
+          id: 'review-correctness',
+          status: 'failed',
+          requestId: 'run-unknown-stage-correctness',
+          stage: 'normalize',
+          schemaHash: schemaHashOf('reviewer'),
+        },
+      ],
+    } as unknown as ReviewRun;
+
+    expect(await recoveryRequestOf(run, 'review-correctness')).toBeUndefined();
+  });
+
   it('recovers the request of a step after a restart of the process', async () => {
     // A restart changes nothing of the record: the file on the disk is the
     // only source of the recovery, and the schema it names is the one of the

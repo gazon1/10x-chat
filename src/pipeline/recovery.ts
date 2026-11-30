@@ -17,7 +17,7 @@
  * of the request it lost.
  */
 
-import { schemaHashOf, schemaPathFor } from './schemas.js';
+import { isStructuredStage, schemaHashOf, schemaPathFor } from './schemas.js';
 import type { ReviewRun } from './types.js';
 
 /** The request of a step, rebuilt from the record of a run. */
@@ -52,6 +52,11 @@ export async function recoveryRequestOf(
 ): Promise<RecoveryRequest | undefined> {
   const step = run.steps.find((candidate) => candidate.id === stepId);
   if (!step?.requestId || !step.stage) return undefined;
+  // A record that names a stage the application does not own is a record of
+  // another version: the schema of such a stage is unknown, and a recovery
+  // that resolved one would continue the request under a contract nobody
+  // asked for. The check fails closed.
+  if (!isStructuredStage(step.stage)) return undefined;
   // Fail closed: a record that names no identity of the schema cannot prove
   // that the request was made with the schema of the stage, and a request
   // that was made with another schema must not be continued under this one.
