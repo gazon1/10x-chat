@@ -52,6 +52,7 @@ browser path that could be selected with a flag:
 | `conversationReuse`        | no — every `ask` is a new chat |
 | `modelSelection`           | yes |
 | `imageOutput`              | no — the plain `ask` returns text |
+| `sessionSelection`         | yes — the request names the session |
 | `maxConcurrentRequests`    | 1 — the account of the user is serialized |
 
 ## The details behind the cells
@@ -107,6 +108,19 @@ The row of ChatGPT is the backend that serves its chat
 A backend that promises `streaming: true` writes every piece of the answer
 into the `onChunk` of the request. The final answer of the response stays the
 whole text.
+
+A backend that promises `structuredOutput: true` answers a request that
+carries a JSON Schema with a **validated** structured result
+(`response.structured`) — the schema is validated upstream, not by the
+application. The capability is absent by default: a backend that leaves it
+out answers with free text only, and a pipeline whose stages need a validated
+structure refuses it before it asks anything.
+
+A backend that promises `sessionSelection: true` honours the session of a
+request — the field names the conversation the answer belongs to. The
+capability is absent by default: a backend that leaves it out may ignore the
+field and answer in a history nobody chose, and a run whose stages must not
+share a history refuses such a backend before it asks anything.
 
 A backend that produces images saves them itself: the request carries the
 target directory in `saveDir` — the `images/` directory of the session, unless

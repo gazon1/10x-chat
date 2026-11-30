@@ -346,9 +346,26 @@ it('refuses an issue without a pull request and an issue that is not a number', 
 /**
  * A `chatgpt-use` that answers with the envelope of the CLI: one finding for
  * the reviewers, a verdict for every candidate of the verification.
+ *
+ * The double answers the probes of the adapter too — the help of the
+ * subcommand and the version — because the adapter refuses a request whose
+ * CLI it could not inspect.
  */
 const FAKE_CHATGPT_USE = `#!/usr/bin/env node
 const args = process.argv.slice(2);
+const subcommand = args[0] || '';
+if (args.indexOf('--version') >= 0) {
+  process.stdout.write('chatgpt-use 0.1.0\\n');
+  process.exit(0);
+}
+if (args.indexOf('--help') >= 0) {
+  process.stdout.write(
+    'Usage: chatgpt-use ' + subcommand + ' [OPTIONS]\\n\\nOptions:\\n' +
+      '  --json <BOOL>\\n  --request-id <ID>\\n  --session <ID>\\n' +
+      '  --output-schema <PATH>\\n  --busy <MODE>\\n  --no-stdin\\n',
+  );
+  process.exit(0);
+}
 const idAt = args.indexOf('--request-id');
 const requestId = idAt >= 0 ? args[idAt + 1] : '';
 const sepAt = args.indexOf('--');
@@ -412,7 +429,14 @@ if (prompt.indexOf('# Follow-up improvements') >= 0) {
   text = JSON.stringify({ findings: findings, decisions: [] });
 }
 process.stdout.write(
-  JSON.stringify({ status: 'completed', request_id: requestId, result: { text: text } }),
+  JSON.stringify({
+    status: 'completed',
+    request_id: requestId,
+    // The CLI names the conversation of every answer: the check of the
+    // isolation of the stages of a run reads it.
+    conversation_id: 'conv-' + requestId,
+    result: { text: text },
+  }),
 );
 `;
 
@@ -473,6 +497,21 @@ esac
 const FAKE_CHATGPT_USE_HANGING = `#!/usr/bin/env node
 const fs = require('fs');
 const args = process.argv.slice(2);
+// The double answers the probes of the adapter too — the help of the
+// subcommand and the version — because the adapter refuses a request whose
+// CLI it could not inspect.
+if (args.indexOf('--version') >= 0) {
+  process.stdout.write('chatgpt-use 0.1.0\\n');
+  process.exit(0);
+}
+if (args.indexOf('--help') >= 0) {
+  process.stdout.write(
+    'Usage: chatgpt-use ' + (args[0] || '') + ' [OPTIONS]\\n\\nOptions:\\n' +
+      '  --json <BOOL>\\n  --request-id <ID>\\n  --session <ID>\\n' +
+      '  --output-schema <PATH>\\n  --busy <MODE>\\n  --no-stdin\\n',
+  );
+  process.exit(0);
+}
 if (process.env.FAKE_CHATGPT_USE_ARGS_LOG) {
   fs.appendFileSync(process.env.FAKE_CHATGPT_USE_ARGS_LOG, args.join(' ') + '\\n');
 }
@@ -634,7 +673,7 @@ it('gives a run its own session when the command line names none', async () => {
       const record = JSON.parse(
         await readFile(path.join(home, 'reviews', id as string, 'review.json'), 'utf-8'),
       ) as { chatgptSession?: string };
-      expect(record.chatgptSession).toMatch(/^10x-review-[^\s]+-i7$/);
+      expect(record.chatgptSession).toMatch(/^10x-review-[^\s]+-i7(-[a-f0-9]{16})?$/);
     } finally {
       await rm(repo, { recursive: true, force: true });
     }

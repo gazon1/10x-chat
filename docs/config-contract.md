@@ -126,8 +126,9 @@ the only isolation there is:
 conversation: every stage of a run starts its own chat. The name is
   in the record of the run (`review.json`).
 - `review --chatgpt-session <name>` overrides the name of a run.
-- a run **without an Issue** has no session of its own and uses the shared
-  `chatgpt-web` session of the CLI.
+- a run **without an Issue** gets a session of its own, named after the run
+  (`10x-review-<runId>`): two independent reviews do not share the tabs of
+  the shared `chatgpt-web` session of the CLI.
 
 The sessions **isolate, they do not parallelize**: the concurrency of the
 ChatGPT account stays 1. The browser belongs to `chatgpt-use`: 10x-chat keeps

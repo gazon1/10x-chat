@@ -163,8 +163,8 @@ describe.skipIf(!live)('the ChatGPT backend of chatgpt-use (live)', () => {
       // live scenario has to show that the names the production path builds
       // are the names the CLI takes.
       const runId = `e2e-${suffix}`;
-      const first = sessionForIssue(runId, 900001) as string;
-      const second = sessionForIssue(runId, 900002) as string;
+      const first = sessionForIssue(runId, 900001);
+      const second = sessionForIssue(runId, 900002);
       const firstMarker = `tenxchate2e${randomBytes(3).toString('hex')}`;
       const secondMarker = `tenxchate2e${randomBytes(3).toString('hex')}`;
 

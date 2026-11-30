@@ -15,7 +15,7 @@ import type {
   BackendSubmission,
 } from './contract.js';
 import { nodeProcessRunner, type ProcessResult, type ProcessRunner } from './process-runner.js';
-import { createRequestQueue, getSharedRequestQueue, type RequestQueue } from './queue.js';
+import { getSharedRequestQueue, type RequestQueue } from './queue.js';
 
 export type { ProcessResult, ProcessRunner };
 export { nodeProcessRunner };
@@ -108,6 +108,11 @@ export const CHATGPT_USE_CAPABILITIES: BackendCapabilities = Object.freeze({
   conversationReuse: false,
   modelSelection: true,
   imageOutput: false,
+  // The CLI validates the answer against the schema of the request and
+  // returns the validated value.
+  structuredOutput: true,
+  // The CLI drives the session the request names.
+  sessionSelection: true,
   // One ChatGPT session/window at a time per configured account/session.
   maxConcurrentRequests: 1,
 });
@@ -169,16 +174,34 @@ export interface ChatgptUseBackendOptions {
   /**
    * Serialization boundary for this backend.
    *
-   * By default, backends created in the same process with the same `command`
-   * share a queue. That models one configured local `chatgpt-use` session per
-   * CLI command. Pass an explicit queue to isolate tests or to model a separate
+   * By default, backends created in the same process with the same `accountKey`
+   * share a queue. That models one ChatGPT account: the account runs one turn
+   * at a time, whatever command the CLI is called by and whatever runner
+   * drives it. Pass an explicit queue to isolate tests or to model a separate
    * session boundary intentionally.
    */
   queue?: RequestQueue;
+  /**
+   * The identity of the ChatGPT account the requests of this backend use.
+   *
+   * The account is the boundary of the concurrency, not the spelling of the
+   * command: two spellings of one CLI (`chatgpt-use`, an absolute path, an
+   * alias) drive one account, and two backends of one account must never open
+   * a second slot. Two accounts are two keys.
+   */
+  accountKey?: string;
 }
 
 /** The name of the backend in the registry. */
 export const CHATGPT_USE_BACKEND_NAME = 'chatgpt-use';
+
+/**
+ * The account of the default `chatgpt-use` installation.
+ *
+ * The CLI drives the ChatGPT account of its own browser; there is no second
+ * account to configure, so every backend of the CLI shares one queue.
+ */
+export const CHATGPT_USE_ACCOUNT_KEY = 'chatgpt-use:account';
 
 /** The CLI is not installed or cannot be started. */
 const UNAVAILABLE: BackendFailure = {
@@ -202,18 +225,23 @@ const FAILURE_KIND_OF: Record<string, BackendFailureKind> = {
   rate_limited: 'unavailable',
   not_submitted: 'unavailable',
   cancelled: 'cancelled',
+  // The reply was cut off before it was complete.
   incomplete: 'timeout',
+  // Schema-related: the model answered, but the structured output contract
+  // was not satisfied. Never retried blindly — the request reached ChatGPT.
+  schema_violation: 'invalid_output',
+  unparseable: 'invalid_output',
+  // A broken schema is refused before the request runs: nothing was
+  // submitted, so the request is a refused one, not an unusable answer.
+  schema_error: 'rejected',
   duplicate_request: 'invalid_output',
   submit_unknown: 'unknown_submission',
   failed: 'invalid_output',
   error: 'invalid_output',
-  // The statuses of `--output-schema`: the answer did not satisfy the schema
-  // or was not JSON at all (the model answered, the value is unusable), and
-  // the schema itself could not be used (the request never ran).
-  schema_violation: 'invalid_output',
-  unparseable: 'invalid_output',
-  schema_error: 'rejected',
 };
+
+/** Upstream kinds that mean the schema contract was not satisfied. */
+const SCHEMA_FAILURE_KINDS = new Set(['schema_violation', 'schema_error', 'unparseable']);
 
 /** The state a failure of a kind claims. */
 const SUBMISSION_OF_KIND: Record<BackendFailureKind, BackendSubmission> = {
@@ -226,11 +254,37 @@ const SUBMISSION_OF_KIND: Record<BackendFailureKind, BackendSubmission> = {
   rejected: 'not_submitted',
 };
 
+/**
+ * The keys of the envelope that carry a validated value.
+ *
+ * The CLI of 0.1.0 puts the validated value into `result` itself — the record
+ * of the envelope *is* the value. The wrapper keys are accepted defensively,
+ * because the older shape of the envelope (`result.text`) is what the help of
+ * of the CLI describes for the plain `--json` mode.
+ */
+const VALUE_KEYS = ['structured', 'value', 'text'] as const;
+
 /** The image types the CLI can upload. */
 const IMAGE_TYPES = new Set(['.png', '.jpg', '.jpeg', '.gif', '.webp']);
 
 /** The levels of the composer of ChatGPT that the CLI knows. */
 const MODEL_LEVELS = new Set(['instant', 'medium', 'high', 'extra high', 'pro', 'current']);
+
+/**
+ * Whether the value carries a control character.
+ *
+ * The whole C0 range (the tab, the line break and the escape are in it), the
+ * delete and the C1 range: none of them belongs to a session id or to a path.
+ * The characters are counted instead of matched — a pattern of control
+ * characters is a pattern that no reader can see.
+ */
+function hasControlCharacter(value: string): boolean {
+  for (const character of value) {
+    const code = character.codePointAt(0) ?? 0;
+    if (code <= 0x1f || (code >= 0x7f && code <= 0x9f)) return true;
+  }
+  return false;
+}
 
 /**
  * The envelope of the CLI and the receipt of `status` — every field is
@@ -260,16 +314,12 @@ export function createChatgptUseBackend(options: ChatgptUseBackendOptions = {}):
   const runner = options.runner ?? nodeProcessRunner;
   const projectsPath = options.projectsPath ?? chatgptUseProjectsPath();
   const capacity = CHATGPT_USE_CAPABILITIES.maxConcurrentRequests ?? 1;
-  // Session boundary: same configured CLI command/session => same queue by
-  // default. Two independent backend instances in one process targeting the
-  // same configured chatgpt-use session must not open parallel slots. A custom
-  // runner means a test/injected process boundary; it gets an isolated queue
-  // unless an explicit queue is passed.
+  // Session boundary: the ChatGPT account, not the command. The account runs
+  // one turn at a time, so two backend instances in one process that drive one
+  // account must not open parallel slots — whatever the command is called and
+  // whatever runner drives it. An explicit queue models a separate boundary.
   const queue =
-    options.queue ??
-    (options.runner && options.runner !== nodeProcessRunner
-      ? createRequestQueue(capacity)
-      : getSharedRequestQueue(`chatgpt-use:${command}`, capacity));
+    options.queue ?? getSharedRequestQueue(options.accountKey ?? CHATGPT_USE_ACCOUNT_KEY, capacity);
 
   const queued = (
     request: BackendRequest,
@@ -324,6 +374,7 @@ export function createChatgptUseBackend(options: ChatgptUseBackendOptions = {}):
     stderr: string;
     timedOut: boolean;
     started: boolean;
+    exitCode: number | null;
     cancelled?: boolean;
     /** The output of the CLI was cut off — it is not a whole answer. */
     truncated?: boolean;
@@ -340,6 +391,7 @@ export function createChatgptUseBackend(options: ChatgptUseBackendOptions = {}):
         stdout: result.stdout,
         stderr: result.stderr,
         timedOut: result.timedOut,
+        exitCode: result.code,
         started: true,
         ...(result.cancelled ? { cancelled: true } : {}),
         ...(result.truncated ? { truncated: true } : {}),
@@ -350,6 +402,7 @@ export function createChatgptUseBackend(options: ChatgptUseBackendOptions = {}):
         stdout: '',
         stderr: error instanceof Error ? error.message : String(error),
         timedOut: false,
+        exitCode: null,
         started: false,
       };
     }
@@ -364,6 +417,148 @@ export function createChatgptUseBackend(options: ChatgptUseBackendOptions = {}):
   const orphanNote = (orphaned: boolean | undefined): string =>
     orphaned ? ' A subprocess of chatgpt-use may still be running.' : '';
 
+  /**
+   * Whether an inspection of the CLI produced a trustworthy result.
+   *
+   * The output of a probe that failed, that timed out or that was cancelled
+   * is not the output of the CLI — it is the output of a program that did not
+   * answer. A probe is read only when the process started, exited with the
+   * code 0, did not time out and was not cancelled.
+   */
+  const inspected = (result: {
+    started: boolean;
+    exitCode: number | null;
+    timedOut: boolean;
+    cancelled?: boolean;
+  }): boolean => result.started && result.exitCode === 0 && !result.timedOut && !result.cancelled;
+
+  const versionCache: { promise?: Promise<string | null> } = {};
+  const versionText = async (): Promise<string | null> => {
+    if (versionCache.promise) return versionCache.promise;
+    const pending = (async () => {
+      const result = await run(['--version'], { timeoutMs: 15_000 });
+      if (!inspected(result)) return null;
+      const text = `${result.stdout}\n${result.stderr}`.trim();
+      return text === '' ? null : text;
+    })();
+    versionCache.promise = pending;
+    const version = await pending;
+    // Only a successful inspection is remembered: a probe that failed is
+    // probed again, so a CLI that was fixed in the meantime is seen.
+    if (version === null) versionCache.promise = undefined;
+    return version;
+  };
+
+  // Issue #125: verify installed chatgpt-use is a supported/pinned CLI version.
+  // 0.1.x is the supported line for this adapter contract (flag syntax + JSON
+  // envelope including schema statuses and validated structured result).
+  const SUPPORTED_VERSION = /^chatgpt-use\s+0\.1\.\d+(?:[+-].*)?$/i;
+  const ensureSupportedVersion = async (
+    subcommand: 'ask' | 'resume' | 'cancel',
+  ): Promise<BackendFailure | undefined> => {
+    const version = await versionText();
+    const firstLine = version?.split('\n')[0]?.trim() ?? '';
+    // The version is established, never assumed: a CLI that does not report
+    // one is a CLI whose envelope was not verified, and a request that needs a
+    // flag of it is refused instead of being sent to an unknown program.
+    if (firstLine === '') {
+      return {
+        kind: 'rejected',
+        submission: 'not_submitted',
+        message:
+          `Could not read the version of the installed chatgpt-use CLI, so the compatibility ` +
+          `of \`${subcommand}\` could not be established. ` +
+          'Run `chatgpt-use --version` and install a supported chatgpt-use 0.1.x release.',
+      };
+    }
+    if (SUPPORTED_VERSION.test(firstLine)) return undefined;
+    return {
+      kind: 'rejected',
+      submission: 'not_submitted',
+      message:
+        `The installed chatgpt-use CLI version is not supported for ${subcommand}. ` +
+        `Detected \`${firstLine}\`. ` +
+        'Install a supported chatgpt-use 0.1.x release and re-run `chatgpt-use --version`.',
+    };
+  };
+
+  const helpCache = new Map<string, Promise<string | null>>();
+  const helpText = async (subcommand: 'ask' | 'resume' | 'cancel'): Promise<string | null> => {
+    const cached = helpCache.get(subcommand);
+    if (cached) return cached;
+    const pending = (async () => {
+      const result = await run([subcommand, '--help'], { timeoutMs: 15_000 });
+      if (!inspected(result)) return null;
+      const text = `${result.stdout}\n${result.stderr}`;
+      return text.trim() === '' ? null : text;
+    })();
+    helpCache.set(subcommand, pending);
+    const help = await pending;
+    // Only a successful inspection is remembered: a probe that failed or that
+    // timed out is probed again by the next request.
+    if (help === null) helpCache.delete(subcommand);
+    return help;
+  };
+
+  const compatibilityFailure = (
+    subcommand: 'ask' | 'resume' | 'cancel',
+    flags: string[],
+    help: string | null,
+  ): BackendFailure => {
+    const versionHint =
+      'Run `chatgpt-use --version` and upgrade to a supported chatgpt-use 0.1.x CLI.';
+    const missing = flags.join(', ');
+    const detail = help
+      ? ` Installed CLI help for \`${command} ${subcommand} --help\` did not advertise ${missing}.`
+      : ` Could not read \`${command} ${subcommand} --help\` to verify ${missing}.`;
+    return {
+      kind: 'rejected',
+      submission: 'not_submitted',
+      message:
+        `The installed chatgpt-use CLI does not support required flag(s) for ${subcommand}: ${missing}.` +
+        detail +
+        ` ${versionHint}`,
+    };
+  };
+
+  /**
+   * Whether the help of the CLI advertises a flag.
+   *
+   * The flag is a whole option, not a prefix of one: a help that offers
+   * `--session-id` does not offer `--session`, and a substring check would
+   * accept it and let the request fail inside the CLI instead of with an
+   * actionable compatibility diagnostic.
+   */
+  const advertisesFlag = (help: string, flag: string): boolean => {
+    const escaped = flag.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    return new RegExp(`(^|[\\s"'\`(])${escaped}(?![\\w-])`).test(help);
+  };
+
+  const ensureFlagsSupported = async (
+    subcommand: 'ask' | 'resume' | 'cancel',
+    flags: string[],
+  ): Promise<BackendFailure | undefined> => {
+    // The version of the CLI is checked for every operation: the envelope of
+    // the adapter is written against the line of the CLI, and a request that
+    // names no flag of it still reads that envelope.
+    const help = flags.length > 0 ? await helpText(subcommand) : null;
+    if (help) {
+      const missing = flags.filter((flag) => !advertisesFlag(help, flag));
+      if (missing.length > 0) {
+        return compatibilityFailure(subcommand, missing, help);
+      }
+    }
+    // Help unavailable or flags advertised: verify CLI version is a supported
+    // 0.1.x line so we don't silently accept an incompatible JSON/schema
+    // envelope. When version is undetermined and help was unavailable, report
+    // the actionable "could not read help" diagnostic.
+    const versionFailure = await ensureSupportedVersion(subcommand);
+    if (versionFailure) return versionFailure;
+    if (flags.length === 0) return undefined;
+    if (!help) return compatibilityFailure(subcommand, flags, null);
+    return undefined;
+  };
+
   /** The state of a request the CLI reported. */
   const submissionOf = (value: unknown): BackendSubmission => {
     if (value === 'yes') return 'submitted';
@@ -371,12 +566,30 @@ export function createChatgptUseBackend(options: ChatgptUseBackendOptions = {}):
     return 'unknown';
   };
 
+  /**
+   * The conversation of an envelope of the CLI.
+   *
+   * The conversation is the unit of the history of the model: an answer that
+   * the backend could not use still came from a conversation, and a caller
+   * that audits the isolation of the stages must see it.
+   */
+  const conversationIdOf = (envelope: Envelope): string | undefined =>
+    typeof envelope.conversation_id === 'string' && envelope.conversation_id !== ''
+      ? envelope.conversation_id
+      : undefined;
+
   /** The failure of an envelope of the CLI. */
   const failureOf = (envelope: Envelope, fallback: string): BackendFailure => {
     const error = isRecord(envelope.error) ? envelope.error : undefined;
+    const conversationId = conversationIdOf(envelope);
     // An envelope without an error says nothing: the answer is unusable.
     if (!error) {
-      return { kind: 'invalid_output', message: fallback, submission: 'unknown' };
+      return {
+        kind: 'invalid_output',
+        message: fallback,
+        submission: 'unknown',
+        ...(conversationId ? { conversationId } : {}),
+      };
     }
     const named = typeof error.kind === 'string' ? error.kind : '';
     // The status of the envelope is the fallback of the kind: a failure of
@@ -394,17 +607,31 @@ export function createChatgptUseBackend(options: ChatgptUseBackendOptions = {}):
         kind: 'unknown_submission',
         message: `The submission state of the request is unknown: ${message}`,
         submission: 'unknown',
+        ...(kind ? { upstreamKind: kind } : {}),
+        ...(conversationId ? { conversationId } : {}),
       };
     }
     // The state of a failure follows its kind: a busy backend is the only one
-    // that may still be busy with the request.
+    // that may still be busy with the request. A cancellation and an invalid
+    // output keep the state the CLI reported: a request that was cancelled
+    // before it was submitted must not be treated as one that reached the
+    // model.
     const submission =
       mapped === 'unknown_submission'
         ? 'unknown'
-        : mapped === 'busy' || mapped === 'invalid_output'
+        : mapped === 'busy' || mapped === 'invalid_output' || mapped === 'cancelled'
           ? reported
           : SUBMISSION_OF_KIND[mapped];
-    return { kind: mapped, message, submission };
+    return {
+      kind: mapped,
+      message,
+      submission,
+      ...(kind ? { upstreamKind: kind } : {}),
+      // The conversation of a failure is the conversation of its answer: it
+      // means something only when the request reached the model. A request
+      // that was never submitted has no answer and no conversation.
+      ...(submission !== 'not_submitted' && conversationId ? { conversationId } : {}),
+    };
   };
 
   /**
@@ -426,33 +653,117 @@ export function createChatgptUseBackend(options: ChatgptUseBackendOptions = {}):
   };
 
   /** The answer of a completed envelope. */
-  const responseOf = (
+  const responseOf = async (
     envelope: Envelope,
     request: BackendRequest,
-  ): BackendOutcome<BackendResponse> => {
-    const result = envelope.result;
-    const text = textOf(result, request.outputSchemaPath !== undefined);
-    if (typeof text !== 'string' || text.trim() === '') {
+  ): Promise<BackendOutcome<BackendResponse>> => {
+    const result = isRecord(envelope.result) ? envelope.result : undefined;
+    const hasResultRecord = result !== undefined;
+    const conversationId = conversationIdOf(envelope);
+
+    // The upstream CLI (0.1.0) reports the validated output-schema value in
+    // `result` itself — the record of the envelope is the value. The wrapper
+    // keys are accepted defensively for forward compatibility. When the
+    // upstream-validated value arrives as a JSON string, decode it as
+    // structured data; do not scrape/repair free-form markdown or prose.
+    if (request.outputSchemaPath) {
+      const contract = await schemaContractOf(request.outputSchemaPath);
+      const raw = validatedValueOf(envelope.result, contract);
+      if (raw === undefined) {
+        return {
+          ok: false,
+          failure: {
+            kind: 'invalid_output',
+            message:
+              'chatgpt-use completed with --output-schema but the envelope has no structured result.',
+            submission: 'submitted',
+            ...(conversationId ? { conversationId } : {}),
+          },
+        };
+      }
+      let structuredValue: unknown = raw;
+      // A string that holds a JSON document is the document — unless the
+      // schema declares the value to be a string, and then the string is the
+      // validated answer and is never rewritten.
+      if (typeof raw === 'string' && !declaresString(contract)) {
+        const trimmed = raw.trim();
+        if (trimmed.startsWith('{') || trimmed.startsWith('[')) {
+          try {
+            structuredValue = JSON.parse(trimmed) as unknown;
+          } catch {
+            return {
+              ok: false,
+              failure: {
+                kind: 'invalid_output',
+                upstreamKind: 'unparseable',
+                message:
+                  'chatgpt-use completed with --output-schema but the structured result is not valid JSON.',
+                submission: 'submitted',
+                ...(conversationId ? { conversationId } : {}),
+              },
+            };
+          }
+        }
+      }
+      const rendered =
+        typeof structuredValue === 'string'
+          ? structuredValue
+          : JSON.stringify(structuredValue, null, 2);
+      return {
+        ok: true,
+        value: {
+          requestId: request.requestId,
+          ...(conversationId ? { conversationId } : {}),
+          text: rendered,
+          markdown: rendered,
+          ...(request.model ? { model: request.model } : {}),
+          truncated: false,
+          submission: 'submitted',
+          structured: structuredValue,
+        },
+      };
+    }
+
+    const text = textOf(result, false);
+    const hasText = typeof text === 'string' && text.trim() !== '';
+    const structured = hasResultRecord ? (result as Record<string, unknown>).structured : undefined;
+    const hasStructured = structured !== undefined;
+    if (!hasText) {
+      // Upstream may return structured output even when no schema was asked
+      // for (future-proofing). Keep it usable as text, but do not invent text.
+      if (hasStructured) {
+        const rendered =
+          typeof structured === 'string' ? structured : JSON.stringify(structured, null, 2);
+        return {
+          ok: true,
+          value: {
+            requestId: request.requestId,
+            ...(conversationId ? { conversationId } : {}),
+            text: rendered,
+            markdown: rendered,
+            ...(request.model ? { model: request.model } : {}),
+            truncated: false,
+            submission: 'submitted',
+          },
+        };
+      }
       return {
         ok: false,
         failure: {
           kind: 'invalid_output',
           message: 'chatgpt-use answered without a text.',
           submission: 'submitted',
+          ...(conversationId ? { conversationId } : {}),
         },
       };
     }
-    const conversationId =
-      typeof envelope.conversation_id === 'string' && envelope.conversation_id !== ''
-        ? envelope.conversation_id
-        : undefined;
     return {
       ok: true,
       value: {
         requestId: request.requestId,
         ...(conversationId ? { conversationId } : {}),
-        text,
-        markdown: text,
+        text: text as string,
+        markdown: text as string,
         ...(request.model ? { model: request.model } : {}),
         truncated: false,
         submission: 'submitted',
@@ -461,11 +772,11 @@ export function createChatgptUseBackend(options: ChatgptUseBackendOptions = {}):
   };
 
   /** The outcome of an envelope of the CLI. */
-  const outcomeOf = (
+  const outcomeOf = async (
     envelope: Envelope,
     request: BackendRequest,
     effectiveId: string,
-  ): BackendOutcome<BackendResponse> => {
+  ): Promise<BackendOutcome<BackendResponse>> => {
     // The answer of another request is not the answer of this one.
     if (typeof envelope.request_id === 'string' && envelope.request_id !== effectiveId) {
       return {
@@ -490,7 +801,25 @@ export function createChatgptUseBackend(options: ChatgptUseBackendOptions = {}):
           },
         };
       }
-      return responseOf(envelope, request);
+      return await responseOf(envelope, request);
+    }
+    // Schema-related upstream failures are explicit and never retried
+    // blindly. Incomplete/unparseable output means the request reached the
+    // model but the structured contract was not satisfied.
+    const error = isRecord(envelope.error) ? envelope.error : undefined;
+    const kind = typeof error?.kind === 'string' ? error.kind : '';
+    if (SCHEMA_FAILURE_KINDS.has(kind)) {
+      const failure = failureOf(envelope, 'chatgpt-use did not answer.');
+      // schema_error before submission is not_submitted; violation/unparseable
+      // after model output is submitted.
+      if (failure.submission === 'not_submitted' && kind !== 'schema_error') {
+        return { ok: false, failure: { ...failure, submission: 'submitted' } };
+      }
+      return { ok: false, failure };
+    }
+    if (kind === 'incomplete') {
+      const failure = failureOf(envelope, 'chatgpt-use did not answer.');
+      return { ok: false, failure };
     }
     return { ok: false, failure: failureOf(envelope, 'chatgpt-use did not answer.') };
   };
@@ -505,6 +834,44 @@ export function createChatgptUseBackend(options: ChatgptUseBackendOptions = {}):
     // A raw menu label of the picker ("GPT-5.5") is accepted as it is.
     return model.trim();
   };
+
+  /**
+   * Validate CLI flag values before they become argv.
+   *
+   * Values are passed as argv (no shell), but a leading dash would be parsed
+   * as a flag by the CLI, and a control character is not a valid session id
+   * nor a valid file path. Rejected before process start.
+   *
+   * The value is passed on as it was given: a value that is not empty and not
+   * broken is not silently changed here — a path with a trailing space is a
+   * different file than the path without it.
+   */
+  const safeCliValue = (name: string, value: string): string => {
+    if (value.trim() === '') {
+      throw Object.assign(new Error(`The ${name} must not be empty.`), {
+        backendKind: 'rejected' as BackendFailureKind,
+      });
+    }
+    // Every C0 control character (including the tab, the line break and the
+    // escape), the delete and the C1 range: none of them belongs to a session
+    // id or to a path.
+    if (hasControlCharacter(value)) {
+      throw Object.assign(new Error(`The ${name} contains control characters.`), {
+        backendKind: 'rejected' as BackendFailureKind,
+      });
+    }
+    if (value.trimStart().startsWith('-')) {
+      throw Object.assign(new Error(`The ${name} must not start with '-': ${value}`), {
+        backendKind: 'rejected' as BackendFailureKind,
+      });
+    }
+    return value;
+  };
+
+  const rejected = (message: string): BackendOutcome<never> => ({
+    ok: false,
+    failure: { kind: 'rejected', message, submission: 'not_submitted' },
+  });
 
   /** The attachments of the request: the images are uploaded, the rest is context. */
   const attachmentArgs = (attachments: string[]): string[] => {
@@ -543,16 +910,23 @@ export function createChatgptUseBackend(options: ChatgptUseBackendOptions = {}):
         },
       };
     }
-    const schema = request.outputSchemaPath;
-    if (schema !== undefined && !(await isReadableFile(schema))) {
-      return {
-        ok: false,
-        failure: {
-          kind: 'rejected',
-          message: `The JSON Schema '${schema}' cannot be read — the CLI would refuse the request anyway.`,
-          submission: 'not_submitted',
-        },
-      };
+    let schema = request.outputSchemaPath;
+    if (schema !== undefined) {
+      try {
+        schema = safeCliValue('outputSchemaPath', schema);
+      } catch (error) {
+        return rejected(error instanceof Error ? error.message : String(error));
+      }
+      if (!(await isReadableFile(schema))) {
+        return {
+          ok: false,
+          failure: {
+            kind: 'rejected',
+            message: `The JSON Schema '${schema}' cannot be read — the CLI would refuse the request anyway.`,
+            submission: 'not_submitted',
+          },
+        };
+      }
     }
     let project: ResolvedChatgptProject | undefined;
     if (request.chatgptProject) {
@@ -561,6 +935,12 @@ export function createChatgptUseBackend(options: ChatgptUseBackendOptions = {}):
       project = resolved.value;
     }
     const id = effectiveId(request.requestId);
+    const requiredFlags = [
+      ...(session ? ['--session'] : []),
+      ...(schema ? ['--output-schema'] : []),
+    ];
+    const compat = await ensureFlagsSupported('ask', requiredFlags);
+    if (compat) return { ok: false, failure: compat };
     // A prompt that does not fit into one argument of a process travels
     // through the stdin of the CLI: the kernel refuses a bigger argument
     // with `E2BIG` before the CLI sees it.
@@ -654,7 +1034,7 @@ export function createChatgptUseBackend(options: ChatgptUseBackendOptions = {}):
         },
       };
     }
-    const outcome = outcomeOf(envelope, request, id);
+    const outcome = await outcomeOf(envelope, request, id);
     return outcome;
   };
 
@@ -673,7 +1053,27 @@ export function createChatgptUseBackend(options: ChatgptUseBackendOptions = {}):
         },
       };
     }
-    const schema = request.outputSchemaPath;
+    let schema = request.outputSchemaPath;
+    if (schema !== undefined) {
+      try {
+        schema = safeCliValue('outputSchemaPath', schema);
+      } catch (error) {
+        return rejected(error instanceof Error ? error.message : String(error));
+      }
+      if (!(await isReadableFile(schema))) {
+        return {
+          ok: false,
+          failure: {
+            kind: 'rejected',
+            message: `The JSON Schema '${schema}' cannot be read — the CLI would refuse the request anyway.`,
+            submission: 'not_submitted',
+          },
+        };
+      }
+    }
+    const resumeFlags = [...(session ? ['--session'] : []), ...(schema ? ['--output-schema'] : [])];
+    const compat = await ensureFlagsSupported('resume', resumeFlags);
+    if (compat) return { ok: false, failure: compat };
     // `resume` waits for the reply of the request on the server — the prompt
     // is not sent again.
     const result = await run(
@@ -751,7 +1151,7 @@ export function createChatgptUseBackend(options: ChatgptUseBackendOptions = {}):
         },
       };
     }
-    return outcomeOf(envelope, request, id);
+    return await outcomeOf(envelope, request, id);
   };
 
   return {
@@ -804,6 +1204,10 @@ export function createChatgptUseBackend(options: ChatgptUseBackendOptions = {}):
       // The cancel looks for the conversation of the request: it needs the
       // session the request was sent in.
       const session = request ? sessionOf(request) : undefined;
+      if (session) {
+        const compat = await ensureFlagsSupported('cancel', ['--session']);
+        if (compat) return { ok: false, failure: compat };
+      }
       const result = await run(
         [
           'cancel',
@@ -998,6 +1402,481 @@ function parseJson(stdout: string): Envelope | undefined {
 /** Whether a value is an object with fields. */
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+/** A JSON value of a string — anything but a JSON document is no value. */
+function parseJsonValue(text: string): unknown {
+  try {
+    return JSON.parse(text) as unknown;
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * The contract of a schema — the keys the value must carry and the types it
+ * declares for them.
+ *
+ * The schema is the file the request itself carries: it is read to tell the
+ * two shapes of the envelope apart — a record that holds the validated value
+ * itself, and a record that wraps it. An unreadable schema leaves the
+ * question open; the shape is then decided by the wrapper keys alone.
+ */
+interface SchemaVariant {
+  /** The keys the value must carry — the keys the schema requires. */
+  required: string[];
+  /** The keys the schema declares — the required keys and the optional ones. */
+  properties: string[];
+  /** The declared type of every declared key — a list, because a schema may allow several. */
+  types: Record<string, string[]>;
+}
+
+/**
+ * The alternatives of one composition keyword — `oneOf` or `anyOf`.
+ *
+ * The keywords are independent constraints: a schema that names both of them
+ * holds two of them at the same time, and the value has to carry one branch of
+ * each of them. The branches of the two keywords are therefore kept apart —
+ * merged into one list, a value that carries a branch of `anyOf` would pass a
+ * schema that demands a branch of `oneOf` as well.
+ */
+interface AlternativeGroup {
+  /** The shapes of the branches — the value has to carry one of them. */
+  variants: SchemaVariant[];
+  /** The types every branch declares — one list per branch. */
+  types: string[][];
+}
+
+/**
+ * The schema of the request, as the shapes a value may have.
+ *
+ * A schema may describe the value with one shape or with several — `oneOf`
+ * and `anyOf` offer alternatives — so the contract holds the alternatives and
+ * a value carries the schema when it carries one of them.
+ *
+ * The contract holds the types the schema declares for the value itself as
+ * well: a schema may describe a primitive (`"ok"`, `42`, `true`) or an empty
+ * object, and a value of that kind is as valid as a record with keys.
+ *
+ * The kinds the alternatives declare are kept apart from the kinds the root
+ * declares: both constraints hold at the same time, so the kinds of a value
+ * are in the root *and* in one of the alternatives — the union of the two
+ * would accept a kind that the schema refuses.
+ *
+ * The same holds for the shape: the constraints of the root and the
+ * constraints of the alternative hold at the same time. The root and the
+ * alternatives are not neighbours of one another — a value that carries the
+ * root alone does not carry the schema when the schema offers alternatives.
+ *
+ * The parts of a conjunction (`allOf`) keep their own kinds: a part that
+ * declares no key still declares a kind, and that kind holds at the same time
+ * as the kinds of the other parts.
+ */
+interface SchemaContract {
+  /** The shape of the root of the schema — undefined when the root describes none. */
+  root?: SchemaVariant;
+  /** The groups of alternatives — one group per composition keyword. */
+  groups: AlternativeGroup[];
+  /** The parts of a conjunction (`allOf`) — every one of them holds at the same time. */
+  conjunction: SchemaVariant[];
+  /** The types the root of the schema declares for the value itself — empty means it declares none. */
+  types: string[];
+  /** The types every part of the conjunction declares — one list per part. */
+  conjunctionTypes: string[][];
+}
+
+/**
+ * The shape of one alternative of a schema.
+ *
+ * The keys the value must carry are the required keys of the schema: a
+ * property that the schema does not require is optional, and a value that
+ * leaves it out still carries the schema. A schema that names neither
+ * describes nothing — it has no shape.
+ */
+function schemaVariantOf(schema: Record<string, unknown>): SchemaVariant | undefined {
+  const required = Array.isArray(schema.required)
+    ? schema.required.filter((key): key is string => typeof key === 'string')
+    : [];
+  const properties = isRecord(schema.properties) ? schema.properties : {};
+  const keys = Object.keys(properties);
+  if (keys.length === 0 && required.length === 0) return undefined;
+  const types: Record<string, string[]> = {};
+  for (const key of keys) {
+    const property = isRecord(properties[key]) ? properties[key] : undefined;
+    const type = property?.type;
+    if (typeof type === 'string') types[key] = [type];
+    else if (Array.isArray(type)) {
+      types[key] = type.filter((entry): entry is string => typeof entry === 'string');
+    }
+  }
+  return { required, properties: keys, types };
+}
+
+/**
+ * Whether a schema describes the value with a shape of keys at all.
+ *
+ * A schema that declares no key — neither required nor optional, neither in
+ * the root nor in a part of it — says nothing about the shape of the value.
+ */
+function describesShape(contract: SchemaContract): boolean {
+  if (contract.root !== undefined) return true;
+  if (contract.conjunction.length > 0) return true;
+  return contract.groups.some((group) => group.variants.length > 0);
+}
+
+/**
+ * The types a schema declares for the value itself.
+ *
+ * A schema names one type (`"type": "string"`) or several (`"type": ["string",
+ * "null"]`), and an alternative of `oneOf`/`anyOf` may name its own. A schema
+ * that names none declares nothing about the kind of the value.
+ */
+function declaredTypesOf(schema: Record<string, unknown>): string[] {
+  const type = schema.type;
+  if (typeof type === 'string') return [type];
+  if (Array.isArray(type)) {
+    return type.filter((entry): entry is string => typeof entry === 'string');
+  }
+  return [];
+}
+
+async function schemaContractOf(schemaPath: string): Promise<SchemaContract | undefined> {
+  try {
+    const parsed: unknown = JSON.parse(await readFile(schemaPath, 'utf8'));
+    if (!isRecord(parsed)) return undefined;
+    const types = declaredTypesOf(parsed);
+    // A composition inside a composition is not read by the interpreter: a
+    // schema whose shape is only half read has no shape at all, and its value
+    // is the record of the envelope — never a wrapper read out of it.
+    if (holdsNestedComposition(parsed)) {
+      return { groups: [], conjunction: [], types, conjunctionTypes: [] };
+    }
+    // A schema that offers alternatives describes the value with any of them.
+    // The kinds of an alternative are kept apart from the kinds of the root:
+    // both constraints hold at the same time. The keywords are kept apart from
+    // each other as well: `oneOf` and `anyOf` are two constraints, and a value
+    // has to carry one branch of each of them.
+    const groups: AlternativeGroup[] = [];
+    const root = schemaVariantOf(parsed);
+    for (const key of ['oneOf', 'anyOf'] as const) {
+      const branches = parsed[key];
+      if (!Array.isArray(branches)) continue;
+      const variants: SchemaVariant[] = [];
+      const branchTypes: string[][] = [];
+      for (const branch of branches) {
+        if (!isRecord(branch)) continue;
+        const variant = schemaVariantOf(branch);
+        if (variant) variants.push(variant);
+        branchTypes.push(declaredTypesOf(branch));
+      }
+      groups.push({ variants, types: branchTypes });
+    }
+    // Every part of a conjunction holds at the same time: a value that breaks
+    // one of them does not carry the schema. A part that declares no key still
+    // declares a kind, and that kind holds at the same time as the others.
+    const conjunction: SchemaVariant[] = [];
+    const conjunctionTypes: string[][] = [];
+    const parts = parsed.allOf;
+    if (Array.isArray(parts)) {
+      for (const part of parts) {
+        if (!isRecord(part)) continue;
+        const variant = schemaVariantOf(part);
+        // A part of a conjunction does not describe the value on its own: it
+        // adds its constraints to the value.
+        if (variant) conjunction.push(variant);
+        conjunctionTypes.push(declaredTypesOf(part));
+      }
+    }
+    // A schema that describes a primitive or an empty object has no shape of
+    // keys — the contract still holds, because it holds the types.
+    return {
+      ...(root ? { root } : {}),
+      groups,
+      conjunction,
+      types,
+      conjunctionTypes,
+    };
+  } catch {
+    return undefined;
+  }
+}
+
+/** The composition keywords of a schema — the ones that hold several shapes at once. */
+const COMPOSITIONS = ['allOf', 'oneOf', 'anyOf'] as const;
+
+/**
+ * Whether a schema holds a composition inside a composition.
+ *
+ * The interpreter reads the compositions of the top level: the branches of
+ * `oneOf`/`anyOf` and the parts of `allOf` are read as plain shapes. A
+ * composition inside one of them is not read — and a shape that is only half
+ * read is no shape at all: such a schema says nothing about the shape of the
+ * value, and the record of the envelope is the value itself.
+ */
+function holdsNestedComposition(schema: Record<string, unknown>): boolean {
+  for (const key of COMPOSITIONS) {
+    const branches = schema[key];
+    if (!Array.isArray(branches)) continue;
+    for (const branch of branches) {
+      if (!isRecord(branch)) continue;
+      if (COMPOSITIONS.some((inner) => inner in branch)) return true;
+    }
+  }
+  return false;
+}
+
+/** Whether a value fits the type the schema declares for it. */
+function fitsType(value: unknown, types: string[] | undefined): boolean {
+  if (types === undefined || types.length === 0) return true;
+  return types.some((type) => {
+    switch (type) {
+      case 'string':
+        return typeof value === 'string';
+      case 'number':
+        return typeof value === 'number';
+      case 'integer':
+        return typeof value === 'number' && Number.isInteger(value);
+      case 'boolean':
+        return typeof value === 'boolean';
+      case 'array':
+        return Array.isArray(value);
+      case 'object':
+        return isRecord(value);
+      case 'null':
+        return value === null;
+      default:
+        return true;
+    }
+  });
+}
+
+/**
+ * Whether a record carries the value of a schema.
+ *
+ * The constraints of the root of the schema and the constraints of one of its
+ * alternatives hold at the same time: a value carries the schema when it
+ * carries the root *and* one of the alternatives. The root and the
+ * alternatives are not neighbours of one another — a record that carries the
+ * root alone is a wrapper of the value, not the value.
+ *
+ * Every group of alternatives holds at the same time as the others: a schema
+ * that names `oneOf` and `anyOf` demands one branch of each of them.
+ *
+ * A record carries a shape when every required key of the shape is there,
+ * with the type the schema declares. A property that the schema does not
+ * require is optional — a record that leaves it out still carries the shape.
+ * A property the record does carry has to have the type the schema declares
+ * for it: an optional property is optional in its presence, never in its
+ * kind.
+ *
+ * A shape that requires nothing forbids nothing: the value may leave every
+ * declared property out, and it may carry keys the schema never named. A
+ * schema that forbids a record does not describe a value of it — the record is
+ * then something else, and the wrapper keys decide what it holds.
+ */
+function carriesSchema(record: Record<string, unknown>, contract: SchemaContract): boolean {
+  // The root holds for every value of the schema.
+  if (contract.root && !carriesShape(record, contract.root)) return false;
+  // Every part of a conjunction holds at the same time.
+  for (const part of contract.conjunction) {
+    if (!carriesShape(record, part)) return false;
+  }
+  // Every group of alternatives holds at the same time: the value carries one
+  // branch of each of them.
+  for (const group of contract.groups) {
+    if (group.variants.length === 0) continue;
+    if (!group.variants.some((variant) => carriesShape(record, variant))) return false;
+  }
+  // A schema that describes no shape of keys at all describes the value with
+  // its kind alone — there is no shape to carry.
+  if (!describesShape(contract)) return false;
+  return true;
+}
+
+/** Whether a record carries a shape: its required keys, and the kinds of the properties it carries. */
+function carriesShape(record: Record<string, unknown>, variant: SchemaVariant): boolean {
+  return carriesRequiredKeys(record, variant) && carriesDeclaredTypes(record, variant);
+}
+
+/**
+ * Whether every property the record carries has the type the shape declares
+ * for it.
+ *
+ * A property the schema does not require is optional — the record may leave
+ * it out — but a property it does carry holds only when it has the declared
+ * kind. A record that carries a property of another kind does not carry the
+ * shape: it is not the value of that schema.
+ */
+function carriesDeclaredTypes(record: Record<string, unknown>, variant: SchemaVariant): boolean {
+  return variant.properties.every(
+    (key) => !(key in record) || fitsType(record[key], variant.types[key]),
+  );
+}
+
+/** Whether a record carries every required key of a shape, with its type. */
+function carriesRequiredKeys(record: Record<string, unknown>, variant: SchemaVariant): boolean {
+  return variant.required.every(
+    (key) => key in record && fitsType(record[key], variant.types[key]),
+  );
+}
+
+/**
+ * The validated value of an envelope of a request with a schema.
+ *
+ * The CLI of 0.1.0 inlines the validated value into `result`: the record of
+ * the envelope *is* the value the model produced. The wrapper keys
+ * (`structured`/`value`/`text`) are accepted as well, because the plain
+ * `--json` mode of the CLI answers with `result.text`.
+ *
+ * The two shapes are told apart by the schema of the request:
+ *
+ * - a record that the schema does not forbid *is* the value — the validated
+ *   answer is never rewritten, not even when one of its properties holds a JSON
+ *   document. The schema decides this: the schema forbids a record that leaves
+ *   a required key out or that carries a declared property of another kind, a
+ *   schema that offers alternatives forbids a record that carries none of
+ *   them, and a schema that forbids nothing forbids every record;
+ * - a record that the schema forbids is the wrapper of it: the value is read
+ *   out of the wrapper key, and a JSON document under that key is the value it
+ *   holds. A key the schema declares as a property of the value is not a
+ *   wrapper key — the schema said what the value holds;
+ * - a schema that declares no key at all says nothing about the shape of the
+ *   value: the record the CLI validated is the value itself, and the keys it
+ *   carries are properties of that value — not a wrapper around it. Reading a
+ *   wrapper out of it would change the answer of the model without a word;
+ * - a record without any wrapper key is the value — unless the schema forbids
+ *   it: a record the schema forbids and that carries no wrapper key holds no
+ *   value at all, and the answer is not usable.
+ *
+ * A schema that cannot be read leaves the question open: the wrapper keys
+ * alone decide, and a JSON document under one of them is the value.
+ *
+ * A value that is not a record is the answer of the model too: a schema may
+ * describe a primitive, an array or an empty object, and the CLI validates the
+ * value against the schema before 10x-chat sees it. Only a value that is not
+ * there at all — `undefined`, the key is absent — is no value.
+ *
+ * A value that is not a record answers only when the schema allows its kind:
+ * an array is the answer of a schema that describes an array, and it is no
+ * answer at all for a schema that describes an object.
+ */
+function validatedValueOf(value: unknown, contract: SchemaContract | undefined): unknown {
+  // A value that is not there is the only "no value": JSON has no `undefined`.
+  if (value === undefined) return undefined;
+  // A schema may describe a primitive or an array — the value is then itself,
+  // but only when the schema allows that kind of value.
+  if (!isRecord(value)) {
+    return allowsKind(contract, jsonTypeOf(value)) ? value : undefined;
+  }
+  const result = value;
+  const keys = Object.keys(result);
+  const carriesValue = contract !== undefined && carriesSchema(result, contract);
+  if (carriesValue) return result;
+  // A schema that declares no key describes the value with its type alone:
+  // the record the CLI validated is the value itself, and a key it carries is
+  // a property of that value — not a wrapper around it.
+  if (contract !== undefined && !describesShape(contract) && allowsKind(contract, 'object')) {
+    return result;
+  }
+  // An empty record is the value of a schema that asks for an object without
+  // required keys. A schema that requires a key forbids it — and a forbidden
+  // record is not the value.
+  if (keys.length === 0) {
+    if (contract !== undefined && describesShape(contract)) return undefined;
+    return allowsKind(contract, 'object') ? result : undefined;
+  }
+  // The record does not carry the value of the schema: it is the wrapper.
+  const wrapperKey = keys.find((key) => (VALUE_KEYS as readonly string[]).includes(key));
+  if (wrapperKey === undefined) {
+    // A record without a wrapper key is the value itself — but only when the
+    // schema does not forbid it. A schema that describes a shape forbids a
+    // record that does not carry it: the record is then something else, and
+    // without a wrapper key there is nothing to read the value out of. A
+    // schema that cannot be read leaves the question open, and the record the
+    // CLI validated is the value.
+    if (contract === undefined) return result;
+    if (describesShape(contract)) return undefined;
+    return allowsKind(contract, 'object') ? result : undefined;
+  }
+  const candidate = result[wrapperKey];
+  if (typeof candidate === 'string') {
+    // A string the schema declares is the value itself: a JSON document under
+    // a string schema is a string, not a document to parse.
+    if (declaresString(contract)) return candidate;
+    const parsed = parseJsonValue(candidate);
+    if (parsed !== undefined && (isRecord(parsed) || Array.isArray(parsed))) {
+      // The document under the wrapper key answers only when the schema
+      // allows its kind.
+      return allowsKind(contract, jsonTypeOf(parsed)) ? parsed : undefined;
+    }
+  }
+  return allowsKind(contract, jsonTypeOf(candidate)) ? candidate : undefined;
+}
+
+/** The kind of a JSON value — the type a schema declares for a value. */
+function jsonTypeOf(value: unknown): string {
+  if (value === null) return 'null';
+  if (Array.isArray(value)) return 'array';
+  if (isRecord(value)) return 'object';
+  // JSON Schema knows an integer apart from a number: a number without a
+  // fraction is an integer of its own kind.
+  if (typeof value === 'number' && Number.isInteger(value)) return 'integer';
+  return typeof value;
+}
+
+/**
+ * Whether a schema allows a value of a kind.
+ *
+ * A schema that declares no type allows every kind; a schema that cannot be
+ * read says nothing about the value either, and the value of the CLI is taken
+ * as it is.
+ *
+ * An integer is a number: a schema that declares a number accepts it, and a
+ * schema that declares an integer refuses a number that is not an integer.
+ *
+ * The kinds the alternatives of the schema declare hold at the same time as
+ * the kinds of the root: a value has to be allowed by the root *and* by one
+ * of the alternatives. The union of the two would accept a kind that the
+ * schema refuses.
+ *
+ * The same holds for every group of alternatives and for every part of a
+ * conjunction: the groups and the parts are independent constraints, and the
+ * value has to be allowed by each of them.
+ */
+function allowsKind(contract: SchemaContract | undefined, kind: string): boolean {
+  if (contract === undefined) return true;
+  if (!acceptsDeclared(contract.types, kind)) return false;
+  for (const declared of contract.conjunctionTypes) {
+    if (!acceptsDeclared(declared, kind)) return false;
+  }
+  for (const group of contract.groups) {
+    if (group.types.length === 0) continue;
+    if (!group.types.some((declared) => acceptsDeclared(declared, kind))) return false;
+  }
+  return true;
+}
+
+/** Whether a list of declared types allows a kind of a value. */
+function acceptsDeclared(declared: string[], kind: string): boolean {
+  // A list that names no type says nothing about the kind of the value.
+  if (declared.length === 0) return true;
+  return declared.some((type) => type === kind || (type === 'number' && kind === 'integer'));
+}
+
+/**
+ * Whether a schema declares the value to be a string.
+ *
+ * A string that the schema declares is the value itself and is never rewritten
+ * — a string that holds a JSON document is the value of a schema that asks for
+ * a string, not a document to parse.
+ */
+function declaresString(contract: SchemaContract | undefined): boolean {
+  if (contract === undefined) return false;
+  if (contract.types.includes('string')) return true;
+  if (contract.conjunctionTypes.some((declared) => declared.includes('string'))) return true;
+  return contract.groups.some((group) =>
+    group.types.some((declared) => declared.includes('string')),
+  );
 }
 
 /** The last line of the stderr of the CLI — the diagnostic of a failure. */

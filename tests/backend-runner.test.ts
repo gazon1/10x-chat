@@ -31,6 +31,21 @@ function fakeRunner(stdout: string): { runner: ProcessRunner; calls: string[][] 
   const calls: string[][] = [];
   const runner: ProcessRunner = {
     async run(_command, args) {
+      // The compatibility probes of the CLI are not the traffic of the request:
+      // they answer with the version and the help of the CLI, and they are not
+      // recorded among the calls of the request.
+      if (args.length === 1 && args[0] === '--version') {
+        return { code: 0, stdout: 'chatgpt-use 0.1.0\n', stderr: '', timedOut: false };
+      }
+      if (args.length === 2 && args[1] === '--help') {
+        return {
+          code: 0,
+          stdout:
+            'Usage: chatgpt-use ask [OPTIONS]\n\nOptions:\n  --session <VALUE>\n  --output-schema <VALUE>\n  --json <VALUE>\n',
+          stderr: '',
+          timedOut: false,
+        };
+      }
       calls.push(args);
       return { code: 0, stdout, stderr: '', timedOut: false };
     },
@@ -110,5 +125,53 @@ describe('runBackendChat chatgptProject', () => {
     expect(result.response).toBe('ok');
     expect(calls[0]).toContain('--project');
     expect(calls[0]?.[calls[0].indexOf('--project') + 1]).toBe('chatgpt-use');
+  });
+
+  it('keeps the conversation and the upstream kind of a failure', async () => {
+    // A failure is not an empty answer: a request that reached the model and
+    // came back with an answer the backend could not use names the
+    // conversation it answered in. The runner checks the failure of a backend
+    // it does not trust, but it must not drop what the backend reported.
+    loadConfigMock.mockResolvedValue({});
+    const backend = {
+      name: 'failing-backend',
+      capabilities: {
+        attachments: false,
+        streaming: false,
+        cancellation: false,
+        conversationReuse: false,
+        modelSelection: false,
+        imageOutput: false,
+      },
+      ask: vi.fn(async () => ({
+        ok: false as const,
+        failure: {
+          kind: 'invalid_output' as const,
+          message: 'the answer is not usable',
+          submission: 'submitted' as const,
+          conversationId: 'conv-9',
+          upstreamKind: 'schema_mismatch',
+        },
+      })),
+      status: async () => ({ requestId: 'session-1', submission: 'unknown' as const }),
+      resume: async () => ({
+        ok: false as const,
+        failure: {
+          kind: 'unavailable' as const,
+          message: 'no',
+          submission: 'not_submitted' as const,
+        },
+      }),
+      cancel: async () => ({ ok: true as const, value: { cancelled: false } }),
+    };
+
+    const error = await runBackendChat({ prompt: 'hello', provider: 'chatgpt' }, backend).catch(
+      (thrown: unknown) => thrown,
+    );
+
+    expect(error).toBeInstanceOf(Error);
+    const failure = (error as { failure?: Record<string, unknown> }).failure;
+    expect(failure?.conversationId).toBe('conv-9');
+    expect(failure?.upstreamKind).toBe('schema_mismatch');
   });
 });

@@ -1,10 +1,15 @@
 /**
  * The seam between the application and whatever answers the prompt.
  *
- * Nothing in this file knows about a browser, a page, a selector or a
- * session: a backend is anything that can take a request and answer it — the
- * browser providers of today, an HTTP API, a CLI tool, or a fake for the
- * tests.
+ * Nothing in this file knows how a backend is implemented — no browser, no
+ * page, no selector: a backend is anything that can take a request and answer
+ * it — the browser providers of today, an HTTP API, a CLI tool, or a fake for
+ * the tests.
+ *
+ * A request may still carry options that belong to one kind of backend (the
+ * `chatgptSession` of the ChatGPT CLI, for instance). The contract knows the
+ * name and the meaning of such an option, never the implementation behind it:
+ * a backend that does not drive ChatGPT sessions rejects the request.
  */
 
 /**
@@ -87,15 +92,30 @@ export interface BackendFailure {
   /**
    * Whether the request reached the model.
    *
-   * The state follows the kind: `busy` and `unavailable` never sent the
-   * request (`not_submitted`), `timeout` and `cancelled` did (`submitted`),
-   * and `unknown_submission` does not know (`unknown`). An `invalid_output`
-   * reports what the backend claimed. A failure that contradicts itself
-   * cannot be used.
+   * The state follows the kind, and `SUBMISSIONS_OF_FAILURE` is the
+   * authoritative map: `unavailable` and `rejected` never sent the request
+   * (`not_submitted`), `timeout` did (`submitted`), `unknown_submission` does
+   * not know (`unknown`), while `busy`, `cancelled` and `invalid_output` may
+   * be either — a busy backend may still be running the request, a cancelled
+   * one may have been removed from a queue before it started, and an unusable
+   * answer may or may not have reached the model. An `invalid_output` reports
+   * what the backend claimed. A failure that contradicts itself cannot be
+   * used.
    */
   submission: BackendSubmission;
   /** The output the backend produced before it failed. */
   partialText?: string;
+  /**
+   * The conversation the answer of the failed request came from.
+   *
+   * A failure is not an empty answer: the request may have reached the model
+   * and come back with an answer the backend could not use. The conversation
+   * names it, so a caller can tell an answer that was unusable from a request
+   * that never got one.
+   */
+  conversationId?: string;
+  /** Upstream/backend-specific error kind, when the contract kind is broader. */
+  upstreamKind?: string;
   /**
    * How long the request waited for the backend to be free, in milliseconds.
    *
@@ -161,10 +181,15 @@ export interface BackendRequest {
    *
    * A session is a named tab of the browser `chatgpt-use` drives: two
    * sessions keep two conversations apart. It is ChatGPT-only — a backend
-   * without sessions ignores it.
+   * that does not drive ChatGPT sessions rejects the request; it must never
+   * answer in a conversation nobody chose.
    *
    * The name is a trust boundary: it reaches a command line, so the backend
    * checks it before it is passed on.
+   *
+   * Passed as `chatgpt-use --session <id>`. It is a session boundary, not a
+   * concurrency pool: distinct sessions on one account still run at most one
+   * turn at a time in 10x-chat.
    */
   chatgptSession?: string;
   /**
@@ -174,6 +199,11 @@ export interface BackendRequest {
    * for one JSON value and validates it, so the answer of a run is a value
    * and never JSON scraped out of free text. A backend without structured
    * output refuses the request.
+   *
+   * Passed as `chatgpt-use --output-schema <path>`. The value is a file path,
+   * consistent with the upstream CLI contract; 10x-chat does not introduce a
+   * second schema DSL. When present, the structured result comes from the
+   * upstream envelope and must not be scraped from free-form text.
    */
   outputSchemaPath?: string;
   /**
@@ -204,6 +234,14 @@ export interface BackendResponse {
   submission: BackendSubmission;
   /** The images of the answer, when the backend produces them. */
   images?: GeneratedImage[];
+  /**
+   * Validated structured result from an upstream schema-validated response.
+   *
+   * Present only when the request asked for structured output and the upstream
+   * backend returned a completed, schema-valid result. Consumers must prefer
+   * this over scraping/parsing `text`.
+   */
+  structured?: unknown;
   /**
    * How long the request waited for the backend to be free, in milliseconds.
    *
@@ -257,6 +295,26 @@ export interface BackendCapabilities {
   readonly modelSelection: boolean;
   /** The answer can contain images. */
   readonly imageOutput: boolean;
+  /**
+   * The backend can answer a request with a validated structured result.
+   *
+   * Absent or `false` means it cannot: the caller gets a text answer at
+   * best, and a pipeline whose stages need a validated structure must refuse
+   * such a backend before it asks anything — a stage that parses the text of
+   * an unstructured answer is a second, weaker contract.
+   */
+  readonly structuredOutput?: boolean;
+  /**
+   * The backend honours the session of a request.
+   *
+   * A session is a boundary of the application, not a detail of one backend:
+   * a run whose stages must not share a history asks for a session, and a
+   * backend that ignores the field answers in a history nobody chose. Absent
+   * or `false` means the backend cannot: the caller has to know that before
+   * it asks, and a backend that cannot honour the session of a request has to
+   * refuse the request instead of answering as if it had honoured it.
+   */
+  readonly sessionSelection?: boolean;
   /**
    * How many requests the backend can run at the same time.
    *

@@ -82,15 +82,20 @@ function recordingBackend(): { backend: AiBackend; prompts: string[] } {
     testDouble: true,
     async ask(request) {
       prompts.push(request.prompt);
-      const answer = request.prompt.startsWith('# Verification')
-        ? JSON.stringify({ verdicts: [] })
-        : JSON.stringify({ findings: [], decisions: [] });
+      const structured = request.prompt.startsWith('# Verification')
+        ? { verdicts: [] }
+        : { findings: [], decisions: [] };
+      const answer = JSON.stringify(structured);
       return {
         ok: true,
         value: {
           requestId: request.requestId,
+          // Every request of a real backend answers in its own conversation:
+          // the check of the isolation of the stages reads these ids.
+          conversationId: `fake-conversation-${request.requestId}`,
           text: answer,
           markdown: answer,
+          structured,
           truncated: false,
           submission: 'submitted',
         },
@@ -3444,10 +3449,22 @@ describe('the development workflow', () => {
           path.join(getWorkflowDir(record.id), 'reviews', 'iteration-1', 'review.json'),
           'utf-8',
         ),
-      ) as { context: { diff: string; changedFiles: string[]; baseSha: string } };
+      ) as {
+        context: { diff: string; changedFiles: string[]; baseSha: string };
+        steps: { id: string; status: string; conversationId?: string }[];
+      };
       expect(run.context.changedFiles).toContain('src.txt');
       expect(run.context.diff).toContain('+two');
       expect(run.context.baseSha).toBe(baseSha);
+      // The stages of the run answered in conversations of their own: the
+      // record names them, and the check of the isolation saw that no two of
+      // them share one.
+      const answered = run.steps.filter((step) => step.conversationId !== undefined);
+      expect(answered.length).toBeGreaterThan(1);
+      const conversations = answered.map((step) => step.conversationId);
+      expect(new Set(conversations).size).toBe(conversations.length);
+      const isolation = run.steps.find((step) => step.id === 'check-isolation');
+      expect(isolation?.status).toBe('passed');
       // The report of the review is written next to it.
       const report = await readFile(
         path.join(getWorkflowDir(record.id), 'reviews', 'iteration-1', 'report.md'),

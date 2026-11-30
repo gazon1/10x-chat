@@ -128,8 +128,9 @@ isolates two chats from each other — and nothing more:
 conversation: every stage of a run starts its own chat. The name is
   in the record of the run (`review.json`).
 - `--chatgpt-session <name>` overrides the name of a run.
-- a run **without an Issue** has no session of its own and uses the shared
-  `chatgpt-web` session of the CLI.
+- a run **without an Issue** gets a session of its own, named after the run
+  (`10x-review-<runId>`): two independent reviews do not share the tabs of
+  the shared `chatgpt-web` session of the CLI.
 - the sessions are visible to the user: `chrome-use session list`.
 
 The **concurrency of ChatGPT stays 1**: the sessions isolate, they do not
