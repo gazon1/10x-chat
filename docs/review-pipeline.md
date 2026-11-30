@@ -658,6 +658,21 @@ a stage without an answer — it is a stage whose answer is unknown, and the
 audit says that it could not be checked instead of passing a check it did not
 carry out.
 
+The flag `answered` of a step says that the request **reached the model** — not
+that an answer came back. The kind of the failure says that: `invalid_output`
+is a model that answered and a contract that refused the answer, `timeout` is
+an answer that never came back, and `not_submitted` is a request that was
+never sent. The flag is what the audit of the isolation reads, and it counts a
+stage that reached the model even when it did not answer: a prompt that reached
+the model is a part of the history of the conversation, and a stage that hid it
+would hide a shared conversation.
+
+A backend that throws instead of answering is not a typed outcome: the record
+says so — the failure kind is `unknown_submission`, the state of the request is
+`unknown`, and the id of the request is kept for an explicit recovery. The
+stage stays a part of the audit: its history is unknown, and the audit says
+that it could not be checked.
+
 ## The structured answers of the stages
 
 The reviewer, verification and assessment stages ask for a **structured

@@ -301,6 +301,13 @@ function requestIdOf(
  * submitted has no answer at all: nothing answered, and there is no
  * conversation to name.
  *
+ * The flag says that the request reached the model, not that an answer came
+ * back: the failure kind of the step says that — `invalid_output` is a model
+ * that answered and a contract that refused the answer, `timeout` is an answer
+ * that never came back. A prompt that reached the model is a part of the
+ * history of the conversation either way, and a stage that hides it would
+ * hide a shared conversation.
+ *
  * A stage that answered in a conversation nobody named is not a stage without
  * an answer: it is a stage whose answer is unknown, and the audit of the
  * isolation must say that it could not be checked instead of passing a check
@@ -1004,6 +1011,15 @@ async function verifyCandidates(options: {
           error instanceof Error ? error.message : String(error),
           startedAt,
           {
+            // A throw is not a typed outcome: the backend cannot say whether
+            // the request ran. The record says so — the state is unknown, and
+            // the request is named for an explicit recovery.
+            failureKind: 'unknown_submission',
+            submission: 'unknown',
+            // The request may have reached the model, and a prompt that
+            // reached the model is a part of the history of the
+            // conversation, whether it answered or not.
+            answered: true,
             requestId: request.requestId,
             stage: 'verification',
             schemaHash: schemaHashOf('verification'),
@@ -1272,7 +1288,20 @@ async function runReviewerStage(
           'failed',
           error instanceof Error ? error.message : String(error),
           roleStart,
-          { requestId: request.requestId, stage: 'reviewer', schemaHash: schemaHashOf('reviewer') },
+          {
+            // A throw is not a typed outcome: the backend cannot say whether
+            // the request ran. The record says so — the state is unknown, and
+            // the request is named for an explicit recovery.
+            failureKind: 'unknown_submission',
+            submission: 'unknown',
+            // The request may have reached the model, and a prompt that
+            // reached the model is a part of the history of the
+            // conversation, whether it answered or not.
+            answered: true,
+            requestId: request.requestId,
+            stage: 'reviewer',
+            schemaHash: schemaHashOf('reviewer'),
+          },
         ),
         findings: [],
         decisions: [],
@@ -2041,6 +2070,10 @@ async function assessImprovements(options: {
         ...(options.signal ? { signal: options.signal } : {}),
       });
     } catch (error) {
+      // The request may have reached the model: the assessment is a part of
+      // the history of the conversation either way, and the audit of the
+      // isolation has to see it.
+      answered = true;
       return timed({
         status: 'failed',
         recommendations: [],

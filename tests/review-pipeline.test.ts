@@ -317,10 +317,14 @@ describe('the review pipeline', () => {
       chatgptSession: 'explicit-session',
     });
     expect(run.chatgptSession).toBe('explicit-session');
-    expect(requests.some((r) => r.chatgptSession === 'explicit-session')).toBe(true);
+    // Every request of the run carries the session that was given: one
+    // request with it is not enough — another one without it would send a
+    // stage of the run into another session.
+    expect(requests.length).toBeGreaterThan(0);
+    expect(requests.every((r) => r.chatgptSession === 'explicit-session')).toBe(true);
   });
 
-  it('gives two runs of two Issues their own generated session', async () => {
+  it('gives two Issues of the same run their own generated session', async () => {
     // The helper alone does not prove it: the requests of the two runs must
     // carry the two sessions, and every request of one run the session of
     // that run.
@@ -352,16 +356,69 @@ describe('the review pipeline', () => {
       collect: async () => contextOf(requirementsOf(125)),
       runId: 'run-1',
     });
+    const firstRequests = requests.splice(0, requests.length);
     const second = await runReviewPipeline({
       backend,
       target: { cwd: repo, issue: 126 },
       collect: async () => contextOf(requirementsOf(126)),
-      runId: 'run-2',
+      runId: 'run-1',
     });
+    const secondRequests = requests.splice(0, requests.length);
 
     expect(first.chatgptSession).not.toBe(second.chatgptSession);
-    const sessions = new Set(requests.map((r) => r.chatgptSession));
-    expect(sessions).toEqual(new Set([first.chatgptSession, second.chatgptSession]));
+    expect(firstRequests.length).toBeGreaterThan(0);
+    expect(secondRequests.length).toBeGreaterThan(0);
+    // Every request of a run carries the session of that run.
+    expect(firstRequests.every((r) => r.chatgptSession === first.chatgptSession)).toBe(true);
+    expect(secondRequests.every((r) => r.chatgptSession === second.chatgptSession)).toBe(true);
+  });
+
+  it('gives two runs of the same Issue their own generated session', async () => {
+    // The Issue names the session of a run, not the session of the Issue: two
+    // runs of one Issue are two sessions, so that the history of the first run
+    // never reaches the second one.
+    const requests: any[] = [];
+    const base = createFakeBackend();
+    const backend = {
+      ...base,
+      ask: async (r: any) => {
+        requests.push(r);
+        return base.ask(r);
+      },
+    };
+    const requirementsOf = (number: number) => ({
+      requirements: {
+        repository: 'owner/name',
+        number,
+        url: `https://github.com/owner/name/issues/${number}`,
+        title: 't',
+        body: 'b',
+        hash: 'h',
+        status: 'initial',
+        observedAt: new Date().toISOString(),
+      },
+    });
+
+    const first = await runReviewPipeline({
+      backend,
+      target: { cwd: repo, issue: 125 },
+      collect: async () => contextOf(requirementsOf(125)),
+      runId: 'run-1',
+    });
+    const firstRequests = requests.splice(0, requests.length);
+    const second = await runReviewPipeline({
+      backend,
+      target: { cwd: repo, issue: 125 },
+      collect: async () => contextOf(requirementsOf(125)),
+      runId: 'run-2',
+    });
+    const secondRequests = requests.splice(0, requests.length);
+
+    expect(first.chatgptSession).not.toBe(second.chatgptSession);
+    expect(firstRequests.length).toBeGreaterThan(0);
+    expect(secondRequests.length).toBeGreaterThan(0);
+    expect(firstRequests.every((r) => r.chatgptSession === first.chatgptSession)).toBe(true);
+    expect(secondRequests.every((r) => r.chatgptSession === second.chatgptSession)).toBe(true);
   });
 
   it('refuses a backend that cannot answer with a validated structured result', async () => {
@@ -5997,6 +6054,98 @@ describe('the review profiles', () => {
       expect(correctness?.conversationId).toBeDefined();
       expect(correctness?.answered).toBe(true);
       expect(run.verdict).toBe('REQUEST CHANGES');
+    });
+
+    it('keeps the state of a stage that reached the model without an answer', async () => {
+      // A timeout is not an empty answer: the request was sent, and the model
+      // never answered. The record says both — the failure kind names the
+      // timeout, and the flag says that the request reached the model. The
+      // request is named too: it may be continued by an explicit recovery.
+      const backend = createFakeBackend([
+        { prompt: '# Role: correctness', failure: 'timeout' },
+        { prompt: '# Role: architecture', answer: answerWith([]) },
+        { prompt: '# Role: tests', answer: answerWith([]) },
+      ]);
+
+      const run = await runReviewPipeline({
+        backend,
+        target: { cwd: repo },
+        collect: async () => contextOf(),
+      });
+
+      const correctness = run.steps.find((step) => step.id === 'review-correctness');
+      expect(correctness?.status).toBe('failed');
+      expect(correctness?.failureKind).toBe('timeout');
+      expect(correctness?.submission).toBe('submitted');
+      expect(correctness?.answered).toBe(true);
+      expect(correctness?.requestId).toBeDefined();
+    });
+
+    it('keeps the state of a stage whose submission is unknown', async () => {
+      // The backend cannot tell whether the request ran: the record says
+      // `unknown`, and the stage stays a part of the audit of the isolation —
+      // its history is unknown, and the check says so instead of passing over
+      // it.
+      const backend = createFakeBackend(CLEAN);
+      const unknown: typeof backend = {
+        ...backend,
+        ask: async (request) => {
+          if (!request.prompt.startsWith('# Role: correctness')) return backend.ask(request);
+          return {
+            ok: false,
+            failure: {
+              kind: 'unknown_submission',
+              message: 'the receipt names another request',
+              submission: 'unknown',
+            },
+          };
+        },
+      };
+
+      const run = await runReviewPipeline({
+        backend: unknown,
+        target: { cwd: repo },
+        collect: async () => contextOf(),
+      });
+
+      const correctness = run.steps.find((step) => step.id === 'review-correctness');
+      expect(correctness?.failureKind).toBe('unknown_submission');
+      expect(correctness?.submission).toBe('unknown');
+      expect(correctness?.answered).toBe(true);
+      expect(correctness?.requestId).toBeDefined();
+      expect(correctness?.conversationId).toBeUndefined();
+      const isolation = run.steps.find((step) => step.id === 'check-isolation');
+      expect(isolation?.unverified).toBe(true);
+    });
+
+    it('records a stage whose backend threw as an unknown submission', async () => {
+      // A throw is not a typed outcome: the backend cannot say whether the
+      // request ran. The record says so instead of guessing — the state is
+      // unknown, and the request is named for an explicit recovery.
+      const backend = createFakeBackend(CLEAN);
+      const throwing: typeof backend = {
+        ...backend,
+        ask: async (request) => {
+          if (request.prompt.startsWith('# Role: correctness')) {
+            throw new Error('the backend is gone');
+          }
+          return backend.ask(request);
+        },
+      };
+
+      const run = await runReviewPipeline({
+        backend: throwing,
+        target: { cwd: repo },
+        collect: async () => contextOf(),
+      });
+
+      const correctness = run.steps.find((step) => step.id === 'review-correctness');
+      expect(correctness?.status).toBe('failed');
+      expect(correctness?.failureKind).toBe('unknown_submission');
+      expect(correctness?.submission).toBe('unknown');
+      expect(correctness?.answered).toBe(true);
+      expect(correctness?.requestId).toBeDefined();
+      expect(correctness?.detail).toContain('the backend is gone');
     });
 
     it('fails the run when a stage whose answer was unusable shared a conversation', async () => {

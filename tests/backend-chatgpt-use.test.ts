@@ -810,6 +810,83 @@ describe('the ChatGPT backend of chatgpt-use', () => {
     expect(outcome.value.structured).toEqual(['one', 'two']);
   });
 
+  it('refuses an array the schema does not declare', async () => {
+    // The schema of the stage describes an object: an array is not the value
+    // of that schema, and the answer that carries one is not usable. The
+    // check is the same one the primitive values get.
+    const schemaPath = await writeTempSchema({
+      type: 'object',
+      required: ['findings'],
+      properties: { findings: { type: 'array' } },
+      additionalProperties: false,
+    });
+    const { runner } = fakeRunner([
+      {
+        code: 0,
+        stdout: helpFor('ask', ['--session', '--output-schema', '--json']),
+        stderr: '',
+        timedOut: false,
+      },
+      { code: 0, stdout: 'chatgpt-use 0.1.0\n', stderr: '', timedOut: false },
+      {
+        code: 0,
+        stdout: JSON.stringify({
+          status: 'completed',
+          request_id: 'req-1',
+          conversation_id: 'conv-1',
+          result: [],
+        }),
+        stderr: '',
+        timedOut: false,
+      },
+    ]);
+    const backend = createChatgptUseBackend({ runner });
+
+    const outcome = await backend.ask({ ...request, outputSchema: schemaPath });
+
+    expect(outcome.ok).toBe(false);
+    if (outcome.ok) return;
+    expect(outcome.failure.kind).toBe('invalid_output');
+  });
+
+  it('refuses a document under the wrapper key the schema does not declare', async () => {
+    // The value of the envelope is the wrapper of the value: the document
+    // under it answers only when the schema allows its kind.
+    const schemaPath = await writeTempSchema({
+      type: 'object',
+      required: ['findings'],
+      properties: { findings: { type: 'array' } },
+      additionalProperties: false,
+    });
+    const { runner } = fakeRunner([
+      {
+        code: 0,
+        stdout: helpFor('ask', ['--session', '--output-schema', '--json']),
+        stderr: '',
+        timedOut: false,
+      },
+      { code: 0, stdout: 'chatgpt-use 0.1.0\n', stderr: '', timedOut: false },
+      {
+        code: 0,
+        stdout: JSON.stringify({
+          status: 'completed',
+          request_id: 'req-1',
+          conversation_id: 'conv-1',
+          result: { text: '[1,2,3]' },
+        }),
+        stderr: '',
+        timedOut: false,
+      },
+    ]);
+    const backend = createChatgptUseBackend({ runner });
+
+    const outcome = await backend.ask({ ...request, outputSchema: schemaPath });
+
+    expect(outcome.ok).toBe(false);
+    if (outcome.ok) return;
+    expect(outcome.failure.kind).toBe('invalid_output');
+  });
+
   for (const wrapperName of ['text', 'value', 'structured']) {
     it(`keeps an inline value whose only property is the wrapper name '${wrapperName}'`, async () => {
       // The schema asks for a property called like a wrapper key — the value

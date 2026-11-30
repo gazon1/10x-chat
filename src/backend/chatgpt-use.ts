@@ -1568,16 +1568,19 @@ function carriesSchema(record: Record<string, unknown>, contract: SchemaContract
  * alone decide, and a JSON document under one of them is the value.
  *
  * A value that is not a record is the answer of the model too: a schema may
- * describe a primitive or an empty object, and the CLI validates the value
- * against the schema before 10x-chat sees it. Only a value that is not there
- * at all — `undefined`, the key is absent — is no value.
+ * describe a primitive, an array or an empty object, and the CLI validates the
+ * value against the schema before 10x-chat sees it. Only a value that is not
+ * there at all — `undefined`, the key is absent — is no value.
+ *
+ * A value that is not a record answers only when the schema allows its kind:
+ * an array is the answer of a schema that describes an array, and it is no
+ * answer at all for a schema that describes an object.
  */
 function validatedValueOf(value: unknown, contract: SchemaContract | undefined): unknown {
   // A value that is not there is the only "no value": JSON has no `undefined`.
   if (value === undefined) return undefined;
-  // A schema may describe an array — the value is then the array itself.
-  if (Array.isArray(value)) return value;
-  // A schema may describe a primitive — the value is then the primitive.
+  // A schema may describe a primitive or an array — the value is then itself,
+  // but only when the schema allows that kind of value.
   if (!isRecord(value)) {
     return acceptsType(contract, jsonTypeOf(value)) ? value : undefined;
   }
@@ -1604,9 +1607,13 @@ function validatedValueOf(value: unknown, contract: SchemaContract | undefined):
     // a string schema is a string, not a document to parse.
     if (declaresString(contract)) return candidate;
     const parsed = parseJsonValue(candidate);
-    if (parsed !== undefined && (isRecord(parsed) || Array.isArray(parsed))) return parsed;
+    if (parsed !== undefined && (isRecord(parsed) || Array.isArray(parsed))) {
+      // The document under the wrapper key answers only when the schema
+      // allows its kind.
+      return acceptsType(contract, jsonTypeOf(parsed)) ? parsed : undefined;
+    }
   }
-  return candidate;
+  return acceptsType(contract, jsonTypeOf(candidate)) ? candidate : undefined;
 }
 
 /** The kind of a JSON value — the type a schema declares for a value. */

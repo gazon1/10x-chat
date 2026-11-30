@@ -148,6 +148,14 @@ Two request fields of the contract reach the CLI as flags of the request:
   document under that key is the value it holds. A schema that cannot be read
   leaves the question open — the wrapper keys alone decide. 10x-chat never
   scrapes JSON out of Markdown or free text for such a request.
+- **The kind of the value is checked against the schema.** A schema that
+  declares `"type": "object"` describes an object: an array is not the value of
+  that schema, and the answer that carries one is not usable
+  (`invalid_output`). The same check holds for the value under the wrapper key
+  and for a primitive: a schema that declares a string answers with a string, a
+  schema that declares an array answers with an array. A schema that declares
+  no type says nothing about the kind of the value, and a schema that cannot be
+  read leaves the kind open too — the value of the CLI is taken as it is.
   `BackendResponse.structured` is present **only** when the request asked for a
   schema: a value that nobody validated against a contract is not a validated
   structured result. A plain `--json` request that gets a structured value

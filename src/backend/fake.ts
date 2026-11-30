@@ -1,3 +1,4 @@
+import { readFileSync } from 'node:fs';
 import type {
   AiBackend,
   BackendCapabilities,
@@ -79,6 +80,67 @@ interface KnownRequest {
 }
 
 /**
+ * The default answer of a request that asks for a schema: a value the schema
+ * accepts.
+ *
+ * The keys are the ones the schema requires, and every key holds the empty
+ * value of the type the schema declares for it. A backend that answers with a
+ * value the schema refuses is not a backend with a structured answer — the
+ * default of the fake has to fit the schema of the request, like the answer of
+ * a real backend does.
+ *
+ * A schema that cannot be read answers with the keys of every structured stage
+ * of a review: the parsers pick the field they need.
+ */
+function defaultStructuredFor(schemaPath: string): unknown {
+  try {
+    const parsed: unknown = JSON.parse(readFileSync(schemaPath, 'utf8'));
+    if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) {
+      return undefined;
+    }
+    const schema = parsed as Record<string, unknown>;
+    const properties =
+      typeof schema.properties === 'object' && schema.properties !== null
+        ? (schema.properties as Record<string, unknown>)
+        : {};
+    const required = Array.isArray(schema.required)
+      ? schema.required.filter((key): key is string => typeof key === 'string')
+      : [];
+    const keys = required.length > 0 ? required : Object.keys(properties);
+    if (keys.length === 0) return undefined;
+    const value: Record<string, unknown> = {};
+    for (const key of keys) {
+      const property = properties[key];
+      const type =
+        typeof property === 'object' && property !== null
+          ? (property as Record<string, unknown>).type
+          : undefined;
+      value[key] = emptyValueOfType(type);
+    }
+    return value;
+  } catch {
+    return undefined;
+  }
+}
+
+/** The empty value of a type — the value a schema of that type accepts. */
+function emptyValueOfType(type: unknown): unknown {
+  switch (type) {
+    case 'string':
+      return '';
+    case 'number':
+    case 'integer':
+      return 0;
+    case 'boolean':
+      return false;
+    case 'object':
+      return {};
+    default:
+      return [];
+  }
+}
+
+/**
  * A deterministic backend for the unit and the pipeline tests.
  *
  * The same request always produces the same answer, and a rule decides the
@@ -107,9 +169,13 @@ export function createFakeBackend(rules: FakeBackendRule[] = []): AiBackend {
     }
     if (request.outputSchema && structured === undefined && rule?.answer === undefined) {
       // Deterministic default for schema-driven tests that only stub the
-      // prompts they care about. Keys cover all structured review stages;
-      // parsers pick the field they need.
-      structured = { findings: [], decisions: [], verdicts: [], recommendations: [] };
+      // prompts they care about: a value the schema of the request accepts.
+      structured = defaultStructuredFor(request.outputSchema) ?? {
+        findings: [],
+        decisions: [],
+        verdicts: [],
+        recommendations: [],
+      };
     }
     const text =
       rule?.answer ??

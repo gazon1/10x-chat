@@ -214,6 +214,45 @@ describe('the recovery of a review run', () => {
     expect(await recoveryRequestOf(run, 'review-correctness')).toBeUndefined();
   });
 
+  it('refuses the recovery of a request whose record names no request id', async () => {
+    // A step that never reached the backend has no request to continue: the
+    // record names no id, and a recovery that guessed one would ask the model
+    // a second time.
+    const run = {
+      id: 'run-without-request',
+      chatgptSession: 'session-issue-125',
+      steps: [
+        {
+          id: 'review-correctness',
+          status: 'failed',
+          stage: 'reviewer',
+          schemaHash: schemaHashOf('reviewer'),
+        },
+      ],
+    } as unknown as ReviewRun;
+
+    expect(await recoveryRequestOf(run, 'review-correctness')).toBeUndefined();
+  });
+
+  it('refuses the recovery of a request whose record names no stage', async () => {
+    // The stage says which schema the request carried. A record without it
+    // cannot name the schema, and the check fails closed.
+    const run = {
+      id: 'run-without-stage',
+      chatgptSession: 'session-issue-125',
+      steps: [
+        {
+          id: 'review-correctness',
+          status: 'failed',
+          requestId: 'run-without-stage-correctness',
+          schemaHash: schemaHashOf('reviewer'),
+        },
+      ],
+    } as unknown as ReviewRun;
+
+    expect(await recoveryRequestOf(run, 'review-correctness')).toBeUndefined();
+  });
+
   it('refuses the recovery of a request whose stage is not a stage of the application', async () => {
     // The kinds of the stages are closed and owned by the application: a
     // record that names a stage of another version cannot resolve a schema

@@ -196,6 +196,36 @@ describe('Fake backend', () => {
     expect(resumed.value.text).toBe('the first answer');
   });
 
+  it('answers a schema-requesting request with a value the schema accepts', async () => {
+    // The fake declares that it answers a schema-requesting request with a
+    // structured result: the default answer of such a request is the value
+    // the schema asks for — the required keys, with the empty value of their
+    // type — and not a value with the keys of every stage of a review.
+    const dir = await mkdtemp(path.join(os.tmpdir(), 'ten-x-chat-fake-schema-'));
+    const schemaPath = path.join(dir, 'schema.json');
+    await writeFile(
+      schemaPath,
+      JSON.stringify({
+        type: 'object',
+        required: ['findings'],
+        properties: { findings: { type: 'array', items: { type: 'string' } } },
+        additionalProperties: false,
+      }),
+    );
+    const backend = createFakeBackend();
+
+    const outcome = await backend.ask({
+      requestId: 'req-1',
+      prompt: 'a prompt no rule matches',
+      outputSchema: schemaPath,
+    });
+
+    expect(outcome.ok).toBe(true);
+    if (!outcome.ok) return;
+    expect(outcome.value.structured).toEqual({ findings: [] });
+    await rm(dir, { recursive: true, force: true });
+  });
+
   it('reports an unknown submission when it cannot resume a request', async () => {
     const backend = createFakeBackend();
     const outcome = await backend.resume({ requestId: 'nope', prompt: 'hello' });

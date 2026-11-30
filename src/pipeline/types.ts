@@ -200,13 +200,19 @@ export interface StepOutcome {
    */
   conversationId?: string;
   /**
-   * The backend answered this step — the request reached the model and an
-   * answer came back.
+   * The request of this step reached the model.
    *
-   * A step that never got an answer has no conversation and cannot share one:
-   * it is not a part of the isolation of the run. A step that got an answer
-   * without a conversation to name is the other case — its history is unknown,
-   * and the check of the isolation says so instead of passing over it.
+   * It does not say that an answer came back: the failure kind of the step
+   * says that — `invalid_output` is a model that answered and a contract that
+   * refused the answer, `timeout` is an answer that never came back. The flag
+   * says that the request was sent, and a prompt that reached the model is a
+   * part of the history of the conversation whether it answered or not.
+   *
+   * A step that never reached the model has no conversation and cannot share
+   * one: it is not a part of the isolation of the run. A step that reached the
+   * model without a conversation to name is the other case — its history is
+   * unknown, and the check of the isolation says so instead of passing over
+   * it.
    */
   answered?: boolean;
   /**
@@ -433,12 +439,12 @@ export interface ReviewImprovements {
   /** Backend slots active while the assessment ran, when reported. */
   activeSlots?: number;
   /**
-   * The backend answered the assessment — the request reached the model and an
-   * answer came back.
+   * The request of the assessment reached the model.
    *
-   * The assessment is not a step and never gates the verdict, but it is a
-   * request to the backend like the others: it answers in a conversation, and
-   * that conversation is a part of the isolation of the run.
+   * It does not say that an answer came back — the status of the assessment
+   * says that. The assessment is not a step and never gates the verdict, but
+   * it is a request to the backend like the others: it answers in a
+   * conversation, and that conversation is a part of the isolation of the run.
    */
   answered?: boolean;
   /**
