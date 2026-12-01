@@ -13,10 +13,15 @@
  */
 
 import { createHash } from 'node:crypto';
-import { type ReviewCatalog, ReviewCatalogError, type ReviewPromptDefinition } from './catalog.js';
+import {
+  layerLabel,
+  type ReviewCatalog,
+  ReviewCatalogError,
+  type ReviewPromptDefinition,
+} from './catalog.js';
 import type { ReviewStageId } from './prompts.js';
 import { type ReviewStageKind, resolveReviewProfile } from './stages.js';
-import type { ReviewProfileCoverage, ReviewRole } from './types.js';
+import type { ReviewDefinitionLayer, ReviewProfileCoverage, ReviewRole } from './types.js';
 
 /** The version of the schema of the definitions this version reads. */
 export const DEFINITION_VERSION = 1;
@@ -69,8 +74,40 @@ export interface ReviewSnapshotPrompt {
   readonly hash: string;
   /** Whether the prompt is a packaged one. */
   readonly builtin: boolean;
+  /**
+   * The layer the prompt was read in.
+   *
+   * Additive: a snapshot of an older version carries none, and it is read as
+   * the layer its `builtin` flag names.
+   */
+  readonly layer?: ReviewDefinitionLayer;
   /** The file the prompt was read from. */
   readonly source: string;
+}
+
+/**
+ * The layer of the repository — what it added and what it was not allowed to replace.
+ *
+ * Additive: a snapshot of an older version carries none, and it is read as
+ * "the layer of the repository was not read".
+ */
+export interface ReviewSnapshotProject {
+  /** The worktree whose `.agents` directory was read. */
+  readonly root: string;
+  /**
+   * The definitions the repository added — the id and the kind of each.
+   *
+   * The kind is carried with the id: a profile and a prompt live in two
+   * namespaces, and a repository may add both of the same id.
+   */
+  readonly added: readonly { readonly id: string; readonly kind: string }[];
+  /** The definitions the repository was not allowed to add. */
+  readonly refused: readonly {
+    readonly id: string;
+    readonly kind: string;
+    readonly owner?: string;
+    readonly reason: string;
+  }[];
 }
 
 /** The resolved configuration of a run — its profile, its stages, its prompts. */
@@ -83,6 +120,13 @@ export interface ReviewDefinitionSnapshot {
   readonly summary: string;
   /** Whether the profile is a packaged one. */
   readonly builtin: boolean;
+  /**
+   * The layer the profile was read in.
+   *
+   * Additive: a snapshot of an older version carries none, and it is read as
+   * the layer its `builtin` flag names.
+   */
+  readonly layer?: ReviewDefinitionLayer;
   /** The file the profile was read from. */
   readonly source: string;
   /** The SHA-256 of the definition of the profile. */
@@ -93,6 +137,13 @@ export interface ReviewDefinitionSnapshot {
   readonly stages: readonly ReviewSnapshotStage[];
   /** The prompts of the run, in the order of the stages. */
   readonly prompts: readonly ReviewSnapshotPrompt[];
+  /**
+   * The layer of the repository — absent when it was not read.
+   *
+   * Additive: a snapshot of an older version carries none, and it is read as
+   * "the definitions of the repository were not read".
+   */
+  readonly project?: ReviewSnapshotProject;
   /** The SHA-256 of the canonical resolved pipeline. */
   readonly hash: string;
 }
@@ -159,6 +210,7 @@ export function buildDefinitionSnapshot(
         instructions: prompt.instructions,
         hash: hashOfPrompt(prompt),
         builtin: prompt.builtin,
+        layer: layerLabel(prompt.layer),
         source: prompt.source,
       }),
     );
@@ -204,11 +256,34 @@ export function buildDefinitionSnapshot(
     profileId: profile.id,
     summary: profile.summary,
     builtin: profile.builtin,
+    layer: layerLabel(profile.layer),
     source: profile.source,
     profileHash,
     coverage,
     stages: Object.freeze(stages),
     prompts: Object.freeze(prompts),
+    ...(catalog.project
+      ? {
+          project: Object.freeze({
+            root: catalog.project.root,
+            added: Object.freeze(
+              catalog.project.added.map((addition) =>
+                Object.freeze({ id: addition.id, kind: addition.kind }),
+              ),
+            ),
+            refused: Object.freeze(
+              catalog.project.refused.map((refusal) =>
+                Object.freeze({
+                  id: refusal.id,
+                  kind: refusal.kind,
+                  ...(refusal.owner ? { owner: layerLabel(refusal.owner) } : {}),
+                  reason: refusal.reason,
+                }),
+              ),
+            ),
+          }),
+        }
+      : {}),
     hash,
   });
 }

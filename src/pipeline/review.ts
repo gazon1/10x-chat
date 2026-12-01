@@ -24,10 +24,12 @@ import {
 import {
   dedupeDecisions,
   dedupeFindings,
+  groundRequirements,
   parseImprovementRecommendationsFromValue,
   parseReviewerDecisionsFromValue,
   parseReviewerFindingsFromValue,
   parseVerdictsFromValue,
+  reconcilePlan,
 } from './findings.js';
 import { DEFAULT_REVIEW_PROFILE, gateOf, resolveCatalogProfile } from './profiles.js';
 import { composeStagePrompt, contextBlock, requirementsBlock } from './prompts.js';
@@ -206,6 +208,18 @@ export interface ReviewPipelineOptions {
    * the validation that preceded it see the same definitions.
    */
   catalog?: ReviewCatalog;
+  /**
+   * Whether the definitions of the repository are read.
+   *
+   * They are not read by default: a repository is not the user, and the code
+   * that is reviewed must not be able to change the instructions of the
+   * reviewers or the gate of the verdict. A caller that asks for them gets a
+   * catalog in which they may only **add** definitions.
+   *
+   * It has no effect when the caller passes its own catalog: the catalog is
+   * the one the run uses.
+   */
+  includeProject?: boolean;
   /**
    * Abort the run. Queued backend work must not start after abort; active work
    * is cancelled when the backend supports cancellation.
@@ -1785,7 +1799,11 @@ export async function runReviewPipeline(options: ReviewPipelineOptions): Promise
   // a definition that could not be read refuses the run by name.
   const { catalog, errors } = options.catalog
     ? { catalog: options.catalog, errors: [] as ReviewCatalogError[] }
-    : inspectReviewCatalog();
+    : inspectReviewCatalog(
+        // The layer of the repository is the one of the repository under
+        // review — and only when the caller asks for it.
+        options.includeProject === true ? { includeProject: true, cwd: target.cwd } : {},
+      );
   const profile = profileOf(options.profile, catalog, errors);
   // The plan of the run: the stages the profile runs, with the instructions
   // of their prompts. It is resolved before the first request — a prompt that
@@ -2255,11 +2273,43 @@ async function assessImprovements(options: {
   }
   // A malformed entry is not a recommendation: the answer is read, and the
   // invalid parts are named instead of being turned into advice.
-  const detail =
-    parsed.invalid.length > 0 ? `${parsed.invalid.length} invalid recommendation(s)` : undefined;
+  const notes: string[] = [];
+  if (parsed.invalid.length > 0) {
+    notes.push(`${parsed.invalid.length} invalid recommendation(s)`);
+  }
+  // The required work of the plan is the fix of a confirmed finding: an item
+  // that claims it and names none is demoted, and the demotion is named. An
+  // item that names a finding the review does not have is refused.
+  const grounded = groundRequirements(parsed.recommendations, {
+    known: options.findings.map((finding) => finding.id),
+    confirmed: options.findings
+      .filter((finding) => finding.verification === 'confirmed')
+      .map((finding) => finding.id),
+  });
+  if (grounded.demoted.length > 0) {
+    notes.push(
+      `${grounded.demoted.length} item(s) demoted to RECOMMENDED — they name no confirmed finding: ${grounded.demoted.join(', ')}`,
+    );
+  }
+  if (grounded.unknown.length > 0) {
+    notes.push(
+      `${grounded.unknown.length} item(s) refused — they name a finding the review does not have: ${grounded.unknown.join(', ')}`,
+    );
+  }
+  // The grounding removed items, and the items that waited for them are left
+  // with a dependency on nothing: the graph is checked again, and the items
+  // that do not hold are dropped and named.
+  const reconciled = reconcilePlan(grounded.items);
+  if (reconciled.invalid.length > 0) {
+    notes.push(
+      `${reconciled.invalid.length} item(s) dropped — the dependencies of the plan do not hold: ${reconciled.invalid.join('; ')}`,
+    );
+  }
+  const detail = notes.length > 0 ? notes.join('; ') : undefined;
   return timed({
     status: 'completed',
-    recommendations: parsed.recommendations,
+    recommendations: reconciled.items,
+    ...(parsed.rejected && parsed.rejected.length > 0 ? { rejected: parsed.rejected } : {}),
     ...(detail ? { detail } : {}),
   });
 }
@@ -2311,6 +2361,7 @@ async function persistDefinition(
     profileId: snapshot.profileId,
     summary: snapshot.summary,
     builtin: snapshot.builtin,
+    layer: snapshot.layer,
     source: snapshot.source,
     profileHash: snapshot.profileHash,
     hash: snapshot.hash,
@@ -2321,7 +2372,17 @@ async function persistDefinition(
       stage: prompt.stage,
       hash: prompt.hash,
       builtin: prompt.builtin,
+      layer: prompt.layer,
     })),
+    ...(snapshot.project
+      ? {
+          project: {
+            root: snapshot.project.root,
+            added: [...snapshot.project.added],
+            refused: snapshot.project.refused.map((refusal) => ({ ...refusal })),
+          },
+        }
+      : {}),
   };
   const file = path.join(dir, DEFINITION_SNAPSHOT_FILE);
   // The name of the temporary file is unique: two writers of the same run

@@ -2,6 +2,8 @@ import { readFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { nodeProcessRunner, type ProcessRunner } from '../backend/process-runner.js';
+import { inspectReviewCatalog } from '../pipeline/catalog.js';
+import { inspectProjectSkills } from '../skills.js';
 
 /**
  * The diagnostics of the external CLIs.
@@ -74,6 +76,21 @@ export interface DoctorOptions {
    * check does not depend on the machine it runs on.
    */
   chatgptTokenPath?: string;
+  /**
+   * The home of the application — where the review definitions of the user
+   * live.
+   *
+   * It defaults to the home of the application, which honors
+   * `TEN_X_CHAT_HOME`.
+   */
+  home?: string;
+  /**
+   * The working directory the repository is looked for in.
+   *
+   * The project assets of a repository live under its `.agents` directory, and
+   * the lookup walks up from here.
+   */
+  cwd?: string;
 }
 
 /** The versions that were tested, and the range that is supported. */
@@ -530,5 +547,94 @@ export async function runDoctor(options: DoctorOptions = {}): Promise<DoctorRepo
     }
   }
 
+  // The catalog of the review definitions and the skills of the repository:
+  // the configuration a review of this machine runs on. Both are read, and
+  // neither asks a model anything.
+  checks.push(reviewCatalogCheck(options));
+  checks.push(projectSkillsCheck(options));
+
   return { checks, ok: checks.every((check) => check.status === 'ok') };
+}
+
+/**
+ * The check of the catalog of the review definitions.
+ *
+ * The catalog is what every review of this machine uses: the prompts and the
+ * profiles of the user and the packaged defaults. A broken definition is named
+ * here, with the file and the line of the mistake — a review that cannot run
+ * is cheaper to find before it starts. The check asks no model and opens no
+ * browser.
+ *
+ * The layer of the repository is not read here: it is not a layer every review
+ * uses, and a check that read it would report the problems of a repository
+ * that no review of this machine consults. `10x-chat review profiles validate
+ * --project-config` is where they are named.
+ */
+function reviewCatalogCheck(options: DoctorOptions): DoctorCheck {
+  const title = 'The catalog of the review definitions is valid';
+  try {
+    const { catalog, errors } = inspectReviewCatalog({
+      ...(options.home ? { home: options.home } : {}),
+      ...(options.cwd ? { cwd: options.cwd } : {}),
+    });
+    if (errors.length > 0) {
+      return {
+        id: 'review-catalog',
+        title,
+        status: 'malformed',
+        detail: `${errors.length} problem(s) in the catalog:\n    - ${errors
+          .map((error) => error.message)
+          .join('\n    - ')}`,
+        hint: 'Run `10x-chat review profiles validate` to see every problem of the catalog.',
+      };
+    }
+    const profiles = Object.values(catalog.profiles).filter(Boolean).length;
+    const prompts = Object.values(catalog.prompts).filter(Boolean).length;
+    return {
+      id: 'review-catalog',
+      title,
+      status: 'ok',
+      detail: `The catalog holds ${profiles} profile(s) and ${prompts} prompt(s).`,
+    };
+  } catch (error) {
+    return {
+      id: 'review-catalog',
+      title,
+      status: 'malformed',
+      detail: `The catalog could not be read: ${error instanceof Error ? error.message : String(error)}`,
+      hint: 'Run `10x-chat review profiles validate` to see every problem of the catalog.',
+    };
+  }
+}
+
+/**
+ * The check of the skills of the repository.
+ *
+ * A skill of a repository is data — it is never executed because the
+ * repository holds it — but a broken one is a broken asset, and the doctor
+ * says which file and which mistake.
+ */
+function projectSkillsCheck(options: DoctorOptions): DoctorCheck {
+  const title = 'The skills of the repository are valid';
+  const { skills, problems } = inspectProjectSkills(options.cwd ?? process.cwd());
+  if (problems.length > 0) {
+    return {
+      id: 'project-skills',
+      title,
+      status: 'malformed',
+      detail: `${problems.length} problem(s) in the skills of the repository:\n    - ${problems.join(
+        '\n    - ',
+      )}`,
+      hint: 'A skill is a directory with a SKILL.md in it — its frontmatter holds a name and a description.',
+    };
+  }
+  return {
+    id: 'project-skills',
+    title,
+    status: 'ok',
+    detail:
+      skills.length === 0
+        ? 'The repository has no skills of its own.'
+        : `The repository holds ${skills.length} skill(s): ${skills.map((skill) => skill.name).join(', ')}.`,
+  };
 }

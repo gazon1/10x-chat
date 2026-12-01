@@ -243,6 +243,28 @@ change on GitHub; the pipeline never publishes to GitHub.
 
 The pipeline, its profiles and its verdict are in [docs/review-pipeline.md](docs/review-pipeline.md).
 
+The packaged profiles and prompts are read-only defaults. To change one,
+materialize it in your home first:
+
+```bash
+10x-chat review init                      # copy every packaged profile and prompt
+10x-chat review prompts reset correctness # restore one packaged prompt
+10x-chat review profiles list              # every definition, with its source
+```
+
+A repository can carry its own definitions in `.agents/10x-chat/review/` and
+its own agent skills in `.agents/skills/`. The definitions of a repository are
+**not** read by default: pass `--project-config` to a review or to a listing
+command, and they may only **add** definitions — a repository never replaces
+a packaged or a user one, and it never switches the verification or the
+advisory assessment off. Your home wins over the packaged default. See
+[docs/review-custom-pipelines.md](docs/review-custom-pipelines.md).
+
+The prompts are measured against a small, versioned corpus of changes with
+known defects. The unit tests of the corpus are offline and deterministic; the
+measurement of the model is a separate, manual run:
+[docs/review-evaluation.md](docs/review-evaluation.md).
+
 ### `knowledge`
 
 NotebookLM as a **knowledge provider** — notebooks, sources and grounded
@@ -322,6 +344,8 @@ Manage the agent integration skill (for Codex, Claude Code, etc).
 ```bash
 10x-chat skill install   # Install SKILL.md to ~/.codex/skills/
 10x-chat skill show      # Display SKILL.md content
+10x-chat skill list      # The skills of the repository (.agents/skills/), if it has any
+10x-chat skill show <name> # Display one of them
 ```
 
 ### `workflow`
@@ -352,6 +376,9 @@ The skill's playbooks do not use it: a reviewer that receives a pasted diff cann
 │       └── response.md      # Captured response
 ├── reviews/<id>/            # The record of a review run
 ├── requirements/            # The baseline of the Issues
+├── review/                  # Your own profiles and prompts (review init writes them)
+│   ├── profiles/*.yaml
+│   └── prompts/*.yaml
 ├── conversations.json       # Left over from an older version — no longer read
 ├── profiles/                # Left over from an older version — no longer read
 └── config.json              # User configuration

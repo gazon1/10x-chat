@@ -131,7 +131,7 @@ describe('the catalog of the review definitions', () => {
     const catalog = builtinReviewCatalog();
     expect(stageInstructions(catalog, 'standard', 'correctness')).toContain('# Role: correctness');
     expect(stageInstructions(catalog, 'standard', 'assessment')).toContain(
-      '# Follow-up improvements',
+      '# The remediation plan',
     );
     // The verification is owned by the application: the catalog holds no
     // prompt for it, and no definition can add one.
@@ -184,9 +184,13 @@ describe('the catalog of the review definitions', () => {
     }
   });
 
-  it('refuses a file that is not a definition', () => {
-    const home = homeWith({ 'prompts/notes.txt': 'hello' });
-    expect(() => loadReviewCatalog({ home })).toThrow(/not a review definition/);
+  it('looks away from a file that is not a definition', () => {
+    // The notes, the backups and the tools of the user live next to the
+    // definitions: a file that does not claim an id is not a problem of the
+    // directory, and the reset leaves it alone.
+    const home = homeWith({ 'prompts/notes.txt': 'hello', 'prompts/correctness.backup': 'old' });
+    const catalog = loadReviewCatalog({ home });
+    expect(Object.keys(catalog.prompts)).toHaveLength(4);
   });
 
   it('refuses a name that is not an id', () => {
@@ -301,11 +305,14 @@ prompts:
     expect(() => loadReviewCatalog({ home })).toThrow(/does not run the verification/);
   });
 
-  it('refuses a definition of the user that shadows a built-in id', () => {
+  it('lets the copy of the user replace the built-in definition of the same id', () => {
+    // The materialized copy of a built-in definition is the definition of that
+    // id: it is the editable one, and the packaged one is the default it
+    // replaces.
     const home = homeWith({
       'profiles/standard.yaml': `version: 1
 id: standard
-summary: the shadow
+summary: the copy of the user
 coverage:
   roles: [correctness]
   verification: false
@@ -316,17 +323,11 @@ prompts:
   correctness: correctness
 `,
     });
-    let error: unknown;
-    try {
-      loadReviewCatalog({ home });
-    } catch (caught) {
-      error = caught;
-    }
-    expect(error).toBeInstanceOf(ReviewCatalogError);
-    // The collision names both files: the one that defines the id and the one
-    // that tries to take it.
-    expect((error as Error).message).toContain('already defined by');
-    expect((error as Error).message).toContain('standard.yaml');
+    const catalog = loadReviewCatalog({ home });
+    expect(catalog.profiles.standard?.summary).toBe('the copy of the user');
+    expect(catalog.profiles.standard?.builtin).toBe(false);
+    expect(catalog.profiles.standard?.layer).toBe('home');
+    expect(catalog.profiles.standard?.source).toContain('standard.yaml');
   });
 
   it('refuses a prompt that two files declare', () => {
@@ -398,18 +399,20 @@ prompts:
     expect(errors).toHaveLength(1);
   });
 
-  it('keeps the definition of the application when a file of the user claims its id', () => {
-    // The ids of the application are reserved: a file of the user that carries
-    // one of them is a collision with a definition that exists and not an
-    // ambiguity — the definition of the application keeps the id.
+  it('lets the copy of the user replace the built-in prompt of the same id', () => {
+    // The prompt of the user is the definition of that id — the packaged one
+    // is the default it replaces, and it stays the default for a home that
+    // holds no copy of it.
     const home = homeWith({
-      'profiles/standard.yaml': USER_PROFILE.replace('security-review', 'standard'),
       'prompts/correctness.yaml': USER_PROMPT.replace('id: security', 'id: correctness'),
     });
     const { catalog, errors } = inspectReviewCatalog({ home });
-    expect(catalog.profiles.standard?.builtin).toBe(true);
-    expect(catalog.prompts.correctness?.builtin).toBe(true);
-    expect(errors.filter((error) => /already defined by/.test(error.message))).toHaveLength(2);
+    expect(catalog.prompts.correctness?.instructions).toBe('Look for security defects.');
+    expect(catalog.prompts.correctness?.builtin).toBe(false);
+    expect(catalog.prompts.correctness?.layer).toBe('home');
+    expect(errors).toHaveLength(0);
+    // A home that holds no copy of it resolves to the packaged definition.
+    expect(loadReviewCatalog({ home: scratchHome() }).prompts.correctness?.builtin).toBe(true);
   });
 
   it('refuses a link that points outside of its directory', () => {
@@ -420,6 +423,18 @@ prompts:
     mkdirSync(dir, { recursive: true });
     symlinkSync(outside, path.join(dir, 'security.yaml'));
     expect(() => loadReviewCatalog({ home })).toThrow(/points outside of its directory/);
+  });
+
+  it('refuses a link that points to a file of the same directory', () => {
+    // The link stays inside of the directory, so a resolver finds nothing
+    // wrong with it — and the file that would be read is not the file that
+    // was found. Every link is refused.
+    const home = scratchHome();
+    const dir = path.join(home, 'review', 'prompts');
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(path.join(dir, 'real.yaml'), USER_PROMPT);
+    symlinkSync(path.join(dir, 'real.yaml'), path.join(dir, 'security.yaml'));
+    expect(() => loadReviewCatalog({ home })).toThrow(/is a symbolic link/);
   });
 
   it('refuses a definition directory that is itself a link', () => {

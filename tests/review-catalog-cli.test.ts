@@ -109,6 +109,50 @@ describe('the catalog commands of the review', () => {
     expect(output).toContain('assessment');
   });
 
+  it('reports the format version and the path of every definition', async () => {
+    await writeDefinition('profiles', 'security-review.yaml', USER_PROFILE);
+    await writeDefinition('prompts', 'security.yaml', USER_PROMPT);
+
+    // The listing says which version a file carries and where it was read
+    // from: a file of a newer version is visible before it is run.
+    const profiles = await run(['profiles', 'list']);
+    expect(profiles.code).toBe(0);
+    expect(profiles.output).toMatch(/VERSION/);
+    expect(profiles.output).toMatch(/PATH/);
+    expect(profiles.output).toMatch(/security-review\s+user\s+1\s+yes/);
+    expect(profiles.output).toContain(
+      path.join(home, 'review', 'profiles', 'security-review.yaml'),
+    );
+
+    const prompts = await run(['prompts', 'list']);
+    expect(prompts.code).toBe(0);
+    expect(prompts.output).toMatch(/security\s+user\s+1\s+correctness/);
+    expect(prompts.output).toContain(path.join(home, 'review', 'prompts', 'security.yaml'));
+  });
+
+  it('shows the format version of a definition', async () => {
+    const profile = await run(['profiles', 'show', 'standard']);
+    expect(profile.code).toBe(0);
+    expect(profile.output).toContain('Format version: 1');
+
+    const prompt = await run(['prompts', 'show', 'correctness']);
+    expect(prompt.code).toBe(0);
+    expect(prompt.output).toContain('Format version: 1');
+  });
+
+  it('refuses a definition of a format version it does not read, and names the version', async () => {
+    await writeDefinition(
+      'prompts',
+      'future.yaml',
+      'version: 99\nid: future\nstage: correctness\ninstructions: from the future\n',
+    );
+
+    const { output, code } = await run(['profiles', 'validate']);
+    expect(code).toBe(1);
+    expect(output).toContain('future.yaml');
+    expect(output).toContain('format version 99');
+  });
+
   it('names the profiles it knows when it is asked for one that does not exist', async () => {
     const { output, code } = await run(['profiles', 'show', 'nope']);
     expect(code).toBe(1);
@@ -209,5 +253,98 @@ describe('the catalog commands of the review', () => {
     await run(['prompts', 'list']);
 
     expect(await readFile(file, 'utf-8')).toBe(before);
+  });
+
+  it('reads the definitions of the repository only with --project-config', async () => {
+    const worktree = await mkdtemp(path.join(os.tmpdir(), '10x-chat-project-cli-'));
+    await mkdir(path.join(worktree, '.git'), { recursive: true });
+    const directory = path.join(worktree, '.agents', '10x-chat', 'review', 'prompts');
+    await mkdir(directory, { recursive: true });
+    await writeFile(
+      path.join(directory, 'security.yaml'),
+      'version: 1\nid: security\nstage: correctness\ninstructions: From the repository.\n',
+      'utf-8',
+    );
+
+    const before = process.cwd();
+    process.chdir(worktree);
+    try {
+      // The layer of a repository is not read by default: the code that is
+      // reviewed must not be able to change the instructions of the reviewers.
+      const plain = await run(['prompts', 'list']);
+      expect(plain.code).toBe(0);
+      expect(plain.output).not.toContain('From the repository.');
+      expect(plain.output).not.toContain('definitions of the repository are included');
+
+      // The user asks for it, and the listing says what the layer did.
+      const asked = await run(['prompts', 'list', '--project-config']);
+      expect(asked.code).toBe(0);
+      expect(asked.output).toContain('definitions of the repository are included');
+      expect(asked.output).toContain('security');
+      expect(asked.output).toContain('They added prompts: security.');
+    } finally {
+      process.chdir(before);
+    }
+  });
+});
+
+describe('the lifecycle of the editable definitions', () => {
+  it('materializes the packaged definitions into the home', async () => {
+    const { output, code } = await run(['init']);
+    expect(code).toBe(0);
+    expect(output).toContain('Materialized');
+
+    const prompt = await readFile(
+      path.join(home, 'review', 'prompts', 'correctness.yaml'),
+      'utf-8',
+    );
+    expect(prompt).toContain('id: correctness');
+    const profile = await readFile(path.join(home, 'review', 'profiles', 'standard.yaml'), 'utf-8');
+    expect(profile).toContain('id: standard');
+  });
+
+  it('never overwrites an edit when it is initialized again', async () => {
+    await run(['init']);
+    const file = path.join(home, 'review', 'prompts', 'correctness.yaml');
+    await writeFile(file, 'my own version\n');
+
+    const { output, code } = await run(['init']);
+    expect(code).toBe(0);
+    expect(await readFile(file, 'utf-8')).toBe('my own version\n');
+    expect(output).toContain('already there');
+  });
+
+  it('restores one definition from the package', async () => {
+    await run(['init']);
+    const file = path.join(home, 'review', 'prompts', 'correctness.yaml');
+    await writeFile(file, 'my own version\n');
+
+    const { output, code } = await run(['prompts', 'reset', 'correctness']);
+    expect(code).toBe(0);
+    expect(output).toContain('Restored');
+    expect(await readFile(file, 'utf-8')).toContain('id: correctness');
+  });
+
+  it('asks for an id or the --all flag before it resets', async () => {
+    const { output, code } = await run(['profiles', 'reset']);
+    expect(code).toBe(1);
+    expect(output).toContain('--all');
+  });
+
+  it('restores every built-in profile with --all', async () => {
+    await run(['init']);
+    const file = path.join(home, 'review', 'profiles', 'standard.yaml');
+    await writeFile(file, 'my own version\n');
+
+    const { output, code } = await run(['profiles', 'reset', '--all']);
+    expect(code).toBe(0);
+    expect(output).toContain('Restored');
+    expect(await readFile(file, 'utf-8')).toContain('id: standard');
+  });
+
+  it('refuses to reset an id that is not a built-in one', async () => {
+    const { output, code } = await run(['prompts', 'reset', 'nope']);
+    expect(code).toBe(1);
+    expect(output).toContain('not a built-in');
   });
 });

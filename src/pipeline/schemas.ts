@@ -141,14 +141,49 @@ export const ASSESSMENT_OUTPUT_SCHEMA = {
           'separateWork',
         ],
         properties: {
+          // The stable machine id of the item — the key the dependencies name.
+          // It is not required by the schema: an answer that leaves it out is
+          // read, and the items without an id are named and dropped.
+          id: { type: 'string', minLength: 1, pattern: NON_EMPTY },
           title: { type: 'string', minLength: 1, pattern: NON_EMPTY },
           rationale: { type: 'string', minLength: 1, pattern: NON_EMPTY },
           evidence: { type: 'array', items: { type: 'string', pattern: NON_EMPTY }, minItems: 1 },
           benefit: { type: 'string', minLength: 1, pattern: NON_EMPTY },
           scope: { type: 'string', minLength: 1, pattern: NON_EMPTY },
-          priority: { type: 'string', enum: ['RECOMMENDED', 'OPTIONAL'] },
+          // `REQUIRED` is the fix of a confirmed finding — the work the
+          // change cannot ship without. `RECOMMENDED` and `OPTIONAL` are
+          // improvements nobody is blocked by.
+          priority: { type: 'string', enum: ['REQUIRED', 'RECOMMENDED', 'OPTIONAL'] },
           existingSolution: { type: 'string' },
           separateWork: { type: 'boolean' },
+          // The kind of the work: a fix, a refactoring, the adoption of an
+          // existing solution, a test or a documentation. The field is
+          // optional — an answer that carries the older shape is still read.
+          kind: { type: 'string', enum: ['fix', 'refactor', 'reuse', 'test', 'docs'] },
+          // The ids of the findings the item fixes — the explicit link that
+          // grounds the required work. A required item names at least one
+          // confirmed finding here.
+          findingIds: { type: 'array', items: { type: 'string', pattern: NON_EMPTY } },
+          order: { type: 'integer', minimum: 1 },
+          // The ids of the plan items that come before this one — the ids,
+          // not the titles: the title is a text and two items may carry the
+          // same one.
+          dependsOn: { type: 'array', items: { type: 'string', pattern: NON_EMPTY } },
+          acceptanceCriteria: { type: 'array', items: { type: 'string', pattern: NON_EMPTY } },
+          nonGoals: { type: 'array', items: { type: 'string', pattern: NON_EMPTY } },
+        },
+      },
+    },
+    // The ideas that were considered and left out, with the reason.
+    rejected: {
+      type: 'array',
+      items: {
+        type: 'object',
+        additionalProperties: false,
+        required: ['title', 'reason'],
+        properties: {
+          title: { type: 'string', minLength: 1, pattern: NON_EMPTY },
+          reason: { type: 'string', minLength: 1, pattern: NON_EMPTY },
         },
       },
     },

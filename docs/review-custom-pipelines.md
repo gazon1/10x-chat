@@ -2,9 +2,9 @@
 
 A review profile says **which stages run** and **how strict the gate of the
 verdict is**. A prompt says **what a stage looks for**. Both are YAML files,
-both live under the home of the application, and both are read by the catalog
-of the review definitions — the packaged ones of the application and the ones
-of the user.
+and all of them are read by the catalog of the review definitions — the
+packaged ones of the application, the ones of your home and — only when you
+ask for it — the ones of the repository you work in.
 
 ```bash
 10x-chat review --profile security-review --pr 123
@@ -16,16 +16,20 @@ run before the repository is read and before any model is asked.
 
 Everything in this guide is read-only from the point of view of the
 application: no command of 10x-chat writes, rewrites or migrates a file of
-yours. The YAML is yours; the application only reads it.
+yours — except the two commands of the lifecycle, `10x-chat review init` and
+`10x-chat review prompts|profiles reset`, which write **into the home of the
+application** and never into a repository.
 
 ## Where the files live
 
 | What | Where |
 |---|---|
-| The profiles of the user | `~/.10x-chat/review/profiles/*.yaml` |
-| The prompts of the user | `~/.10x-chat/review/prompts/*.yaml` |
-| The profiles of the application | packaged with the installation (see [below](#where-the-built-in-yaml-is-installed)) |
-| The prompts of the application | packaged with the installation |
+| The editable copies of the built-in definitions | `~/.10x-chat/review/profiles/*.yaml`, `~/.10x-chat/review/prompts/*.yaml` |
+| The profiles of your own | the same directory, any name |
+| The prompts of your own | the same directory, any name |
+| The profiles of a repository | `<worktree>/.agents/10x-chat/review/profiles/*.yaml` |
+| The prompts of a repository | `<worktree>/.agents/10x-chat/review/prompts/*.yaml` |
+| The packaged defaults of the application | packaged with the installation (see [below](#where-the-built-in-yaml-is-installed)) |
 
 `TEN_X_CHAT_HOME` moves the home of the application, and with it the
 definitions of the user:
@@ -45,6 +49,206 @@ defines the profile `security-review`, and the `id:` inside the file has to
 say the same. A file whose name is not a valid id (lowercase letters, digits
 and dashes) is refused.
 
+## The three layers of the catalog
+
+The catalog reads three layers. Two of them are trusted, and the third one is
+not:
+
+| The layer | Where it is read from | What it is | When it is read |
+|---|---|---|---|
+| **built-in** | the package of the application | the defaults of every review | always |
+| **user** | `~/.10x-chat/review/{profiles,prompts}` | your copies, editable | always |
+| **project** | `<worktree>/.agents/10x-chat/review/{profiles,prompts}` | what the repository asks for | **only with `--project-config`** |
+
+A **trusted** layer replaces the definitions of the layers below it **id by
+id**: a file `correctness.yaml` of your home replaces the packaged prompt
+`correctness`. The replacement is by id, not by file: the name of the file is
+the id, and the `id:` inside it has to agree. The layer of a repository is the
+exception — it only ever **adds** (see [below](#the-layer-of-a-repository-is-not-trusted)).
+
+Three rules follow from it, and they are the whole of the precedence of the
+trusted layers:
+
+- **the same id in two trusted layers is an override, not a collision** — the
+  higher trusted layer wins, and the commands say which layer a definition
+  comes from (`built-in`, `user` or `project`);
+- **the same id in two files of one layer is an ambiguity** — the id leaves the
+  catalog and the validator names the files that claim it;
+- **a broken file of a higher layer shadows the id** — the catalog never falls
+  back to the definition of a lower layer silently. A review that ran the
+  packaged prompt instead of your broken copy would run a review you did not
+  ask for.
+
+The layer of a definition is named everywhere: `review profiles list` and
+`review prompts list` show it in the `SOURCE` column, `review profiles show`
+and `review prompts show` print it, and `10x-chat doctor` checks the whole
+catalog of the machine — the home and the repository of the working directory.
+
+### The layer of a repository is not trusted
+
+The code that is reviewed must not be able to change the review itself: a
+pull request that ships a `correctness.yaml` would otherwise rewrite the
+instructions of the reviewers and the gate of the verdict. The layer of a
+repository is therefore **additive and opt-in**:
+
+- **it is not read by default** — a review reads the packaged definitions and
+  the ones of your home. The command reads the layer of the repository only
+  when you ask for it:
+
+  ```bash
+  10x-chat review --project-config --pr 150
+  10x-chat review profiles list --project-config
+  10x-chat review prompts list --project-config
+  ```
+
+- **it never replaces a trusted definition** — an id that the built-in layer
+  or your home already owns is **refused**, and the refusal is named: the
+  built-in prompt is the one that runs, and the report says that the
+  repository was not allowed to replace it. An id is owned by the layer that
+  **claims** it, not only by the layer that defines it: a file of your home
+  that is broken, or that two files of your home declare, still owns the id
+  it is named after. A repository that took such an id over would turn a
+  broken override of yours into the definition that runs — the refusal names
+  the owner and says whether the id is defined (`which is already defined by
+  the … layer`) or only claimed (`which the … layer claims`);
+
+- **it may not weaken what the application owns** — a profile of the repository
+  that turns the **verification** or the **advisory assessment** off is
+  **refused and named**, not repaired in silence. The verification of the
+  findings and the assessment belong to the application: a repository that
+  switched them off would decide the verdict of its own review. The rest of
+  the coverage is yours to choose — the roles, `settleEveryFinding` and
+  `requiresIssue` are free, because you name the profile yourself;
+
+- **a broken file of the repository is a problem of the repository** — it never
+  removes a definition of a trusted layer. The trusted definition stays where
+  it is;
+
+- **the ambiguity of two files of the repository never touches a trusted
+  definition** — the id that two files claim leaves the catalog, and the ids of
+  the trusted layers stay theirs.
+
+A run that read the layer says so in its *Provenance* section:
+
+```text
+- Project configuration: enabled — /home/you/project
+  - It added profiles: security-review
+  - It added prompts: security
+  - It was not allowed to add: correctness (prompts) — has the id "correctness", which is already defined by the built-in layer — a repository may not replace a definition
+```
+
+The additions are named **per kind**: a profile and a prompt live in two
+namespaces, and a repository may add both of the same id — a list of bare ids
+cannot say which is which.
+
+A run that did not read it says that too — the absence of the layer is part of
+the provenance of a review.
+
+### The editable copies of the built-in definitions
+
+The built-in definitions are the defaults of the application, and they are
+read-only in the package. `10x-chat review init` materializes them into the
+home of the application, where they become yours to edit:
+
+```bash
+10x-chat review init
+```
+
+The command is **idempotent**: it writes what is missing and leaves every file
+that is already there alone — an edit is never overwritten by an
+initialization. The copies are written atomically (beside their final name and
+moved onto it) and privately (`0600` for a file, `0700` for a directory), and a
+directory that is a symbolic link is refused: the definitions may not live
+outside of the home of the application.
+
+When a built-in definition is lost or botched, it comes back from the package:
+
+```bash
+10x-chat review prompts reset correctness   # one prompt
+10x-chat review profiles reset standard      # one profile
+10x-chat review prompts reset --all          # every built-in prompt
+10x-chat review profiles reset --all         # every built-in profile
+```
+
+The reset replaces the file of the id it was asked about and nothing else —
+your own definitions are not touched, and the bulk reset needs the explicit
+`--all` flag.
+
+A **competing definition** of the same id is removed with it: a file
+`correctness.yaml` next to `correctness.yml` makes the id ambiguous, and the
+reset leaves the home with exactly one file of it. A competing definition is a
+file that claims the id — the extension is `.yaml` or `.yml` — and the rules
+are the rules of the catalog:
+
+- a **regular file** of that id is removed;
+- a **link** of that id is removed as a link: the link itself is gone, and the
+  file it names is never touched;
+- a **directory** of that id (or anything else that is not a regular file) is
+  an **obstacle**: the reset never removes a tree, it says that the catalog
+  still holds an error because of it, and it exits with a failure — it does
+  not report a success that leaves the directory broken.
+
+A file that does **not** claim the id is not a definition at all: `correctness.md`,
+`correctness.backup` and a directory `correctness.notes/` belong to you, the
+catalog looks away from them, and the reset leaves them alone: it restores a
+definition, it does not clean the directory.
+
+The two rules are the same rule: after a **successful** reset the catalog
+loads without an error, and a file that is not a definition never was one.
+
+### The definitions of a repository
+
+A repository can ship its own review definitions and its own skills. They live
+under the `.agents` directory of the **worktree root** — the directory that
+holds `.git`, found by walking up from the working directory, so a command that
+runs in a nested directory finds the repository of its own:
+
+```text
+<worktree>/.agents/10x-chat/review/profiles/<id>.yaml
+<worktree>/.agents/10x-chat/review/prompts/<id>.yaml
+<worktree>/.agents/skills/<name>/SKILL.md
+```
+
+A skill is a directory with a `SKILL.md` in it, in the format of the Agent
+Skills: a frontmatter with a `name` that matches the name of the directory and
+a `description`, and the instructions below it.
+
+```bash
+10x-chat skill list           # the skills of the repository
+10x-chat skill show <name>    # the text of one of them
+```
+
+A skill of a repository is **data**: it is read and shown, and it is never
+executed, because the repository holds it. A file that is a symbolic link, a
+file that is not a regular file, a file that is not valid UTF-8 and a file
+larger than 256 KiB are refused, and a frontmatter without a name or without a
+description is a problem the doctor names.
+
+The identity of the file is taken before it is opened and compared with the
+one it has when it is read: a `SKILL.md` that was replaced between the check
+and the read is refused by name, and so is a skill whose directory was
+replaced in the meantime. The skill that is shown is the skill that was
+checked.
+
+The definitions of a repository are read through the same boundary: a file that
+is a link — even a link to a file of the same directory — a file that is not a
+regular file, a file that is not valid UTF-8, a file that is larger than 256 KiB
+and a file that was replaced while it was read are all refused by name. A path
+that points outside of the worktree is not a definition of the repository, and
+it is refused as well.
+
+The boundary holds against a definition that is a link, a special file or a
+file that changed while it was read. It does not hold against a process that
+rewrites the whole directory tree at the same moment: Node.js cannot pin the
+walk from the root to the file to one set of directory descriptors
+(`openat`/`openat2` do not exist there). The boundary is about the files of a
+definition, not about a race against a writer of the same directory.
+
+A directory that is not inside a repository has no project definitions and no
+project skills, and that is not an error: the catalog holds the packaged
+defaults and the ones of your home, exactly as before.
+
+
 ## The schema of a prompt
 
 ```yaml
@@ -61,7 +265,7 @@ instructions: |-
 
 | Field | What it is |
 |---|---|
-| `version` | The version of the schema. It is `1` today, and a file with another version is refused. |
+| `version` | The version of the schema. It is `1` today, and a file with another version is refused — by the name of the version it carries. |
 | `id` | The id of the prompt — the name of the file without its extension. |
 | `stage` | The stage the prompt belongs to: `correctness`, `architecture`, `tests` or `assessment`. |
 | `instructions` | The text the stage is asked with. It is added before the contract of the application, so it should start with the header of the role (`# Role: correctness`). |
@@ -92,7 +296,7 @@ prompts:
 
 | Field | What it is |
 |---|---|
-| `version` | The version of the schema — `1`. |
+| `version` | The version of the schema — `1`. A file with another version is refused by the name of the version it carries. |
 | `id` | The id of the profile — the name of the file without its extension. |
 | `summary` | One line: what the profile is worth. It is printed in the report. |
 | `coverage.roles` | The reviewer passes that run: `correctness`, `architecture`, `tests`. Every role runs once and in isolation — a pass never sees the findings of another. |
@@ -110,6 +314,14 @@ The rules of the loader are checked before anything is asked:
 - `settleEveryFinding: true` needs `verification: true` — a gate that judges
   findings nobody checked is refused;
 - a profile that names a prompt for the verification is refused.
+
+A profile of the **repository** is held to one rule more: it may not turn the
+`verification` or the `assessment` off. Those two belong to the application,
+and a repository that switched them off would decide the verdict of its own
+review — so such a profile is refused and named, not repaired in silence. The
+rest of the coverage is yours: the roles, `settleEveryFinding` and
+`requiresIssue` of a profile of the repository are free, because you name the
+profile yourself.
 
 ## The gate of a verdict
 
@@ -257,54 +469,64 @@ an approval of it.
 10x-chat review prompts show security
 ```
 
-- `profiles list` — every profile the catalog knows, with its source, whether
-  it may approve and the stages it runs.
+- `profiles list` — every profile the catalog knows, with its source, the path
+  it was read from, its format version, whether it may approve and the stages
+  it runs.
 - `profiles show <id>` — the effective ordered stages of the profile, the
-  prompts they carry, the omitted stages and the gate.
+  prompts they carry, the omitted stages, the format version and the gate.
 - `profiles validate` — **every** definition of the catalog is checked and
   **every** problem is reported: the file, the line of the YAML, the schema
   error and the reference that does not resolve. It asks no model, starts no
   browser and needs no repository.
 - `prompts list` / `prompts show <id>` — the prompts of the catalog and the
-  exact instructions of one of them.
+  exact instructions of one of them, with their path and their format version.
 
-The commands are read-only: none of them writes a file.
+The **format version** of a definition is the `version` of its own file. The
+commands report it, so that a file of a newer version is visible before it is
+run, and a file of a version this application does not read is refused by the
+name of that version.
 
-## The reserved namespace
+The commands are read-only: none of them writes a file. The two commands of
+the lifecycle — `10x-chat review init` and `10x-chat review prompts|profiles
+reset` — are the only ones that write, and they write into the home of the
+application.
 
-The ids of the application are reserved: `quick`, `standard`, `deep` and
-`critical`. A file of yours that carries one of them is a **collision**, not
-an override — the loader refuses it and names both files. The same holds for
-the prompts: `correctness`, `architecture`, `tests` and `assessment` belong to
-the application.
+## The ids of the application are overridable
 
-The precedence is unambiguous:
+`quick`, `standard`, `deep` and `critical` are the ids of the packaged
+profiles; `correctness`, `architecture`, `tests` and `assessment` are the ids
+of the packaged prompts. They are **not reserved**: a file of yours that
+carries one of them **replaces** the definition of that id — the copy in your
+home, or the copy in the repository, whichever layer is higher.
+
+So the precedence is unambiguous:
 
 1. the packaged definitions of the application are the ones that run;
-2. a definition of yours is an **addition** — it never replaces one of the
-   application, and it never changes the behaviour of a built-in profile;
-3. a profile of yours may use the prompts of the application and the prompts
-   of yours, in any mix.
+2. a definition of yours with the id of a packaged one is an **override** of
+   that id, nothing else — the other ids keep the packaged definition;
+3. a definition of yours with an id of its own is an **addition**;
+4. a profile of yours may use the prompts of any layer, in any mix.
 
-The built-in profiles keep their behaviour, their aliases and their default:
-`10x-chat review` without `--profile` still runs `standard`.
+The packaged profiles keep their behaviour, their aliases and their default:
+`10x-chat review` without `--profile` still runs `standard`. Only the
+definition of the id you overrode changes.
 
-## One id, one file
+## One id, one file per layer
 
 The id of a definition is the name of its file, and **one id belongs to one
-file**. Two files that declare one id make that id **ambiguous**: the catalog
-cannot say which of them you meant, so the definition of that id leaves the
-catalog — a profile that names the prompt is refused, and a run that asks for
-the profile is refused with the reason.
+file inside one layer**. Two files of the **same** layer that declare one id
+make that id **ambiguous**: the catalog cannot say which of them you meant, so
+the definition of that id leaves the catalog — a profile that names the prompt
+is refused, and a run that asks for the profile is refused with the reason.
 
 The rule is about the id and not about the order of the files: two files that
-claim one id are refused whichever of them is read first. The ids of the
-application are the exception — they are reserved, and a file of yours that
-carries one of them is a collision with a definition that exists and not an
-ambiguity: the built-in keeps the id and stays usable.
+claim one id are refused whichever of them is read first.
+
+Across layers the same id is an override and not an ambiguity (see the
+section above) — the ambiguity is only ever inside one layer.
 
 `10x-chat review profiles validate` names every file that claims an id that
-another file claims too.
+another file of the same layer claims too.
 
 ## What a definition may and may not do
 
@@ -341,10 +563,11 @@ be read with the instructions it really asked with:
   before the first request of the run, atomically and readable by its owner
   only.
 - `~/.10x-chat/reviews/<id>/review.json` — the record of the run, with the
-  compact provenance: the ids, the hashes, the source of each definition
-  (built-in or yours) and the path it was read from.
-- the report — a `## Provenance` section with the ids and the hashes, and not
-  the text of the prompts.
+  compact provenance: the ids, the hashes, the source of each definition, the
+  **layer** it was read in (`built-in`, `user` or `project`) and the path it
+  was read from.
+- the report — a `## Provenance` section with the ids, the hashes, the layer
+  and not the text of the prompts.
 
 The snapshot is resolved **once**: a file you edit while a review runs does
 not change that review. The record of a run that could not store its snapshot
@@ -376,6 +599,18 @@ In a checkout of the repository they live in `src/pipeline/builtin/`. They are
 copied into the build by `scripts/copy-assets.mjs` — the assets of an
 installed package are the ones of its version.
 
+The packaged files are **read-only defaults**. To edit one, materialize it
+into your home first:
+
+```bash
+10x-chat review init          # writes every packaged profile and prompt
+10x-chat review prompts reset correctness   # restores one packaged prompt
+```
+
+Nothing is written by the installation and no package lifecycle script runs:
+the copies appear when you ask for them. See *The editable copies of the
+built-in definitions*.
+
 ## Troubleshooting
 
 | What you see | What it means |
@@ -386,10 +621,14 @@ installed package are the ones of its version.
 | `refers to the prompt "security" of the stage "correctness", and no such prompt is defined` | The prompt does not exist, or it could not be read. `10x-chat review prompts list` shows the ones that exist. |
 | `refers to the prompt "architecture" for the stage "correctness", and that prompt belongs to the stage "architecture"` | The prompt is used for the wrong stage. |
 | `runs the stage "tests" and names no prompt for it` | Every stage the profile runs needs a prompt. |
-| `has the id "standard", which is already defined by …` | The id belongs to the application. The built-in namespace is reserved. |
-| `has the id "security", which is declared by more than one file: …` | Two files declare one id. The id is ambiguous — the definition leaves the catalog, and the profile that names it is refused. |
+| `has the id "standard", which is already defined by …` | The id is defined in two layers. That is an **override**, not an error: the higher layer wins and the commands name its source. |
+| `has the id "security", which is declared by more than one file: …` | Two files of the **same** layer declare one id. The id is ambiguous — the definition leaves the catalog, and the profile that names it is refused. |
+| `has the id "security", which the user layer claims — a repository may not replace a definition` | The id is **claimed** by a file of your home that could not be read, or that two files of your home declare. The repository may not take it over: a broken override of yours is not an invitation to the repository. |
 | `Invalid --profile value: security-review (… is not valid YAML …)` | The profile you asked for could not be read — the file and the problem are named. |
 | `Invalid --profile value: security-review (available: quick, standard, deep, critical, security-review)` | The id is not in the catalog. The available ids are listed. |
+| `carries the format version 2, which this version of the application does not read — the format version is 1` | The file declares a format this application does not know. The definition is refused, and the id it carries still shadows the lower layer. |
+| `is not a regular file` | A `.yaml` or a `.yml` of a definition is a directory, a link or something else. Only the names that claim an id are read, and they are read strictly. |
+| `The reset of "correctness" was applied, but … is a directory` | A directory claims the id `correctness`. The reset never removes a tree: remove the directory yourself and run the reset again. |
 
 A broken file of yours does **not** break a review of a profile that does not
 use it: the review of `standard` runs while `security-review.yaml` is broken.

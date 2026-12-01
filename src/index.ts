@@ -72,6 +72,21 @@ export {
 } from './pipeline/catalog.js';
 export { collectReviewContext, MAX_DIFF_CHARS } from './pipeline/context.js';
 export {
+  compareEvaluationCase,
+  EVALUATION_CASE_KINDS,
+  EVALUATION_CORPUS_VERSION,
+  type EvaluationCase,
+  type EvaluationCaseKind,
+  type EvaluationComparison,
+  type EvaluationCorpus,
+  EvaluationCorpusError,
+  type EvaluationExpectation,
+  type EvaluationTrap,
+  type ObservedFinding,
+  observedFindingOf,
+  parseEvaluationCorpus,
+} from './pipeline/evaluation.js';
+export {
   decisionId,
   dedupeDecisions,
   dedupeFindings,
@@ -106,6 +121,7 @@ export {
   REVIEW_STEP_IDS,
   runReviewPipeline,
 } from './pipeline/review.js';
+export { schemaHashOf } from './pipeline/schemas.js';
 export {
   REVIEW_STAGE_KINDS,
   type ResolvedAssessmentStage,

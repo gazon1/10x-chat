@@ -382,13 +382,14 @@ if (process.env.FAKE_CHATGPT_USE_ARGS_LOG) {
   require('fs').appendFileSync(process.env.FAKE_CHATGPT_USE_ARGS_LOG, args.join(' ') + '\\n');
 }
 let text;
-if (prompt.indexOf('# Follow-up improvements') >= 0) {
+if (prompt.indexOf('# The remediation plan') >= 0) {
   // The advisory assessment is its own request with its own schema: an
   // answer of the reviewer shape would fail it, and a report that renders the
   // heading anyway would hide the failure.
   text = JSON.stringify({
     recommendations: [
       {
+        id: 'name-the-profile-in-the-record',
         title: 'Name the profile in the workflow record',
         rationale: 'An operator reads the record to know how a change was judged.',
         evidence: ['src/pipeline/review.ts'],
@@ -1083,7 +1084,7 @@ it('runs the full review through the CLI when no profile is named', async () => 
       // The assessment ran and its recommendation is in the report — the
       // heading alone says nothing, because it renders for a failed
       // assessment too.
-      expect(approve.output).toContain('## Follow-up improvements');
+      expect(approve.output).toContain('## Remediation plan');
       expect(approve.output).toContain('Name the profile in the workflow record');
       expect(approve.output).not.toContain('The advisory assessment was unavailable');
       expect(approve.output).not.toContain('does not run the advisory assessment');
@@ -1157,7 +1158,7 @@ it('runs a deep review through the CLI and applies its stricter gate', async () 
       expect(deep.output).toContain('APPROVE');
       // Every stage ran: deep omits nothing, unlike quick.
       expect(deep.output).not.toContain('SKIPPED');
-      expect(deep.output).toContain('## Follow-up improvements');
+      expect(deep.output).toContain('## Remediation plan');
       expect(deep.output).toContain('Name the profile in the workflow record');
       expect(deep.output).not.toContain('does not run the advisory assessment');
     } finally {

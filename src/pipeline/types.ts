@@ -400,11 +400,33 @@ export interface ReviewProfileCoverage {
   requiresIssue: boolean;
 }
 
-/** The priority of a follow-up improvement recommendation. */
-export type ImprovementPriority = 'RECOMMENDED' | 'OPTIONAL';
+/**
+ * The priority of a plan item of the remediation plan.
+ *
+ * `REQUIRED` is the fix of a confirmed finding — the work the change cannot
+ * ship without. `RECOMMENDED` and `OPTIONAL` are improvements nobody is
+ * blocked by: an optional improvement never becomes required work.
+ */
+export type ImprovementPriority = 'REQUIRED' | 'RECOMMENDED' | 'OPTIONAL';
 
-/** A non-blocking follow-up improvement recommended after the review. */
+/**
+ * What a plan item of the remediation plan is — the kind of the work.
+ *
+ * It is not a priority: a fix, a refactoring, the adoption of an existing
+ * solution, a test and a documentation are kinds of work, and the priority
+ * of the item says how urgent it is.
+ */
+export type ImprovementKind = 'fix' | 'refactor' | 'reuse' | 'test' | 'docs';
+
+/** A plan item of the remediation plan — a fix or an improvement. */
 export interface ReviewImprovement {
+  /**
+   * The stable machine id of the item — the key the dependencies name.
+   *
+   * The id is not the title: the title is the text a reader sees and two
+   * items may carry the same one, while the id names one item of the plan.
+   */
+  id: string;
   /** A short title. */
   title: string;
   /** Why it is worth considering, grounded in the reviewed change. */
@@ -415,11 +437,38 @@ export interface ReviewImprovement {
   benefit: string;
   /** The suggested scope of the improvement. */
   scope: string;
+  /** How urgent the work of the item is. */
   priority: ImprovementPriority;
   /** A maintained existing solution or library that could help, if any. */
   existingSolution?: string;
   /** Whether it should be a separate Issue/PR. */
   separateWork: boolean;
+  /** The kind of the work of the item — a fix, a refactoring, a reuse, a test, a documentation. */
+  kind?: ImprovementKind;
+  /**
+   * The ids of the findings the item fixes.
+   *
+   * The link is explicit: a required item is the fix of a confirmed finding,
+   * and the ids say which one. A substring of the title is not a link — the
+   * title is a text, and the same id may appear in it by accident.
+   */
+  findingIds?: string[];
+  /** The position of the item in the dependency-ordered plan. */
+  order?: number;
+  /** The ids of the plan items that come before this one. */
+  dependsOn?: string[];
+  /** What says that the item is done. */
+  acceptanceCriteria?: string[];
+  /** What the item deliberately does not do. */
+  nonGoals?: string[];
+}
+
+/** An idea that was considered and left out of the plan. */
+export interface RejectedIdea {
+  /** The idea that was left out. */
+  title: string;
+  /** Why it was not taken. */
+  reason: string;
 }
 
 /** The advisory post-review assessment — separate from findings and steps. */
@@ -428,6 +477,8 @@ export interface ReviewImprovements {
   status: 'completed' | 'unavailable' | 'failed';
   /** The recommendations — empty when there are none. */
   recommendations: ReviewImprovement[];
+  /** The ideas that were considered and left out of the plan. */
+  rejected?: RejectedIdea[];
   /** Why the assessment could not be completed, when it could not. */
   detail?: string;
   /**
@@ -493,6 +544,15 @@ export interface ReviewImprovements {
 }
 
 /**
+ * The layer a definition was read in — the label the commands show.
+ *
+ * `built-in` is a packaged definition, `user` a definition of the home and
+ * `project` a definition of the repository. A record of an older version
+ * carries none, and it is read as the layer its `builtin` flag names.
+ */
+export type ReviewDefinitionLayer = 'built-in' | 'user' | 'project';
+
+/**
  * The configuration a review run used — the provenance of the run.
  *
  * A profile is a name, and a name does not identify the definitions it was
@@ -512,6 +572,13 @@ export interface ReviewDefinitionProvenance {
   summary: string;
   /** Whether the profile is a packaged one. */
   builtin: boolean;
+  /**
+   * The layer the profile was read in.
+   *
+   * Additive: a record of an older version carries none, and it is read as
+   * the layer its `builtin` flag names.
+   */
+  layer?: ReviewDefinitionLayer;
   /** The file the profile was read from. */
   source: string;
   /** The SHA-256 of the definition of the profile. */
@@ -530,7 +597,32 @@ export interface ReviewDefinitionProvenance {
   /** Why the snapshot is not on the disk, when it is not. */
   error?: string;
   /** The prompts the run used — their ids and their hashes, never their text. */
-  prompts: { id: string; stage: string; hash: string; builtin: boolean }[];
+  prompts: {
+    id: string;
+    stage: string;
+    hash: string;
+    builtin: boolean;
+    layer?: ReviewDefinitionLayer;
+  }[];
+  /**
+   * The layer of the repository — absent when it was not read.
+   *
+   * Additive: a run of an older version has none, and the report says that
+   * the definitions of the repository were not read.
+   */
+  project?: {
+    /** The worktree whose `.agents` directory was read. */
+    root: string;
+    /**
+     * The definitions the repository added — the id and the kind of each.
+     *
+     * The kind is carried with the id: a profile and a prompt live in two
+     * namespaces, and a repository may add both of the same id.
+     */
+    added: { id: string; kind: string }[];
+    /** The definitions the repository was not allowed to add. */
+    refused: { id: string; kind: string; owner?: string; reason: string }[];
+  };
 }
 
 /** The result of a review run. */

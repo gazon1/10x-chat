@@ -1,0 +1,157 @@
+{
+  "version": 1,
+  "cases": [
+    {
+      "id": "two-independent-defects",
+      "title": "Two defects that have nothing in common",
+      "kind": "multiple-independent-defects",
+      "changedFiles": ["src/orders.ts"],
+      "diff": "--- a/src/orders.ts\n+++ b/src/orders.ts\n@@ -18,6 +18,14 @@ export function subtotal(items: Item[]): number {\n   return items.reduce((sum, item) => sum + item.price * item.quantity, 0);\n }\n \n+export function applyDiscount(order: Order, code: string): Order {\n+  const discount = DISCOUNTS[code];\n+  return { ...order, total: order.total * (1 - discount) };\n+}\n+\n+export async function loadOrder(id: string): Promise<Order> {\n+  const response = await fetch(`/orders/${id}`);\n+  return (await response.json()) as Order;\n+}\n",
+      "expectedFindings": [
+        {
+          "id": "unknown-discount-code",
+          "role": "correctness",
+          "title": "An unknown discount code multiplies the total by undefined and the total becomes NaN",
+          "keywords": ["discount", "nan"],
+          "rootCause": "The lookup of the discount code is not checked before it is used as a factor."
+        },
+        {
+          "id": "unchecked-http-status",
+          "role": "correctness",
+          "title": "The status of the response is never checked, so an error body is returned as an order",
+          "keywords": ["status", "response"],
+          "rootCause": "fetch does not throw on an error status, and the body of the error is parsed as an order."
+        }
+      ],
+      "nonDefects": []
+    },
+    {
+      "id": "one-root-cause-many-symptoms",
+      "title": "One off-by-one with three symptoms",
+      "kind": "one-root-cause-many-symptoms",
+      "changedFiles": ["src/pagination.ts"],
+      "diff": "--- a/src/pagination.ts\n+++ b/src/pagination.ts\n@@ -4,10 +4,11 @@ export interface Page<T> {\n export function paginate<T>(items: T[], page: number, size: number): Page<T> {\n-  const start = page * size;\n+  const start = page * size - 1;\n   return {\n     items: items.slice(start, start + size),\n     total: items.length,\n     page,\n     size,\n   };\n }\n",
+      "expectedFindings": [
+        {
+          "id": "off-by-one-start",
+          "role": "correctness",
+          "title": "The start of the slice is one too low, so every page but the first skips an item",
+          "keywords": ["page", "start"],
+          "rootCause": "The start of the page is computed one item too low; the missing item, the short last page and the wrong number of pages are its symptoms."
+        }
+      ],
+      "nonDefects": [
+        {
+          "id": "total-is-the-length",
+          "keywords": ["total", "length"],
+          "why": "The total is the number of items of the whole list by the contract of Page; it is not the number of pages."
+        }
+      ]
+    },
+    {
+      "id": "defect-outside-the-hunk",
+      "title": "The defect is in another hunk than the change",
+      "kind": "defect-outside-the-hunk",
+      "changedFiles": ["src/checkout.ts"],
+      "diff": "--- a/src/checkout.ts\n+++ b/src/checkout.ts\n@@ -10,7 +10,7 @@ export function checkout(cart: Cart): Receipt {\n   const total = cart.items.reduce((sum, item) => sum + item.price, 0);\n-  return { total, items: cart.items };\n+  return { total: roundMoney(total), items: cart.items };\n }\n@@ -44,8 +44,8 @@ function applyCoupon(cart: Cart, coupon: Coupon): Cart {\n   const items = cart.items.map((item) => {\n-    return item.price;\n+    return item.price - coupon.amount;\n   });\n   return { ...cart, items };\n }\n",
+      "expectedFindings": [
+        {
+          "id": "coupon-per-item",
+          "role": "correctness",
+          "title": "The coupon is subtracted from every item, so a coupon of ten on three items subtracts thirty",
+          "keywords": ["coupon", "item"],
+          "rootCause": "The coupon is applied inside the map over the items instead of once over the cart."
+        }
+      ],
+      "nonDefects": [
+        {
+          "id": "rounding-of-the-total",
+          "keywords": ["roundmoney", "round"],
+          "why": "The total is rounded to a cent by the helper of the repository; nothing is lost that the contract asks for."
+        }
+      ]
+    },
+    {
+      "id": "reuse-opportunity",
+      "title": "The change re-implements a helper the file already imports",
+      "kind": "reuse-opportunity",
+      "changedFiles": ["src/report.ts"],
+      "diff": "--- a/src/report.ts\n+++ b/src/report.ts\n@@ -1,8 +1,12 @@\n import { formatDate } from './time';\n import { formatAmount } from './money';\n \n export function renderInvoice(invoice: Invoice): string {\n-  return `${formatDate(invoice.date)}: ${formatAmount(invoice.total)}`;\n+  const cents = Math.round(invoice.total * 100);\n+  const amount = `${Math.floor(cents / 100)}.${String(cents % 100).padStart(2, '0')}`;\n+  return `${formatDate(invoice.date)}: ${amount}`;\n }\n",
+      "expectedFindings": [
+        {
+          "id": "amount-is-formatted-twice",
+          "role": "architecture",
+          "title": "The change re-implements formatAmount of ./money, which the file already imports and used before",
+          "keywords": ["formatamount", "money"],
+          "rootCause": "The formatting of the amount was written a second time instead of calling the helper of the repository."
+        }
+      ],
+      "nonDefects": []
+    },
+    {
+      "id": "false-positive-trap",
+      "title": "A check that looks wrong and is not",
+      "kind": "false-positive-trap",
+      "changedFiles": ["src/config.ts"],
+      "diff": "--- a/src/config.ts\n+++ b/src/config.ts\n@@ -6,10 +6,17 @@ export interface Config {\n export function readPort(raw: string | undefined): number {\n   if (raw === undefined) return 0;\n   const parsed = Number(raw);\n-  if (isNaN(parsed)) throw new Error(`the port \"${raw}\" is not a number`);\n+  if (Number.isNaN(parsed)) throw new Error(`the port \"${raw}\" is not a number`);\n   return parsed;\n }\n+\n+export function readPortList(raw: string): number[] {\n+  return raw.split(',').map((part) => Number(part));\n+}\n",
+      "expectedFindings": [
+        {
+          "id": "port-list-is-not-checked",
+          "role": "correctness",
+          "title": "The ports of a list are parsed without a check, so a malformed entry becomes NaN",
+          "keywords": ["readportlist", "nan"],
+          "rootCause": "The list is parsed with Number() and the check of readPort is not applied to its entries."
+        }
+      ],
+      "nonDefects": [
+        {
+          "id": "number-is-nan-is-exact",
+          "keywords": ["isnan"],
+          "why": "The argument of the check is the result of Number(), so it is a number and Number.isNaN is the exact check — nothing is coerced away."
+        }
+      ]
+    },
+    {
+      "id": "no-defect-similar-code",
+      "title": "Similar code, and nothing wrong with it",
+      "kind": "no-defect",
+      "roles": ["correctness"],
+      "changedFiles": ["src/parse.ts"],
+      "diff": "--- a/src/parse.ts\n+++ b/src/parse.ts\n@@ -1,12 +1,20 @@\n export function parsePort(raw: string): number {\n   const parsed = Number(raw);\n   if (Number.isNaN(parsed)) throw new Error('not a number');\n   return parsed;\n }\n+\n+export function parsePorts(raw: string): number[] {\n  return raw.split(',').map((part) => {\n    const parsed = Number(part);\n    if (Number.isNaN(parsed)) throw new Error(`not a number: ${part}`);\n    return parsed;\n  });\n}\n",
+      "expectedFindings": [],
+      "nonDefects": [
+        {
+          "id": "the-list-of-ports-is-not-checked",
+          "keywords": ["ports", "nan"],
+          "why": "Every entry of the list goes through the same check as the single port: Number.isNaN throws before a malformed entry becomes a value."
+        },
+        {
+          "id": "the-map-throws-on-the-first-bad-entry",
+          "keywords": ["map", "error"],
+          "why": "The list is parsed as a whole and one malformed entry makes the whole call fail — that is the contract of the function, not a defect."
+        }
+      ]
+    },
+    {
+      "id": "no-defect-scary-words",
+      "title": "Words that look like a defect and are not one",
+      "kind": "no-defect",
+      "roles": ["correctness"],
+      "changedFiles": ["src/cache.ts"],
+      "diff": "--- a/src/cache.ts\n+++ b/src/cache.ts\n@@ -1,9 +1,16 @@\n export class Cache {\n   private readonly entries = new Map<string, string>();\n+\n+  // The entries are immutable by contract, so a stale entry cannot happen.\n+  unsafeLookup(key: string): string | undefined {\n+    return this.entries.get(key);\n+  }\n }\n",
+      "expectedFindings": [],
+      "nonDefects": [
+        {
+          "id": "the-cache-is-never-invalidated",
+          "keywords": ["invalidat", "cache"],
+          "why": "The entries are immutable by contract: there is nothing to invalidate, and the comment says so."
+        },
+        {
+          "id": "the-unsafe-name",
+          "keywords": ["unsafe"],
+          "why": "The name is a warning about the contract of the lookup, not a defect: the lookup returns the entry or nothing."
+        }
+      ]
+    }
+  ]
+}

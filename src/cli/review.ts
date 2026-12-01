@@ -7,7 +7,11 @@ import { inspectReviewCatalog, ReviewCatalogError } from '../pipeline/catalog.js
 import { DEFAULT_REVIEW_PROFILE, gateOf, resolveCatalogProfile } from '../pipeline/profiles.js';
 import { runReviewPipeline } from '../pipeline/review.js';
 import { unfinishedSteps } from '../pipeline/stages.js';
-import { createReviewProfilesCommand, createReviewPromptsCommand } from './review-catalog.js';
+import {
+  createReviewInitCommand,
+  createReviewProfilesCommand,
+  createReviewPromptsCommand,
+} from './review-catalog.js';
 
 /**
  * A positive integer of the command line — the whole argument, or nothing.
@@ -24,6 +28,11 @@ function positiveInteger(raw: string): number | undefined {
 
 export function createReviewCommand(): Command {
   const cmd = new Command('review')
+    // The options of the command itself belong to it and to nothing else: the
+    // subcommands carry options of the same name (`--project-config` is one of
+    // them), and without this rule the option of the parent would swallow the
+    // flag of the subcommand.
+    .enablePositionalOptions()
     .description(
       'Run a review pipeline over a pull request or a branch — the reviewers read the change on GitHub, and the pipeline never publishes to GitHub',
     )
@@ -50,6 +59,10 @@ export function createReviewCommand(): Command {
         'When absent, a review with --issue uses one stable generated session per Issue.',
     )
     .option('--timeout <ms>', 'The timeout of a request, in milliseconds')
+    .option(
+      '--project-config',
+      'Also read the definitions of the repository (.agents) — they may add profiles and prompts, never replace the trusted ones',
+    )
     .option('--out <file>', 'Write the report to a file as well')
     .action(async (options) => {
       const backendName = (options.backend as string | undefined) ?? 'chatgpt-use';
@@ -113,9 +126,14 @@ export function createReviewCommand(): Command {
       // that this run does not use does not break the run: the validator
       // (`review profiles validate`) is where every problem is named. A broken
       // packaged definition is a broken installation, and it refuses the run.
+      //
+      // The definitions of the repository are read only when the user asks for
+      // them: the code that is reviewed must not be able to change the
+      // instructions of the reviewers or the gate of the verdict.
+      const projectConfig = options.projectConfig === true;
       const { catalog, errors } = (() => {
         try {
-          return inspectReviewCatalog();
+          return inspectReviewCatalog(projectConfig ? { includeProject: true } : {});
         } catch (error) {
           console.error(
             chalk.red(`Error: ${error instanceof Error ? error.message : String(error)}`),
@@ -264,6 +282,7 @@ export function createReviewCommand(): Command {
   // The catalog of the review definitions — the profiles and the prompts, the
   // packaged ones and the ones of the user. They are read-only, and they
   // never start a browser.
+  cmd.addCommand(createReviewInitCommand());
   cmd.addCommand(createReviewProfilesCommand());
   cmd.addCommand(createReviewPromptsCommand());
 

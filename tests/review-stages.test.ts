@@ -155,6 +155,7 @@ function catalogOf(
     },
     source: 'test',
     builtin: false,
+    version: 1,
   };
   const definitions: ReviewPromptDefinition[] = (
     [
@@ -169,6 +170,7 @@ function catalogOf(
     instructions: `# Role: ${stage}\n\nThe instructions of ${stage}.`,
     source: 'test',
     builtin: false,
+    version: 1,
   }));
   const profileRecord = Object.create(null) as ReviewCatalogRecord<ReviewProfileDefinition>;
   profileRecord.test = profile;
@@ -305,7 +307,7 @@ describe('the executor of the stages', () => {
       '# Role: architecture',
       '# Role: tests',
       '# Verification',
-      '# Follow-up improvements',
+      '# The remediation plan',
     ]);
   });
 

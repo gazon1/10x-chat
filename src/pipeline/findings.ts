@@ -6,7 +6,9 @@ import type {
   FindingCategory,
   FindingSeverity,
   FindingVerification,
+  ImprovementKind,
   ImprovementPriority,
+  RejectedIdea,
   ReviewImprovement,
   ReviewRole,
 } from './types.js';
@@ -25,6 +27,23 @@ import type {
 
 /** The severities of the report format, from the most to the least grave. */
 export const SEVERITIES: readonly FindingSeverity[] = ['BLOCKING', 'MAJOR', 'MINOR', 'INFO'];
+
+/** The kinds of the work of a plan item — the categories the report knows. */
+const IMPROVEMENT_KINDS: readonly ImprovementKind[] = ['fix', 'refactor', 'reuse', 'test', 'docs'];
+
+/**
+ * The kinds of the older shape of the answer.
+ *
+ * They named a priority instead of a category: an answer of that shape keeps
+ * its recommendation and carries no kind.
+ */
+const LEGACY_KINDS = new Set(['blocking', 'optional']);
+
+/** Whether a value is a kind of the older shape of the answer. */
+function isLegacyKind(value: unknown): boolean {
+  const text = textOf(value)?.trim().toLowerCase();
+  return text !== undefined && LEGACY_KINDS.has(text);
+}
 
 /** The categories a finding can carry. */
 export const CATEGORIES: readonly FindingCategory[] = [
@@ -95,6 +114,8 @@ export interface ParsedImprovements {
   invalid: string[];
   /** No payload of recommendations was found — the answer was not read. */
   missing: boolean;
+  /** The ideas that were considered and left out of the plan. */
+  rejected?: RejectedIdea[];
 }
 
 /**
@@ -1150,10 +1171,16 @@ function parseVerdictEntries(entries: unknown[]): ParsedVerdicts {
   return { verdicts, invalid };
 }
 
-/** The priority of a recommendation — only the two the report knows. */
+/**
+ * The priority of a recommendation.
+ *
+ * `REQUIRED` is the fix of a confirmed finding; `RECOMMENDED` and `OPTIONAL`
+ * are improvements nobody is blocked by. An optional improvement never
+ * becomes required work.
+ */
 function priorityOf(value: unknown): ImprovementPriority | undefined {
   const text = textOf(value)?.toUpperCase();
-  return text === 'RECOMMENDED' || text === 'OPTIONAL' ? text : undefined;
+  return text === 'REQUIRED' || text === 'RECOMMENDED' || text === 'OPTIONAL' ? text : undefined;
 }
 
 /** Whether a recommendation should become separate follow-up work. */
@@ -1163,6 +1190,64 @@ function separateWorkOf(value: unknown): boolean | undefined {
   if (text === 'true' || text === 'yes') return true;
   if (text === 'false' || text === 'no') return false;
   return undefined;
+}
+
+/**
+ * The kind of the work of a recommendation — a fix, a refactoring, the
+ * adoption of an existing solution, a test or a documentation.
+ *
+ * The kind is not a priority: the two are separate fields, and an answer of
+ * the older shape — `BLOCKING` or `OPTIONAL` as the kind — carries no kind.
+ * Such an answer keeps its recommendation: the kind is an annotation, and a
+ * missing annotation is not a broken recommendation.
+ */
+function kindOf(value: unknown): ImprovementKind | undefined {
+  const text = textOf(value)?.trim().toLowerCase();
+  if (!text) return undefined;
+  if (text === 'blocking' || text === 'optional') return undefined;
+  return IMPROVEMENT_KINDS.includes(text as ImprovementKind)
+    ? (text as ImprovementKind)
+    : undefined;
+}
+
+/**
+ * The position of a plan item.
+ *
+ * A number, or a string that holds one. A malformed value is no order.
+ */
+function orderOf(value: unknown): number | undefined {
+  if (value === undefined || value === null) return undefined;
+  const parsed = typeof value === 'string' ? Number(value.trim()) : value;
+  if (typeof parsed !== 'number' || !Number.isInteger(parsed) || parsed < 1) return undefined;
+  return parsed;
+}
+
+/**
+ * A list of lines of a plan item — the acceptance criteria, the non-goals,
+ * the items it depends on.
+ *
+ * A list that is not a list of text is no list: the caller reads the absence
+ * of the field, not a broken one.
+ */
+function linesOf(value: unknown): string[] | undefined {
+  if (!Array.isArray(value)) return undefined;
+  const lines = value
+    .map((item) => textOf(item))
+    .filter((item): item is string => item !== undefined);
+  return lines;
+}
+
+/**
+ * The machine id of a plan item.
+ *
+ * The id is a key: it names one item of the plan, and the dependencies of the
+ * other items name it. A key with a space in it is a text that pretends to be
+ * a key, and the dependencies of it would never match — so it is no id.
+ */
+function idOf(value: unknown): string | undefined {
+  const text = textOf(value);
+  if (text === undefined) return undefined;
+  return /\s/.test(text) ? undefined : text;
 }
 
 /**
@@ -1206,7 +1291,13 @@ export function parseImprovementRecommendationsFromValue(value: unknown): Parsed
     };
   }
   const parsed = parseImprovementEntries(record.recommendations);
-  return { recommendations: parsed.recommendations, invalid: parsed.invalid, missing: false };
+  const rejected = parseRejectedIdeas(record.rejected);
+  return {
+    recommendations: parsed.recommendations,
+    invalid: [...parsed.invalid, ...rejected.invalid],
+    missing: false,
+    ...(rejected.rejected.length > 0 ? { rejected: rejected.rejected } : {}),
+  };
 }
 
 export function parseImprovementRecommendations(text: string): ParsedImprovements {
@@ -1229,6 +1320,7 @@ export function parseImprovementRecommendations(text: string): ParsedImprovement
     recommendations: parsed.recommendations,
     invalid: [...parsed.invalid, ...notes],
     missing: parsed.missing,
+    ...(parsed.rejected && parsed.rejected.length > 0 ? { rejected: parsed.rejected } : {}),
   };
 }
 
@@ -1242,6 +1334,7 @@ function parseImprovementEntries(entries: unknown[]): Omit<ParsedImprovements, '
       return;
     }
     const value = entry as Record<string, unknown>;
+    const id = idOf(value.id);
     const title = textOf(value.title);
     const rationale = textOf(value.rationale);
     const evidence = evidenceOf(value.evidence);
@@ -1250,6 +1343,7 @@ function parseImprovementEntries(entries: unknown[]): Omit<ParsedImprovements, '
     const priority = priorityOf(value.priority);
     const separateWork = separateWorkOf(value.separateWork ?? value.separate);
     const missing = [
+      id === undefined ? 'id' : undefined,
       title === undefined ? 'title' : undefined,
       rationale === undefined ? 'rationale' : undefined,
       evidence.length === 0 ? 'evidence' : undefined,
@@ -1260,6 +1354,7 @@ function parseImprovementEntries(entries: unknown[]): Omit<ParsedImprovements, '
     ].filter((field): field is string => field !== undefined);
     if (
       missing.length > 0 ||
+      id === undefined ||
       title === undefined ||
       rationale === undefined ||
       benefit === undefined ||
@@ -1271,7 +1366,33 @@ function parseImprovementEntries(entries: unknown[]): Omit<ParsedImprovements, '
       return;
     }
     const existingSolution = textOf(value.existingSolution) ?? textOf(value.library);
+    // The plan of the remediation: the fields are optional, and a field that
+    // is present but malformed is reported instead of being read as a plan.
+    const kind = value.kind === undefined ? undefined : kindOf(value.kind);
+    const order = value.order === undefined ? undefined : orderOf(value.order);
+    const dependsOn = value.dependsOn === undefined ? undefined : linesOf(value.dependsOn);
+    const findingIds = value.findingIds === undefined ? undefined : linesOf(value.findingIds);
+    const acceptanceCriteria =
+      value.acceptanceCriteria === undefined ? undefined : linesOf(value.acceptanceCriteria);
+    const nonGoals = value.nonGoals === undefined ? undefined : linesOf(value.nonGoals);
+    const malformed = [
+      value.kind !== undefined && kind === undefined && !isLegacyKind(value.kind)
+        ? 'kind'
+        : undefined,
+      value.order !== undefined && order === undefined ? 'order' : undefined,
+      value.dependsOn !== undefined && dependsOn === undefined ? 'dependsOn' : undefined,
+      value.findingIds !== undefined && findingIds === undefined ? 'findingIds' : undefined,
+      value.acceptanceCriteria !== undefined && acceptanceCriteria === undefined
+        ? 'acceptanceCriteria'
+        : undefined,
+      value.nonGoals !== undefined && nonGoals === undefined ? 'nonGoals' : undefined,
+    ].filter((field): field is string => field !== undefined);
+    if (malformed.length > 0) {
+      invalid.push(`recommendations[${index}]: ${malformed.join(', ')} malformed`);
+      return;
+    }
     recommendations.push({
+      id,
       title,
       rationale,
       evidence,
@@ -1280,10 +1401,317 @@ function parseImprovementEntries(entries: unknown[]): Omit<ParsedImprovements, '
       priority,
       ...(existingSolution ? { existingSolution } : {}),
       separateWork,
+      ...(kind ? { kind } : {}),
+      ...(order !== undefined ? { order } : {}),
+      ...(dependsOn ? { dependsOn } : {}),
+      ...(findingIds ? { findingIds } : {}),
+      ...(acceptanceCriteria ? { acceptanceCriteria } : {}),
+      ...(nonGoals ? { nonGoals } : {}),
     });
   });
 
-  return { recommendations, invalid };
+  const plan = planGraph(recommendations);
+  return {
+    recommendations: plan.items,
+    invalid: [...invalid, ...duplicateOrders(plan.items), ...plan.invalid],
+  };
+}
+
+/**
+ * The order of the plan that two items claim.
+ *
+ * The order says where an item sits in the plan, and two items that claim the
+ * same one do not say it any more. The items are kept — an item is advice,
+ * and advice is not lost because of a number — but the ambiguity is named, so
+ * that a reader knows that the plan says less about the order than it looks.
+ */
+function duplicateOrders(items: readonly ReviewImprovement[]): string[] {
+  const orders = new Map<number, number>();
+  for (const item of items) {
+    if (item.order === undefined) continue;
+    orders.set(item.order, (orders.get(item.order) ?? 0) + 1);
+  }
+  return [...orders.entries()]
+    .filter(([, count]) => count > 1)
+    .map(([order]) => `recommendations: two items carry the order ${order}`);
+}
+
+/**
+ * The graph of the plan — one operation, so that the check of the graph and
+ * the order of the plan cannot disagree about what a valid plan is.
+ *
+ * 1. the items whose id more than one item uses are dropped;
+ * 2. an item that depends on itself or on an item that is not in the plan is
+ *    dropped;
+ * 3. the items of a cycle are dropped;
+ * 4. the items that waited for a dropped item are dropped as well;
+ * 5. the survivors are returned in the order of their dependencies.
+ *
+ * The steps are repeated until nothing is dropped: the length of a chain of
+ * dependencies is not a limit — a plan of a hundred items that wait for
+ * another one is as readable as a plan of two, and an arbitrary bound would
+ * throw away a correct plan because of its length.
+ *
+ * A dependency names the items by their id, so the graph is readable whatever
+ * the titles are: the title is a text for a reader and two items may carry
+ * the same one, while the id names one item. A plan that breaks that rule is
+ * reported and the offending items are dropped: a dependency on an item nobody
+ * can name does not order anything, and an item that depends on itself cannot
+ * land at all.
+ */
+function planGraph(items: readonly ReviewImprovement[]): {
+  items: ReviewImprovement[];
+  invalid: string[];
+} {
+  const invalid: string[] = [];
+  let current = [...items];
+  // Every pass drops at least one item, so the loop ends — a plan that drops
+  // nothing is a plan that holds.
+  for (;;) {
+    const counts = new Map<string, number>();
+    for (const item of current) counts.set(item.id, (counts.get(item.id) ?? 0) + 1);
+
+    const dropped = new Set<string>();
+    const reasons = new Map<string, string>();
+    const drop = (id: string, reason: string): void => {
+      if (dropped.has(id)) return;
+      dropped.add(id);
+      reasons.set(id, reason);
+    };
+
+    for (const item of current) {
+      if ((counts.get(item.id) ?? 0) > 1) {
+        drop(item.id, 'the id is used by more than one item');
+      }
+      for (const dependency of item.dependsOn ?? []) {
+        if (dependency === item.id) {
+          drop(item.id, 'the item depends on itself');
+        } else if (!counts.has(dependency)) {
+          drop(item.id, `the item depends on "${dependency}", which is not an item of the plan`);
+        }
+      }
+    }
+
+    const survivors = current.filter((item) => !dropped.has(item.id));
+    for (const id of cycleIds(survivors)) {
+      drop(id, 'the dependencies of the item form a cycle');
+    }
+    // The items of a cycle leave the plan with the ones that do not hold.
+    const kept = survivors.filter((item) => !dropped.has(item.id));
+    if (dropped.size === 0) {
+      current = kept;
+      break;
+    }
+
+    for (const [id, reason] of reasons) {
+      const item = current.find((entry) => entry.id === id);
+      const title = item ? ` ("${item.title}")` : '';
+      invalid.push(`recommendations: the item "${id}"${title} was dropped — ${reason}`);
+    }
+    current = kept;
+  }
+
+  // The order of the survivors — and the guarantee that it is one: an item
+  // that cannot land is dropped and named, never placed as it is.
+  const ordered = orderOfPlan(current);
+  if (ordered.length !== current.length) {
+    const placed = new Set(ordered.map((item) => item.id));
+    for (const item of current) {
+      if (placed.has(item.id)) continue;
+      invalid.push(
+        `recommendations: the item "${item.id}" ("${item.title}") was dropped — the dependencies of the item form a cycle`,
+      );
+    }
+  }
+  return { items: ordered, invalid };
+}
+
+/**
+ * The order of the items of a plan that holds.
+ *
+ * An item comes after the items it depends on: the dependencies decide the
+ * order, and the order of the answer is only the tie-breaker between the
+ * items that wait for nothing of each other. An item whose dependency is not
+ * in the plan is placed as it is, and never blocks the items that come after
+ * it.
+ */
+function orderOfPlan(items: readonly ReviewImprovement[]): ReviewImprovement[] {
+  const byId = new Map<string, ReviewImprovement>();
+  for (const item of items) {
+    if (!byId.has(item.id)) byId.set(item.id, item);
+  }
+  const placed = new Set<string>();
+  const ordered: ReviewImprovement[] = [];
+  const remaining = items.map((item, index) => ({ item, index }));
+  while (remaining.length > 0) {
+    const ready = remaining.filter(({ item }) =>
+      (item.dependsOn ?? []).every((id) => !byId.has(id) || placed.has(id)),
+    );
+    // Nothing is ready: the items that are left wait for each other. The graph
+    // has already dropped the cycles, so this is the last guard — and the
+    // items that are left out are named by the caller.
+    if (ready.length === 0) break;
+    // Among the ready items the order of the answer decides: the smaller
+    // order comes first, and an item without an order comes last.
+    ready.sort((a, b) => {
+      const left = a.item.order;
+      const right = b.item.order;
+      if (left === undefined && right === undefined) return a.index - b.index;
+      if (left === undefined) return 1;
+      if (right === undefined) return -1;
+      return left - right || a.index - b.index;
+    });
+    for (const entry of ready) {
+      ordered.push(entry.item);
+      placed.add(entry.item.id);
+      remaining.splice(remaining.indexOf(entry), 1);
+    }
+  }
+  return ordered;
+}
+
+/**
+ * Check the graph of the plan once more — after the grounding.
+ *
+ * The grounding removes items: an item that names a finding the review does
+ * not have leaves the plan, and the items that waited for it are left with a
+ * dependency on nothing. The graph is checked again here: an unknown
+ * dependency, a self-dependency and a cycle are found, and the offending
+ * items are dropped and named — a plan never points at an item that is not
+ * there.
+ */
+export function reconcilePlan(items: readonly ReviewImprovement[]): {
+  items: ReviewImprovement[];
+  invalid: string[];
+} {
+  return planGraph([...items]);
+}
+
+/**
+ * The required work of the plan that the confirmed findings do not support.
+ *
+ * The priority of an item says how urgent it is, and `REQUIRED` means one
+ * thing: the item is the fix of a **confirmed** finding. The link is
+ * explicit — an item names the findings it fixes in `findingIds` — and an
+ * item that claims to be required and names no confirmed finding is not
+ * required work: it is an improvement nobody is blocked by, and it is demoted
+ * instead of standing in the way of the change.
+ *
+ * An item that names a finding the review does not have is refused: the plan
+ * would point at something that does not exist.
+ *
+ * The demotion is never silent: the titles of the demoted items are returned
+ * with the plan, and the report names them.
+ *
+ * The ids are compared exactly. A substring of a title is not a link: the
+ * title is a text, and the id of a finding may appear in it by accident.
+ */
+export function groundRequirements(
+  items: readonly ReviewImprovement[],
+  findings: { readonly known: readonly string[]; readonly confirmed: readonly string[] },
+): { items: ReviewImprovement[]; demoted: string[]; unknown: string[] } {
+  const demoted: string[] = [];
+  const unknown: string[] = [];
+  const known = new Set(findings.known);
+  const confirmed = new Set(findings.confirmed);
+  const grounded: ReviewImprovement[] = [];
+  for (const item of items) {
+    const ids = item.findingIds ?? [];
+    if (ids.some((id) => !known.has(id))) {
+      unknown.push(item.title);
+      continue;
+    }
+    if (item.priority !== 'REQUIRED') {
+      grounded.push(item);
+      continue;
+    }
+    if (!ids.some((id) => confirmed.has(id))) {
+      demoted.push(item.title);
+      grounded.push({ ...item, priority: 'RECOMMENDED' });
+      continue;
+    }
+    grounded.push(item);
+  }
+  return { items: grounded, demoted, unknown };
+}
+
+/**
+ * The plan in the order of its dependencies.
+ *
+ * An item comes after the items it depends on: the dependencies decide the
+ * order, and the order of the answer is only the tie-breaker between the
+ * items that wait for nothing of each other. An item whose dependency is not
+ * in the plan — the graph of the plan has already refused it — is placed as
+ * it is, and never blocks the items that come after it.
+ *
+ * The graph of the plan is the same operation that validates it: an item that
+ * does not hold never gets an order, and a plan that cannot be read is empty
+ * instead of being an order that only looks like one.
+ */
+export function orderPlan(items: readonly ReviewImprovement[]): ReviewImprovement[] {
+  return planGraph(items).items;
+}
+
+/**
+ * The ids of the items that depend on each other in a cycle.
+ *
+ * A cycle is a set of items that wait for each other: none of them can land
+ * first. The items of the cycle are named, and the plan drops them.
+ */ function cycleIds(items: ReviewImprovement[]): string[] {
+  const byId = new Map(items.map((item) => [item.id, item]));
+  const state = new Map<string, 'visiting' | 'done'>();
+  const cycles = new Set<string>();
+
+  const visit = (id: string, stack: string[]): void => {
+    state.set(id, 'visiting');
+    stack.push(id);
+    for (const dependency of byId.get(id)?.dependsOn ?? []) {
+      if (!byId.has(dependency)) continue;
+      if (state.get(dependency) === 'visiting') {
+        for (const member of stack.slice(stack.indexOf(dependency))) cycles.add(member);
+      } else if (state.get(dependency) === undefined) {
+        visit(dependency, stack);
+      }
+    }
+    stack.pop();
+    state.set(id, 'done');
+  };
+
+  for (const item of items) {
+    if (state.get(item.id) === undefined) visit(item.id, []);
+  }
+  return [...cycles];
+}
+
+/**
+ * The ideas that were considered and left out of the plan.
+ *
+ * A malformed entry is named and dropped: the plan itself stays readable.
+ */
+function parseRejectedIdeas(value: unknown): { rejected: RejectedIdea[]; invalid: string[] } {
+  if (value === undefined || value === null) return { rejected: [], invalid: [] };
+  if (!Array.isArray(value)) {
+    return { rejected: [], invalid: ['the answer carries a rejected field that is not a list'] };
+  }
+  const rejected: RejectedIdea[] = [];
+  const invalid: string[] = [];
+  value.forEach((entry, index) => {
+    if (!entry || typeof entry !== 'object') {
+      invalid.push(`rejected[${index}]: the entry is not an object`);
+      return;
+    }
+    const record = entry as Record<string, unknown>;
+    const title = textOf(record.title);
+    const reason = textOf(record.reason);
+    if (title === undefined || reason === undefined) {
+      invalid.push(
+        `rejected[${index}]: ${['title', 'reason'].filter((f) => !textOf(record[f])).join(', ')} missing or malformed`,
+      );
+      return;
+    }
+    rejected.push({ title, reason });
+  });
+  return { rejected, invalid };
 }
 
 /**
