@@ -30,6 +30,11 @@
  */
 
 import { fenceFor } from '../core/bundle.js';
+import {
+  ASSESSMENT_OUTPUT_SCHEMA,
+  REVIEWER_OUTPUT_SCHEMA,
+  VERIFICATION_OUTPUT_SCHEMA,
+} from './schemas.js';
 import type { IssueRequirements, ReviewContext } from './types.js';
 
 /** The stages of a review that own a prompt. */
@@ -84,20 +89,31 @@ export function isConfigurableStage(stage: string): stage is ConfigurableReviewS
   return (CONFIGURABLE_REVIEW_STAGE_IDS as readonly string[]).includes(stage);
 }
 
-/** The schema of a finding — the same for every role. */
-const FINDING_SCHEMA = `{ "title": "a short title", "severity": "BLOCKING|MAJOR|MINOR|INFO", "category": "correctness|security|architecture|maintainability|tests|compatibility|scope|other", "file": "path/of/the/file.ts", "line": 42, "problem": "one or two sentences", "impact": "the concrete failure scenario — inputs or state -> wrong result", "evidence": ["the code, the trace or the reproduction"], "fix": "the minimal correction" }`;
+/**
+ * The answer of a reviewer — the findings and the decisions.
+ *
+ * The shape of the answer is the one schema of the application, the
+ * `REVIEWER_OUTPUT_SCHEMA` of `schemas.ts`: the answer the backend validates
+ * against is the schema the contract was written from, and the contract holds
+ * no second copy of it that could drift from the one that is asked for.
+ */
+const REVIEWER_ANSWER = `Answer with JSON only, without prose around it:\n${JSON.stringify(REVIEWER_OUTPUT_SCHEMA)}`;
 
 /**
- * The schema of an implicit decision — the same for every role.
+ * The answer of the verification pass — the verdict of every finding.
  *
- * The kinds say what kind of attention a decision needs: a change of behavior
- * is observed, an intended decision is stated, an implicit decision was never
- * asked for, an assumption is not verified.
+ * It is the schema of the application, the `VERIFICATION_OUTPUT_SCHEMA` of
+ * `schemas.ts`, that the backend validates the verdicts against.
  */
-const DECISION_SCHEMA = `{ "decision": "what was decided", "kind": "behavior_change|intended|implicit|assumption", "previous": "the previous behavior or the alternative that was available", "rationale": "the evidence and the rationale", "consequence": "what changes because of it", "risk": "the failure scenario or the unresolved risk", "needsHuman": false }`;
+const VERDICT_ANSWER = `Answer with JSON only, without prose around it:\n${JSON.stringify(VERIFICATION_OUTPUT_SCHEMA)}`;
 
-/** The answer of a reviewer — the findings and the decisions. */
-const ANSWER_SCHEMA = `{ "findings": [ ${FINDING_SCHEMA} ], "decisions": [ ${DECISION_SCHEMA} ] }`;
+/**
+ * The answer of the advisory assessment — the remediation plan.
+ *
+ * It is the schema of the application, the `ASSESSMENT_OUTPUT_SCHEMA` of
+ * `schemas.ts`, that the backend validates the plan against.
+ */
+const ASSESSMENT_ANSWER = `Answer with JSON only, without prose around it:\n${JSON.stringify(ASSESSMENT_OUTPUT_SCHEMA)}`;
 
 /**
  * The closing rule of every role.
@@ -178,15 +194,6 @@ You are an independent verifier of the candidate findings of a code review. You 
 
 For every finding, check the claim against the source excerpt, the callers and the tests that are given to you. A finding is confirmed only when the excerpt and the callers show the failure scenario. Reject a finding whose scenario the code cannot reach. When the material does not settle the question, answer unverified — an unverified answer is a good answer.`;
 
-/** The answer of the verification pass — the verdict of every finding. */
-const VERDICT_SCHEMA = `{ "verdicts": [ { "id": "f-00000000", "verdict": "confirmed|rejected|unverified", "evidence": "the lines that show it", "note": "why" } ] }`;
-
-/** The answer of the advisory assessment — the remediation plan. */
-const RECOMMENDATION_SCHEMA = `{ "recommendations": [ { "id": "a-short-slug", "title": "a short title", "rationale": "why it is worth considering", "evidence": ["path, symbol or finding id"], "benefit": "the expected benefit", "scope": "the suggested scope", "priority": "REQUIRED|RECOMMENDED|OPTIONAL", "kind": "fix|refactor|reuse|test|docs", "findingIds": ["the id of the finding the item fixes"], "existingSolution": "a maintained library or existing project capability, if applicable", "separateWork": true, "order": 1, "dependsOn": ["the id of the plan item that comes first"], "acceptanceCriteria": ["what says that the item is done"], "nonGoals": ["what the item deliberately does not do"] } ], "rejected": [ { "title": "the idea that was left out", "reason": "why it was not taken" } ] }`;
-
-/** The answer of a reviewer, as the prompt asks for it. */
-const REVIEWER_ANSWER = `Answer with JSON only, without prose around it:\n${ANSWER_SCHEMA}`;
-
 /**
  * The contract of every stage — the mandatory, application-owned instructions.
  *
@@ -211,17 +218,93 @@ export const APPLICATION_CONTRACT: Readonly<Record<ReviewStageId, readonly strin
     tests: Object.freeze([REVIEWER_ANSWER, ANSWER_RULE, DECISIONS_RULE, DATA_RULE]),
     verification: Object.freeze([
       VERIFICATION_PROMPT,
-      `Answer with JSON only, without prose around it:\n${VERDICT_SCHEMA}`,
+      VERDICT_ANSWER,
       'Answer for every finding that is given to you.',
       VERIFIER_RULE,
     ]),
     assessment: Object.freeze([
-      `Answer with JSON only, without prose around it:\n${RECOMMENDATION_SCHEMA}`,
+      ASSESSMENT_ANSWER,
       'The priority of an item says how urgent the work is: REQUIRED is the fix of a confirmed finding, RECOMMENDED and OPTIONAL are improvements nobody is blocked by. The kind of an item says what kind of work it is: fix, refactor, reuse, test or docs. An optional improvement never becomes required work. Every item carries a stable id — a short slug in lower case and dashes, unique in the plan — and the dependencies of an item name those ids, never the titles: the title is the text a reader sees and two items may carry the same one. A required item names the finding it fixes in its findingIds — the ids of the confirmed findings of the review, and nothing else. An item that names no confirmed finding is demoted to a recommendation, and an item that names a finding the review does not have is refused.',
       'If the change needs no work and no improvement is worth considering, return an empty array. The plan is advisory: it never changes the verdict of the review. Do not modify source code, install dependencies, or create issues.',
       DATA_RULE,
     ]),
   });
+
+/* ── the structured prompt of the version 2 format ───────────────────── */
+
+/**
+ * A step of the workflow of a structured prompt.
+ *
+ * The steps are ordered: the renderer numbers them, and the order is the
+ * order the author gave them — never the order of the keys of a mapping.
+ */
+export interface PromptWorkflowStep {
+  /** The id of the step — a name, never a path. */
+  readonly id: string;
+  /** What the step asks the role to do. */
+  readonly instruction: string;
+  /** The points the step asks the role to check. */
+  readonly checklist?: readonly string[];
+}
+
+/**
+ * The scope boundaries of a structured prompt.
+ *
+ * A role owns a kind of work and excludes another: the boundaries are what
+ * the stage may not be asked to do, and they are rendered as such.
+ */
+export interface PromptBoundaries {
+  /** The work the stage owns — the kinds of defect it looks for. */
+  readonly owns: readonly string[];
+  /** The work the stage does not own — the redesigns and the plans. */
+  readonly excludes: readonly string[];
+}
+
+/**
+ * The structured prompt of the version 2 format — the internal model of a
+ * prompt that is not the legacy text of the version 1 format.
+ *
+ * The format is JSON-compatible and strictly validated: the fields are the
+ * small set the application needs, and every field that is not there is not
+ * asked for. The renderer is the only way from this model to the text the
+ * model reads, and it is a pure transformation — no template, no evaluation,
+ * no interpolation of anything but the values the author wrote.
+ */
+export interface StructuredPrompt {
+  /** The title and the objective of the role. */
+  readonly role: {
+    readonly title: string;
+    readonly objective: string;
+  };
+  /** The ordered steps of the work. */
+  readonly workflow: readonly PromptWorkflowStep[];
+  /** The work the stage owns, and the work it does not. */
+  readonly boundaries: PromptBoundaries;
+}
+
+/**
+ * Render the structured prompt of a stage into the instructions of the stage.
+ *
+ * The rendering is deterministic and readable: a heading, the objective, the
+ * ordered workflow with its checklists, and the boundaries. The order of the
+ * steps is the order of the definition, the checklist of a step is nested under
+ * it, and no value is transformed beyond what the text needs — the configured
+ * values reach the model as the text they are.
+ */
+export function renderPrompt(stage: ReviewStageId, prompt: StructuredPrompt): string {
+  const heading = stage === 'assessment' ? `# ${prompt.role.title}` : `# Role: ${stage}`;
+  const lines: string[] = [heading, '', prompt.role.objective, '', '## Workflow', ''];
+  prompt.workflow.forEach((step, index) => {
+    lines.push(`${index + 1}. **${step.id}** — ${step.instruction}`);
+    for (const item of step.checklist ?? []) lines.push(`   - ${item}`);
+    lines.push('');
+  });
+  lines.push('## Boundaries', '', 'Owns:');
+  for (const own of prompt.boundaries.owns) lines.push(`- ${own}`);
+  lines.push('', 'Excludes:');
+  for (const exclude of prompt.boundaries.excludes) lines.push(`- ${exclude}`);
+  return lines.join('\n');
+}
 
 /** What a stage of the pipeline is given. */
 export interface StagePromptInput {

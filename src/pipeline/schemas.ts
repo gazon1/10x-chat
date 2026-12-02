@@ -37,14 +37,31 @@ export function isStructuredStage(stage: unknown): stage is StructuredStage {
  */
 const NON_EMPTY = '\\S';
 
-/** Finding schema shared by reviewer roles. */
-const FINDING_SCHEMA = {
+/**
+ * Finding schema shared by reviewer roles.
+ *
+ * The `description` of a field is an annotation for the model: it tells the
+ * reader what the field is for, and says nothing about what the application
+ * accepts — the `required`, the `enum` and the `additionalProperties` of the
+ * schema are the contract, and the descriptions never narrow or widen it.
+ */
+export const FINDING_SCHEMA = {
   type: 'object',
   additionalProperties: false,
   required: ['title', 'severity', 'category', 'problem', 'impact'],
   properties: {
-    title: { type: 'string', minLength: 1, pattern: NON_EMPTY },
-    severity: { type: 'string', enum: ['BLOCKING', 'MAJOR', 'MINOR', 'INFO'] },
+    title: {
+      type: 'string',
+      minLength: 1,
+      pattern: NON_EMPTY,
+      description: 'A short title that names the defect.',
+    },
+    severity: {
+      type: 'string',
+      enum: ['BLOCKING', 'MAJOR', 'MINOR', 'INFO'],
+      description:
+        'How bad the defect is: BLOCKING blocks the change, MAJOR is a significant defect, MINOR a small one, INFO an observation that is not blocking.',
+    },
     category: {
       type: 'string',
       enum: [
@@ -57,29 +74,74 @@ const FINDING_SCHEMA = {
         'scope',
         'other',
       ],
+      description: 'The kind of the defect.',
     },
-    file: { type: 'string' },
-    line: { type: 'integer', minimum: 1 },
-    endLine: { type: 'integer', minimum: 1 },
-    problem: { type: 'string', minLength: 1, pattern: NON_EMPTY },
-    impact: { type: 'string', minLength: 1, pattern: NON_EMPTY },
-    evidence: { type: 'array', items: { type: 'string' } },
-    fix: { type: 'string' },
+    file: { type: 'string', description: 'The path of the file the defect is in.' },
+    line: { type: 'integer', minimum: 1, description: 'The line the defect is at.' },
+    endLine: { type: 'integer', minimum: 1, description: 'The last line the defect is at.' },
+    problem: {
+      type: 'string',
+      minLength: 1,
+      pattern: NON_EMPTY,
+      description: 'One or two sentences: what is wrong.',
+    },
+    impact: {
+      type: 'string',
+      minLength: 1,
+      pattern: NON_EMPTY,
+      description: 'The concrete failure scenario — inputs or state -> wrong result.',
+    },
+    evidence: {
+      type: 'array',
+      items: { type: 'string' },
+      description: 'The code, the trace or the reproduction that shows the failure.',
+    },
+    fix: { type: 'string', description: 'The minimal correction.' },
   },
 } as const;
 
-const DECISION_SCHEMA = {
+export const DECISION_SCHEMA = {
   type: 'object',
   additionalProperties: false,
   required: ['decision', 'kind', 'previous', 'rationale', 'consequence', 'risk', 'needsHuman'],
   properties: {
-    decision: { type: 'string', minLength: 1, pattern: NON_EMPTY },
-    kind: { type: 'string', enum: ['behavior_change', 'intended', 'implicit', 'assumption'] },
-    previous: { type: 'string', minLength: 1, pattern: NON_EMPTY },
-    rationale: { type: 'string', minLength: 1, pattern: NON_EMPTY },
-    consequence: { type: 'string', minLength: 1, pattern: NON_EMPTY },
-    risk: { type: 'string', minLength: 1, pattern: NON_EMPTY },
-    needsHuman: { type: 'boolean' },
+    decision: {
+      type: 'string',
+      minLength: 1,
+      pattern: NON_EMPTY,
+      description: 'What was decided.',
+    },
+    kind: {
+      type: 'string',
+      enum: ['behavior_change', 'intended', 'implicit', 'assumption'],
+      description:
+        'What kind of attention the decision needs: a change of behavior that is observed, a decision that is stated, a decision that nobody asked for, or an assumption that nobody checked.',
+    },
+    previous: {
+      type: 'string',
+      minLength: 1,
+      pattern: NON_EMPTY,
+      description: 'The previous behavior or the alternative that was available.',
+    },
+    rationale: {
+      type: 'string',
+      minLength: 1,
+      pattern: NON_EMPTY,
+      description: 'The evidence and the rationale.',
+    },
+    consequence: {
+      type: 'string',
+      minLength: 1,
+      pattern: NON_EMPTY,
+      description: 'What changes because of it.',
+    },
+    risk: {
+      type: 'string',
+      minLength: 1,
+      pattern: NON_EMPTY,
+      description: 'The failure scenario or the unresolved risk.',
+    },
+    needsHuman: { type: 'boolean', description: 'Whether a human has to confirm it.' },
   },
 } as const;
 
@@ -107,13 +169,28 @@ export const VERIFICATION_OUTPUT_SCHEMA = {
         additionalProperties: false,
         required: ['id', 'verdict', 'evidence'],
         properties: {
-          id: { type: 'string', minLength: 1, pattern: NON_EMPTY },
-          verdict: { type: 'string', enum: ['confirmed', 'rejected', 'unverified'] },
+          id: {
+            type: 'string',
+            minLength: 1,
+            pattern: NON_EMPTY,
+            description: 'The id of the finding.',
+          },
+          verdict: {
+            type: 'string',
+            enum: ['confirmed', 'rejected', 'unverified'],
+            description:
+              'What the verifier made of the finding: confirmed when the scenario is proven, rejected when it is not, unverified when the material does not settle the question.',
+          },
           // The evidence is required, and the parser of the pipeline reads a
           // text with its ends trimmed: an evidence of spaces is no evidence
           // at all. The pattern says that upstream.
-          evidence: { type: 'string', minLength: 1, pattern: NON_EMPTY },
-          note: { type: 'string' },
+          evidence: {
+            type: 'string',
+            minLength: 1,
+            pattern: NON_EMPTY,
+            description: 'The lines that show it.',
+          },
+          note: { type: 'string', description: 'Why the verdict was reached.' },
         },
       },
     },
@@ -144,33 +221,94 @@ export const ASSESSMENT_OUTPUT_SCHEMA = {
           // The stable machine id of the item — the key the dependencies name.
           // It is not required by the schema: an answer that leaves it out is
           // read, and the items without an id are named and dropped.
-          id: { type: 'string', minLength: 1, pattern: NON_EMPTY },
-          title: { type: 'string', minLength: 1, pattern: NON_EMPTY },
-          rationale: { type: 'string', minLength: 1, pattern: NON_EMPTY },
-          evidence: { type: 'array', items: { type: 'string', pattern: NON_EMPTY }, minItems: 1 },
-          benefit: { type: 'string', minLength: 1, pattern: NON_EMPTY },
-          scope: { type: 'string', minLength: 1, pattern: NON_EMPTY },
+          id: {
+            type: 'string',
+            minLength: 1,
+            pattern: NON_EMPTY,
+            description: 'The stable machine id of the item.',
+          },
+          title: {
+            type: 'string',
+            minLength: 1,
+            pattern: NON_EMPTY,
+            description: 'A short title of the work.',
+          },
+          rationale: {
+            type: 'string',
+            minLength: 1,
+            pattern: NON_EMPTY,
+            description: 'Why the work is worth considering.',
+          },
+          evidence: {
+            type: 'array',
+            items: { type: 'string', pattern: NON_EMPTY },
+            minItems: 1,
+            description: 'The path, symbol or finding id that grounds the work.',
+          },
+          benefit: {
+            type: 'string',
+            minLength: 1,
+            pattern: NON_EMPTY,
+            description: 'The expected benefit.',
+          },
+          scope: {
+            type: 'string',
+            minLength: 1,
+            pattern: NON_EMPTY,
+            description: 'The suggested scope of the work.',
+          },
           // `REQUIRED` is the fix of a confirmed finding — the work the
           // change cannot ship without. `RECOMMENDED` and `OPTIONAL` are
           // improvements nobody is blocked by.
-          priority: { type: 'string', enum: ['REQUIRED', 'RECOMMENDED', 'OPTIONAL'] },
-          existingSolution: { type: 'string' },
-          separateWork: { type: 'boolean' },
+          priority: {
+            type: 'string',
+            enum: ['REQUIRED', 'RECOMMENDED', 'OPTIONAL'],
+            description:
+              'How urgent the work is: REQUIRED is the fix of a confirmed finding, RECOMMENDED and OPTIONAL are improvements nobody is blocked by.',
+          },
+          existingSolution: {
+            type: 'string',
+            description: 'A maintained library or existing project capability, if applicable.',
+          },
+          separateWork: {
+            type: 'boolean',
+            description: 'Whether the work is a separate piece of work.',
+          },
           // The kind of the work: a fix, a refactoring, the adoption of an
           // existing solution, a test or a documentation. The field is
           // optional — an answer that carries the older shape is still read.
-          kind: { type: 'string', enum: ['fix', 'refactor', 'reuse', 'test', 'docs'] },
+          kind: {
+            type: 'string',
+            enum: ['fix', 'refactor', 'reuse', 'test', 'docs'],
+            description: 'The kind of the work.',
+          },
           // The ids of the findings the item fixes — the explicit link that
           // grounds the required work. A required item names at least one
           // confirmed finding here.
-          findingIds: { type: 'array', items: { type: 'string', pattern: NON_EMPTY } },
-          order: { type: 'integer', minimum: 1 },
+          findingIds: {
+            type: 'array',
+            items: { type: 'string', pattern: NON_EMPTY },
+            description: 'The ids of the findings the item fixes.',
+          },
+          order: { type: 'integer', minimum: 1, description: 'The order of the item in the plan.' },
           // The ids of the plan items that come before this one — the ids,
           // not the titles: the title is a text and two items may carry the
           // same one.
-          dependsOn: { type: 'array', items: { type: 'string', pattern: NON_EMPTY } },
-          acceptanceCriteria: { type: 'array', items: { type: 'string', pattern: NON_EMPTY } },
-          nonGoals: { type: 'array', items: { type: 'string', pattern: NON_EMPTY } },
+          dependsOn: {
+            type: 'array',
+            items: { type: 'string', pattern: NON_EMPTY },
+            description: 'The ids of the plan items that come before this one.',
+          },
+          acceptanceCriteria: {
+            type: 'array',
+            items: { type: 'string', pattern: NON_EMPTY },
+            description: 'What says that the item is done.',
+          },
+          nonGoals: {
+            type: 'array',
+            items: { type: 'string', pattern: NON_EMPTY },
+            description: 'What the item deliberately does not do.',
+          },
         },
       },
     },
@@ -182,8 +320,18 @@ export const ASSESSMENT_OUTPUT_SCHEMA = {
         additionalProperties: false,
         required: ['title', 'reason'],
         properties: {
-          title: { type: 'string', minLength: 1, pattern: NON_EMPTY },
-          reason: { type: 'string', minLength: 1, pattern: NON_EMPTY },
+          title: {
+            type: 'string',
+            minLength: 1,
+            pattern: NON_EMPTY,
+            description: 'The idea that was left out.',
+          },
+          reason: {
+            type: 'string',
+            minLength: 1,
+            pattern: NON_EMPTY,
+            description: 'Why it was not taken.',
+          },
         },
       },
     },

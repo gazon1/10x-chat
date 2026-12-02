@@ -137,7 +137,9 @@ describe('the catalog commands of the review', () => {
 
     const prompt = await run(['prompts', 'show', 'correctness']);
     expect(prompt.code).toBe(0);
-    expect(prompt.output).toContain('Format version: 1');
+    // The packaged prompt of the stage is of the structured format version 2;
+    // the profile of the application is of the version 1 format.
+    expect(prompt.output).toContain('Format version: 2');
   });
 
   it('refuses a definition of a format version it does not read, and names the version', async () => {

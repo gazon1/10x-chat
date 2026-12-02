@@ -26,7 +26,7 @@ import { lstatSync, readdirSync, readSync, realpathSync, type Stats } from 'node
 import { createRequire } from 'node:module';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import type { z } from 'zod';
+import { z } from 'zod';
 import {
   checkContainedDirectory,
   checkTrustedRoot,
@@ -47,6 +47,8 @@ import {
   isConfigurableStage,
   REVIEW_STAGE_IDS,
   type ReviewStageId,
+  renderPrompt,
+  type StructuredPrompt,
 } from './prompts.js';
 import {
   BUILTIN_REVIEW_PROFILE_IDS,
@@ -86,8 +88,31 @@ function zod(): typeof import('zod') {
   return zodModule;
 }
 
-/** The version of the definitions this version reads. */
-const DEFINITION_VERSION = 1;
+/**
+ * The version of the structured format of a prompt definition this version
+ * reads — the version that carries the role, the workflow and the boundaries
+ * of a stage.
+ */
+export const PROMPT_FORMAT_VERSION = 2;
+
+/**
+ * The version of the legacy format of a prompt definition — the version whose
+ * whole of the document is the instructions of the stage.
+ *
+ * The legacy format is read through the same compatibility adapter: the
+ * instructions are the whole of the document, and they are preserved exactly
+ * as the file wrote them, without any re-interpretation of their shape.
+ */
+export const LEGACY_PROMPT_FORMAT_VERSION = 1;
+
+/**
+ * The version of the format of a profile definition this version reads.
+ *
+ * The prompt format does not reach the profile format: a version 2 prompt is
+ * rendered before it is asked for, and a version 1 profile runs it the same way
+ * it ran its prompt of the version 1.
+ */
+export const PROFILE_FORMAT_VERSION = 1;
 
 /** The largest definition the loader reads — a prompt is text, not a payload. */
 const MAX_DEFINITION_BYTES = 256 * 1024;
@@ -97,6 +122,12 @@ const MAX_ALIAS_COUNT = 100;
 
 /** The shape of an id — a name, never a path. */
 const ID_PATTERN = /^[a-z0-9][a-z0-9-]{0,63}$/;
+
+/**
+ * The version of a definition file — the only part of a document that a
+ * version check reads before the shape of the document is known.
+ */
+const versionSchema = z.object({ version: z.number().int() });
 
 /** A definition that cannot be read, parsed or understood. */
 export class ReviewCatalogError extends Error {
@@ -295,12 +326,48 @@ function definitionSchemas() {
   // The version is a number here and not a literal: a file of a version this
   // application does not read is refused with a message that names the
   // version, and not with the message of a malformed document.
-  const promptSchema = z.strictObject({
-    version: z.number().int(),
+  //
+  // The prompt format has two shapes, and the version is the discriminator:
+  // the version 2 of the structured format carries the role, the workflow and
+  // the boundaries of the stage, and the version 1 — the legacy format — carries
+  // the instructions as the whole of it. The two are read by different schemas
+  // and never mixed: a document that names one shape and carries the other is a
+  // mistake the schema names, and not a prompt that was quietly reinterpreted.
+  const legacyPromptSchema = z.strictObject({
+    version: z.literal(1),
     id: idSchema,
     stage: z.enum(REVIEW_STAGE_IDS),
     instructions: textSchema('the instructions'),
   });
+  const structuredPromptSchema = z.strictObject({
+    version: z.literal(2),
+    id: idSchema,
+    stage: z.enum(REVIEW_STAGE_IDS),
+    role: z
+      .strictObject({
+        title: textSchema('the title of the role'),
+        objective: textSchema('the objective of the role'),
+      })
+      .strict(),
+    workflow: z
+      .array(
+        z
+          .strictObject({
+            id: textSchema('the id of a step of the workflow'),
+            instruction: textSchema('the instruction of a step of the workflow'),
+            checklist: z.array(z.string().min(1)).optional(),
+          })
+          .strict(),
+      )
+      .min(1),
+    boundaries: z
+      .strictObject({
+        owns: z.array(z.string().min(1)),
+        excludes: z.array(z.string().min(1)),
+      })
+      .strict(),
+  });
+  const promptSchema = z.union([legacyPromptSchema, structuredPromptSchema]);
 
   const coverageSchema = z.strictObject({
     roles: z
@@ -327,7 +394,7 @@ function definitionSchemas() {
     }),
   });
 
-  return { promptSchema, profileSchema };
+  return { promptSchema, profileSchema, versionSchema };
 }
 
 let schemaCache: ReturnType<typeof definitionSchemas> | undefined;
@@ -698,16 +765,36 @@ function validate<T extends z.ZodType>(schema: T, value: unknown, file: string):
 }
 
 /**
- * The format version of a definition.
+ * The format version of a prompt definition.
+ *
+ * A file of a version this application does not read is refused by its
+ * version: the reader is told which format the file carries and which ones it
+ * reads, and not only that the document does not match a schema.
+ *
+ * The version 2 of the structured format is read, and so is the version 1 of
+ * the legacy format — the instructions of the version 1 are the whole of it,
+ * and they are kept exactly as the file wrote them.
+ */
+function checkPromptFormatVersion(version: number, file: string): void {
+  const known = version === LEGACY_PROMPT_FORMAT_VERSION || version === PROMPT_FORMAT_VERSION;
+  if (known) return;
+  throw new ReviewCatalogError(
+    `carries the format version ${version}, which this version of the application does not read — the format version is ${PROMPT_FORMAT_VERSION}`,
+    file,
+  );
+}
+
+/**
+ * The format version of a profile definition.
  *
  * A file of a version this application does not read is refused by its
  * version: the reader is told which format the file carries and which one is
  * read, and not only that the document does not match a schema.
  */
-function checkFormatVersion(version: number, file: string): void {
-  if (version === DEFINITION_VERSION) return;
+function checkProfileFormatVersion(version: number, file: string): void {
+  if (version === PROFILE_FORMAT_VERSION) return;
   throw new ReviewCatalogError(
-    `carries the format version ${version}, which this version of the application does not read — the format version is ${DEFINITION_VERSION}`,
+    `carries the format version ${version}, which this version of the application does not read — the format version is ${PROFILE_FORMAT_VERSION}`,
     file,
   );
 }
@@ -943,24 +1030,38 @@ function readPrompt(
   readChunk: DefinitionChunkReader,
   claim?: (id: string, source: string) => void,
 ): ReviewPromptDefinition {
-  const parsed = validate(schemas().promptSchema, parseDefinition(file, readChunk), file.path);
+  const value = parseDefinition(file, readChunk);
+  // The version is read before the shape of the document: a file of a version
+  // this application does not read is refused by the name of the version it
+  // carries, and not by the message of a malformed document.
+  const versionCheck = versionSchema.safeParse(value);
+  if (versionCheck.success) {
+    checkPromptFormatVersion(versionCheck.data.version, file.path);
+  }
+  const parsed = validate(schemas().promptSchema, value, file.path);
   // The id is claimed as soon as the document is understood: a file that is
   // refused after this — a format version this application does not read, a
   // name that does not match the id, a stage the application owns — still
   // declares the id it carries.
   claim?.(parsed.id, file.path);
-  checkFormatVersion(parsed.version, file.path);
   if (!isConfigurableStage(parsed.stage)) {
     throw new ReviewCatalogError(
       `names the stage "${parsed.stage}", which the application owns — that stage takes no prompt of its own`,
       file.path,
     );
   }
+  // The instructions of a version 2 prompt are the rendered text of its
+  // structured shape; the instructions of a version 1 prompt are the whole of
+  // it, preserved exactly as the legacy format wrote them.
+  const instructions =
+    parsed.version === LEGACY_PROMPT_FORMAT_VERSION
+      ? parsed.instructions
+      : renderPrompt(parsed.stage, parsed as StructuredPrompt);
   const prompt: ReviewPromptDefinition = {
     id: parsed.id,
     version: parsed.version,
     stage: parsed.stage,
-    instructions: parsed.instructions,
+    instructions,
     source: file.path,
     layer,
     builtin: layer === 'packaged',
@@ -983,7 +1084,7 @@ function readProfile(
 ): ReviewProfileDefinition {
   const parsed = validate(schemas().profileSchema, parseDefinition(file, readChunk), file.path);
   claim?.(parsed.id, file.path);
-  checkFormatVersion(parsed.version, file.path);
+  checkProfileFormatVersion(parsed.version, file.path);
   const profile: ReviewProfileDefinition = {
     id: parsed.id,
     version: parsed.version,

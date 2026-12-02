@@ -251,9 +251,64 @@ defaults and the ones of your home, exactly as before.
 
 ## The schema of a prompt
 
+A prompt says what a stage is about, and the application decides what a stage
+means. The format of a prompt has two shapes, and the **version** of the file
+is the discriminator between them.
+
+The current format is **version 2**: a **structured** prompt, which names the
+title and the objective of the role, the ordered workflow of the steps with
+their checklists, and the boundaries of the stage.
+
+```yaml
+version: 2
+id: security
+stage: correctness
+role:
+  title: security
+  objective: >-
+    You are an independent reviewer of a change. Focus on security: authentication and authorization, secrets in the logs and in the responses, injection, unsafe deserialization, path traversal, SSRF, and the handling of untrusted input. Ignore everything that is not a security defect.
+workflow:
+  - id: inspect
+    instruction: Read the repository before you judge — inspect the current state of the code the change touches, before you propose a correction.
+    checklist:
+      - the callers and call sites of the change
+  - id: discover
+    instruction: Report all the independently actionable defects of the change.
+  - id: correct
+    instruction: The smallest complete correction of every finding — not a patch of the symptom, not a redesign.
+boundaries:
+  owns:
+    - correctness
+    - security
+  excludes:
+    - architectural redesign
+```
+
+| Field | What it is |
+|---|---|
+| `version` | The version of the format: `2` for the structured format, `1` for the legacy format — the version is the discriminator between the two shapes. A file with another version is refused — by the name of the version it carries. |
+| `id` | The id of the prompt — the name of the file without its extension. |
+| `stage` | The stage the prompt belongs to: `correctness`, `architecture`, `tests` or `assessment`. |
+| `role.title` | The title of the role — the heading of the instructions the stage is asked with. |
+| `role.objective` | The objective of the role — the first paragraph of the instructions. |
+| `workflow` | The ordered steps of the work: each one carries an `id`, an `instruction` and an optional `checklist` of the points the step asks to check. |
+| `boundaries.owns` | The work the stage owns — the kinds of defect it looks for. |
+| `boundaries.excludes` | The work the stage does not own — the redesigns and the plans. |
+
+The structured prompt is rendered into the instructions of the stage before
+the run: the steps are numbered in the order of the file, the checklist of a
+step is nested under it, and the boundaries become the owns and excludes of the
+role. The rendering is deterministic and readable — no template, no evaluation,
+no interpolation of anything but the values the author wrote.
+
+The **legacy** format is version `1`: the whole of the document is the
+instructions of the stage, and the compatibility adapter keeps them exactly as
+the file wrote them — the text is the whole of it, and it is preserved without
+any re-interpretation of its shape.
+
 ```yaml
 version: 1
-id: security
+id: legacy-security
 stage: correctness
 instructions: |-
   # Role: correctness
@@ -265,10 +320,15 @@ instructions: |-
 
 | Field | What it is |
 |---|---|
-| `version` | The version of the schema. It is `1` today, and a file with another version is refused — by the name of the version it carries. |
+| `version` | The version of the legacy format — `1`. |
 | `id` | The id of the prompt — the name of the file without its extension. |
 | `stage` | The stage the prompt belongs to: `correctness`, `architecture`, `tests` or `assessment`. |
 | `instructions` | The text the stage is asked with. It is added before the contract of the application, so it should start with the header of the role (`# Role: correctness`). |
+
+The format versions of prompts and profiles are versioned independently: the
+structured prompt format is versioned as `2`, and the profile format stays at
+version `1` — a version 2 prompt is rendered before it is asked for, and a
+version 1 profile runs it the same way it ran its prompt of the version 1.
 
 The stage of a prompt is the stage it may be used for: a prompt of the stage
 `correctness` cannot be referenced as the prompt of the stage `architecture`.
@@ -354,15 +414,28 @@ table above; every one of them passes the real validator.
 `~/.10x-chat/review/prompts/security.yaml`:
 
 ```yaml
-version: 1
+version: 2
 id: security
 stage: correctness
-instructions: |-
-  # Role: correctness
-
-  You are an independent reviewer of a change. Your role: correctness, regressions, security and edge cases.
-
-  Focus on security: authentication and authorization, secrets in the logs and in the responses, injection, unsafe deserialization, path traversal, SSRF, and the handling of untrusted input. Ignore everything that is not a security defect.
+role:
+  title: security
+  objective: >-
+    You are an independent reviewer of a change. Focus on security: authentication and authorization, secrets in the logs and in the responses, injection, unsafe deserialization, path traversal, SSRF, and the handling of untrusted input. Ignore everything that is not a security defect.
+workflow:
+  - id: inspect
+    instruction: Read the repository before you judge — inspect the current state of the code the change touches, before you propose a correction.
+    checklist:
+      - the callers and call sites of the change
+  - id: discover
+    instruction: Report all the independently actionable defects of the change.
+  - id: correct
+    instruction: The smallest complete correction of every finding — not a patch of the symptom, not a redesign.
+boundaries:
+  owns:
+    - correctness
+    - security
+  excludes:
+    - architectural redesign
 ```
 
 ### 2. A security profile
@@ -626,7 +699,8 @@ built-in definitions*.
 | `has the id "security", which the user layer claims — a repository may not replace a definition` | The id is **claimed** by a file of your home that could not be read, or that two files of your home declare. The repository may not take it over: a broken override of yours is not an invitation to the repository. |
 | `Invalid --profile value: security-review (… is not valid YAML …)` | The profile you asked for could not be read — the file and the problem are named. |
 | `Invalid --profile value: security-review (available: quick, standard, deep, critical, security-review)` | The id is not in the catalog. The available ids are listed. |
-| `carries the format version 2, which this version of the application does not read — the format version is 1` | The file declares a format this application does not know. The definition is refused, and the id it carries still shadows the lower layer. |
+| `carries the format version 3, which this version of the application does not read — the format version is 2` | The file declares a prompt format this version of the application does not read — the structured format is version 2, and the legacy format is version 1. The definition is refused, and the id it carries still shadows the lower layer. |
+| `carries the format version 2, which this version of the application does not read — the format version is 1` | The file declares a profile format this version of the application does not read — the profile format is version 1. The definition is refused, and the id it carries still shadows the lower layer. |
 | `is not a regular file` | A `.yaml` or a `.yml` of a definition is a directory, a link or something else. Only the names that claim an id are read, and they are read strictly. |
 | `The reset of "correctness" was applied, but … is a directory` | A directory claims the id `correctness`. The reset never removes a tree: remove the directory yourself and run the reset again. |
 
