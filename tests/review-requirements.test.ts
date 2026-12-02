@@ -492,7 +492,7 @@ describe('the requirements of a review', () => {
     // requests. The advisory assessment is the fifth one, and it is not one of
     // them: it judges the completed review and not the Issue.
     expect(prompts).toHaveLength(5);
-    const reviewers = prompts.filter((prompt) => !prompt.startsWith('# Follow-up improvements'));
+    const reviewers = prompts.filter((prompt) => !prompt.startsWith('# The remediation plan'));
     expect(reviewers).toHaveLength(4);
     for (const prompt of reviewers) {
       expect(prompt).toContain(ISSUE_BODY);
@@ -1186,7 +1186,7 @@ describe('the requirements of a review', () => {
     const backend = {
       ...quietBackend(),
       ask: (request: Parameters<ReturnType<typeof quietBackend>['ask']>[0]) =>
-        request.prompt.startsWith('# Follow-up improvements')
+        request.prompt.startsWith('# The remediation plan')
           ? Promise.resolve({
               ok: false as const,
               failure: {

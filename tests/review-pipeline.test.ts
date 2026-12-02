@@ -215,7 +215,7 @@ describe('the review pipeline', () => {
         }),
       },
       {
-        prompt: '# Follow-up improvements',
+        prompt: '# The remediation plan',
         answer: JSON.stringify({ recommendations: [] }),
       },
     ]);
@@ -253,7 +253,7 @@ describe('the review pipeline', () => {
     const session = run.chatgptSession;
     expect(session).toMatch(/^10x-review-run-125-i125-[a-f0-9]{16}$/);
     const reviewRequests = requests.filter((r) =>
-      /# Role:|# Verification|# Follow-up improvements/.test(r.prompt),
+      /# Role:|# Verification|# The remediation plan/.test(r.prompt),
     );
     expect(reviewRequests.length).toBeGreaterThanOrEqual(5);
     for (const req of reviewRequests) {
@@ -266,7 +266,7 @@ describe('the review pipeline', () => {
     const stageOf = (prompt: string): 'reviewer' | 'verification' | 'assessment' =>
       prompt.startsWith('# Verification')
         ? 'verification'
-        : prompt.startsWith('# Follow-up improvements')
+        : prompt.startsWith('# The remediation plan')
           ? 'assessment'
           : 'reviewer';
     const schemasOf = new Map<string, string>();
@@ -5198,6 +5198,7 @@ describe('the boundaries of the rules', () => {
 describe('the advisory follow-up improvements', () => {
   const RECOMMENDATIONS = [
     {
+      id: 'extract-the-prompt-builder',
       title: 'Extract the prompt builder',
       rationale: 'The same prompt assembly appears in two places.',
       evidence: ['src/pipeline/review.ts', 'src/pipeline/report.ts'],
@@ -5208,6 +5209,7 @@ describe('the advisory follow-up improvements', () => {
       separateWork: true,
     },
     {
+      id: 'document-the-advisory-state',
       title: 'Document the advisory state',
       rationale: 'The new state is not obvious to a reader of the report.',
       evidence: ['docs/review-pipeline.md'],
@@ -5275,7 +5277,7 @@ describe('the advisory follow-up improvements', () => {
           ],
         }),
       },
-      { prompt: '# Follow-up improvements', answer: improvementsAnswer() },
+      { prompt: '# The remediation plan', answer: improvementsAnswer() },
     ]);
 
     const run = await runReviewPipeline({
@@ -5294,7 +5296,7 @@ describe('the advisory follow-up improvements', () => {
     // Recommendations are not findings.
     expect(run.findings).toHaveLength(1);
     expect(run.findings.some((finding) => finding.title === RECOMMENDATIONS[0].title)).toBe(false);
-    expect(run.report).toContain('## Follow-up improvements');
+    expect(run.report).toContain('## Remediation plan');
     expect(run.report).toContain('Extract the prompt builder');
     expect(run.report).toContain('RECOMMENDED');
   });
@@ -5304,7 +5306,7 @@ describe('the advisory follow-up improvements', () => {
       { prompt: '# Role: correctness', answer: answerWith([]) },
       { prompt: '# Role: architecture', answer: answerWith([]) },
       { prompt: '# Role: tests', answer: answerWith([]) },
-      { prompt: '# Follow-up improvements', answer: improvementsAnswer([]) },
+      { prompt: '# The remediation plan', answer: improvementsAnswer([]) },
     ]);
 
     const run = await runReviewPipeline({
@@ -5316,8 +5318,8 @@ describe('the advisory follow-up improvements', () => {
     // The assessment carries its own duration now — additive metadata that
     // does not change what the assessment says.
     expect(run.improvements).toMatchObject({ status: 'completed', recommendations: [] });
-    expect(run.report).toContain('## Follow-up improvements');
-    expect(run.report).toContain('No follow-up improvements recommended.');
+    expect(run.report).toContain('## Remediation plan');
+    expect(run.report).toContain('No follow-up work was proposed.');
   });
 
   it('names the request of an assessment that answered', async () => {
@@ -5328,7 +5330,7 @@ describe('the advisory follow-up improvements', () => {
       { prompt: '# Role: correctness', answer: answerWith([]) },
       { prompt: '# Role: architecture', answer: answerWith([]) },
       { prompt: '# Role: tests', answer: answerWith([]) },
-      { prompt: '# Follow-up improvements', answer: improvementsAnswer([RECOMMENDATIONS[0]]) },
+      { prompt: '# The remediation plan', answer: improvementsAnswer([RECOMMENDATIONS[0]]) },
     ]);
 
     const run = await runReviewPipeline({
@@ -5347,7 +5349,7 @@ describe('the advisory follow-up improvements', () => {
       { prompt: '# Role: correctness', answer: answerWith([]) },
       { prompt: '# Role: architecture', answer: answerWith([]) },
       { prompt: '# Role: tests', answer: answerWith([]) },
-      { prompt: '# Follow-up improvements', failure: 'unavailable' },
+      { prompt: '# The remediation plan', failure: 'unavailable' },
     ]);
 
     const run = await runReviewPipeline({
@@ -5373,7 +5375,7 @@ describe('the advisory follow-up improvements', () => {
       { prompt: '# Role: correctness', answer: answerWith([]) },
       { prompt: '# Role: architecture', answer: answerWith([]) },
       { prompt: '# Role: tests', answer: answerWith([]) },
-      { prompt: '# Follow-up improvements', failure: 'unavailable' },
+      { prompt: '# The remediation plan', failure: 'unavailable' },
     ]);
 
     const run = await runReviewPipeline({
@@ -5405,7 +5407,7 @@ describe('the advisory follow-up improvements', () => {
           ],
         }),
       },
-      { prompt: '# Follow-up improvements', failure: 'unavailable' },
+      { prompt: '# The remediation plan', failure: 'unavailable' },
     ]);
 
     const run = await runReviewPipeline({
@@ -5426,7 +5428,7 @@ describe('the advisory follow-up improvements', () => {
       { prompt: '# Role: correctness', answer: answerWith([]) },
       { prompt: '# Role: architecture', answer: answerWith([]) },
       { prompt: '# Role: tests', answer: answerWith([]) },
-      { prompt: '# Follow-up improvements', answer: improvementsAnswer([RECOMMENDATIONS[0]]) },
+      { prompt: '# The remediation plan', answer: improvementsAnswer([RECOMMENDATIONS[0]]) },
     ]);
 
     const run = await runReviewPipeline({
@@ -5445,7 +5447,7 @@ describe('the advisory follow-up improvements', () => {
     expect(saved.improvements?.recommendations[0].title).toBe('Extract the prompt builder');
     expect(saved.findings).toEqual([]);
     const report = await readFile(path.join(home, 'reviews', run.id, 'report.md'), 'utf-8');
-    expect(report).toContain('## Follow-up improvements');
+    expect(report).toContain('## Remediation plan');
     expect(report).toContain('Extract the prompt builder');
   });
 });
@@ -5501,7 +5503,7 @@ describe('the review profiles', () => {
     // One model-backed reviewer pass, and no verification or assessment.
     expect(prompts.filter((prompt) => prompt.startsWith('# Role:'))).toHaveLength(1);
     expect(prompts.some((prompt) => prompt.startsWith('# Verification'))).toBe(false);
-    expect(prompts.some((prompt) => prompt.startsWith('# Follow-up improvements'))).toBe(false);
+    expect(prompts.some((prompt) => prompt.startsWith('# The remediation plan'))).toBe(false);
 
     // Every step keeps its id: the omitted ones are reported, not dropped.
     expect(run.steps.map((step) => step.id)).toEqual([...REVIEW_STEP_IDS]);
@@ -6354,7 +6356,7 @@ describe('the review profiles', () => {
         { prompt: '# Role: correctness', answer: answerWith([]) },
         { prompt: '# Role: architecture', answer: answerWith([]) },
         { prompt: '# Role: tests', answer: answerWith([]) },
-        { prompt: '# Follow-up improvements', failure: 'invalid_output' },
+        { prompt: '# The remediation plan', failure: 'invalid_output' },
       ]);
       const shared: typeof backend = {
         ...backend,
@@ -6547,10 +6549,11 @@ describe('the review profiles', () => {
           }),
         },
         {
-          prompt: '# Follow-up improvements',
+          prompt: '# The remediation plan',
           answer: JSON.stringify({
             recommendations: [
               {
+                id: 'ship-it-anyway',
                 title: 'Ship it anyway',
                 rationale: 'Looks fine.',
                 evidence: ['src/app.ts'],
@@ -6573,7 +6576,7 @@ describe('the review profiles', () => {
       expect(run.improvements?.status).toBe('completed');
       expect(run.improvements?.recommendations).toHaveLength(1);
       expect(run.verdict).toBe('REQUEST CHANGES');
-      expect(run.report).toContain('## Follow-up improvements');
+      expect(run.report).toContain('## Remediation plan');
       // Advisory output is present, but it is not a step and does not gate.
       expect(run.steps.find((step) => step.id === 'review-correctness')?.status).toBe('passed');
       expect(run.steps.some((step) => step.id === 'advisory-assessment')).toBe(false);
@@ -6599,7 +6602,7 @@ describe('the review profiles', () => {
         },
       });
 
-      expect(asks.some((prompt) => prompt.startsWith('# Follow-up improvements'))).toBe(false);
+      expect(asks.some((prompt) => prompt.startsWith('# The remediation plan'))).toBe(false);
       expect(run.improvements?.status).toBe('unavailable');
       expect(run.improvements?.detail).toContain('required review inputs are missing');
       expect(run.report).toContain('The advisory assessment was unavailable');
@@ -6806,7 +6809,7 @@ describe('the review profiles', () => {
       });
 
       expect(asks.some((prompt) => prompt.startsWith('# Verification'))).toBe(false);
-      expect(asks.some((prompt) => prompt.startsWith('# Follow-up improvements'))).toBe(false);
+      expect(asks.some((prompt) => prompt.startsWith('# The remediation plan'))).toBe(false);
       expect(run.improvements?.status).toBe('unavailable');
       expect(run.improvements?.detail).toContain('cancelled');
     });
@@ -6920,6 +6923,35 @@ instructions: |-
     };
   }
 
+  it('reads the definitions of the repository only when the run asks for them', async () => {
+    const directory = path.join(repo, '.agents', '10x-chat', 'review', 'prompts');
+    await mkdir(directory, { recursive: true });
+    await writeFile(
+      path.join(directory, 'security.yaml'),
+      'version: 1\nid: security\nstage: correctness\ninstructions: From the repository.\n',
+      'utf-8',
+    );
+
+    // The code under review must not be able to change the instructions of
+    // the reviewers: the layer of the repository is off by default.
+    const plain = await runReviewPipeline({
+      backend: createFakeBackend([{ prompt: '# Role: correctness', answer: answerWith([]) }]),
+      target: { cwd: repo },
+      collect: async () => contextOf(),
+    });
+    expect(plain.report).toContain('- Project configuration: not enabled');
+
+    // The run asks for it, and the report says what the layer did.
+    const asked = await runReviewPipeline({
+      backend: createFakeBackend([{ prompt: '# Role: correctness', answer: answerWith([]) }]),
+      target: { cwd: repo },
+      collect: async () => contextOf(),
+      includeProject: true,
+    });
+    expect(asked.report).toContain('- Project configuration: enabled');
+    expect(asked.report).toContain('It added prompts: security');
+  });
+
   it('runs a profile of the user with the prompt of the user', async () => {
     await writeDefinition('profiles', 'security-review.yaml', USER_PROFILE);
     await writeDefinition('prompts', 'security.yaml', USER_PROMPT);
@@ -6942,6 +6974,9 @@ instructions: |-
     expect(run.report).toContain('- Profile: security-review');
     expect(run.report).toContain('## Provenance');
     expect(run.report).toContain('Definitions: security-review (user)');
+    // The layer of every prompt is named as well: a reader knows which copy
+    // of the prompt the findings came from.
+    expect(run.report).toContain('security (correctness, user)');
   });
 
   it('approves a change with a profile that runs one pass and verifies the findings', async () => {

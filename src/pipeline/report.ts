@@ -1,9 +1,11 @@
+import { orderPlan } from './findings.js';
 import { coverageOf, gateOf, knownProfile, profileCoverage } from './profiles.js';
 import { unfinishedSteps } from './stages.js';
 import type {
   DecisionKind,
   Finding,
   ReviewContext,
+  ReviewImprovement,
   ReviewImprovements,
   ReviewProfileCoverage,
   ReviewRun,
@@ -518,16 +520,17 @@ function provenanceSection(run: ReviewRun): string[] {
   if (!definition) return [];
   const lines: string[] = ['## Provenance'];
   lines.push(
-    `- Definitions: ${definition.profileId} (${definition.builtin ? 'built-in' : 'user'}) — schema version ${definition.version} — sha256 ${definition.profileHash.slice(0, 12)}`,
+    `- Definitions: ${definition.profileId} (${layerOf(definition)}) — schema version ${definition.version} — sha256 ${definition.profileHash.slice(0, 12)}`,
   );
   lines.push(`- Pipeline: sha256 ${definition.hash.slice(0, 12)}`);
+  lines.push(...projectLine(definition));
   if (definition.prompts.length === 0) {
     lines.push('- Prompts: none');
   } else {
     lines.push('- Prompts:');
     for (const prompt of definition.prompts) {
       lines.push(
-        `  - ${prompt.id} (${prompt.stage}, ${prompt.builtin ? 'built-in' : 'user'}) — sha256 ${prompt.hash.slice(0, 12)}`,
+        `  - ${prompt.id} (${prompt.stage}, ${prompt.layer ?? (prompt.builtin ? 'built-in' : 'user')}) — sha256 ${prompt.hash.slice(0, 12)}`,
       );
     }
   }
@@ -538,6 +541,58 @@ function provenanceSection(run: ReviewRun): string[] {
   );
   lines.push('');
   return lines;
+}
+
+/**
+ * The layer of the repository — as the report says it.
+ *
+ * A run that read the definitions of a repository says so, says where they
+ * came from and says what they were not allowed to replace: a reader of the
+ * report must know whether the change under review could have changed the
+ * review itself. A run that did not read them says that too.
+ */
+function projectLine(definition: NonNullable<ReviewRun['definition']>): string[] {
+  const project = definition.project;
+  if (!project) {
+    return [
+      '- Project configuration: not enabled — the definitions of the repository were not read',
+    ];
+  }
+  const lines = [`- Project configuration: enabled — ${project.root}`];
+  // The additions are printed per kind: a profile and a prompt live in two
+  // namespaces, and a repository may add both of the same id — a list of bare
+  // ids cannot say which is which.
+  const profiles = project.added.filter((addition) => addition.kind === 'profiles');
+  const prompts = project.added.filter((addition) => addition.kind === 'prompts');
+  if (profiles.length > 0) {
+    lines.push(`  - It added profiles: ${profiles.map((addition) => addition.id).join(', ')}`);
+  }
+  if (prompts.length > 0) {
+    lines.push(`  - It added prompts: ${prompts.map((addition) => addition.id).join(', ')}`);
+  }
+  if (project.added.length === 0) {
+    lines.push('  - It added no definition');
+  }
+  if (project.refused.length > 0) {
+    lines.push(
+      `  - It was not allowed to add: ${project.refused
+        .map((refusal) => `${refusal.id} (${refusal.kind}) — ${refusal.reason}`)
+        .join('; ')}`,
+    );
+  }
+  return lines;
+}
+
+/**
+ * The layer a definition was read in.
+ *
+ * A record of an older version carries no layer, and it is read as the layer
+ * its `builtin` flag names: a definition that is not a packaged one is a
+ * definition of the home.
+ */
+function layerOf(definition: ReviewRun['definition']): string {
+  if (!definition) return 'unknown';
+  return definition.layer ?? (definition.builtin ? 'built-in' : 'user');
 }
 
 /**
@@ -743,28 +798,59 @@ export function renderReviewReport(run: ReviewRun, options: ReportOptions = {}):
   return lines.join('\n');
 }
 
-/** The advisory follow-up improvements section of the report. */
+/**
+ * The remediation plan of the advisory assessment.
+ *
+ * The plan is advisory: it never changes the verdict of the review. It is
+ * rendered as a list of items — every item written like an issue: the scope,
+ * the acceptance criteria and the non-goals — because a plan that a team
+ * executes in one pass has to say what each item does and does not do.
+ */
 function improvementsSection(improvements: ReviewImprovements | undefined): string[] {
   if (!improvements) return [];
-  const lines: string[] = ['## Follow-up improvements'];
+  const lines: string[] = ['## Remediation plan'];
   if (improvements.status === 'completed') {
+    lines.push('The plan below is advisory: it does not change the verdict of the review.');
+    lines.push('');
     if (improvements.detail) {
       lines.push(`Assessment: completed — ${literal(improvements.detail)}.`);
       lines.push('');
     }
-    if (improvements.recommendations.length === 0) {
-      lines.push('No follow-up improvements recommended.');
+    const ordered = orderedPlan(improvements.recommendations);
+    // The items of the plan, by their id — the dependencies are named by the
+    // id, and the reader reads the title and the priority.
+    const items = new Map(ordered.map((item) => [item.id, item]));
+    let number = 0;
+    if (ordered.length === 0) {
+      lines.push('No follow-up work was proposed.');
     } else {
-      lines.push(
-        '| # | Priority | Recommendation | Rationale | Evidence | Benefit | Scope | Existing solution | Separate Issue/PR |',
-      );
-      lines.push('|---|---|---|---|---|---|---|---|---|');
-      improvements.recommendations.forEach((recommendation, index) => {
-        lines.push(
-          `| ${index + 1} | ${recommendation.priority} | ${cell(recommendation.title)} | ${cell(recommendation.rationale)} | ${cell(recommendation.evidence.join('; '))} | ${cell(recommendation.benefit)} | ${cell(recommendation.scope)} | ${cell(recommendation.existingSolution ?? '—')} | ${recommendation.separateWork ? 'Yes' : 'No'} |`,
-        );
-      });
+      // One list, in the order of the dependencies: a plan that is split into
+      // a required group and an optional group loses the order — an item that
+      // waits for another one would be printed before the item it waits for.
+      // The priority stays with the item, where the reader looks for it.
+      const required = ordered.filter((item) => item.priority === 'REQUIRED').length;
+      lines.push('### The items of the plan');
       lines.push('');
+      lines.push(
+        `The items are in the order of their dependencies — an item that another one waits for comes first. ${required} of the ${ordered.length} items are required work (the fix of a confirmed finding); the other ${ordered.length - required} are optional.`,
+      );
+      lines.push('');
+      for (const recommendation of ordered) {
+        number += 1;
+        lines.push(...planItem(number, recommendation, items));
+      }
+    }
+    // The rejected ideas are rendered even when the plan itself is empty: the
+    // ideas that were considered and left out are part of the assessment.
+    if (improvements.rejected && improvements.rejected.length > 0) {
+      lines.push('### Rejected and deferred ideas');
+      lines.push('');
+      for (const idea of improvements.rejected) {
+        lines.push(`- ${literal(idea.title)} — ${literal(idea.reason)}`);
+      }
+      lines.push('');
+    }
+    if (ordered.length > 0) {
       lines.push(
         'If you want to turn any of these into follow-up work, say which ones — no issue is created without your explicit approval.',
       );
@@ -775,8 +861,83 @@ function improvementsSection(improvements: ReviewImprovements | undefined): stri
       `The advisory assessment ${state}${improvements.detail ? `: ${literal(improvements.detail)}` : ''}.`,
     );
     lines.push('');
-    lines.push('No follow-up improvements were produced. The review verdict is unchanged.');
+    lines.push('No remediation plan was produced. The review verdict is unchanged.');
   }
   lines.push('');
   return lines;
+}
+
+/**
+ * One item of the plan, written like an issue.
+ *
+ * The kind of the item is the category of the work — a fix, a refactoring,
+ * the adoption of an existing solution, a test or a documentation — and the
+ * priority says how urgent it is. They are two facts, and the item carries
+ * both.
+ *
+ * The dependencies are named by their id, and the title of the item they wait
+ * for is shown beside it: the id is the key of the plan and the title is the
+ * text a reader reads. The priority of the dependency is shown as well — a
+ * required item that waits for optional work says so instead of leaving the
+ * reader to find it.
+ */
+function planItem(
+  number: number,
+  recommendation: ReviewImprovement,
+  items: ReadonlyMap<string, ReviewImprovement>,
+): string[] {
+  const lines: string[] = [];
+  const kind = recommendation.kind ? `[${recommendation.kind}] ` : '';
+  lines.push(`#### ${number}. ${kind}${literal(recommendation.title)}`);
+  lines.push('');
+  lines.push(`- Id: ${literal(recommendation.id)}`);
+  lines.push(`- Scope: ${literal(recommendation.scope)}`);
+  if (recommendation.acceptanceCriteria && recommendation.acceptanceCriteria.length > 0) {
+    lines.push(
+      `- Acceptance criteria: ${recommendation.acceptanceCriteria.map(literal).join('; ')}`,
+    );
+  }
+  if (recommendation.nonGoals && recommendation.nonGoals.length > 0) {
+    lines.push(`- Non-goals: ${recommendation.nonGoals.map(literal).join('; ')}`);
+  }
+  if (recommendation.dependsOn && recommendation.dependsOn.length > 0) {
+    lines.push(
+      `- Depends on: ${recommendation.dependsOn
+        .map((id) => {
+          const dependency = items.get(id);
+          const title = dependency ? literal(dependency.title) : '(an item of the plan)';
+          const priority = dependency
+            ? dependency.priority === 'REQUIRED'
+              ? 'required'
+              : 'optional'
+            : 'unknown';
+          return `${literal(id)} — ${title} (${priority})`;
+        })
+        .join('; ')}`,
+    );
+  }
+  if (recommendation.findingIds && recommendation.findingIds.length > 0) {
+    lines.push(`- Fixes: ${recommendation.findingIds.map(literal).join('; ')}`);
+  }
+  lines.push(`- Rationale: ${literal(recommendation.rationale)}`);
+  lines.push(`- Evidence: ${recommendation.evidence.map(literal).join('; ')}`);
+  lines.push(`- Benefit: ${literal(recommendation.benefit)}`);
+  lines.push(`- Priority: ${recommendation.priority}`);
+  if (recommendation.existingSolution) {
+    lines.push(`- Existing solution: ${literal(recommendation.existingSolution)}`);
+  }
+  lines.push(`- Separate Issue/PR: ${recommendation.separateWork ? 'Yes' : 'No'}`);
+  lines.push('');
+  return lines;
+}
+
+/**
+ * The order of the plan.
+ *
+ * The dependencies decide it: an item comes after the items it depends on.
+ * The order of the answer is only the tie-breaker between the items that wait
+ * for nothing of each other.
+ */
+function orderedPlan(recommendations: ReviewImprovement[]): ReviewImprovement[] {
+  return orderPlan(recommendations);
 }

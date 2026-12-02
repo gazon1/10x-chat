@@ -6,22 +6,77 @@
  * browser, asks a model anything or writes a file — a user wants to know
  * whether their YAML is understood before an expensive review starts, not
  * after it.
+ *
+ * The exceptions are the commands of the lifecycle — `review init` and the
+ * `reset` of a definition — and they touch nothing but the files of the home
+ * of the application.
  */
 
 import chalk from 'chalk';
 import { Command } from 'commander';
 import {
   inspectReviewCatalog,
+  layerLabel,
   type ReviewCatalog,
   type ReviewCatalogError,
   type ReviewCatalogInspection,
+  type ReviewCatalogLayer,
+  type ReviewDefinitionKind,
 } from '../pipeline/catalog.js';
+import {
+  materializeBuiltinDefinitions,
+  resetBuiltinDefinition,
+  resetBuiltinDefinitions,
+} from '../pipeline/materialize.js';
 import { gateOf } from '../pipeline/profiles.js';
 import { omittedStepIds, resolveReviewProfile } from '../pipeline/stages.js';
 
-/** Where a definition came from — the packaged one or the one of the user. */
-function sourceOf(builtin: boolean): string {
-  return builtin ? 'built-in' : 'user';
+/** Where a definition came from — the packaged one, the one of the user or the one of the repository. */
+function sourceOf(layer: ReviewCatalogLayer): string {
+  return layerLabel(layer);
+}
+
+/**
+ * The option that lets the definitions of the repository into the catalog.
+ *
+ * The layer of a repository is the data of a repository nobody has vouched
+ * for: a review does not read it unless the user says so, and even then it
+ * only adds definitions — it never replaces one.
+ */
+const PROJECT_CONFIG_OPTION = [
+  '--project-config',
+  'Also read the definitions of the repository (.agents) — they may add profiles and prompts, never replace the trusted ones',
+] as const;
+
+/**
+ * Say what the layer of the repository did — when it was read.
+ *
+ * A listing that shows the definitions of a repository says where they came
+ * from and what they were not allowed to replace: the reader of the list must
+ * know which definitions a review may use.
+ */
+function describeProjectLayer(catalog: ReviewCatalog): string[] {
+  const project = catalog.project;
+  if (!project) return [];
+  const lines = [`The definitions of the repository are included (${project.root}).`];
+  // The additions are named per kind: a profile and a prompt live in two
+  // namespaces, and a repository may add both of the same id.
+  const profiles = project.added.filter((addition) => addition.kind === 'profiles');
+  const prompts = project.added.filter((addition) => addition.kind === 'prompts');
+  if (profiles.length > 0) {
+    lines.push(`They added profiles: ${profiles.map((addition) => addition.id).join(', ')}.`);
+  }
+  if (prompts.length > 0) {
+    lines.push(`They added prompts: ${prompts.map((addition) => addition.id).join(', ')}.`);
+  }
+  if (project.refused.length > 0) {
+    lines.push(
+      `They were not allowed to add: ${project.refused
+        .map((refusal) => `${refusal.id} (${refusal.kind}) — ${refusal.reason}`)
+        .join('; ')}.`,
+    );
+  }
+  return lines;
 }
 
 /** The padding of a column — the widest cell of it, plus two spaces. */
@@ -47,10 +102,15 @@ function table(rows: string[][]): string[] {
  * A broken packaged definition is a broken installation: it is not a problem of
  * the catalog of the user, and the command refuses instead of listing what is
  * left of a catalog every review depends on.
+ *
+ * The definitions of the repository are read only when the caller asks for
+ * them: they are the data of a repository that nobody trusts, and a listing
+ * that showed them by default would hide the fact that a review does not use
+ * them.
  */
-function inspectionOrExit(): ReviewCatalogInspection {
+function inspectionOrExit(projectConfig?: boolean): ReviewCatalogInspection {
   try {
-    return inspectReviewCatalog();
+    return inspectReviewCatalog(projectConfig === true ? { includeProject: true } : {});
   } catch (error) {
     console.error(chalk.red(`Error: ${error instanceof Error ? error.message : String(error)}`));
     process.exit(1);
@@ -121,28 +181,33 @@ export function createReviewProfilesCommand(): Command {
   profiles
     .command('list')
     .description('List every profile the catalog knows')
-    .action(() => {
-      const { catalog, errors } = inspectionOrExit();
-      const rows: string[][] = [['ID', 'SOURCE', 'APPROVES', 'STAGES']];
+    .option(...PROJECT_CONFIG_OPTION)
+    .action((options: { projectConfig?: boolean }) => {
+      const { catalog, errors } = inspectionOrExit(options.projectConfig === true);
+      const rows: string[][] = [['ID', 'SOURCE', 'VERSION', 'APPROVES', 'STAGES', 'PATH']];
       for (const profile of Object.values(catalog.profiles)) {
         if (!profile) continue;
         const plan = resolveReviewProfile(catalog, profile.id);
         rows.push([
           profile.id,
-          sourceOf(profile.builtin),
+          sourceOf(profile.layer),
+          String(profile.version),
           gateOf(profile.coverage).mayApprove ? 'yes' : 'no',
           plan.stages.map((stage) => stage.id).join(', '),
+          profile.source,
         ]);
       }
       console.log(table(rows).join('\n'));
+      for (const line of describeProjectLayer(catalog)) console.log(line);
       warnAbout(errors);
     });
 
   profiles
     .command('show <id>')
     .description('Show the effective stages, the prompts and the gate of a profile')
-    .action((id: string) => {
-      const { catalog } = inspectionOrExit();
+    .option(...PROJECT_CONFIG_OPTION)
+    .action((id: string, options: { projectConfig?: boolean }) => {
+      const { catalog } = inspectionOrExit(options.projectConfig === true);
       const profile = catalog.profiles[id];
       if (!profile) {
         console.error(
@@ -153,9 +218,10 @@ export function createReviewProfilesCommand(): Command {
         process.exit(1);
       }
       const gate = gateOf(profile.coverage);
-      console.log(`Profile: ${profile.id} (${sourceOf(profile.builtin)})`);
+      console.log(`Profile: ${profile.id} (${sourceOf(profile.layer)})`);
       console.log(`Summary: ${profile.summary}`);
       console.log(`Source: ${profile.source}`);
+      console.log(`Format version: ${profile.version}`);
       console.log(
         `Gate: may approve — ${gate.mayApprove ? 'yes' : 'no'}; every unverified finding asks for changes — ${gate.settleEveryFinding ? 'yes' : 'no'}; the governing Issue is required — ${gate.requiresIssue ? 'yes' : 'no'}`,
       );
@@ -170,7 +236,7 @@ export function createReviewProfilesCommand(): Command {
         for (const [stage, promptId] of prompts) {
           const prompt = promptId ? catalog.prompts[promptId] : undefined;
           console.log(
-            `  ${promptId} — stage ${stage} (${prompt ? sourceOf(prompt.builtin) : 'unknown'})`,
+            `  ${promptId} — stage ${stage} (${prompt ? sourceOf(prompt.layer) : 'unknown'})`,
           );
         }
       }
@@ -179,8 +245,9 @@ export function createReviewProfilesCommand(): Command {
   profiles
     .command('validate')
     .description('Check every definition of the catalog and report every problem')
-    .action(() => {
-      const { catalog, errors } = inspectionOrExit();
+    .option(...PROJECT_CONFIG_OPTION)
+    .action((options: { projectConfig?: boolean }) => {
+      const { catalog, errors } = inspectionOrExit(options.projectConfig === true);
       const profiles = Object.values(catalog.profiles).filter(
         (profile): profile is NonNullable<typeof profile> => Boolean(profile),
       );
@@ -201,6 +268,14 @@ export function createReviewProfilesCommand(): Command {
       process.exit(1);
     });
 
+  profiles
+    .command('reset [id]')
+    .description('Restore a built-in profile from the packaged definition')
+    .option('--all', 'Restore every built-in profile')
+    .action((id: string | undefined, options: { all?: boolean }) => {
+      resetDefinitions('profiles', id, options.all === true);
+    });
+
   return profiles;
 }
 
@@ -215,22 +290,31 @@ export function createReviewPromptsCommand(): Command {
   prompts
     .command('list')
     .description('List every prompt the catalog knows')
-    .action(() => {
-      const { catalog, errors } = inspectionOrExit();
-      const rows: string[][] = [['ID', 'SOURCE', 'STAGE']];
+    .option(...PROJECT_CONFIG_OPTION)
+    .action((options: { projectConfig?: boolean }) => {
+      const { catalog, errors } = inspectionOrExit(options.projectConfig === true);
+      const rows: string[][] = [['ID', 'SOURCE', 'VERSION', 'STAGE', 'PATH']];
       for (const prompt of Object.values(catalog.prompts)) {
         if (!prompt) continue;
-        rows.push([prompt.id, sourceOf(prompt.builtin), prompt.stage]);
+        rows.push([
+          prompt.id,
+          sourceOf(prompt.layer),
+          String(prompt.version),
+          prompt.stage,
+          prompt.source,
+        ]);
       }
       console.log(table(rows).join('\n'));
+      for (const line of describeProjectLayer(catalog)) console.log(line);
       warnAbout(errors);
     });
 
   prompts
     .command('show <id>')
     .description('Show the instructions of a prompt')
-    .action((id: string) => {
-      const { catalog } = inspectionOrExit();
+    .option(...PROJECT_CONFIG_OPTION)
+    .action((id: string, options: { projectConfig?: boolean }) => {
+      const { catalog } = inspectionOrExit(options.projectConfig === true);
       const prompt = catalog.prompts[id];
       if (!prompt) {
         console.error(
@@ -240,12 +324,80 @@ export function createReviewPromptsCommand(): Command {
         );
         process.exit(1);
       }
-      console.log(`Prompt: ${prompt.id} (${sourceOf(prompt.builtin)})`);
+      console.log(`Prompt: ${prompt.id} (${sourceOf(prompt.layer)})`);
       console.log(`Stage: ${prompt.stage}`);
       console.log(`Source: ${prompt.source}`);
+      console.log(`Format version: ${prompt.version}`);
       console.log('Instructions:');
       console.log(prompt.instructions);
     });
 
+  prompts
+    .command('reset [id]')
+    .description('Restore a built-in prompt from the packaged definition')
+    .option('--all', 'Restore every built-in prompt')
+    .action((id: string | undefined, options: { all?: boolean }) => {
+      resetDefinitions('prompts', id, options.all === true);
+    });
+
   return prompts;
+}
+
+/**
+ * The `reset` of a kind of definition.
+ *
+ * The id names one file, and only that file is replaced. The bulk reset is
+ * explicit: it needs the `--all` flag, because it replaces every built-in
+ * definition of the user at once.
+ */
+function resetDefinitions(kind: ReviewDefinitionKind, id: string | undefined, all: boolean): void {
+  try {
+    if (all) {
+      const files = resetBuiltinDefinitions(kind);
+      for (const file of files) console.log(`Restored ${file}`);
+      console.log(`Restored ${files.length} built-in ${kind} definition(s) from the package.`);
+      return;
+    }
+    if (!id) {
+      console.error(
+        chalk.red(
+          `Name the id to reset, or pass --all to restore every built-in ${kind} definition.`,
+        ),
+      );
+      process.exit(1);
+    }
+    const file = resetBuiltinDefinition(kind, id);
+    console.log(`Restored ${file} from the packaged definition.`);
+  } catch (error) {
+    console.error(chalk.red(`Error: ${error instanceof Error ? error.message : String(error)}`));
+    process.exit(1);
+  }
+}
+
+/**
+ * The `review init` command — the editable copies of the packaged definitions.
+ *
+ * The command is idempotent: it writes what is missing and leaves every file
+ * that is already there alone. An edit is never overwritten by an
+ * initialization.
+ */
+export function createReviewInitCommand(): Command {
+  return new Command('init')
+    .description(
+      'Materialize the packaged review prompts and profiles into the home of the application — they become editable there',
+    )
+    .action(() => {
+      try {
+        const result = materializeBuiltinDefinitions();
+        for (const file of result.written) console.log(`Wrote ${file}`);
+        console.log(
+          `Materialized ${result.written.length} definition(s); ${result.kept.length} were already there and were left alone.`,
+        );
+      } catch (error) {
+        console.error(
+          chalk.red(`Error: ${error instanceof Error ? error.message : String(error)}`),
+        );
+        process.exit(1);
+      }
+    });
 }

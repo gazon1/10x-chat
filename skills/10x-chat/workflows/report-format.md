@@ -56,12 +56,32 @@ Keep it short: a reader should get the verdict, the evidence and the open risks 
 ## Remaining risks
 - <risk> — <why it is still open, who accepted it>
 
-## Follow-up improvements
-| # | Priority | Recommendation | Rationale | Evidence | Benefit | Scope | Existing solution | Separate Issue/PR |
-|---|---|---|---|---|---|---|---|---|
-| 1 | RECOMMENDED / OPTIONAL | <title> | <why> | <paths, symbols, finding IDs> | <benefit> | <scope> | <library or existing capability, if any> | Yes / No |
+## Remediation plan
+The plan below is advisory: it does not change the verdict of the review. The items are one list, in the order of their dependencies: an item that another one waits for comes first. The priority stays with the item — `REQUIRED` is the fix of a confirmed finding, every other priority is optional work, and an optional improvement is never required work.
 
-`No follow-up improvements recommended.` when the advisory assessment completed with none. If the assessment failed or was unavailable, record that state and note that the verdict is unchanged. Recommendations are advisory: present them and ask the user which, if any, to turn into follow-up work — never create an issue without explicit approval.
+### The items of the plan
+
+#### 1. [fix] <title>
+- Id: <the stable slug of the item>
+- Scope: <what the item does>
+- Acceptance criteria: <how it is checked>
+- Non-goals: <what it deliberately does not do>
+- Depends on: <the id and the title of the items that must land first, if any>
+- Fixes: <the ids of the findings the item fixes, if any>
+- Rationale: <why>
+- Evidence: <paths, symbols, finding IDs>
+- Benefit: <benefit>
+- Priority: <REQUIRED | RECOMMENDED | OPTIONAL>
+- Existing solution: <library or existing capability, if any>
+- Separate Issue/PR: Yes / No
+
+#### 2. [reuse] <title>
+<the same shape as an item of the plan>
+
+### Rejected and deferred ideas
+- <title> — <why it was not chosen>
+
+`No follow-up work was proposed.` when the advisory assessment completed with none. If the assessment failed or was unavailable, record that state and note that the verdict is unchanged. The items are ordered by their dependencies: an item that another one waits for comes first, and the order of the answer is only the tie-breaker between the items that wait for nothing of each other. A dependency names the id, the title and the priority of the item it waits for, so that a required item that waits for optional work says so. Every item carries a stable id — a short slug, unique in the plan — and the dependencies name those ids, never the titles: the title is the text a reader sees and two items may carry the same one. The rejected ideas are listed even when the plan itself is empty. The kind of an item is the category of the work (`fix`, `refactor`, `reuse`, `test`, `docs`) and the priority says how urgent it is — the two are separate facts. Recommendations are advisory: present them and ask the user which, if any, to turn into follow-up work — never create an issue without explicit approval.
 ```
 
 Rules that make the report trustworthy:

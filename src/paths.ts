@@ -1,3 +1,4 @@
+import { existsSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 
@@ -41,6 +42,44 @@ export function getReviewProfilesDir(appDir: string = getAppDir()): string {
 /** The review prompts of the user: ~/.10x-chat/review/prompts */
 export function getReviewPromptsDir(appDir: string = getAppDir()): string {
   return path.join(appDir, 'review', 'prompts');
+}
+
+/**
+ * The root of the Git worktree the process runs in.
+ *
+ * The lookup walks up from the working directory: the root of a worktree is
+ * the directory that holds `.git` — a directory in a normal clone, a file in a
+ * linked worktree. A directory that is not inside a worktree has no
+ * repository: the project assets are absent, and that is not an error.
+ */
+export function findWorktreeRoot(cwd: string = process.cwd()): string | undefined {
+  let current = path.resolve(cwd);
+  while (true) {
+    if (existsSync(path.join(current, '.git'))) return current;
+    const parent = path.dirname(current);
+    if (parent === current) return undefined;
+    current = parent;
+  }
+}
+
+/** The project assets of a repository: <worktree>/.agents */
+export function getProjectAgentsDir(worktree: string): string {
+  return path.join(worktree, '.agents');
+}
+
+/** The project skills of a repository: <worktree>/.agents/skills */
+export function getProjectSkillsDir(worktree: string): string {
+  return path.join(getProjectAgentsDir(worktree), 'skills');
+}
+
+/** The project review prompts of a repository: <worktree>/.agents/10x-chat/review/prompts */
+export function getProjectReviewPromptsDir(worktree: string): string {
+  return path.join(getProjectAgentsDir(worktree), '10x-chat', 'review', 'prompts');
+}
+
+/** The project review profiles of a repository: <worktree>/.agents/10x-chat/review/profiles */
+export function getProjectReviewProfilesDir(worktree: string): string {
+  return path.join(getProjectAgentsDir(worktree), '10x-chat', 'review', 'profiles');
 }
 
 /** Workflow directory of a run: ~/.10x-chat/workflows/<id> */

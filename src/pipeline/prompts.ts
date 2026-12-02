@@ -181,8 +181,8 @@ For every finding, check the claim against the source excerpt, the callers and t
 /** The answer of the verification pass — the verdict of every finding. */
 const VERDICT_SCHEMA = `{ "verdicts": [ { "id": "f-00000000", "verdict": "confirmed|rejected|unverified", "evidence": "the lines that show it", "note": "why" } ] }`;
 
-/** The answer of the advisory assessment — the follow-up improvements. */
-const RECOMMENDATION_SCHEMA = `{ "recommendations": [ { "title": "a short title", "rationale": "why it is worth considering", "evidence": ["path, symbol or finding id"], "benefit": "the expected benefit", "scope": "the suggested scope", "priority": "RECOMMENDED|OPTIONAL", "existingSolution": "a maintained library or existing project capability, if applicable", "separateWork": true } ] }`;
+/** The answer of the advisory assessment — the remediation plan. */
+const RECOMMENDATION_SCHEMA = `{ "recommendations": [ { "id": "a-short-slug", "title": "a short title", "rationale": "why it is worth considering", "evidence": ["path, symbol or finding id"], "benefit": "the expected benefit", "scope": "the suggested scope", "priority": "REQUIRED|RECOMMENDED|OPTIONAL", "kind": "fix|refactor|reuse|test|docs", "findingIds": ["the id of the finding the item fixes"], "existingSolution": "a maintained library or existing project capability, if applicable", "separateWork": true, "order": 1, "dependsOn": ["the id of the plan item that comes first"], "acceptanceCriteria": ["what says that the item is done"], "nonGoals": ["what the item deliberately does not do"] } ], "rejected": [ { "title": "the idea that was left out", "reason": "why it was not taken" } ] }`;
 
 /** The answer of a reviewer, as the prompt asks for it. */
 const REVIEWER_ANSWER = `Answer with JSON only, without prose around it:\n${ANSWER_SCHEMA}`;
@@ -217,7 +217,8 @@ export const APPLICATION_CONTRACT: Readonly<Record<ReviewStageId, readonly strin
     ]),
     assessment: Object.freeze([
       `Answer with JSON only, without prose around it:\n${RECOMMENDATION_SCHEMA}`,
-      'If there are no worthwhile follow-up improvements, return an empty array. Do not modify source code, install dependencies, or create issues.',
+      'The priority of an item says how urgent the work is: REQUIRED is the fix of a confirmed finding, RECOMMENDED and OPTIONAL are improvements nobody is blocked by. The kind of an item says what kind of work it is: fix, refactor, reuse, test or docs. An optional improvement never becomes required work. Every item carries a stable id — a short slug in lower case and dashes, unique in the plan — and the dependencies of an item name those ids, never the titles: the title is the text a reader sees and two items may carry the same one. A required item names the finding it fixes in its findingIds — the ids of the confirmed findings of the review, and nothing else. An item that names no confirmed finding is demoted to a recommendation, and an item that names a finding the review does not have is refused.',
+      'If the change needs no work and no improvement is worth considering, return an empty array. The plan is advisory: it never changes the verdict of the review. Do not modify source code, install dependencies, or create issues.',
       DATA_RULE,
     ]),
   });

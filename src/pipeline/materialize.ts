@@ -1,0 +1,346 @@
+/**
+ * The lifecycle of the editable definitions of a review.
+ *
+ * The packaged YAML is the default of the application and the source of every
+ * reset. The home of the application holds the editable copies: `init`
+ * materializes the packaged definitions there, and `reset` restores one of
+ * them from the package.
+ *
+ * Two rules hold every write:
+ *
+ * - **nothing is overwritten by accident** — `init` never replaces a file that
+ *   is already there, and `reset` only replaces the file of the id it was
+ *   asked about.
+ * - **nothing is written in place** — a definition is written beside its final
+ *   name and moved onto it, so a reader never sees half a file. The file is
+ *   private (`0600`) and its directory is private (`0700`) from the start.
+ */
+
+import { randomUUID } from 'node:crypto';
+import {
+  chmodSync,
+  existsSync,
+  linkSync,
+  lstatSync,
+  mkdirSync,
+  readdirSync,
+  realpathSync,
+  renameSync,
+  rmSync,
+  unlinkSync,
+  writeFileSync,
+} from 'node:fs';
+import path from 'node:path';
+import { isMissing } from '../core/trusted-files.js';
+import { getAppDir, getReviewProfilesDir, getReviewPromptsDir } from '../paths.js';
+import { packagedDefinitions, type ReviewDefinitionKind } from './catalog.js';
+
+/** What a materialization did. */
+export interface MaterializeResult {
+  /** The files that were written. */
+  readonly written: readonly string[];
+  /** The files that were already there and were left alone. */
+  readonly kept: readonly string[];
+}
+
+/** The directory of the definitions of a kind in the home of the application. */
+function definitionDir(kind: ReviewDefinitionKind, home: string): string {
+  return kind === 'prompts' ? getReviewPromptsDir(home) : getReviewProfilesDir(home);
+}
+
+/**
+ * The home of the application, created if it is not there.
+ *
+ * The home may be reached through a link: a user may keep the data of the
+ * application anywhere, and the link is the way they say so. The definitions
+ * follow the link, and the home that is resolved is the root of them.
+ */
+function ensureHome(home: string): string {
+  let stat: ReturnType<typeof lstatSync>;
+  try {
+    stat = lstatSync(home);
+  } catch (error) {
+    if (!isMissing(error)) throw error;
+    // The home of the application does not exist yet: the first
+    // initialization creates it, private from the start.
+    mkdirSync(home, { recursive: true, mode: 0o700 });
+    chmodSync(home, 0o700);
+    return home;
+  }
+  if (!stat.isDirectory() && !stat.isSymbolicLink()) {
+    throw new Error(`${home} is not a directory`);
+  }
+  const resolved = realpathSync(home);
+  if (!lstatSync(resolved).isDirectory()) {
+    throw new Error(`${home} is not a directory`);
+  }
+  return resolved;
+}
+
+/**
+ * The directory of the definitions, created if it is not there.
+ *
+ * The home of the application is the boundary of the trust, and so is every
+ * directory below it: a link in the middle would move the definitions out of
+ * the home while every path of them still looks ordinary. A link is refused
+ * here — before a byte is written.
+ */
+function ensureDefinitionDir(home: string, dir: string): void {
+  const relative = path.relative(home, dir);
+  if (!relative || relative.startsWith('..')) {
+    throw new Error(`The directory ${dir} is not inside of the home of the application`);
+  }
+  let current = ensureHome(home);
+  for (const part of relative.split(path.sep)) {
+    current = path.join(current, part);
+    // The directory is created, and the answer of the creation is not the
+    // check: two writers of one home may reach the same directory at the same
+    // time, and the second one is told that it is there — the check below
+    // decides what it is. A link is refused here — before a byte is written.
+    try {
+      mkdirSync(current, { mode: 0o700 });
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
+    }
+    const stat = lstatSync(current);
+    if (stat.isSymbolicLink()) {
+      throw new Error(
+        `${current} is a symbolic link — the definitions may not live outside of the home of the application`,
+      );
+    }
+    if (!stat.isDirectory()) {
+      throw new Error(`${current} is not a directory`);
+    }
+    // The mode is set after the check: a directory that another writer created
+    // a moment earlier is private as well — the definitions of a review are
+    // the configuration of the machine, not of the world.
+    chmodSync(current, 0o700);
+  }
+}
+
+/**
+ * Write a file in place — atomically and privately.
+ *
+ * The content is written beside the final name and moved onto it: a reader
+ * sees the old file or the new one, never a half-written one. The temporary
+ * name is unique, so two writers of one directory never share it, and it is
+ * removed when the write fails.
+ *
+ * A file that must not replace another one is published with a link: the
+ * link fails when the name is taken, so a file that appeared in the
+ * meantime is never overwritten. The answer says whether the file was
+ * written.
+ *
+ * The link is what makes two writers of one file safe: the name is taken by
+ * the first one, and the second one is told that the file is there — whether
+ * it is a writer of the application or the edit of the user that appeared
+ * between the check and the write.
+ */
+export function publishDefinition(file: string, content: string, replace: boolean): boolean {
+  const directory = path.dirname(file);
+  const temporary = path.join(directory, `.${path.basename(file)}.${randomUUID()}.tmp`);
+  try {
+    writeFileSync(temporary, content, { encoding: 'utf-8', mode: 0o600 });
+    chmodSync(temporary, 0o600);
+    if (replace) {
+      renameSync(temporary, file);
+      return true;
+    }
+    try {
+      linkSync(temporary, file);
+      return true;
+    } catch (error) {
+      // The name is taken: the file that is there is kept, and it is not the
+      // one that was written.
+      if ((error as NodeJS.ErrnoException).code === 'EEXIST') return false;
+      throw error;
+    }
+  } finally {
+    if (existsSync(temporary)) rmSync(temporary, { force: true });
+  }
+}
+
+/**
+ * Materialize the packaged definitions into the home of the application.
+ *
+ * The command is idempotent: a file that is already there is left alone, and
+ * an edit is never overwritten by an initialization. The packaged definitions
+ * stay the defaults — a home that holds no copy of them resolves to them.
+ */
+export function materializeBuiltinDefinitions(home: string = getAppDir()): MaterializeResult {
+  const written: string[] = [];
+  const kept: string[] = [];
+  for (const kind of ['prompts', 'profiles'] as const) {
+    const directory = definitionDir(kind, home);
+    ensureDefinitionDir(home, directory);
+    for (const definition of packagedDefinitions(kind)) {
+      const target = path.join(directory, path.basename(definition.file));
+      // The file is published with a link: a file that appears between the
+      // check and the write is kept, not overwritten.
+      if (!publishDefinition(target, definition.content, false)) {
+        kept.push(target);
+        continue;
+      }
+      written.push(target);
+    }
+  }
+  return { written, kept };
+}
+
+/**
+ * What an entry of a directory of definitions is.
+ *
+ * The entry itself is read, not the file it names: a link is a link even when
+ * it points to a regular file.
+ */
+type DefinitionEntryKind = 'file' | 'link' | 'directory' | 'other';
+
+/**
+ * The kind of an entry of a directory of definitions.
+ *
+ * A missing entry is no entry: it is gone, and there is nothing to remove.
+ * An error that is **not** a missing file is not a missing file — it is an
+ * entry nobody could check, and the caller says so instead of pretending that
+ * it is gone.
+ */
+function entryKind(file: string): DefinitionEntryKind | undefined {
+  try {
+    const stat = lstatSync(file);
+    if (stat.isSymbolicLink()) return 'link';
+    if (stat.isFile()) return 'file';
+    if (stat.isDirectory()) return 'directory';
+    return 'other';
+  } catch (error) {
+    if (isMissing(error)) return undefined;
+    throw new Error(
+      `The reset cannot check ${file} — ${error instanceof Error ? error.message : String(error)}.`,
+    );
+  }
+}
+
+/**
+ * The obstacle a competitor of an id is when the reset may not remove it.
+ *
+ * A directory is never removed recursively and an entry that is not a file is
+ * not a file of the user: the reset names the obstacle and says that the
+ * catalog still holds an error because of it.
+ */
+function obstacleOf(id: string, file: string, kind: DefinitionEntryKind): string {
+  const what = kind === 'directory' ? 'a directory' : 'not a regular file';
+  return `The reset of "${id}" was applied, but ${file} is ${what} — a definition of the user is never removed recursively, and an entry that is not a regular file is not a definition. The catalog holds an error until that entry is gone.`;
+}
+
+/**
+ * Restore one built-in definition from the package.
+ *
+ * The copy of the home is replaced by the packaged bytes, and only that: the
+ * other definitions of the user — the custom ones and the other built-ins —
+ * are not touched. A **competing definition** of the same id is removed: two
+ * files of one id are an ambiguity, and the reset leaves the home with
+ * exactly one.
+ *
+ * What competes is decided by the **extension**: a `.yaml` or a `.yml` with
+ * the stem of the id. Everything else — `correctness.md`, `correctness.backup`,
+ * a directory `notes/` — is not a definition, and both the catalog and the
+ * reset look away from it.
+ *
+ * A competitor is removed when it may be removed: a regular file is deleted,
+ * and a **link is deleted as a link** — the file it names is never touched.
+ * A competitor that is a directory, or anything else that is not a regular
+ * file, is an **obstacle**: the reset never removes a tree, and it does not
+ * report a success that leaves the catalog with an error in it.
+ *
+ * A removal that fails is named: the reset has been applied, and the file
+ * that could not be removed is still there — the id it carries is ambiguous
+ * until it is gone.
+ */
+export function resetBuiltinDefinition(
+  kind: ReviewDefinitionKind,
+  id: string,
+  home: string = getAppDir(),
+): string {
+  const { target, obstacles } = resetDefinition(kind, id, home);
+  if (obstacles.length > 0) throw new Error(obstacles.join('\n'));
+  return target;
+}
+
+/**
+ * Restore one definition and tell what stood in the way.
+ *
+ * The obstacles are the competitors of the id that the reset may not remove.
+ * They are collected and not thrown here: a bulk reset restores every
+ * definition first and names the obstacles afterwards.
+ */
+function resetDefinition(
+  kind: ReviewDefinitionKind,
+  id: string,
+  home: string,
+): { target: string; obstacles: string[] } {
+  const definition = packagedDefinitions(kind).find((entry) => entry.id === id);
+  if (!definition) {
+    throw new Error(
+      `"${id}" is not a built-in ${kind} definition — nothing to reset (built-in ${kind}: ${packagedDefinitions(
+        kind,
+      )
+        .map((entry) => entry.id)
+        .join(', ')})`,
+    );
+  }
+  const directory = definitionDir(kind, home);
+  ensureDefinitionDir(home, directory);
+  const target = path.join(directory, path.basename(definition.file));
+  publishDefinition(target, definition.content, true);
+  const obstacles: string[] = [];
+  for (const entry of readdirSync(directory)) {
+    const extension = path.extname(entry).toLowerCase();
+    if (extension !== '.yaml' && extension !== '.yml') continue;
+    const stem = entry.slice(0, entry.length - extension.length);
+    if (stem !== id) continue;
+    const file = path.join(directory, entry);
+    if (file === target) continue;
+    const kindOfEntry = entryKind(file);
+    if (kindOfEntry === undefined) continue;
+    if (kindOfEntry === 'directory' || kindOfEntry === 'other') {
+      obstacles.push(obstacleOf(id, file, kindOfEntry));
+      continue;
+    }
+    try {
+      if (kindOfEntry === 'link') {
+        // The link itself is removed — the file it names is not of the home
+        // and is never touched.
+        unlinkSync(file);
+      } else {
+        rmSync(file, { force: true });
+      }
+    } catch (error) {
+      throw new Error(
+        `The reset of "${id}" was applied, but ${file} could not be removed — ${error instanceof Error ? error.message : String(error)}. The id is ambiguous until that file is gone.`,
+      );
+    }
+  }
+  return { target, obstacles };
+}
+
+/**
+ * Restore every built-in definition of a kind from the package.
+ *
+ * The custom definitions of the user are not touched: a reset restores the
+ * defaults and never empties the directory of the user.
+ *
+ * Every definition is restored before an obstacle is named: a competitor that
+ * the reset may not remove stops the report, never the restore of the others.
+ */
+export function resetBuiltinDefinitions(
+  kind: ReviewDefinitionKind,
+  home: string = getAppDir(),
+): string[] {
+  const targets: string[] = [];
+  const obstacles: string[] = [];
+  for (const definition of packagedDefinitions(kind)) {
+    const result = resetDefinition(kind, definition.id, home);
+    targets.push(result.target);
+    obstacles.push(...result.obstacles);
+  }
+  if (obstacles.length > 0) throw new Error(obstacles.join('\n'));
+  return targets;
+}

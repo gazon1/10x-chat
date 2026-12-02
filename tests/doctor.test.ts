@@ -1,7 +1,7 @@
-import { mkdtemp, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
-import { beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import type { ProcessRunner } from '../src/backend/process-runner.js';
 import { type DoctorCheck, isVersionSupported, runDoctor } from '../src/core/doctor.js';
 
@@ -144,21 +144,122 @@ function checkOf(report: { checks: DoctorCheck[] }, id: string): DoctorCheck {
 let tokenPath = '';
 let tokenDir = '';
 
+/**
+ * The home of the application and the working directory of the doctor.
+ *
+ * The doctor reads the catalog of the review definitions and the skills of the
+ * repository: both are read from the machine the doctor runs on, so the test
+ * points them at directories of its own.
+ */
+let homeDir = '';
+let workDir = '';
+const previousHome = process.env.TEN_X_CHAT_HOME;
+
 beforeAll(async () => {
   tokenDir = await mkdtemp(path.join(os.tmpdir(), 'ten-x-chat-doctor-'));
   tokenPath = path.join(tokenDir, 'auth.json');
   await writeFile(tokenPath, JSON.stringify({ token: 'a-token', v: 1 }), { mode: 0o600 });
+  homeDir = await mkdtemp(path.join(os.tmpdir(), 'ten-x-chat-doctor-home-'));
+  workDir = await mkdtemp(path.join(os.tmpdir(), 'ten-x-chat-doctor-work-'));
+  process.env.TEN_X_CHAT_HOME = homeDir;
+});
+
+afterAll(() => {
+  if (previousHome === undefined) delete process.env.TEN_X_CHAT_HOME;
+  else process.env.TEN_X_CHAT_HOME = previousHome;
 });
 
 describe('the doctor of 10x-chat', () => {
   it('passes on a healthy machine', async () => {
     const { runner } = fakeRunner();
 
-    const report = await runDoctor({ runner, chatgptTokenPath: tokenPath });
+    const report = await runDoctor({ runner, chatgptTokenPath: tokenPath, cwd: workDir });
 
     expect(report.ok).toBe(true);
     expect(report.checks.length).toBeGreaterThan(0);
     expect(report.checks.every((check) => check.status === 'ok')).toBe(true);
+  });
+
+  it('reports a broken definition of the review catalog', async () => {
+    const { runner } = fakeRunner();
+    const directory = path.join(homeDir, 'review', 'prompts');
+    await mkdir(directory, { recursive: true });
+    await writeFile(path.join(directory, 'broken.yaml'), 'id: [unclosed\n');
+
+    const report = await runDoctor({ runner, chatgptTokenPath: tokenPath, cwd: workDir });
+
+    const check = checkOf(report, 'review-catalog');
+    expect(check.status).toBe('malformed');
+    expect(check.detail).toContain('broken.yaml');
+    expect(check.hint).toContain('review profiles validate');
+    expect(report.ok).toBe(false);
+  });
+
+  it('names every problem of the catalog, not only the first', async () => {
+    const { runner } = fakeRunner();
+    const home = await mkdtemp(path.join(os.tmpdir(), 'ten-x-chat-doctor-catalog-'));
+    const prompts = path.join(home, 'review', 'prompts');
+    const profiles = path.join(home, 'review', 'profiles');
+    await mkdir(prompts, { recursive: true });
+    await mkdir(profiles, { recursive: true });
+    // Two malformed prompts, a prompt of an unsupported format version and a
+    // profile that refers to a prompt that does not exist: four mistakes, and
+    // the doctor names all of them.
+    await writeFile(path.join(prompts, 'broken.yaml'), 'id: [unclosed\n');
+    await writeFile(path.join(prompts, 'Not An Id.yaml'), 'version: 1\nid: x\n');
+    await writeFile(
+      path.join(prompts, 'future.yaml'),
+      'version: 99\nid: future\nstage: correctness\ninstructions: text\n',
+    );
+    // A file that is not a definition is not a problem of the catalog: the
+    // doctor does not name it.
+    await writeFile(path.join(prompts, 'not-a-definition.txt'), 'ignored\n');
+    await writeFile(
+      path.join(profiles, 'mine.yaml'),
+      [
+        'version: 1',
+        'id: mine',
+        'summary: a profile of the user',
+        'coverage:',
+        '  roles: [correctness]',
+        '  verification: false',
+        '  assessment: false',
+        '  settleEveryFinding: false',
+        '  requiresIssue: false',
+        'prompts:',
+        '  correctness: missing-prompt',
+        '',
+      ].join('\n'),
+    );
+
+    const report = await runDoctor({ runner, chatgptTokenPath: tokenPath, cwd: workDir, home });
+
+    const check = checkOf(report, 'review-catalog');
+    expect(check.status).toBe('malformed');
+    expect(check.detail).toContain('broken.yaml');
+    expect(check.detail).toContain('Not An Id.yaml');
+    expect(check.detail).toContain('future.yaml');
+    expect(check.detail).toContain('missing-prompt');
+    expect(check.detail).not.toContain('not-a-definition.txt');
+    expect(report.ok).toBe(false);
+  });
+
+  it('reports a broken skill of the repository', async () => {
+    const { runner } = fakeRunner();
+    const worktree = await mkdtemp(path.join(os.tmpdir(), 'ten-x-chat-doctor-repo-'));
+    await mkdir(path.join(worktree, '.git'), { recursive: true });
+    await mkdir(path.join(worktree, '.agents', 'skills', 'broken'), { recursive: true });
+    await writeFile(
+      path.join(worktree, '.agents', 'skills', 'broken', 'SKILL.md'),
+      '# no frontmatter\n',
+    );
+
+    const report = await runDoctor({ runner, chatgptTokenPath: tokenPath, cwd: worktree });
+
+    const check = checkOf(report, 'project-skills');
+    expect(check.status).toBe('malformed');
+    expect(check.detail).toContain('SKILL.md');
+    expect(report.ok).toBe(false);
   });
 
   it('never sends a prompt and never touches a notebook', async () => {

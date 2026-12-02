@@ -1,3 +1,6 @@
+import { mkdirSync, mkdtempSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
 import { describe, expect, it } from 'vitest';
 import { loadReviewCatalog } from '../src/pipeline/catalog.js';
 import { buildDefinitionSnapshot } from '../src/pipeline/snapshot.js';
@@ -50,5 +53,32 @@ describe('the snapshot of the configuration of a run', () => {
     expect(snapshot.coverage).not.toBe(profile?.coverage);
     expect(snapshot.coverage.roles).not.toBe(profile?.coverage.roles);
     expect(snapshot.coverage.roles).toEqual(profile?.coverage.roles);
+  });
+
+  it('carries the layer of the repository when it was read', () => {
+    const home = mkdtempSync(path.join(tmpdir(), '10x-chat-snapshot-'));
+    const worktree = mkdtempSync(path.join(tmpdir(), '10x-chat-snapshot-repo-'));
+    mkdirSync(path.join(worktree, '.git'));
+    const directory = path.join(worktree, '.agents', '10x-chat', 'review', 'prompts');
+    mkdirSync(directory, { recursive: true });
+    writeFileSync(
+      path.join(directory, 'security.yaml'),
+      'version: 1\nid: security\nstage: correctness\ninstructions: From the repository.\n',
+    );
+
+    const catalog = loadReviewCatalog({ home, cwd: worktree, includeProject: true });
+    const snapshot = buildDefinitionSnapshot(catalog, 'standard');
+
+    // The snapshot says what the layer of the repository did — a run that
+    // reads the report knows it.
+    expect(snapshot.project?.root).toBe(worktree);
+    expect(snapshot.project?.added).toEqual([{ id: 'security', kind: 'prompts' }]);
+    expect(Object.isFrozen(snapshot.project)).toBe(true);
+  });
+
+  it('carries no layer of the repository when it was not read', () => {
+    const catalog = loadReviewCatalog({ includeUser: false });
+    const snapshot = buildDefinitionSnapshot(catalog, 'standard');
+    expect(snapshot.project).toBeUndefined();
   });
 });

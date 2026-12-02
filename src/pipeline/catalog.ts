@@ -22,31 +22,38 @@
  * belong to the application and live in `prompts.ts`.
  */
 
-import {
-  closeSync,
-  constants as fsConstants,
-  fstatSync,
-  lstatSync,
-  openSync,
-  readdirSync,
-  readSync,
-  realpathSync,
-  type Stats,
-  statSync,
-} from 'node:fs';
+import { lstatSync, readdirSync, readSync, realpathSync, type Stats } from 'node:fs';
 import { createRequire } from 'node:module';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { TextDecoder } from 'node:util';
 import type { z } from 'zod';
-import { getAppDir, getReviewProfilesDir, getReviewPromptsDir } from '../paths.js';
+import {
+  checkContainedDirectory,
+  checkTrustedRoot,
+  readTrustedText,
+  TrustedFileError,
+} from '../core/trusted-files.js';
+import {
+  findWorktreeRoot,
+  getAppDir,
+  getProjectAgentsDir,
+  getProjectReviewProfilesDir,
+  getProjectReviewPromptsDir,
+  getReviewProfilesDir,
+  getReviewPromptsDir,
+} from '../paths.js';
 import {
   type ConfigurableReviewStageId,
   isConfigurableStage,
   REVIEW_STAGE_IDS,
   type ReviewStageId,
 } from './prompts.js';
-import { BUILTIN_REVIEW_PROFILE_IDS, REVIEW_ROLES, type ReviewProfileCoverage } from './types.js';
+import {
+  BUILTIN_REVIEW_PROFILE_IDS,
+  REVIEW_ROLES,
+  type ReviewDefinitionLayer,
+  type ReviewProfileCoverage,
+} from './types.js';
 
 /**
  * The parser and the schema library are loaded when a catalog is read, not
@@ -85,9 +92,6 @@ const DEFINITION_VERSION = 1;
 /** The largest definition the loader reads — a prompt is text, not a payload. */
 const MAX_DEFINITION_BYTES = 256 * 1024;
 
-/** How much of a definition is read at once — the read is bounded, not the memory. */
-const READ_CHUNK_BYTES = 64 * 1024;
-
 /** The most aliases a document may expand — a billion laughs is not a config. */
 const MAX_ALIAS_COUNT = 100;
 
@@ -106,16 +110,36 @@ export class ReviewCatalogError extends Error {
   }
 }
 
+/**
+ * Where a definition comes from — the layer it was read in.
+ *
+ * The layers are ordered by precedence: the definition of the home wins over
+ * the packaged default, and it replaces it, id by id — it never merges them
+ * and never falls back silently. The layer of a repository is not a layer of
+ * precedence: it is read only when the caller asks for it, and it may only
+ * **add** definitions — it never replaces one of the trusted layers.
+ */
+export type ReviewCatalogLayer = 'packaged' | 'home' | 'project';
+
+/** The label of a layer — what the commands show. */
+export function layerLabel(layer: ReviewCatalogLayer): ReviewDefinitionLayer {
+  return layer === 'packaged' ? 'built-in' : layer === 'home' ? 'user' : 'project';
+}
+
 /** A prompt of the catalog — the configured instructions of a stage. */
 export interface ReviewPromptDefinition {
   /** The id of the prompt — unique in the catalog. */
   id: string;
+  /** The format version of the file the definition was read from. */
+  version: number;
   /** The stage the prompt belongs to. */
   stage: ReviewStageId;
   /** The instructions of the stage — the part a definition owns. */
   instructions: string;
   /** The file the definition was read from. */
   source: string;
+  /** The layer the definition was read in. */
+  layer: ReviewCatalogLayer;
   /** Whether the definition is a packaged one. */
   builtin: boolean;
 }
@@ -124,6 +148,8 @@ export interface ReviewPromptDefinition {
 export interface ReviewProfileDefinition {
   /** The id of the profile — unique in the catalog. */
   id: string;
+  /** The format version of the file the definition was read from. */
+  version: number;
   /** The one line that tells the reader what the profile is worth. */
   summary: string;
   /** What the profile runs and what its gate asks. */
@@ -132,6 +158,8 @@ export interface ReviewProfileDefinition {
   prompts: Partial<Record<ReviewStageId, string>>;
   /** The file the definition was read from. */
   source: string;
+  /** The layer the definition was read in. */
+  layer: ReviewCatalogLayer;
   /** Whether the definition is a packaged one. */
   builtin: boolean;
 }
@@ -152,6 +180,63 @@ export interface ReviewCatalog {
   readonly profiles: ReviewCatalogRecord<ReviewProfileDefinition>;
   /** The prompts of the catalog, by id. */
   readonly prompts: ReviewCatalogRecord<ReviewPromptDefinition>;
+  /**
+   * The layer of the repository — absent when it was not read.
+   *
+   * It is the provenance of the trust: a reader of the catalog knows that the
+   * definitions of a repository were read, where they came from, what they
+   * added and what they were not allowed to replace.
+   */
+  readonly project?: ReviewProjectProvenance;
+}
+
+/**
+ * A definition of a repository that was not allowed to enter the catalog.
+ *
+ * Two reasons exist, and they are not the same: the id belongs to a trusted
+ * layer, and the definition itself weakens what the application owns. Both are
+ * named, so a reader knows that the repository asked for it and what it got.
+ */
+export interface ReviewProjectRefusal {
+  /** The id the repository declared. */
+  readonly id: string;
+  /** The kind of the definition — a profile or a prompt. */
+  readonly kind: ReviewDefinitionKind;
+  /** The layer that owns the id — absent when the refusal is not about an id. */
+  readonly owner?: ReviewCatalogLayer;
+  /** Why the definition was not allowed in. */
+  readonly reason: string;
+}
+
+/**
+ * A definition the layer of a repository added.
+ *
+ * The kind is carried with the id: a profile and a prompt live in two
+ * namespaces, and a repository may add a profile and a prompt of the same id.
+ * A list of bare ids cannot say which is which.
+ */
+export interface ReviewProjectAddition {
+  /** The id the repository added. */
+  readonly id: string;
+  /** The kind of the definition — a profile or a prompt. */
+  readonly kind: ReviewDefinitionKind;
+}
+
+/**
+ * What the layer of a repository did.
+ *
+ * The layer of a repository is not trusted: it may **add** definitions, and it
+ * never replaces one. The ids it wanted to replace are named, so a reader
+ * knows that the repository ships a `correctness.yaml` and that it was
+ * refused — the built-in prompt is the one that runs.
+ */
+export interface ReviewProjectProvenance {
+  /** The worktree whose `.agents` directory was read. */
+  readonly root: string;
+  /** The definitions the repository added to the catalog. */
+  readonly added: readonly ReviewProjectAddition[];
+  /** The definitions the repository was not allowed to add. */
+  readonly refused: readonly ReviewProjectRefusal[];
 }
 
 /**
@@ -207,8 +292,11 @@ function definitionSchemas() {
       .min(1)
       .refine((text) => text.trim().length > 0, `${what} carry nothing but whitespace`);
 
+  // The version is a number here and not a literal: a file of a version this
+  // application does not read is refused with a message that names the
+  // version, and not with the message of a malformed document.
   const promptSchema = z.strictObject({
-    version: z.literal(DEFINITION_VERSION),
+    version: z.number().int(),
     id: idSchema,
     stage: z.enum(REVIEW_STAGE_IDS),
     instructions: textSchema('the instructions'),
@@ -226,7 +314,7 @@ function definitionSchemas() {
   });
 
   const profileSchema = z.strictObject({
-    version: z.literal(DEFINITION_VERSION),
+    version: z.number().int(),
     id: idSchema,
     summary: textSchema('the summary'),
     coverage: coverageSchema,
@@ -267,80 +355,97 @@ function isMissing(error: unknown): boolean {
 }
 
 /**
- * The home of the application, resolved — the root of the definitions of the
- * user.
+ * The directory of the definitions of a layer, checked against its root.
  *
- * The home itself may be reached through a link: a user may keep the data of
- * the application anywhere, and the link is the way they say so. The home is
- * therefore resolved, and the resolved home is the root the definitions are
- * compared with. A home that does not exist has no definitions.
+ * The root of a layer is the boundary of the trust: the definitions of the
+ * user live in the home of the application or nowhere, and the definitions of
+ * a repository live under its `.agents` directory or nowhere. The check is
+ * done on every directory between the two — the `review` directory and the
+ * `profiles` or `prompts` directory — because a link in the middle moves the
+ * definitions out of the root while every path of them still looks ordinary.
+ * A `review` that points elsewhere is refused the way a `profiles` that points
+ * elsewhere is refused.
+ *
+ * A directory that does not exist is not a mistake: the user has no
+ * definition yet.
  */
-function resolvedHome(home: string): string | undefined {
-  try {
-    return realpathSync(home);
-  } catch (error) {
-    if (isMissing(error)) return undefined;
-    throw new ReviewCatalogError(`cannot be read — ${message(error)}`, home);
+function containedDirectory(root: string, dir: string, boundary: string): string | undefined {
+  const check = checkContainedDirectory(root, dir);
+  if (check.ok) return check.path;
+  const problem = check.problem;
+  switch (problem.kind) {
+    case 'missing':
+      return undefined;
+    case 'link':
+      throw new ReviewCatalogError(
+        `is a symbolic link — a definition directory may not point outside of ${boundary}`,
+        problem.path,
+      );
+    case 'not-a-directory':
+      throw new ReviewCatalogError('is not a directory', problem.path);
+    case 'outside-the-root':
+      throw new ReviewCatalogError(`is not inside of ${boundary}`, problem.path);
+    case 'outside':
+      throw new ReviewCatalogError(`points outside of ${boundary}`, problem.path);
+    case 'unreadable':
+      throw new ReviewCatalogError(
+        `cannot be read — ${problem.message ?? 'unknown reason'}`,
+        problem.path,
+      );
   }
 }
 
 /**
  * The directory of the definitions of the user, checked against the home.
  *
- * The home of the application is the boundary of the trust: the definitions
- * of the user live in it or nowhere. The check is done on every directory
- * between the two — the `review` directory and the `profiles` or `prompts`
- * directory — because a link in the middle moves the definitions out of the
- * home while every path of them still looks ordinary. A `review` that points
- * elsewhere is refused the way a `profiles` that points elsewhere is
- * refused.
- *
- * A directory that does not exist is not a mistake: the user has no
- * definition yet.
+ * The home of the application is the boundary of the trust, and the check is
+ * the one of every layer.
  */
 function userDefinitionDir(home: string, dir: string): string | undefined {
-  const root = resolvedHome(home);
-  if (root === undefined) return undefined;
+  return containedDirectory(home, dir, 'the home of the application');
+}
 
-  const relative = path.relative(home, dir);
-  if (!relative || relative.startsWith('..')) {
-    throw new ReviewCatalogError('is not inside of the home of the application', dir);
-  }
-
-  let current = home;
-  for (const part of relative.split(path.sep)) {
-    current = path.join(current, part);
-    let stat: Stats;
-    try {
-      stat = lstatSync(current);
-    } catch (error) {
-      if (isMissing(error)) return undefined;
-      throw new ReviewCatalogError(`cannot be read — ${message(error)}`, current);
-    }
-    if (stat.isSymbolicLink()) {
+/**
+ * The `.agents` directory of a repository — the root of its project assets.
+ *
+ * The directory itself may not be a link: a link would move the assets of the
+ * repository out of it, and the boundary the loader holds would be a fiction.
+ * The directory that holds it may be reached through a link — the checkout of
+ * the user is theirs — and the assets are compared with its resolved target.
+ */
+function projectAgentsDir(worktree: string): string | undefined {
+  const agents = getProjectAgentsDir(worktree);
+  const check = checkTrustedRoot(worktree, agents);
+  if (check.ok) return check.path;
+  const problem = check.problem;
+  switch (problem.kind) {
+    case 'missing':
+      return undefined;
+    case 'link':
       throw new ReviewCatalogError(
-        'is a symbolic link — a definition directory may not point outside of the home of the application',
-        current,
+        'is a symbolic link — the assets of a repository may not point outside of it',
+        problem.path,
       );
-    }
-    if (!stat.isDirectory()) {
-      throw new ReviewCatalogError('is not a directory', current);
-    }
+    case 'not-a-directory':
+      throw new ReviewCatalogError('is not a directory', problem.path);
+    case 'outside':
+      throw new ReviewCatalogError('points outside of the repository', problem.path);
+    case 'outside-the-root':
+      throw new ReviewCatalogError('is not inside of the repository', problem.path);
+    case 'unreadable':
+      throw new ReviewCatalogError(
+        `cannot be read — ${problem.message ?? 'unknown reason'}`,
+        problem.path,
+      );
   }
+}
 
-  // The check above is on the path; this one is on the target of the path.
-  // A directory that was replaced by a link between the two checks resolves
-  // outside of the home, and it is refused here.
-  let resolved: string;
-  try {
-    resolved = realpathSync(current);
-  } catch (error) {
-    throw new ReviewCatalogError(`cannot be read — ${message(error)}`, current);
-  }
-  if (!resolved.startsWith(root + path.sep)) {
-    throw new ReviewCatalogError('points outside of the home of the application', current);
-  }
-  return current;
+/**
+ * The directory of the definitions of a repository, checked against its
+ * `.agents` directory.
+ */
+function projectDefinitionDir(agents: string, dir: string): string | undefined {
+  return containedDirectory(agents, dir, 'the .agents directory of the repository');
 }
 
 /** A definition file and the identity it had when the loader found it. */
@@ -370,11 +475,19 @@ const readFileChunk: DefinitionChunkReader = (handle, buffer) =>
  * The definition files of a directory.
  *
  * A directory that does not exist is an empty catalog — the user has no
- * definition yet, and that is not a mistake. Everything else is a mistake:
- * a file that is not a definition, a name that is not an id, a link that
- * points outside of the directory.
+ * definition yet, and that is not a mistake. A file that is **not** a
+ * definition is not a mistake either: the notes, the backups and the tools of
+ * the user live in the same directory, and the loader looks away from them.
+ *
+ * The names that claim an id are checked, and they are checked strictly: a
+ * name that is not an id, a link, a directory and anything that is not a
+ * regular file are mistakes of the directory.
  */
-function definitionFiles(dir: string, required: boolean): DefinitionFile[] {
+function definitionFiles(
+  dir: string,
+  required: boolean,
+  problems?: ReviewCatalogError[],
+): DefinitionFile[] {
   // The directory itself may not be a link. A link would make the trusted
   // root a directory outside of the home of the application, and the boundary
   // the loader holds would be a fiction: the files of the user would live
@@ -442,53 +555,58 @@ function definitionFiles(dir: string, required: boolean): DefinitionFile[] {
     if (entry.startsWith('.')) continue;
     const file = path.join(dir, entry);
     const extension = path.extname(entry).toLowerCase();
-    if (extension !== '.yaml' && extension !== '.yml') {
-      throw new ReviewCatalogError('is not a review definition (only .yaml and .yml are)', file);
-    }
+    // A file that is not a definition is not a problem of the directory: the
+    // user keeps his notes and his backups next to the definitions, and the
+    // reset leaves them alone. Only the names that claim an id are read, and
+    // they are read strictly.
+    if (extension !== '.yaml' && extension !== '.yml') continue;
     const stem = entry.slice(0, entry.length - extension.length);
     if (!ID_PATTERN.test(stem)) {
-      throw new ReviewCatalogError(`has the name "${stem}", which is not a valid id`, file);
+      fail(
+        problems,
+        new ReviewCatalogError(`has the name "${stem}", which is not a valid id`, file),
+      );
+      continue;
     }
-    let resolved: string;
-    try {
-      resolved = realpathSync(file);
-    } catch (error) {
-      throw new ReviewCatalogError(`cannot be read — ${message(error)}`, file);
-    }
-    if (!resolved.startsWith(root + path.sep)) {
-      throw new ReviewCatalogError('points outside of its directory', file);
-    }
+    // The entry itself is checked, not its target: a link that points to a
+    // file of the same directory looks ordinary to a resolver, and the file
+    // that would be read is not the file that was found. Every link is
+    // refused — the one that points outside of the directory says where it
+    // points, the one that points inside says that it is a link.
     let stat: Stats;
     try {
-      stat = statSync(resolved);
+      stat = lstatSync(file);
     } catch (error) {
-      throw new ReviewCatalogError(`cannot be read — ${message(error)}`, file);
+      fail(problems, new ReviewCatalogError(`cannot be read — ${message(error)}`, file));
+      continue;
+    }
+    if (stat.isSymbolicLink()) {
+      let resolved: string | undefined;
+      try {
+        resolved = realpathSync(file);
+      } catch {
+        resolved = undefined;
+      }
+      if (resolved !== undefined && !resolved.startsWith(root + path.sep)) {
+        fail(problems, new ReviewCatalogError('points outside of its directory', file));
+      } else {
+        fail(
+          problems,
+          new ReviewCatalogError(
+            'is a symbolic link — a definition may not be a link, not even inside of its directory',
+            file,
+          ),
+        );
+      }
+      continue;
     }
     if (!stat.isFile()) {
-      throw new ReviewCatalogError('is not a regular file', file);
+      fail(problems, new ReviewCatalogError('is not a regular file', file));
+      continue;
     }
     files.push({ path: file, dev: stat.dev, ino: stat.ino });
   }
   return files;
-}
-
-/** The bytes of nothing — the last call of the decoder. */
-const EMPTY = Buffer.alloc(0);
-
-/**
- * Decode a chunk of the bytes of a definition.
- *
- * A definition is UTF-8, and a byte that is not is a broken file, not a
- * character: the loader refuses it by name instead of quietly replacing it
- * with a mark that nobody wrote. The decoder is strict, and it keeps the
- * tail of a character that a chunk split in two.
- */
-function decode(decoder: TextDecoder, chunk: Buffer, streaming: boolean, file: string): string {
-  try {
-    return decoder.decode(chunk, { stream: streaming });
-  } catch (error) {
-    throw new ReviewCatalogError(`is not valid UTF-8 — ${message(error)}`, file);
-  }
 }
 
 /**
@@ -504,61 +622,20 @@ function decode(decoder: TextDecoder, chunk: Buffer, streaming: boolean, file: s
  * is refused by name instead of being replaced with a mark that nobody wrote.
  */
 function readDefinition(file: DefinitionFile, readChunk: DefinitionChunkReader): string {
-  let handle: number;
   try {
-    handle = openSync(file.path, fsConstants.O_RDONLY);
+    return readTrustedText(file.path, MAX_DEFINITION_BYTES, {
+      expected: file,
+      readChunk,
+      // The file is opened without following a link: a definition that was
+      // replaced by a link between the check and the open is refused by name
+      // instead of being read.
+      noFollow: true,
+    });
   } catch (error) {
-    throw new ReviewCatalogError(`cannot be read — ${message(error)}`, file.path);
-  }
-  try {
-    const stat = fstatSync(handle);
-    if (!stat.isFile()) {
-      throw new ReviewCatalogError('is not a regular file', file.path);
+    if (error instanceof TrustedFileError) {
+      throw new ReviewCatalogError(error.reason, file.path);
     }
-    if (stat.dev !== file.dev || stat.ino !== file.ino) {
-      throw new ReviewCatalogError('was replaced while it was being read', file.path);
-    }
-    if (stat.size > MAX_DEFINITION_BYTES) {
-      throw new ReviewCatalogError(
-        `is larger than the limit of ${MAX_DEFINITION_BYTES} bytes`,
-        file.path,
-      );
-    }
-    // The bytes are decoded as they come, and never collected: the loader
-    // holds one chunk of them at a time. The decoder keeps the bytes of a
-    // character that a chunk split in two, so a multibyte character is
-    // decoded whole.
-    const decoder = new TextDecoder('utf-8', { fatal: true });
-    let text = '';
-    let total = 0;
-    const buffer = Buffer.allocUnsafe(READ_CHUNK_BYTES);
-    while (true) {
-      // Never read past the limit: the file may have grown since it was
-      // measured, and the loader must not hold more than it promises.
-      const wanted = Math.min(buffer.length, MAX_DEFINITION_BYTES + 1 - total);
-      if (wanted <= 0) {
-        throw new ReviewCatalogError(
-          `is larger than the limit of ${MAX_DEFINITION_BYTES} bytes`,
-          file.path,
-        );
-      }
-      const read = readChunk(
-        handle,
-        wanted === buffer.length ? buffer : buffer.subarray(0, wanted),
-      );
-      if (read <= 0) break;
-      total += read;
-      if (total > MAX_DEFINITION_BYTES) {
-        throw new ReviewCatalogError(
-          `is larger than the limit of ${MAX_DEFINITION_BYTES} bytes`,
-          file.path,
-        );
-      }
-      text += decode(decoder, buffer.subarray(0, read), true, file.path);
-    }
-    return text + decode(decoder, EMPTY, false, file.path);
-  } finally {
-    closeSync(handle);
+    throw error;
   }
 }
 
@@ -620,6 +697,21 @@ function validate<T extends z.ZodType>(schema: T, value: unknown, file: string):
   throw new ReviewCatalogError(`does not match the schema — ${issues.join('; ')}`, file);
 }
 
+/**
+ * The format version of a definition.
+ *
+ * A file of a version this application does not read is refused by its
+ * version: the reader is told which format the file carries and which one is
+ * read, and not only that the document does not match a schema.
+ */
+function checkFormatVersion(version: number, file: string): void {
+  if (version === DEFINITION_VERSION) return;
+  throw new ReviewCatalogError(
+    `carries the format version ${version}, which this version of the application does not read — the format version is ${DEFINITION_VERSION}`,
+    file,
+  );
+}
+
 /** The id a file is named after — the name of the file is the id of the definition. */
 function expectedId(file: string): string {
   return path.basename(file, path.extname(file));
@@ -647,19 +739,20 @@ function claimer(claims: Claims): (id: string, source: string) => void {
 }
 
 /**
- * The ids that more than one file declares.
+ * The ids that more than one file of a layer declares.
  *
- * An id that two files claim is ambiguous: the catalog cannot say which of
- * them the user meant, and a definition that runs one of them runs a
- * configuration nobody wrote. The ids of the application are reserved: a file
- * of the user that carries one of them is a collision with a definition that
- * exists and not an ambiguity — the definition of the application keeps the
- * id, and the file of the user is refused.
+ * An id that two files of the same layer claim is ambiguous: the catalog
+ * cannot say which of them the user meant, and a definition that runs one of
+ * them runs a configuration nobody wrote. The layer above is not ambiguous:
+ * a definition of the home replaces the packaged one of the same id. The
+ * layer of a repository is the exception: it may not replace a trusted
+ * definition at all, and the ambiguity of two files of the repository never
+ * touches the ids the trusted layers own.
  */
-function ambiguousIds(claims: Claims, builtin: ReadonlySet<string>): Set<string> {
+function ambiguousIds(claims: Claims): Set<string> {
   const ambiguous = new Set<string>();
   for (const [id, sources] of claims) {
-    if (sources.length > 1 && !builtin.has(id)) ambiguous.add(id);
+    if (sources.length > 1) ambiguous.add(id);
   }
   return ambiguous;
 }
@@ -711,6 +804,33 @@ export interface LoadReviewCatalogOptions {
    * user, and a broken file of the user must not break it.
    */
   includeUser?: boolean;
+  /**
+   * Whether the definitions of the repository are read.
+   *
+   * They are the definitions under the `.agents` directory of the worktree
+   * the process runs in. They are **not** read by default: a repository is
+   * not the user, and the code that is reviewed must not be able to change
+   * the instructions of the reviewers or the gate of the verdict. The
+   * caller asks for them explicitly — the `--project-config` option of the
+   * command line — and the layer adds definitions to the catalog, it never
+   * replaces one.
+   */
+  includeProject?: boolean;
+  /**
+   * The working directory the repository is looked for in.
+   *
+   * It defaults to the working directory of the process, and the lookup walks
+   * up from it: the root of the worktree is found from a nested directory as
+   * well.
+   */
+  cwd?: string;
+  /**
+   * The root of the worktree — where the `.agents` directory is.
+   *
+   * It is the seam of the test: a caller that names the root reads the
+   * definitions of that repository and not the one of the machine.
+   */
+  projectRoot?: string;
   /**
    * How the bytes of a definition are read.
    *
@@ -776,7 +896,10 @@ function filesOf(
   problems?: ReviewCatalogError[],
 ): DefinitionFile[] {
   try {
-    return definitionFiles(dir, required);
+    // The problems of the files of the directory are collected and not thrown:
+    // a directory that holds two broken definitions has two mistakes, and the
+    // doctor names both of them.
+    return definitionFiles(dir, required, problems);
   } catch (error) {
     if (!problems) throw error;
     fail(problems, error);
@@ -784,7 +907,12 @@ function filesOf(
   }
 }
 
-/** A definition that carries an id another definition already carries. */
+/**
+ * A definition that carries an id another definition already carries.
+ *
+ * The packaged layer uses it: two packaged files of one id are a broken
+ * installation, and the load refuses it.
+ */
 function addDefinition<T extends { id: string; source: string }>(
   map: Map<string, T>,
   definition: T,
@@ -811,15 +939,17 @@ function addDefinition<T extends { id: string; source: string }>(
  */
 function readPrompt(
   file: DefinitionFile,
-  builtin: boolean,
+  layer: ReviewCatalogLayer,
   readChunk: DefinitionChunkReader,
   claim?: (id: string, source: string) => void,
 ): ReviewPromptDefinition {
   const parsed = validate(schemas().promptSchema, parseDefinition(file, readChunk), file.path);
   // The id is claimed as soon as the document is understood: a file that is
-  // refused after this — a name that does not match the id, a stage the
-  // application owns — still declares the id it carries.
+  // refused after this — a format version this application does not read, a
+  // name that does not match the id, a stage the application owns — still
+  // declares the id it carries.
   claim?.(parsed.id, file.path);
+  checkFormatVersion(parsed.version, file.path);
   if (!isConfigurableStage(parsed.stage)) {
     throw new ReviewCatalogError(
       `names the stage "${parsed.stage}", which the application owns — that stage takes no prompt of its own`,
@@ -828,10 +958,12 @@ function readPrompt(
   }
   const prompt: ReviewPromptDefinition = {
     id: parsed.id,
+    version: parsed.version,
     stage: parsed.stage,
     instructions: parsed.instructions,
     source: file.path,
-    builtin,
+    layer,
+    builtin: layer === 'packaged',
   };
   if (prompt.id !== expectedId(file.path)) {
     throw new ReviewCatalogError(
@@ -845,19 +977,22 @@ function readPrompt(
 /** A profile definition, read from a file. */
 function readProfile(
   file: DefinitionFile,
-  builtin: boolean,
+  layer: ReviewCatalogLayer,
   readChunk: DefinitionChunkReader,
   claim?: (id: string, source: string) => void,
 ): ReviewProfileDefinition {
   const parsed = validate(schemas().profileSchema, parseDefinition(file, readChunk), file.path);
   claim?.(parsed.id, file.path);
+  checkFormatVersion(parsed.version, file.path);
   const profile: ReviewProfileDefinition = {
     id: parsed.id,
+    version: parsed.version,
     summary: parsed.summary,
     coverage: parsed.coverage as ReviewProfileCoverage,
     prompts: parsed.prompts as Partial<Record<ReviewStageId, string>>,
     source: file.path,
-    builtin,
+    layer,
+    builtin: layer === 'packaged',
   };
   if (profile.id !== expectedId(file.path)) {
     throw new ReviewCatalogError(
@@ -869,11 +1004,186 @@ function readProfile(
 }
 
 /**
+ * How a layer enters the catalog.
+ *
+ * - `replace` — a **trusted** layer: a definition of the layer replaces the one
+ *   of the layers below it, id by id, and a file that cannot be read shadows
+ *   the id it is named after — the catalog never falls back to the definition
+ *   of a lower layer silently.
+ * - `add-only` — the layer of a **repository**: a definition may only be
+ *   added, never replace one of a trusted layer, and a file that cannot be
+ *   read is a problem of the repository and not of the catalog.
+ */
+type LayerPolicy = 'replace' | 'add-only';
+
+/** What one layer of one namespace is loaded with. */
+interface LayerLoad<T> {
+  /** The files of the layer. */
+  readonly files: readonly DefinitionFile[];
+  /** How a file is read — the definition it carries. */
+  readonly read: (file: DefinitionFile, claim: (id: string, source: string) => void) => T;
+  /** The catalog of the namespace. */
+  readonly map: Map<string, T>;
+  /** The namespace of the layer — the kind of the definitions it holds. */
+  readonly kind: ReviewDefinitionKind;
+  /** The policy of the layer. */
+  readonly policy: LayerPolicy;
+  /**
+   * The ids the trusted layers own in this namespace.
+   *
+   * The policy `add-only` needs it, and it is **per namespace**: a profile and
+   * a prompt live in two namespaces, and the id of a profile of the home never
+   * makes two prompts of a repository ambiguous.
+   *
+   * The set holds the ids the trusted layers **claim**, not the ids they
+   * define: a file that could not be read still owns the id it is named after,
+   * and a repository may not take it over — otherwise a broken override of the
+   * user would hand the id to the repository.
+   */
+  readonly trusted?: ReadonlyMap<string, ReviewCatalogLayer>;
+  /** The ids that could not be read — the policy `replace` shadows them. */
+  readonly invalid?: Set<string>;
+  /** The ids that more than one file of the layer declares. */
+  readonly ambiguous: Set<string>;
+  /** The layer — the owner of the ids it claims. */
+  readonly layer: ReviewCatalogLayer;
+  /**
+   * The ids the layer claims — per namespace, valid or not.
+   *
+   * A file claims its id by its name as soon as it is seen, and the id of its
+   * document as soon as the document is understood: a file that is refused
+   * after that still declares the id it carries.
+   */
+  readonly claimed?: Map<string, ReviewCatalogLayer>;
+  /** Where the problems of the layer are collected — without them it throws. */
+  readonly problems: ReviewCatalogError[] | undefined;
+  /** The definitions the layer added — the policy `add-only` records them. */
+  readonly added?: ReviewProjectAddition[];
+  /** The definitions the layer was not allowed to add. */
+  readonly refused?: ReviewProjectRefusal[];
+}
+
+/**
+ * The definitions of one layer of one namespace.
+ *
+ * One mechanism for both policies: a trusted layer replaces the definitions
+ * below it, the layer of a repository only adds them, and the difference is
+ * the policy and the ids of the trusted layers — never two loaders that drift
+ * apart.
+ */
+function loadLayer<T extends { id: string; source: string; layer: ReviewCatalogLayer }>(
+  options: LayerLoad<T>,
+): void {
+  const claims: Claims = new Map();
+  const record = claimer(claims);
+  // The id of a document is claimed as soon as the document is understood, and
+  // the id of a file is claimed by its name as soon as the file is seen: a file
+  // that cannot be read still owns the id it is named after.
+  const claim = (id: string, source: string): void => {
+    record(id, source);
+    options.claimed?.set(id, options.layer);
+  };
+  for (const file of options.files) {
+    options.claimed?.set(expectedId(file.path), options.layer);
+    let definition: T;
+    try {
+      definition = options.read(file, claim);
+    } catch (error) {
+      fail(options.problems, error);
+      if (options.policy === 'replace') {
+        // A broken file of a trusted layer shadows the id it is named after.
+        const id = expectedId(file.path);
+        options.invalid?.add(id);
+        options.map.delete(id);
+      }
+      // A broken file of the repository is a problem of the repository: the
+      // definitions of the trusted layers stay where they are.
+      continue;
+    }
+    if (options.policy === 'add-only') {
+      const owner = options.trusted?.get(definition.id);
+      const refusal = projectRefusal(
+        options.kind,
+        definition,
+        owner,
+        options.map.has(definition.id),
+      );
+      if (refusal) {
+        fail(options.problems, new ReviewCatalogError(refusal.reason, file.path));
+        options.refused?.push(refusal);
+        continue;
+      }
+    }
+    options.map.set(definition.id, deepFreeze(definition));
+    options.added?.push({ id: definition.id, kind: options.kind });
+  }
+  // Two files of one layer that declare the same id are ambiguous: the layer
+  // cannot say which of them was meant, and the id leaves the catalog. The
+  // trusted definitions of the namespace are not touched — an id they own was
+  // refused above and never entered the map.
+  const ids =
+    options.policy === 'add-only'
+      ? new Set([...ambiguousIds(claims)].filter((id) => !options.trusted?.has(id)))
+      : ambiguousIds(claims);
+  for (const id of ids) options.ambiguous.add(id);
+  dropAmbiguous(options.map, claims, ids, options.problems);
+}
+
+/**
+ * Why the layer of a repository may not add this definition — or nothing.
+ *
+ * Two reasons, and they are not the same: the id belongs to a trusted layer,
+ * and the definition itself weakens what the application owns.
+ *
+ * The owner of the id is the layer that **claims** it: a definition of the
+ * home that could not be read owns its id all the same, and a repository may
+ * not take it over — otherwise a broken override would hand the id of the
+ * user to the repository.
+ */
+function projectRefusal(
+  kind: ReviewDefinitionKind,
+  definition: { id: string; coverage?: ReviewProfileCoverage },
+  owner: ReviewCatalogLayer | undefined,
+  defined: boolean,
+): ReviewProjectRefusal | undefined {
+  if (owner) {
+    return {
+      id: definition.id,
+      kind,
+      owner,
+      reason: defined
+        ? `has the id "${definition.id}", which is already defined by the ${layerLabel(owner)} layer — a repository may not replace a definition`
+        : `has the id "${definition.id}", which the ${layerLabel(owner)} layer claims — a repository may not replace a definition`,
+    };
+  }
+  const coverage = definition.coverage;
+  if (!coverage) return undefined;
+  if (!coverage.verification) {
+    return {
+      id: definition.id,
+      kind,
+      reason:
+        'disables the verification — the verification of the findings belongs to the application, and a repository may not turn it off',
+    };
+  }
+  if (!coverage.assessment) {
+    return {
+      id: definition.id,
+      kind,
+      reason:
+        'disables the advisory assessment — the assessment belongs to the application, and a repository may not turn it off',
+    };
+  }
+  return undefined;
+}
+
+/**
  * Load the catalog of the review definitions.
  *
- * The packaged definitions are loaded first: their ids are reserved, and a
- * definition of the user that carries one of them is a collision and not an
- * override — the error names both files.
+ * The catalog has three layers, from the lowest to the highest precedence:
+ * the packaged defaults, the definitions of the home of the application and
+ * the definitions of the repository the process runs in. A layer replaces the
+ * definitions of the layers below it, id by id.
  */
 export function loadReviewCatalog(options: LoadReviewCatalogOptions = {}): ReviewCatalog {
   const problems = options.errors;
@@ -884,26 +1194,32 @@ export function loadReviewCatalog(options: LoadReviewCatalogOptions = {}): Revie
   // that could not be read is found by the name of its file in the problems of
   // the catalog.
   const invalidPrompts = new Set<string>();
-  // The ids every file claims: a file that is refused still claims the id it
-  // declares, and an id that two files claim is ambiguous.
-  const profileClaims: Claims = new Map();
-  const promptClaims: Claims = new Map();
-  const claimProfile = claimer(profileClaims);
-  const claimPrompt = claimer(promptClaims);
+  // The ids that more than one file of a layer declares: a profile that names
+  // one of them is told that the prompt is ambiguous and not that it is gone.
+  const ambiguousPrompts = new Set<string>();
+  // The ids the **trusted** layers claim — per namespace, and apart from the
+  // definitions they hold: a file that could not be read claims its id all the
+  // same, and a repository may not take it over.
+  const claimedProfiles = new Map<string, ReviewCatalogLayer>();
+  const claimedPrompts = new Map<string, ReviewCatalogLayer>();
+  // The layer of the repository — it is absent when it was not read.
+  let project: ReviewProjectProvenance | undefined;
   const readChunk = options.readChunk ?? readFileChunk;
 
   // The packaged definitions are the ones every review uses: a broken one is a
   // broken installation, and it is not tolerated like a broken file of the
   // user. The directory of the application is read or the load refuses.
   for (const file of filesOf(path.join(builtinDir(), 'prompts'), true)) {
-    addDefinition(prompts, readPrompt(file, true, readChunk, claimPrompt));
+    const prompt = readPrompt(file, 'packaged', readChunk);
+    addDefinition(prompts, prompt);
+    claimedPrompts.set(prompt.id, 'packaged');
   }
-  const builtinPromptIds = new Set(prompts.keys());
 
   for (const file of filesOf(path.join(builtinDir(), 'profiles'), true)) {
-    addDefinition(profiles, readProfile(file, true, readChunk, claimProfile));
+    const profile = readProfile(file, 'packaged', readChunk);
+    addDefinition(profiles, profile);
+    claimedProfiles.set(profile.id, 'packaged');
   }
-  const builtinProfileIds = new Set(profiles.keys());
 
   // The built-in ids are reserved: the profiles of the application are exactly
   // the ones the type of a profile names, and a missing one is a broken
@@ -933,35 +1249,107 @@ export function loadReviewCatalog(options: LoadReviewCatalogOptions = {}): Revie
     // The files are found first, and read afterwards: the identity of a file
     // is the identity it had when it was found.
     options.beforeRead?.();
-    for (const file of profileFiles) {
-      try {
-        addDefinition(profiles, readProfile(file, false, readChunk, claimProfile));
-      } catch (error) {
-        fail(problems, error);
-      }
-    }
-    for (const file of promptFiles) {
-      try {
-        addDefinition(prompts, readPrompt(file, false, readChunk, claimPrompt));
-      } catch (error) {
-        fail(problems, error);
-        invalidPrompts.add(expectedId(file.path));
-      }
+    loadLayer({
+      files: profileFiles,
+      read: (file, claim) => readProfile(file, 'home', readChunk, claim),
+      map: profiles,
+      kind: 'profiles',
+      policy: 'replace',
+      ambiguous: new Set(),
+      layer: 'home',
+      claimed: claimedProfiles,
+      problems,
+    });
+    loadLayer({
+      files: promptFiles,
+      read: (file, claim) => readPrompt(file, 'home', readChunk, claim),
+      map: prompts,
+      kind: 'prompts',
+      policy: 'replace',
+      invalid: invalidPrompts,
+      ambiguous: ambiguousPrompts,
+      layer: 'home',
+      claimed: claimedPrompts,
+      problems,
+    });
+  }
+
+  if (options.includeProject === true) {
+    // The definitions of the repository live under its `.agents` directory.
+    // A directory that is not inside a worktree has no project definitions,
+    // and that is not a mistake.
+    //
+    // The layer is read only when the caller asks for it: a repository is not
+    // the user, and the code that is reviewed must not be able to change the
+    // instructions of the reviewers. The layer adds definitions and never
+    // replaces one — the ids the trusted layers own stay theirs.
+    const worktree = options.projectRoot ?? findWorktreeRoot(options.cwd ?? process.cwd());
+    if (worktree) {
+      const agents = projectDirectory(worktree, problems);
+      const profilesDir = agents
+        ? projectDirectoryOf(agents, getProjectReviewProfilesDir(worktree), problems)
+        : undefined;
+      const promptsDir = agents
+        ? projectDirectoryOf(agents, getProjectReviewPromptsDir(worktree), problems)
+        : undefined;
+      const profileFiles = profilesDir ? filesOf(profilesDir, false, problems) : [];
+      const promptFiles = promptsDir ? filesOf(promptsDir, false, problems) : [];
+      options.beforeRead?.();
+      // The ids the trusted layers own — **per namespace** and by the claim,
+      // not by the definition: a profile and a prompt live in two namespaces,
+      // and an id that a broken or an ambiguous file of the home owns stays
+      // the id of the home — a repository may not take it over.
+      const trustedProfiles = new Map(claimedProfiles);
+      const trustedPrompts = new Map(claimedPrompts);
+      const added: ReviewProjectAddition[] = [];
+      const refused: ReviewProjectRefusal[] = [];
+      loadLayer({
+        files: profileFiles,
+        read: (file, claim) => readProfile(file, 'project', readChunk, claim),
+        map: profiles,
+        kind: 'profiles',
+        policy: 'add-only',
+        trusted: trustedProfiles,
+        ambiguous: new Set(),
+        layer: 'project',
+        problems,
+        added,
+        refused,
+      });
+      loadLayer({
+        files: promptFiles,
+        read: (file, claim) => readPrompt(file, 'project', readChunk, claim),
+        map: prompts,
+        kind: 'prompts',
+        policy: 'add-only',
+        trusted: trustedPrompts,
+        ambiguous: ambiguousPrompts,
+        layer: 'project',
+        problems,
+        added,
+        refused,
+      });
+      project = {
+        root: worktree,
+        // An id that two files of the repository declared leaves the catalog —
+        // the addition of it is dropped with it.
+        added: added.filter((addition) =>
+          addition.kind === 'profiles' ? profiles.has(addition.id) : prompts.has(addition.id),
+        ),
+        refused,
+      };
     }
   }
 
-  // An id that more than one file declares is ambiguous: the catalog cannot
-  // say which of them the user meant. The definition of such an id leaves the
-  // catalog — a profile that refers to it is refused, and a run that asks for
-  // it is refused — while a definition that is broken and that nobody uses
-  // stays tolerated.
-  const ambiguousProfiles = ambiguousIds(profileClaims, builtinProfileIds);
-  const ambiguousPrompts = ambiguousIds(promptClaims, builtinPromptIds);
-  dropAmbiguous(profiles, profileClaims, ambiguousProfiles, problems);
-  dropAmbiguous(prompts, promptClaims, ambiguousPrompts, problems);
-
+  // The references between the definitions are resolved at the end: a profile
+  // may name a prompt of any layer, and a prompt of a layer that was replaced
+  // is not a prompt any more.
   resolveProfiles(profiles, prompts, problems, invalidPrompts, ambiguousPrompts);
-  return { profiles: recordOf(orderProfiles(profiles)), prompts: recordOf(prompts) };
+  return {
+    profiles: recordOf(orderProfiles(profiles)),
+    prompts: recordOf(prompts),
+    ...(project ? { project } : {}),
+  };
 }
 
 /**
@@ -978,6 +1366,39 @@ function userDirectory(
 ): string | undefined {
   try {
     return userDefinitionDir(home, dir);
+  } catch (error) {
+    if (!problems) throw error;
+    fail(problems, error);
+    return undefined;
+  }
+}
+
+/**
+ * The `.agents` directory of a repository — absent when it is broken.
+ */
+function projectDirectory(
+  worktree: string,
+  problems: ReviewCatalogError[] | undefined,
+): string | undefined {
+  try {
+    return projectAgentsDir(worktree);
+  } catch (error) {
+    if (!problems) throw error;
+    fail(problems, error);
+    return undefined;
+  }
+}
+
+/**
+ * The directory of the definitions of a repository — absent when it is broken.
+ */
+function projectDirectoryOf(
+  agents: string,
+  dir: string,
+  problems: ReviewCatalogError[] | undefined,
+): string | undefined {
+  try {
+    return projectDefinitionDir(agents, dir);
   } catch (error) {
     if (!problems) throw error;
     fail(problems, error);
@@ -1035,25 +1456,32 @@ function resolveProfiles(
   ambiguousPrompts?: Set<string>,
 ): void {
   for (const profile of profiles.values()) {
-    try {
-      resolveProfile(profile, prompts, invalidPrompts, ambiguousPrompts);
-    } catch (error) {
-      fail(problems, error);
-      // A profile whose references do not resolve is not a profile: it leaves
-      // the catalog, and the problem of it is reported. A catalog that holds
-      // it would hand a caller a definition that cannot run.
-      profiles.delete(profile.id);
-    }
+    // Every problem of the profile is collected: a user who fixed one mistake
+    // should not have to run the validator again to find the next one.
+    const errors = resolveProfile(profile, prompts, invalidPrompts, ambiguousPrompts);
+    if (errors.length === 0) continue;
+    if (!problems) throw errors[0];
+    for (const error of errors) problems.push(error);
+    // A profile whose references do not resolve is not a profile: it leaves
+    // the catalog, and the problem of it is reported. A catalog that holds
+    // it would hand a caller a definition that cannot run.
+    profiles.delete(profile.id);
   }
 }
 
-/** The references of one profile — every one of them, or none. */
+/**
+ * The references of one profile — every problem of them.
+ *
+ * The problems are collected and not thrown one by one: a definition with two
+ * broken references has two mistakes, and the doctor names both of them.
+ */
 function resolveProfile(
   profile: ReviewProfileDefinition,
   prompts: Map<string, ReviewPromptDefinition>,
   invalidPrompts?: Set<string>,
   ambiguousPrompts?: Set<string>,
-): void {
+): ReviewCatalogError[] {
+  const errors: ReviewCatalogError[] = [];
   // Every reference the profile declares must be sound — also the ones of a
   // stage the profile does not run. A broken reference is a mistake nobody
   // would see: the stage is not read, the profile passes the loader, and
@@ -1064,26 +1492,34 @@ function resolveProfile(
     // one of them asks the configuration to decide what the application
     // owns, and that is refused before anything is read.
     if (!isConfigurableStage(stage)) {
-      throw new ReviewCatalogError(
-        `names a prompt for the stage "${stage}", which the application owns — that stage takes no prompt of its own`,
-        profile.source,
+      errors.push(
+        new ReviewCatalogError(
+          `names a prompt for the stage "${stage}", which the application owns — that stage takes no prompt of its own`,
+          profile.source,
+        ),
       );
+      continue;
     }
     const prompt = prompts.get(promptId);
     if (!prompt) {
-      throw new ReviewCatalogError(
-        ambiguousPrompts?.has(promptId)
-          ? `refers to the prompt "${promptId}" of the stage "${stage}", and that prompt is declared by more than one file`
-          : invalidPrompts?.has(promptId)
-            ? `refers to the prompt "${promptId}" of the stage "${stage}", and that prompt could not be read`
-            : `refers to the prompt "${promptId}" of the stage "${stage}", and no such prompt is defined`,
-        profile.source,
+      errors.push(
+        new ReviewCatalogError(
+          ambiguousPrompts?.has(promptId)
+            ? `refers to the prompt "${promptId}" of the stage "${stage}", and that prompt is declared by more than one file`
+            : invalidPrompts?.has(promptId)
+              ? `refers to the prompt "${promptId}" of the stage "${stage}", and that prompt could not be read`
+              : `refers to the prompt "${promptId}" of the stage "${stage}", and no such prompt is defined`,
+          profile.source,
+        ),
       );
+      continue;
     }
     if (prompt.stage !== stage) {
-      throw new ReviewCatalogError(
-        `refers to the prompt "${promptId}" for the stage "${stage}", and that prompt belongs to the stage "${prompt.stage}"`,
-        profile.source,
+      errors.push(
+        new ReviewCatalogError(
+          `refers to the prompt "${promptId}" for the stage "${stage}", and that prompt belongs to the stage "${prompt.stage}"`,
+          profile.source,
+        ),
       );
     }
   }
@@ -1096,9 +1532,11 @@ function resolveProfile(
 
   for (const stage of stages) {
     if (!profile.prompts[stage]) {
-      throw new ReviewCatalogError(
-        `runs the stage "${stage}" and names no prompt for it`,
-        profile.source,
+      errors.push(
+        new ReviewCatalogError(
+          `runs the stage "${stage}" and names no prompt for it`,
+          profile.source,
+        ),
       );
     }
   }
@@ -1107,11 +1545,14 @@ function resolveProfile(
   // asks for changes on every unverified finding without running the
   // verification would judge findings that nobody checked.
   if (profile.coverage.settleEveryFinding && !profile.coverage.verification) {
-    throw new ReviewCatalogError(
-      'asks for changes on every unverified finding but does not run the verification',
-      profile.source,
+    errors.push(
+      new ReviewCatalogError(
+        'asks for changes on every unverified finding but does not run the verification',
+        profile.source,
+      ),
     );
   }
+  return errors;
 }
 
 /**
@@ -1156,6 +1597,33 @@ let packaged: ReviewCatalog | undefined;
  * the review.
  */
 export function builtinReviewCatalog(): ReviewCatalog {
-  if (!packaged) packaged = loadReviewCatalog({ includeUser: false });
+  if (!packaged) packaged = loadReviewCatalog({ includeUser: false, includeProject: false });
   return packaged;
+}
+
+/** The kinds of definitions the catalog holds. */
+export type ReviewDefinitionKind = 'prompts' | 'profiles';
+
+/** A packaged definition — the default of the application, byte for byte. */
+export interface PackagedDefinition {
+  /** The id of the definition — the name of its file. */
+  id: string;
+  /** The file it was read from. */
+  file: string;
+  /** Its content — the bytes the user edits. */
+  content: string;
+}
+
+/**
+ * The packaged definitions of a kind — the reset source of the catalog.
+ *
+ * They are the defaults of the application and the recovery of a home that
+ * lost them: every `init` copies them, and every `reset` restores them.
+ */
+export function packagedDefinitions(kind: ReviewDefinitionKind): PackagedDefinition[] {
+  return definitionFiles(path.join(builtinDir(), kind), true).map((file) => ({
+    id: expectedId(file.path),
+    file: file.path,
+    content: readDefinition(file, readFileChunk),
+  }));
 }

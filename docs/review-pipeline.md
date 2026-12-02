@@ -2,7 +2,7 @@
 
 The pipeline owns a review: it collects the context of the change, asks
 independent reviewers for findings, verifies the findings against the source,
-adds an advisory post-review assessment of follow-up improvements, and writes
+adds an advisory post-review assessment of the remediation plan, and writes
 the report.
 
 It is ordinary TypeScript. It depends on the **AI backend contract**
@@ -43,17 +43,17 @@ A review with a governing Issue has two more steps, and only then:
 Issue has neither — its steps are exactly the ones above.
 
 After the findings are verified and normalized the pipeline runs a separate
-**advisory assessment** of follow-up improvements. It uses the AI backend
-contract in its own request, does not share or modify the initial findings of
-the reviewer passes, and does not become a step of the run: its result lives
-in `review.json` as `improvements` and in the report as
-`## Follow-up improvements`. The assessment is advisory — a failure or an
+**advisory assessment** that produces the **remediation plan**. It uses the AI
+backend contract in its own request, does not share or modify the initial
+findings of the reviewer passes, and does not become a step of the run: its
+result lives in `review.json` as `improvements` and in the report as
+`## Remediation plan`. The assessment is advisory — a failure or an
 unavailable answer does not change the verdict, does not turn a completed
 review into an incomplete one, and does not affect the freshness check or the
 baseline of a governing Issue. It cannot override a failed mandatory gate: a
 review with a blocking/major confirmed finding, an incomplete required step, or
 a stricter profile gate still returns `REQUEST CHANGES` even when the advisory
-assessment produced recommendations. An empty recommendation list is a
+assessment produced recommendations. An empty plan is a
 completed assessment. When the selected profile excludes the assessment, or
 required inputs are missing, the run records the omission with the reason in
 `improvements.status='unavailable'` and `improvements.detail`; it does not run
@@ -80,7 +80,7 @@ The kinds of a stage are closed, and the application owns them:
 | `reviewer` | One perspective of the review — one role, one request, nothing of the other roles. |
 | `verification` | The independent check of the candidate findings. |
 | `normalize` | The merge of the duplicates and of the decisions. |
-| `assessment` | The advisory pass of the follow-up improvements. |
+| `assessment` | The advisory pass that writes the remediation plan. |
 
 A definition of the catalog **selects among** these stages — it never supplies
 one, never names a stage of its own and never changes their order. The id of a
@@ -152,8 +152,8 @@ cheap run is a loudly incomplete review, not a quiet approval.
 in how strict the gate is, so any of the three can still return `APPROVE` when
 nothing is left above its gate. A profile of the user may name fewer stages —
 that is its coverage, not unfinished work. Its advisory assessment
-records `unavailable` with the reason, and the report's *Follow-up
-improvements* section says the assessment did not run.
+records `unavailable` with the reason, and the report's *Remediation plan*
+section says the assessment did not run.
 
 `deep` and `critical` add **no stage**. The pipeline has no further reviewer
 pass that would justify another model call: a fourth role would repeat one of
@@ -210,10 +210,12 @@ The **instructions of the stage** are the only part a definition owns: what the
 role is about, in the words of the definition. `composeStagePrompt(stage,
 { instructions, context })` puts them together — the instructions, then the
 contract, then the fenced context of the run — and the result is what the model
-reads. The built-in prompts are unchanged: the packaged definitions carry the
-same text, byte for byte, and a test compares them with the text of the
-prompts before the split. The text of the verification is part of the contract
-of the application, and a test compares it the same way.
+reads. The contract of a stage is stable: the packaged definitions carry the
+same text of the contract, byte for byte, and a test compares it with the text
+of the prompts before the split. The text of the verification is part of the
+contract of the application, and a test compares it the same way. The
+**instructions** do change — they are the part a definition owns, and the
+packaged ones are rewritten when the review experience changes.
 
 The stages are typed: `REVIEW_STAGE_IDS` names the three reviewer roles, the
 verification and the assessment, and every one of them has its own input.
@@ -233,6 +235,73 @@ The prompt of an application-owned stage is therefore built without any
 configured part: `composeStagePrompt('verification', { context })` takes an
 input that has no `instructions` field at all, and a caller that passes one
 does not compile.
+
+## The all-at-once review
+
+A user who asks for a review usually wants two things at once: **every
+problem of the change, in one pass**, and **a plan that fixes them**. The
+packaged prompts are written for that request:
+
+- **correctness** reports every independently actionable defect of the change —
+  correctness, security, regression, edge cases — grouped by severity, with the
+  scenario that fails and the evidence that points at it. It deduplicates the
+  overlapping ones instead of dropping a valid finding to keep the report short.
+  For each defect it names the **smallest complete correction** and the
+  dependencies between the corrections.
+- **architecture** asks whether the change should be **simplified before it is
+  implemented** — redundant layers, duplicated logic, unclear ownership — and
+  then looks for **reuse first**: the abstractions the repository already has,
+  and only then a stable, maintained library. Every candidate says what it
+  replaces, what the evidence of its maintenance is and what the trade-off is.
+  A candidate that could not be verified is named as unverified, not as a
+  recommendation.
+- **tests** names the complete set of missing or weak tests, and the tests
+  that the corrections above need.
+- **assessment** writes the **remediation plan**: one ordered list of items,
+  each one written like a GitHub issue — scope, acceptance criteria, non-goals
+  — with the **kind** of the work (`fix`, `refactor`, `reuse`, `test`,
+  `docs`), its **priority** (`REQUIRED` — the fix of a confirmed finding,
+  `RECOMMENDED` or `OPTIONAL`), the ids of the findings it fixes, the
+  dependencies between them, and the ideas that were considered and rejected.
+  An optional improvement never becomes required work, and a required item
+  that names no confirmed finding is demoted to a recommendation. Every item
+  carries a stable **id** — a short slug, unique in the plan — and the
+  dependencies name those ids, never the titles: the title is the text a
+  reader sees and two items may carry the same one. The order of the plan is
+  the order of the **dependencies**: the order of the answer is only the
+  tie-breaker between the items that wait for nothing of each other.
+
+The four roles stay **independent**: the correctness reviewer never sees the
+findings of the architecture role before its own pass, so the two passes do not
+anchor each other. The **verification stays application-owned** — a prompt
+cannot change what a verified finding is. The **assessment stays advisory**:
+the plan is never a finding, never a blocker and never changes the verdict.
+
+Nothing of this needs a flag: `10x-chat review` runs the packaged roles and
+the report ends with `## Remediation plan`. A profile of your own may change
+what the roles ask for — but only the instructions, never the schemas, the
+verification or the verdict.
+
+## The evaluation of the prompts
+
+A prompt is read by a model, and no test of the source can say whether the
+model follows it: a test that searches the text of a prompt for a phrase
+proves that the phrase is there, and not that the reviewer finds the defect.
+
+The repository therefore carries an **evaluation corpus**
+(`evaluation/corpus.json`): a small, versioned set of sanitized changes with
+known defects, the independent findings a review of them is expected to find
+and the deliberate non-defects that are not defects. The unit tests of the
+corpus are offline and deterministic — they read the corpus and they compare
+the expected findings with the observed ones, and they never call a model.
+
+The measurement of the model is a **separate, manual run**
+(`scripts/review-evaluation.mjs`): it asks the real backend (`chatgpt-use`),
+records the model, the hashes of the prompt definitions it used and what came
+back, and writes the record of the evaluation. It is not a gate of the CI and
+it never claims that the prompts are complete.
+
+See [docs/review-evaluation.md](review-evaluation.md).
 
 ## The catalog of the definitions
 
@@ -276,7 +345,9 @@ The rules the loader holds to:
 | A profile that runs the same role twice | refused |
 | A profile that asks for changes on every unverified finding without running the verification | refused — the gate belongs to the application |
 | A definition of the user that carries a built-in id | refused — both files are named: the ids of the application are reserved, not overridden |
+| A definition of the repository that carries an id of a trusted layer | refused — the id belongs to the layer that **claims** it: a file of the home that is broken, or that two files of the home declare, still owns the id it is named after |
 | A link that points outside of its directory | refused |
+| A link that points to a file of the same directory | refused — the file that would be read is not the file that was found |
 | A definition directory that is itself a link | refused — the definitions live in the home of the application or nowhere |
 | A `review` directory that is a link | refused — the link is in the middle: `review/profiles` looks ordinary and the definitions live elsewhere |
 | A home that is reached through a link | followed — the home is the boundary of the trust and the user says where it is; the directories **below** it may not be links |
@@ -296,7 +367,17 @@ them still looks ordinary.
 The file is opened once and read from that handle, and the identity of the
 file is compared before its content is read: a file that is replaced between
 the check and the read is not the file that was checked, and it is refused by
-name.
+name. The file is opened without following a link, so a definition that was
+replaced by a link in the meantime is refused as well.
+
+**What the boundary does not promise.** The checks hold against a definition
+that is a link, a special file, a broken file or a file that was replaced
+while it was read. They do not hold against a process that rewrites the whole
+directory tree of the definitions at the same moment: Node.js has no
+`openat`/`openat2`, so the walk from the root to the file cannot be pinned to
+one set of directory descriptors. A hostile writer who owns the directory
+wins the last step of the walk. The boundary is about the files of a
+definition, not about a race against a writer of the same directory.
 
 The read is bounded as well, chunk by chunk: the loader never asks for more
 than the limit allows and stops as soon as the limit is passed, so a file
@@ -757,11 +838,51 @@ decisions that need a human come first. When the roles reported none, the
 section says so in one line — and says that the audit is incomplete when a
 role pass did not finish.
 
+The *Remediation plan* section carries the advisory assessment: the items of
+the plan in the order of their dependencies — **one list**, not two groups —
+each with its scope, its acceptance criteria and its non-goals, the kind of
+each item, its id, the items they depend on (with the title and the priority
+of the dependency), and the ideas that were rejected with the reason. The
+priority stays with the item: `REQUIRED` is the fix of a confirmed finding,
+every other priority is optional work, and the section says how many of the
+items are required work. A plan that was split into a required group and an
+optional group lost the order of the dependencies — an item that another one
+waits for would have been printed before the item it waits for. The section
+says that it is advisory and does not change the verdict. The
+*Rejected and deferred ideas* block is printed even when the plan is empty —
+an assessment that rejected everything still says what it rejected. When the
+assessment found nothing, the section says `No follow-up work was proposed.`;
+when it did not run, it says so and repeats that the verdict is unchanged.
+
+The graph of the plan is checked twice: once when the answer is parsed, and
+once after the grounding. The grounding removes the items that name a finding
+the review does not have, and the items that waited for them are left with a
+dependency on nothing — the second check drops them and names them in the
+note of the stage.
+
+The check and the order are **one operation**: the graph is read the same way
+whether the pipeline validates it or the report prints it, so the two cannot
+disagree about what a valid plan is. The items that do not hold are dropped
+and named — an id that two items use, an item that depends on itself, an item
+that depends on an item nobody can name, and the items of a cycle — and the
+items that waited for a dropped item are dropped with them. The reading
+repeats until nothing is dropped: the length of a chain of dependencies is not
+a limit, and an arbitrary bound would throw away a correct plan because of its
+length. The plan that holds is printed in the order of its dependencies, and
+a plan that does not hold is **not** printed as an order that only looks like
+one.
+
 The *Provenance* section of the report names the configuration the run used:
 the profile and its schema version, the hash of the definition and the hash of
-the resolved pipeline, and the id, the stage and the hash of every prompt. The
-bodies of the prompts are **not** in the report — they are in the snapshot of
-the run, next to it.
+the resolved pipeline, and the id, the stage, the layer (`built-in`, `user` or
+`project`) and the hash of every prompt. The bodies of the prompts are **not**
+in the report — they are in the snapshot of the run, next to it. The section
+also names the layer of the repository: whether it was read at all (`- Project
+configuration: enabled — <root>` or `- Project configuration: not enabled`),
+what it added (per kind: `It added profiles:` and `It added prompts:`) and
+which definitions it was not allowed to add (`It was not allowed to add: <id>
+(<kind>) — <reason>`). A reader of the report must know whether the change
+under review could have changed the review itself.
 
 ## The ownership of the snapshot
 
