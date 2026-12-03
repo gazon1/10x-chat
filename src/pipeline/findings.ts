@@ -1342,6 +1342,9 @@ function parseImprovementEntries(entries: unknown[]): Omit<ParsedImprovements, '
     const scope = textOf(value.scope) ?? textOf(value.suggestedScope);
     const priority = priorityOf(value.priority);
     const separateWork = separateWorkOf(value.separateWork ?? value.separate);
+    const acceptanceCriteria =
+      value.acceptanceCriteria === undefined ? undefined : linesOf(value.acceptanceCriteria);
+    const nonGoals = value.nonGoals === undefined ? undefined : linesOf(value.nonGoals);
     const missing = [
       id === undefined ? 'id' : undefined,
       title === undefined ? 'title' : undefined,
@@ -1351,6 +1354,10 @@ function parseImprovementEntries(entries: unknown[]): Omit<ParsedImprovements, '
       scope === undefined ? 'scope' : undefined,
       priority === undefined ? 'priority' : undefined,
       separateWork === undefined ? 'separateWork' : undefined,
+      acceptanceCriteria === undefined || acceptanceCriteria.length === 0
+        ? 'acceptanceCriteria'
+        : undefined,
+      nonGoals === undefined ? 'nonGoals' : undefined,
     ].filter((field): field is string => field !== undefined);
     if (
       missing.length > 0 ||
@@ -1360,7 +1367,10 @@ function parseImprovementEntries(entries: unknown[]): Omit<ParsedImprovements, '
       benefit === undefined ||
       scope === undefined ||
       priority === undefined ||
-      separateWork === undefined
+      separateWork === undefined ||
+      acceptanceCriteria === undefined ||
+      acceptanceCriteria.length === 0 ||
+      nonGoals === undefined
     ) {
       invalid.push(`recommendations[${index}]: ${missing.join(', ')} missing or malformed`);
       return;
@@ -1372,9 +1382,6 @@ function parseImprovementEntries(entries: unknown[]): Omit<ParsedImprovements, '
     const order = value.order === undefined ? undefined : orderOf(value.order);
     const dependsOn = value.dependsOn === undefined ? undefined : linesOf(value.dependsOn);
     const findingIds = value.findingIds === undefined ? undefined : linesOf(value.findingIds);
-    const acceptanceCriteria =
-      value.acceptanceCriteria === undefined ? undefined : linesOf(value.acceptanceCriteria);
-    const nonGoals = value.nonGoals === undefined ? undefined : linesOf(value.nonGoals);
     const malformed = [
       value.kind !== undefined && kind === undefined && !isLegacyKind(value.kind)
         ? 'kind'
@@ -1382,10 +1389,6 @@ function parseImprovementEntries(entries: unknown[]): Omit<ParsedImprovements, '
       value.order !== undefined && order === undefined ? 'order' : undefined,
       value.dependsOn !== undefined && dependsOn === undefined ? 'dependsOn' : undefined,
       value.findingIds !== undefined && findingIds === undefined ? 'findingIds' : undefined,
-      value.acceptanceCriteria !== undefined && acceptanceCriteria === undefined
-        ? 'acceptanceCriteria'
-        : undefined,
-      value.nonGoals !== undefined && nonGoals === undefined ? 'nonGoals' : undefined,
     ].filter((field): field is string => field !== undefined);
     if (malformed.length > 0) {
       invalid.push(`recommendations[${index}]: ${malformed.join(', ')} malformed`);

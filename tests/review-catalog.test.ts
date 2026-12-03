@@ -129,7 +129,9 @@ describe('the catalog of the review definitions', () => {
 
   it('keeps the instructions of the built-in stages', () => {
     const catalog = builtinReviewCatalog();
-    expect(stageInstructions(catalog, 'standard', 'correctness')).toContain('# Role: correctness');
+    expect(stageInstructions(catalog, 'standard', 'correctness')).toContain(
+      '# Independent correctness reviewer',
+    );
     expect(stageInstructions(catalog, 'standard', 'assessment')).toContain(
       '# The remediation plan',
     );
@@ -149,7 +151,9 @@ describe('the catalog of the review definitions', () => {
     // The definitions of the application are still there, and they are not
     // shadowed by the ones of the user.
     expect(catalog.profiles.standard?.builtin).toBe(true);
-    expect(stageInstructions(catalog, 'standard', 'correctness')).toContain('# Role: correctness');
+    expect(stageInstructions(catalog, 'standard', 'correctness')).toContain(
+      '# Independent correctness reviewer',
+    );
   });
 
   it('follows TEN_X_CHAT_HOME, like the rest of the data of the application', () => {

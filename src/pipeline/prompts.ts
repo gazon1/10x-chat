@@ -291,9 +291,15 @@ export interface StructuredPrompt {
  * it, and no value is transformed beyond what the text needs — the configured
  * values reach the model as the text they are.
  */
-export function renderPrompt(stage: ReviewStageId, prompt: StructuredPrompt): string {
-  const heading = stage === 'assessment' ? `# ${prompt.role.title}` : `# Role: ${stage}`;
-  const lines: string[] = [heading, '', prompt.role.objective, '', '## Workflow', ''];
+export function renderPrompt(_stage: ReviewStageId, prompt: StructuredPrompt): string {
+  const lines: string[] = [
+    `# ${prompt.role.title}`,
+    '',
+    prompt.role.objective,
+    '',
+    '## Workflow',
+    '',
+  ];
   prompt.workflow.forEach((step, index) => {
     lines.push(`${index + 1}. **${step.id}** — ${step.instruction}`);
     for (const item of step.checklist ?? []) lines.push(`   - ${item}`);

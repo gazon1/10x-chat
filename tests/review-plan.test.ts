@@ -21,6 +21,7 @@ const ITEM = {
   kind: 'fix',
   order: 2,
   dependsOn: ['add-the-empty-input-test'],
+  findingIds: ['f-finding'],
   acceptanceCriteria: ['The guard is in place and the test fails without it.'],
   nonGoals: ['The validation of the other fields stays as it is.'],
 };
@@ -73,11 +74,13 @@ describe('the remediation plan', () => {
     ]);
   });
 
-  it('reads the answer of the older shape as well', () => {
+  it('drops the older answer shape that is missing required plan fields', () => {
+    // The current assessment contract requires id, acceptanceCriteria and
+    // nonGoals. Older saved results may be read by other compatibility paths,
+    // but the structured answer parser enforces the current contract.
     const parsed = parseImprovementRecommendationsFromValue({
       recommendations: [
         {
-          id: 'a-recommendation',
           title: 'A recommendation',
           rationale: 'why',
           evidence: ['src/a.ts'],
@@ -89,10 +92,10 @@ describe('the remediation plan', () => {
       ],
     });
 
-    expect(parsed.invalid).toEqual([]);
-    expect(parsed.recommendations[0]?.id).toBe('a-recommendation');
-    expect(parsed.recommendations[0]?.kind).toBeUndefined();
-    expect(parsed.recommendations[0]?.order).toBeUndefined();
+    expect(parsed.recommendations).toEqual([]);
+    expect(parsed.invalid.join('\n')).toContain('id');
+    expect(parsed.invalid.join('\n')).toContain('acceptanceCriteria');
+    expect(parsed.invalid.join('\n')).toContain('nonGoals');
   });
 
   it('keeps the recommendation of the older kind and reads no kind out of it', () => {
@@ -118,7 +121,7 @@ describe('the remediation plan', () => {
 
   it('drops the item that depends on an item nobody can name', () => {
     const parsed = parseImprovementRecommendationsFromValue({
-      recommendations: [ITEM],
+      recommendations: [{ ...ITEM, findingIds: [] }],
     });
 
     expect(parsed.recommendations).toEqual([]);
@@ -127,7 +130,7 @@ describe('the remediation plan', () => {
 
   it('drops the item that depends on itself', () => {
     const parsed = parseImprovementRecommendationsFromValue({
-      recommendations: [{ ...ITEM, dependsOn: [ITEM.id] }],
+      recommendations: [{ ...ITEM, dependsOn: [ITEM.id], findingIds: [] }],
     });
 
     expect(parsed.recommendations).toEqual([]);
@@ -137,8 +140,8 @@ describe('the remediation plan', () => {
   it('drops the items of a cycle', () => {
     const parsed = parseImprovementRecommendationsFromValue({
       recommendations: [
-        { ...ITEM, id: 'a', title: 'A', dependsOn: ['b'] },
-        { ...ITEM, id: 'b', title: 'B', dependsOn: ['a'] },
+        { ...ITEM, id: 'a', title: 'A', dependsOn: ['b'], findingIds: [] },
+        { ...ITEM, id: 'b', title: 'B', dependsOn: ['a'], findingIds: [] },
       ],
     });
 
@@ -153,11 +156,12 @@ describe('the remediation plan', () => {
       ...ITEM,
       id: `step-${index}`,
       title: `Step ${index}`,
+      findingIds: [],
       dependsOn: index === 0 ? ['the-item-that-is-not-there'] : [`step-${index - 1}`],
     }));
     const parsed = parseImprovementRecommendationsFromValue({
       recommendations: [
-        { ...ITEM, id: 'standalone', title: 'Standalone', dependsOn: [] },
+        { ...ITEM, id: 'standalone', title: 'Standalone', dependsOn: [], findingIds: [] },
         ...chain,
       ],
     });
@@ -186,8 +190,8 @@ describe('the remediation plan', () => {
   it('drops the items of an id that is used twice', () => {
     const parsed = parseImprovementRecommendationsFromValue({
       recommendations: [
-        { ...ITEM, dependsOn: [] },
-        { ...ITEM, dependsOn: [] },
+        { ...ITEM, dependsOn: [], findingIds: [] },
+        { ...ITEM, dependsOn: [], findingIds: [] },
       ],
     });
 
@@ -200,8 +204,22 @@ describe('the remediation plan', () => {
     // may say the same thing and still be two items of the plan.
     const parsed = parseImprovementRecommendationsFromValue({
       recommendations: [
-        { ...ITEM, id: 'first', title: 'Guard the empty input', order: 1, dependsOn: [] },
-        { ...ITEM, id: 'second', title: 'Guard the empty input', order: 2, dependsOn: [] },
+        {
+          ...ITEM,
+          id: 'first',
+          title: 'Guard the empty input',
+          order: 1,
+          dependsOn: [],
+          findingIds: [],
+        },
+        {
+          ...ITEM,
+          id: 'second',
+          title: 'Guard the empty input',
+          order: 2,
+          dependsOn: [],
+          findingIds: [],
+        },
       ],
     });
 
@@ -211,16 +229,34 @@ describe('the remediation plan', () => {
 
   it('drops the item without an id and names it', () => {
     const parsed = parseImprovementRecommendationsFromValue({
-      recommendations: [{ ...ITEM, id: undefined, dependsOn: [] }],
+      recommendations: [{ ...ITEM, id: undefined, dependsOn: [], findingIds: [] }],
     });
 
     expect(parsed.recommendations).toEqual([]);
     expect(parsed.invalid.join('\n')).toContain('id');
   });
 
+  it('drops the item without acceptanceCriteria and names it', () => {
+    const parsed = parseImprovementRecommendationsFromValue({
+      recommendations: [{ ...ITEM, dependsOn: [], findingIds: [], acceptanceCriteria: undefined }],
+    });
+
+    expect(parsed.recommendations).toEqual([]);
+    expect(parsed.invalid.join('\n')).toContain('acceptanceCriteria');
+  });
+
+  it('drops the item without nonGoals and names it', () => {
+    const parsed = parseImprovementRecommendationsFromValue({
+      recommendations: [{ ...ITEM, dependsOn: [], findingIds: [], nonGoals: undefined }],
+    });
+
+    expect(parsed.recommendations).toEqual([]);
+    expect(parsed.invalid.join('\n')).toContain('nonGoals');
+  });
+
   it('drops the item whose id is a text with a space in it', () => {
     const parsed = parseImprovementRecommendationsFromValue({
-      recommendations: [{ ...ITEM, id: 'guard the empty input', dependsOn: [] }],
+      recommendations: [{ ...ITEM, id: 'guard the empty input', dependsOn: [], findingIds: [] }],
     });
 
     expect(parsed.recommendations).toEqual([]);
@@ -232,8 +268,8 @@ describe('the remediation plan', () => {
     // make the order ambiguous — the advice itself is not lost.
     const parsed = parseImprovementRecommendationsFromValue({
       recommendations: [
-        { ...ITEM, id: 'one', dependsOn: [], order: 1 },
-        { ...ITEM, id: 'two', title: 'Another item', dependsOn: [], order: 1 },
+        { ...ITEM, id: 'one', dependsOn: [], order: 1, findingIds: [] },
+        { ...ITEM, id: 'two', title: 'Another item', dependsOn: [], order: 1, findingIds: [] },
       ],
     });
 
@@ -257,11 +293,39 @@ describe('the remediation plan', () => {
     expect(grounded.demoted).toEqual(['Document the module']);
   });
 
+  it('keeps REQUIRED work when it names a confirmed finding', () => {
+    const parsed = parseImprovementRecommendationsFromValue({
+      recommendations: [
+        { ...ITEM, id: 'fix-f1', title: 'Fix F-1', findingIds: ['F-1'], dependsOn: [] },
+      ],
+    });
+    expect(parsed.invalid).toEqual([]);
+    const grounded = groundRequirements(parsed.recommendations, {
+      known: ['F-1'],
+      confirmed: ['F-1'],
+    });
+    expect(grounded.demoted).toEqual([]);
+    expect(grounded.items[0]?.priority).toBe('REQUIRED');
+  });
+
+  it('demotes REQUIRED work to RECOMMENDED when it names no confirmed finding id', () => {
+    const parsed = parseImprovementRecommendationsFromValue({
+      recommendations: [{ ...ITEM, id: 'no-proof', findingIds: [], dependsOn: [] }],
+    });
+    expect(parsed.invalid).toEqual([]);
+    const grounded = groundRequirements(parsed.recommendations, {
+      known: ['F-1'],
+      confirmed: ['F-1'],
+    });
+    expect(grounded.demoted).toEqual(['Fix the unhandled empty input']);
+    expect(grounded.items[0]?.priority).toBe('RECOMMENDED');
+  });
+
   it('does not read a finding out of the text of an item', () => {
     // The id of a finding in the title is a text, not a link: the grounding
     // is the explicit field.
     const grounded = groundRequirements(
-      [{ ...ITEM, title: 'Fix the finding F-1', dependsOn: [] }],
+      [{ ...ITEM, title: 'Fix the finding F-1', findingIds: [], dependsOn: [] }],
       { known: ['F-1'], confirmed: ['F-1'] },
     );
 
@@ -286,7 +350,7 @@ describe('the remediation plan', () => {
     const grounded = groundRequirements(
       [
         { ...ITEM, id: 'gone', title: 'Fix the finding F-9', findingIds: ['F-9'], dependsOn: [] },
-        { ...ITEM, id: 'waits', title: 'Land the guard', dependsOn: ['gone'] },
+        { ...ITEM, id: 'waits', title: 'Land the guard', findingIds: [], dependsOn: ['gone'] },
       ],
       { known: ['F-1'], confirmed: ['F-1'] },
     );
@@ -299,8 +363,8 @@ describe('the remediation plan', () => {
 
   it('keeps the plan that holds after the grounding', () => {
     const reconciled = reconcilePlan([
-      { ...ITEM, id: 'first', dependsOn: [] },
-      { ...ITEM, id: 'second', dependsOn: ['first'] },
+      { ...ITEM, id: 'first', dependsOn: [], findingIds: [] },
+      { ...ITEM, id: 'second', dependsOn: ['first'], findingIds: [] },
     ]);
     expect(reconciled.invalid).toEqual([]);
     expect(reconciled.items.map((item) => item.id)).toEqual(['first', 'second']);
@@ -319,8 +383,16 @@ describe('the remediation plan', () => {
             title: 'Land the guard',
             order: 1,
             dependsOn: ['add-the-test'],
+            findingIds: [],
           },
-          { ...ITEM, id: 'add-the-test', title: 'Add the test', order: 2, dependsOn: [] },
+          {
+            ...ITEM,
+            id: 'add-the-test',
+            title: 'Add the test',
+            order: 2,
+            dependsOn: [],
+            findingIds: [],
+          },
         ],
       }),
     );
@@ -333,7 +405,7 @@ describe('the remediation plan', () => {
       runWith({
         status: 'completed',
         recommendations: [
-          { ...ITEM, order: 2 },
+          { ...ITEM, order: 2, findingIds: [] },
           {
             ...ITEM,
             id: 'add-the-empty-input-test',
@@ -341,6 +413,7 @@ describe('the remediation plan', () => {
             kind: 'test',
             order: 1,
             dependsOn: [],
+            findingIds: [],
           },
         ],
         rejected: [{ title: 'Replace the queue', reason: 'The queue is not the bottleneck yet.' }],
@@ -370,7 +443,7 @@ describe('the remediation plan', () => {
       runWith({
         status: 'completed',
         recommendations: [
-          { ...ITEM, dependsOn: [] },
+          { ...ITEM, dependsOn: [], findingIds: [], priority: 'RECOMMENDED' },
           {
             ...ITEM,
             id: 'document-the-state',
@@ -378,6 +451,7 @@ describe('the remediation plan', () => {
             priority: 'OPTIONAL',
             kind: 'docs',
             dependsOn: [],
+            findingIds: [],
           },
         ],
       }),
@@ -388,8 +462,8 @@ describe('the remediation plan', () => {
     expect(report).toContain('### The items of the plan');
     expect(report).not.toContain('### Required work');
     expect(report).not.toContain('### Optional work');
-    expect(report).toContain('1 of the 2 items are required work');
-    expect(report).toContain('- Priority: REQUIRED');
+    expect(report).toContain('0 of the 2 items are required work');
+    expect(report).toContain('- Priority: RECOMMENDED');
     expect(report).toContain('- Priority: OPTIONAL');
   });
 

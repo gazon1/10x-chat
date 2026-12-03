@@ -71,22 +71,29 @@ describe('the prompts of a review', () => {
     const instructions = (stage: ConfigurableReviewStageId): string =>
       stageInstructions(catalog, 'standard', stage);
 
+    expect(instructions('correctness')).toContain('# Independent correctness reviewer');
     expect(instructions('correctness')).toContain('Read the repository before you judge');
     expect(instructions('correctness')).toContain(
       'Report all the independently actionable defects of the change',
     );
     expect(instructions('correctness')).toContain('Deduplicate the findings');
     expect(instructions('correctness')).toContain('The smallest complete correction');
+    expect(instructions('correctness')).toContain('the quality, shape or coverage of the tests');
+    expect(instructions('correctness')).not.toContain('tests reviewer');
 
+    expect(instructions('architecture')).toContain('# Independent architecture reviewer');
     expect(instructions('architecture')).toContain('Simplify before the feature was implemented');
     expect(instructions('architecture')).toContain('Reuse first');
     expect(instructions('architecture')).toContain('stable, maintained library or tool');
     expect(instructions('architecture')).toContain('Never invent a package');
     expect(instructions('architecture')).toContain('evidence that it is real and relevant');
+    expect(instructions('architecture')).toContain('cost to adopt');
 
+    expect(instructions('tests')).toContain('# Independent tests reviewer');
     expect(instructions('tests')).toContain('Report the complete set of gaps');
     expect(instructions('tests')).toContain('The tests of the corrections');
     expect(instructions('tests')).toContain('the test that would have caught it');
+    expect(instructions('tests')).toContain('boundary and edge cases');
 
     expect(instructions('assessment')).toContain('# The remediation plan');
     expect(instructions('assessment')).toContain('ordered list of plan items');
@@ -95,6 +102,8 @@ describe('the prompts of a review', () => {
     expect(instructions('assessment')).toContain('dependency-ordered');
     expect(instructions('assessment')).toContain('Every item carries a stable `id`');
     expect(instructions('assessment')).toContain('Do not invent packages');
+    expect(instructions('assessment')).toContain('does not change the verdict of the review');
+    expect(instructions('assessment')).toContain('does not create GitHub Issues');
   });
 
   it('puts the configured instructions of the stage first', () => {
@@ -102,7 +111,7 @@ describe('the prompts of a review', () => {
       instructions: stageInstructions(catalog, 'standard', 'correctness'),
       context: [],
     });
-    expect(prompt.startsWith('# Role: correctness')).toBe(true);
+    expect(prompt.startsWith('# Independent correctness reviewer')).toBe(true);
     expect(prompt.startsWith('# Verification')).toBe(false);
     expect(composeStagePrompt('verification', { context: [] }).startsWith('# Verification')).toBe(
       true,
@@ -181,6 +190,17 @@ describe('the prompts of a review', () => {
     expect(prompt).toContain('# Verification');
     expect(prompt).toContain('Answer for every finding that is given to you.');
     expect(prompt.endsWith('# Review context')).toBe(true);
+  });
+
+  it('uses the role title as the heading for every configurable stage', async () => {
+    const { renderPrompt } = await import('../src/pipeline/prompts.js');
+    const rendered = renderPrompt('correctness', {
+      role: { title: 'Custom role title', objective: 'Objective.' },
+      workflow: [{ id: 'step', instruction: 'Do it' }],
+      boundaries: { owns: ['a'], excludes: ['b'] },
+    });
+    expect(rendered.startsWith('# Custom role title')).toBe(true);
+    expect(rendered).not.toContain('# Role: correctness');
   });
 
   it('keeps the fencing of the assessment', () => {

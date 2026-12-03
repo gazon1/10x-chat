@@ -980,7 +980,7 @@ it('asks the backend with the prompt of the user and keeps its snapshot', async 
           'id: security',
           'stage: correctness',
           'instructions: |-',
-          '  # Role: correctness',
+          '  # Independent correctness reviewer',
           '',
           '  Look for security defects and nothing else.',
           '',

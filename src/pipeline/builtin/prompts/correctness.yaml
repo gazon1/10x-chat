@@ -29,3 +29,4 @@ boundaries:
   excludes:
     - architectural redesign
     - consolidated implementation planning
+    - the quality, shape or coverage of the tests — the tests role owns them

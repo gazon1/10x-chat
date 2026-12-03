@@ -209,6 +209,7 @@ export const ASSESSMENT_OUTPUT_SCHEMA = {
         type: 'object',
         additionalProperties: false,
         required: [
+          'id',
           'title',
           'rationale',
           'evidence',
@@ -216,11 +217,13 @@ export const ASSESSMENT_OUTPUT_SCHEMA = {
           'scope',
           'priority',
           'separateWork',
+          'acceptanceCriteria',
+          'nonGoals',
         ],
         properties: {
           // The stable machine id of the item — the key the dependencies name.
-          // It is not required by the schema: an answer that leaves it out is
-          // read, and the items without an id are named and dropped.
+          // It is required in the current output contract; the parser keeps a
+          // tolerant boundary for legacy saved results that predate it.
           id: {
             type: 'string',
             minLength: 1,
@@ -302,6 +305,7 @@ export const ASSESSMENT_OUTPUT_SCHEMA = {
           acceptanceCriteria: {
             type: 'array',
             items: { type: 'string', pattern: NON_EMPTY },
+            minItems: 1,
             description: 'What says that the item is done.',
           },
           nonGoals: {

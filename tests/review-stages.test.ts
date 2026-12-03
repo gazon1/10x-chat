@@ -97,16 +97,19 @@ const FINDING = {
 
 /** The rules of a full review that finds nothing on a clean repository. */
 const CLEAN_RULES = [
-  { prompt: '# Role: correctness', answer: CLEAN },
-  { prompt: '# Role: architecture', answer: CLEAN },
-  { prompt: '# Role: tests', answer: CLEAN },
+  { prompt: '# Independent correctness reviewer', answer: CLEAN },
+  { prompt: '# Independent architecture reviewer', answer: CLEAN },
+  { prompt: '# Independent tests reviewer', answer: CLEAN },
 ];
 
 /** The rules of a full review that reports one finding and confirms it. */
 const FINDING_RULES = [
-  { prompt: '# Role: correctness', answer: JSON.stringify({ findings: [FINDING], decisions: [] }) },
-  { prompt: '# Role: architecture', answer: CLEAN },
-  { prompt: '# Role: tests', answer: CLEAN },
+  {
+    prompt: '# Independent correctness reviewer',
+    answer: JSON.stringify({ findings: [FINDING], decisions: [] }),
+  },
+  { prompt: '# Independent architecture reviewer', answer: CLEAN },
+  { prompt: '# Independent tests reviewer', answer: CLEAN },
   {
     prompt: '# Verification',
     answer: JSON.stringify({
@@ -167,7 +170,7 @@ function catalogOf(
   ).map(([id, stage]) => ({
     id,
     stage,
-    instructions: `# Role: ${stage}\n\nThe instructions of ${stage}.`,
+    instructions: `# Independent ${stage} reviewer\n\nThe instructions of ${stage}.`,
     source: 'test',
     builtin: false,
     version: 1,
@@ -261,7 +264,7 @@ describe('the plan of a run', () => {
     expect(() => {
       stage.kind = 'assessment';
     }).toThrow(TypeError);
-    expect(stage.instructions).toContain('# Role: correctness');
+    expect(stage.instructions).toContain('# Independent correctness reviewer');
   });
 
   it('refuses an unknown profile', () => {
@@ -303,9 +306,9 @@ describe('the executor of the stages', () => {
     });
 
     expect(prompts.map((prompt) => prompt.split('\n')[0])).toEqual([
-      '# Role: correctness',
-      '# Role: architecture',
-      '# Role: tests',
+      '# Independent correctness reviewer',
+      '# Independent architecture reviewer',
+      '# Independent tests reviewer',
       '# Verification',
       '# The remediation plan',
     ]);
@@ -321,7 +324,9 @@ describe('the executor of the stages', () => {
       profile: 'quick',
     });
 
-    expect(prompts.map((prompt) => prompt.split('\n')[0])).toEqual(['# Role: correctness']);
+    expect(prompts.map((prompt) => prompt.split('\n')[0])).toEqual([
+      '# Independent correctness reviewer',
+    ]);
     expect(run.steps.map((step) => step.id)).toEqual([...REVIEW_STEP_IDS]);
     const byId = new Map(run.steps.map((step) => [step.id, step]));
     expect(byId.get('review-architecture')?.status).toBe('skipped');
@@ -331,9 +336,9 @@ describe('the executor of the stages', () => {
 
   it('fails the step of a reviewer that fails, and keeps the other passes', async () => {
     const { backend, prompts } = recording([
-      { prompt: '# Role: correctness', failure: 'unavailable' as const },
-      { prompt: '# Role: architecture', answer: CLEAN },
-      { prompt: '# Role: tests', answer: CLEAN },
+      { prompt: '# Independent correctness reviewer', failure: 'unavailable' as const },
+      { prompt: '# Independent architecture reviewer', answer: CLEAN },
+      { prompt: '# Independent tests reviewer', answer: CLEAN },
     ]);
 
     const run = await runReviewPipeline({
@@ -352,9 +357,12 @@ describe('the executor of the stages', () => {
 
   it('fails the step of a reviewer that answers with an invalid payload', async () => {
     const { backend } = recording([
-      { prompt: '# Role: correctness', answer: 'I looked at the change and it looks fine.' },
-      { prompt: '# Role: architecture', answer: CLEAN },
-      { prompt: '# Role: tests', answer: CLEAN },
+      {
+        prompt: '# Independent correctness reviewer',
+        answer: 'I looked at the change and it looks fine.',
+      },
+      { prompt: '# Independent architecture reviewer', answer: CLEAN },
+      { prompt: '# Independent tests reviewer', answer: CLEAN },
     ]);
 
     const run = await runReviewPipeline({

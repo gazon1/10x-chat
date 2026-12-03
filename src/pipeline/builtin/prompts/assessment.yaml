@@ -14,9 +14,11 @@ workflow:
   - id: plan-item
     instruction: "Every item carries a stable `id` — a short slug in lower case and dashes, unique in the plan — and the dependencies of an item name those ids, never the titles. Give every item its acceptance criteria, and its non-goals."
   - id: ground
-    instruction: "Ground every item in the reviewed code, the requirements, or the verified findings; Do not invent packages, and do not propose a speculative redesign."
+    instruction: "Ground every item in the reviewed code, the requirements, or the verified findings; Do not invent packages, and do not propose a speculative redesign. The plan does not change the verdict of the review, does not change the findings, and does not create GitHub Issues."
 boundaries:
   owns:
     - remediation
   excludes:
     - verdict
+    - changing findings or the verdict
+    - creating GitHub Issues

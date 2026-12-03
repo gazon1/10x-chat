@@ -311,9 +311,9 @@ version: 1
 id: legacy-security
 stage: correctness
 instructions: |-
-  # Role: correctness
+  # Independent security reviewer
 
-  You are an independent reviewer of a change. Your role: correctness, regressions, security and edge cases.
+  You are an independent reviewer of a change. Focus on security: authentication and authorization, secrets in the logs and in the responses, injection, unsafe deserialization, path traversal, SSRF, and the handling of untrusted input.
 
   Focus on security: authentication and authorization, secrets in the logs and in the responses, injection, unsafe deserialization, path traversal, SSRF, and the handling of untrusted input. Ignore everything that is not a security defect.
 ```
@@ -323,7 +323,7 @@ instructions: |-
 | `version` | The version of the legacy format — `1`. |
 | `id` | The id of the prompt — the name of the file without its extension. |
 | `stage` | The stage the prompt belongs to: `correctness`, `architecture`, `tests` or `assessment`. |
-| `instructions` | The text the stage is asked with. It is added before the contract of the application, so it should start with the header of the role (`# Role: correctness`). |
+| `instructions` | The legacy v1 text the stage is asked with. It is added before the contract of the application and is preserved exactly as the file wrote it. For v2 prompts, use the structured `role`/`workflow`/`boundaries` fields instead. |
 
 The format versions of prompts and profiles are versioned independently: the
 structured prompt format is versioned as `2`, and the profile format stays at
@@ -472,7 +472,7 @@ version: 1
 id: house-correctness
 stage: correctness
 instructions: |-
-  # Role: correctness
+  # Independent house correctness reviewer
 
   You are an independent reviewer of a change. Your role: correctness, regressions, security and edge cases.
 

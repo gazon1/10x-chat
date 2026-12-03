@@ -26,7 +26,7 @@ import { lstatSync, readdirSync, readSync, realpathSync, type Stats } from 'node
 import { createRequire } from 'node:module';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { z } from 'zod';
+import type { z as ZodNamespace, ZodType } from 'zod';
 import {
   checkContainedDirectory,
   checkTrustedRoot,
@@ -123,11 +123,7 @@ const MAX_ALIAS_COUNT = 100;
 /** The shape of an id — a name, never a path. */
 const ID_PATTERN = /^[a-z0-9][a-z0-9-]{0,63}$/;
 
-/**
- * The version of a definition file — the only part of a document that a
- * version check reads before the shape of the document is known.
- */
-const versionSchema = z.object({ version: z.number().int() });
+/** A definition that cannot be read, parsed or understood. */
 
 /** A definition that cannot be read, parsed or understood. */
 export class ReviewCatalogError extends Error {
@@ -314,6 +310,10 @@ function definitionSchemas() {
     .string()
     .regex(ID_PATTERN, 'an id is a name in lowercase letters, digits and dashes');
 
+  // The version of a definition file — the only part of a document that a
+  // version check reads before the shape of the document is known.
+  const versionSchema = z.object({ version: z.number().int() });
+
   // A text that is only whitespace carries no instruction: it would be read
   // as an empty stage. The text itself is never trimmed — the instructions of
   // the application are byte for byte the ones that were packaged.
@@ -322,6 +322,8 @@ function definitionSchemas() {
       .string()
       .min(1)
       .refine((text) => text.trim().length > 0, `${what} carry nothing but whitespace`);
+
+  const checklistSchema = z.array(textSchema('a checklist item')).optional();
 
   // The version is a number here and not a literal: a file of a version this
   // application does not read is refused with a message that names the
@@ -355,15 +357,15 @@ function definitionSchemas() {
           .strictObject({
             id: textSchema('the id of a step of the workflow'),
             instruction: textSchema('the instruction of a step of the workflow'),
-            checklist: z.array(z.string().min(1)).optional(),
+            checklist: checklistSchema,
           })
           .strict(),
       )
       .min(1),
     boundaries: z
       .strictObject({
-        owns: z.array(z.string().min(1)),
-        excludes: z.array(z.string().min(1)),
+        owns: z.array(textSchema('a boundaries.owns item')),
+        excludes: z.array(textSchema('a boundaries.excludes item')),
       })
       .strict(),
   });
@@ -755,7 +757,11 @@ function parseDefinition(file: DefinitionFile, readChunk: DefinitionChunkReader)
 }
 
 /** The value of a definition file, checked against its schema. */
-function validate<T extends z.ZodType>(schema: T, value: unknown, file: string): z.infer<T> {
+function validate<T extends ZodType>(
+  schema: T,
+  value: unknown,
+  file: string,
+): ZodNamespace.infer<T> {
   const result = schema.safeParse(value);
   if (result.success) return result.data;
   const issues = result.error.issues.map(
@@ -1034,11 +1040,12 @@ function readPrompt(
   // The version is read before the shape of the document: a file of a version
   // this application does not read is refused by the name of the version it
   // carries, and not by the message of a malformed document.
+  const { promptSchema, versionSchema } = schemas();
   const versionCheck = versionSchema.safeParse(value);
   if (versionCheck.success) {
     checkPromptFormatVersion(versionCheck.data.version, file.path);
   }
-  const parsed = validate(schemas().promptSchema, value, file.path);
+  const parsed = validate(promptSchema, value, file.path);
   // The id is claimed as soon as the document is understood: a file that is
   // refused after this — a format version this application does not read, a
   // name that does not match the id, a stage the application owns — still

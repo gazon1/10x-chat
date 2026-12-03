@@ -175,14 +175,26 @@ describe('the texts of the stage schemas', () => {
     expect(verdicts.items.properties.evidence?.pattern).toBe('\\S');
 
     const recommendations = ASSESSMENT_OUTPUT_SCHEMA.properties.recommendations as {
-      items: { properties: Record<string, { pattern?: string }> };
+      items: {
+        required: string[];
+        properties: Record<
+          string,
+          { pattern?: string; minItems?: number; items?: { pattern?: string } }
+        >;
+      };
     };
-    for (const field of ['title', 'rationale', 'benefit', 'scope']) {
+    expect(recommendations.items.required).toEqual(
+      expect.arrayContaining(['id', 'acceptanceCriteria', 'nonGoals']),
+    );
+    for (const field of ['id', 'title', 'rationale', 'benefit', 'scope']) {
       expect(recommendations.items.properties[field]?.pattern, field).toBe('\\S');
     }
     // The evidence of a recommendation is a list of texts: every one of them
     // is a text the parser reads, and a list of spaces is no evidence at all.
     expect(recommendations.items.properties.evidence?.items?.pattern).toBe('\\S');
+    expect(recommendations.items.properties.acceptanceCriteria?.minItems).toBe(1);
+    expect(recommendations.items.properties.acceptanceCriteria?.items?.pattern).toBe('\\S');
+    expect(recommendations.items.properties.nonGoals?.items?.pattern).toBe('\\S');
   });
 
   it('writes the pattern of the texts into the file of the schema', async () => {
