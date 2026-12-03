@@ -677,6 +677,19 @@ function yamlProblem(problem: {
  * a definition is a plain mapping, and everything else is either a mistake or
  * an attempt to run something.
  */
+/**
+ * The id a document declares, when it can be read at all.
+ *
+ * A file that is refused for its version or for a shape this application does
+ * not read still names the definition it meant to declare, and that name
+ * belongs to its layer: the layers above may not take it.
+ */
+function declaredIdOf(value: unknown): string | undefined {
+  if (value === null || typeof value !== 'object') return undefined;
+  const id = (value as Record<string, unknown>).id;
+  return typeof id === 'string' && ID_PATTERN.test(id) ? id : undefined;
+}
+
 function parseDefinition(file: DefinitionFile, readChunk: DefinitionChunkReader): unknown {
   const documents = yaml().parseAllDocuments(readDefinition(file, readChunk), { uniqueKeys: true });
   if (documents.length !== 1) {
@@ -994,17 +1007,20 @@ function readPrompt(
   // The version is read before the shape of the document: a file of a version
   // this application does not read is refused by the name of the version it
   // carries, and not by the message of a malformed document.
+  //
+  // The id is claimed before the version is judged: a file of a version this
+  // application does not read still declares the id it carries, and a
+  // definition of another layer must not take that id because the file is
+  // refused. A file whose id cannot be read at all claims nothing — there is
+  // no id to reserve.
   const { promptSchema, versionSchema } = schemas();
+  const declared = declaredIdOf(value);
+  if (declared !== undefined) claim?.(declared, file.path);
   const versionCheck = versionSchema.safeParse(value);
   if (versionCheck.success) {
     checkPromptFormatVersion(versionCheck.data.version, file.path);
   }
   const parsed = validate(promptSchema, value, file.path);
-  // The id is claimed as soon as the document is understood: a file that is
-  // refused after this — a format version this application does not read, a
-  // name that does not match the id, a stage the application owns — still
-  // declares the id it carries.
-  claim?.(parsed.id, file.path);
   if (!isConfigurableStage(parsed.stage)) {
     throw new ReviewCatalogError(
       `names the stage "${parsed.stage}", which the application owns — that stage takes no prompt of its own`,

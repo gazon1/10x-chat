@@ -14,6 +14,7 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { afterEach, describe, expect, it } from 'vitest';
+import { getProjectReviewPromptsDir } from '../src/paths.js';
 import {
   builtinReviewCatalog,
   inspectReviewCatalog,
@@ -24,6 +25,11 @@ import {
 import { resolveCatalogProfile } from '../src/pipeline/profiles.js';
 
 const REPO_ROOT = path.join(import.meta.dirname, '..');
+
+/** The directory a repository keeps its prompt definitions in. */
+function hintOfProjectPrompts(worktree: string): string {
+  return getProjectReviewPromptsDir(worktree);
+}
 
 /** A home of the application with nothing in it. */
 function scratchHome(): string {
@@ -360,6 +366,42 @@ prompts:
     expect(catalog.profiles['security-review']).toBeUndefined();
     expect(() => resolveCatalogProfile(catalog, 'security-review', errors)).toThrow(
       /declared by more than one file/,
+    );
+  });
+
+  it('keeps the id a refused definition declares', () => {
+    // A file of a version this application does not read is refused — but it
+    // still declares the id it carries, even when its own name is not that id.
+    // A definition of a repository may then not take that id: the id belongs
+    // to the layer that declared it, refused or not.
+    const home = homeWith({
+      'prompts/old-name.yaml': [
+        'version: 3',
+        'id: security',
+        'stage: correctness',
+        'role:',
+        '  title: A role',
+        '  objective: An objective.',
+        'workflow:',
+        '  - id: step',
+        '    instruction: Do it.',
+        'boundaries:',
+        '  owns: [own]',
+        '  excludes: [other]',
+        '',
+      ].join('\n'),
+    });
+    // The layer of a repository is read from the worktree, which is the home
+    // of this test, and the home must look like a repository for it.
+    mkdirSync(path.join(home, '.git'));
+    const projectPrompts = hintOfProjectPrompts(home);
+    mkdirSync(projectPrompts, { recursive: true });
+    writeFileSync(path.join(projectPrompts, 'security.yaml'), USER_PROMPT);
+
+    const { catalog, errors } = inspectReviewCatalog({ home, cwd: home, includeProject: true });
+    expect(catalog.prompts.security).toBeUndefined();
+    expect(errors.map((error) => error.message).join('\n')).toContain(
+      'a repository may not replace a definition',
     );
   });
 
