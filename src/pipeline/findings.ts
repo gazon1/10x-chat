@@ -1,12 +1,14 @@
 import { createHash } from 'node:crypto';
+import { z } from 'zod';
 import {
-  AssessmentOutputSchema,
   DECISION_KINDS,
   DecisionSchema,
   decisionKindOf,
   FindingSchema,
   notesOf,
   type PlanItemOutput,
+  PlanItemSchema,
+  RejectedIdeaSchema,
   SEVERITIES,
   VERIFICATIONS,
   VerdictSchema,
@@ -1002,24 +1004,52 @@ export function parseAssessmentFromValue(value: unknown): ParsedImprovements {
       missing: true,
     };
   }
-  const parsed = AssessmentOutputSchema.safeParse(record);
-  if (!parsed.success) {
-    const recommendations = Array.isArray(record.recommendations) ? record.recommendations : [];
+  if (!Array.isArray(record.recommendations)) {
     return {
       recommendations: [],
-      invalid: notesOf(parsed.error, {
-        key: 'recommendations',
-        count: recommendations.length,
-      }),
+      invalid: ['recommendations is not a list'],
       missing: false,
     };
   }
-  const plan = planGraph(parsed.data.recommendations.map(toPlanItem));
+  // Every item is judged on its own: the plan is advice, and one broken item is
+  // not a reason to throw away the advice that was read. The broken items are
+  // named and left out — an item is never repaired into something its author
+  // did not write.
+  const recommendations: ReviewImprovement[] = [];
+  const invalid: string[] = [];
+  record.recommendations.forEach((entry, index) => {
+    const parsed = PlanItemSchema.safeParse(entry);
+    if (!parsed.success) {
+      invalid.push(`recommendations[${index}]: ${notesOf(parsed.error).join(', ')}`);
+      return;
+    }
+    recommendations.push(toPlanItem(parsed.data));
+  });
+
+  // The ideas that were left out are read on their own as well: the list is a
+  // part of the answer, and a broken idea does not cost the plan.
+  let rejected: RejectedIdea[] = [];
+  if (record.rejected !== undefined) {
+    const parsed = z.array(RejectedIdeaSchema).safeParse(record.rejected);
+    if (parsed.success) {
+      rejected = parsed.data;
+    } else if (Array.isArray(record.rejected)) {
+      record.rejected.forEach((entry, index) => {
+        const one = RejectedIdeaSchema.safeParse(entry);
+        if (one.success) rejected.push(one.data);
+        else invalid.push(`rejected[${index}]: ${notesOf(one.error).join(', ')}`);
+      });
+    } else {
+      invalid.push('rejected is not a list');
+    }
+  }
+
+  const plan = planGraph(recommendations);
   return {
     recommendations: plan.items,
-    invalid: plan.invalid,
+    invalid: [...invalid, ...plan.invalid],
     missing: false,
-    ...(parsed.data.rejected.length > 0 ? { rejected: parsed.data.rejected } : {}),
+    ...(rejected.length > 0 ? { rejected } : {}),
   };
 }
 

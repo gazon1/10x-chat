@@ -161,6 +161,40 @@ describe('the catalog commands of the review', () => {
     expect(code).toBe(1);
     expect(output).toContain('future.yaml');
     expect(output).toContain('format version 99');
+    // A version nobody knows is not the migration case: the refusal says the
+    // format and nothing more, because there is nothing to migrate to.
+    expect(output).not.toContain('rewrite the file as version 2');
+  });
+
+  it('names the migration of a version 1 prompt, and never guesses it', async () => {
+    // The version 1 format is gone. A file of it is refused with what to
+    // write instead: the reader is left with a task, not with a puzzle.
+    await writeDefinition(
+      'prompts',
+      'house.yaml',
+      [
+        'version: 1',
+        'id: house',
+        'stage: correctness',
+        'instructions: |-',
+        '  # Independent house reviewer',
+        '',
+        '  Look for the house style.',
+        '',
+      ].join('\n'),
+    );
+
+    const { output, code } = await run(['profiles', 'validate']);
+    expect(code).toBe(1);
+    expect(output).toContain('house.yaml');
+    expect(output).toContain('format version 1');
+    expect(output).toContain('rewrite the file as version 2');
+    expect(output).toContain('role, the workflow and the boundaries');
+    expect(output).toContain('docs/review-custom-pipelines.md');
+    // The file is not rewritten behind the back of its author.
+    expect(await readFile(path.join(home, 'review', 'prompts', 'house.yaml'), 'utf-8')).toContain(
+      'version: 1',
+    );
   });
 
   it('names the profiles it knows when it is asked for one that does not exist', async () => {

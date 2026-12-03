@@ -809,11 +809,13 @@ export function renderReviewReport(run: ReviewRun, options: ReportOptions = {}):
 function improvementsSection(improvements: ReviewImprovements | undefined): string[] {
   if (!improvements) return [];
   const lines: string[] = ['## Remediation plan'];
-  if (improvements.status === 'completed') {
+  if (improvements.status === 'completed' || improvements.status === 'incomplete') {
     lines.push('The plan below is advisory: it does not change the verdict of the review.');
     lines.push('');
     if (improvements.detail) {
-      lines.push(`Assessment: completed — ${literal(improvements.detail)}.`);
+      // The status of a plan that was only partly read is said above the plan:
+      // the reader knows that the items they do not see were not judged.
+      lines.push(`Assessment: ${improvements.status} — ${literal(improvements.detail)}.`);
       lines.push('');
     }
     const ordered = orderedPlan(improvements.recommendations);

@@ -45,6 +45,10 @@ import {
 import {
   type ConfigurableReviewStageId,
   isConfigurableStage,
+  PROMPT_FORMAT_VERSION,
+  PROMPT_ID_PATTERN,
+  PROMPT_ID_RULE,
+  promptDefinitionSchema,
   REVIEW_STAGE_IDS,
   type ReviewStageId,
   renderPrompt,
@@ -89,18 +93,11 @@ function zod(): typeof import('zod') {
 }
 
 /**
- * The version of the structured format of a prompt definition this version
- * reads — the version that carries the role, the workflow and the boundaries
- * of a stage.
- */
-export const PROMPT_FORMAT_VERSION = 2;
-
-/**
  * The version of the format of a profile definition this version reads.
  *
- * The prompt format does not reach the profile format: a version 2 prompt is
- * rendered before it is asked for, and a version 1 profile runs it the same way
- * it ran its prompt of the version 1.
+ * The prompt format does not reach the profile format: a prompt is rendered
+ * before it is asked for, and a profile of the version 1 format runs it the
+ * same way it ran its own.
  */
 export const PROFILE_FORMAT_VERSION = 1;
 
@@ -111,7 +108,7 @@ const MAX_DEFINITION_BYTES = 256 * 1024;
 const MAX_ALIAS_COUNT = 100;
 
 /** The shape of an id — a name, never a path. */
-const ID_PATTERN = /^[a-z0-9][a-z0-9-]{0,63}$/;
+const ID_PATTERN = PROMPT_ID_PATTERN;
 
 /** A definition that cannot be read, parsed or understood. */
 
@@ -296,9 +293,7 @@ function recordOf<T>(definitions: Map<string, T>): ReviewCatalogRecord<T> {
 function definitionSchemas() {
   const { z } = zod();
 
-  const idSchema = z
-    .string()
-    .regex(ID_PATTERN, 'an id is a name in lowercase letters, digits and dashes');
+  const idSchema = z.string().regex(ID_PATTERN, PROMPT_ID_RULE);
 
   // The version of a definition file — the only part of a document that a
   // version check reads before the shape of the document is known.
@@ -313,48 +308,14 @@ function definitionSchemas() {
       .min(1)
       .refine((text) => text.trim().length > 0, `${what} carry nothing but whitespace`);
 
-  const checklistSchema = z.array(textSchema('a checklist item')).optional();
-
   // The version is a number here and not a literal: a file of a version this
   // application does not read is refused with a message that names the
   // version, and not with the message of a malformed document.
   //
-  // There is one shape of a prompt: the structured format, whose version is
-  // the discriminator of the document. A file of any other version is refused
-  // by the name of that version.
-  const structuredPromptSchema = z.strictObject({
-    version: z.literal(PROMPT_FORMAT_VERSION),
-    id: idSchema,
-    stage: z.enum(REVIEW_STAGE_IDS),
-    role: z
-      .strictObject({
-        title: textSchema('the title of the role'),
-        objective: textSchema('the objective of the role'),
-      })
-      .strict(),
-    workflow: z
-      .array(
-        z
-          .strictObject({
-            id: textSchema('the id of a step of the workflow'),
-            instruction: textSchema('the instruction of a step of the workflow'),
-            checklist: checklistSchema,
-          })
-          .strict(),
-      )
-      .min(1)
-      .refine(
-        (steps) => new Set(steps.map((s) => s.id)).size === steps.length,
-        'workflow step ids must be unique within a prompt definition',
-      ),
-    boundaries: z
-      .strictObject({
-        owns: z.array(textSchema('a boundaries.owns item')),
-        excludes: z.array(textSchema('a boundaries.excludes item')),
-      })
-      .strict(),
-  });
-  const promptSchema = structuredPromptSchema;
+  // The prompt has one shape and one definition of it: the schema lives beside
+  // the model the renderer reads, so the file the catalog validates and the
+  // prompt the renderer renders are the same document.
+  const promptSchema = promptDefinitionSchema(z);
 
   const coverageSchema = z.strictObject({
     roles: z
@@ -763,12 +724,22 @@ function validate<T extends ZodType>(
  * reads, and not only that the document does not match a schema.
  *
  * There is one format of a prompt — the structured one — and the version of a
- * file is how the reader tells it apart from a format of another version.
+ * file is how the reader tells it apart from a format of another version. The
+ * version 1 format — a document whose whole is one `instructions` string — is
+ * no longer read: the refusal names the version and the shape to write instead,
+ * because a file that only says "version 2" leaves the reader to guess the
+ * migration. The file is not converted: the instructions of the old format were
+ * a text, and a structure cannot be guessed out of it without inventing what
+ * the author meant.
  */
 function checkPromptFormatVersion(version: number, file: string): void {
   if (version === PROMPT_FORMAT_VERSION) return;
+  const migration =
+    version === 1
+      ? ' — the version 1 format is not read: rewrite the file as version 2, with the role, the workflow and the boundaries of the stage, and copy the old instructions into them (see docs/review-custom-pipelines.md, "The schema of a prompt")'
+      : '';
   throw new ReviewCatalogError(
-    `carries the format version ${version}, which this version of the application does not read — the format version is ${PROMPT_FORMAT_VERSION}`,
+    `carries the format version ${version}, which this version of the application does not read — the format version is ${PROMPT_FORMAT_VERSION}${migration}`,
     file,
   );
 }

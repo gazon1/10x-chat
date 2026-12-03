@@ -5252,6 +5252,44 @@ describe('the advisory follow-up improvements', () => {
     return JSON.stringify({ recommendations });
   }
 
+  it('says that a plan was only partly read instead of claiming a clean review', async () => {
+    // One item is broken and the other is fine: the plan keeps the fine one,
+    // and the assessment says that it is incomplete — a status of "completed"
+    // over a plan that lost an item would hide the loss from the report.
+    const backend = createFakeBackend([
+      { prompt: '# Independent correctness reviewer', answer: answerWith([]) },
+      { prompt: '# Independent architecture reviewer', answer: answerWith([]) },
+      { prompt: '# Independent tests reviewer', answer: answerWith([]) },
+      {
+        prompt: '# The remediation plan',
+        answer: JSON.stringify({
+          recommendations: [
+            { ...RECOMMENDATIONS[0], dependsOn: [] },
+            { ...RECOMMENDATIONS[1], id: 'broken-item', kind: 'not-a-kind' },
+          ],
+          rejected: [],
+        }),
+      },
+    ]);
+
+    const run = await runReviewPipeline({
+      backend,
+      target: { cwd: repo },
+      collect: async () => contextOf(),
+    });
+
+    expect(run.improvements?.status).toBe('incomplete');
+    expect(run.improvements?.recommendations.map((item) => item.id)).toEqual([
+      RECOMMENDATIONS[0].id,
+    ]);
+    // The report says it above the plan, and names what was left out.
+    expect(run.report).toContain('Assessment: incomplete');
+    expect(run.report).toContain('could not be read');
+    expect(run.report).toContain('## Remediation plan');
+    // The plan is advisory: its status never gates the verdict.
+    expect(run.verdict).toBe('APPROVE');
+  });
+
   it('reads the malformed answer of the assessment instead of an earlier payload', () => {
     // The answer comes last: the assessment answered with a malformed list,
     // and the recommendations of an earlier payload are not its answer. The

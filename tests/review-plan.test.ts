@@ -130,6 +130,54 @@ describe('the remediation plan', () => {
     expect(parsed.invalid.join('\n')).toContain('acceptanceCriteria');
   });
 
+  it('keeps the items it could read and names the ones it could not', () => {
+    // The plan is advice: one broken item is not a reason to throw away the
+    // advice that was read. The broken item is reported and left out, and it
+    // is never repaired into something its author did not write.
+    const parsed = parseImprovementRecommendationsFromValue({
+      recommendations: [
+        { ...ITEM, dependsOn: [] },
+        { ...ITEM, id: 'broken-item', dependsOn: [], kind: 'not-a-kind' },
+        { ...ITEM, id: 'no-criteria', dependsOn: [], acceptanceCriteria: [] },
+      ],
+      rejected: [],
+    });
+
+    expect(parsed.recommendations.map((item) => item.id)).toEqual(['guard-the-empty-input']);
+    expect(parsed.invalid.join('\n')).toContain('recommendations[1]');
+    expect(parsed.invalid.join('\n')).toContain('recommendations[2]');
+    expect(parsed.missing).toBe(false);
+  });
+
+  it('reads the rejected ideas on their own, and costs the plan nothing', () => {
+    // A broken idea is a part of the answer that failed, not the whole answer.
+    const parsed = parseImprovementRecommendationsFromValue({
+      recommendations: [{ ...ITEM, dependsOn: [] }],
+      rejected: [
+        { title: 'Keep the queue', reason: 'It is not the bottleneck yet.' },
+        { title: 'Only a title' },
+      ],
+    });
+
+    expect(parsed.recommendations).toHaveLength(1);
+    expect(parsed.rejected).toEqual([
+      { title: 'Keep the queue', reason: 'It is not the bottleneck yet.' },
+    ]);
+    expect(parsed.invalid.join('\n')).toContain('rejected[1]');
+  });
+
+  it('refuses an answer whose recommendations are not a list at all', () => {
+    // This is the answer being unreadable, not one item of it: there is no
+    // plan to keep, and the reason says what the answer carried.
+    const parsed = parseImprovementRecommendationsFromValue({
+      recommendations: { id: 'not-a-list' },
+      rejected: [],
+    });
+    expect(parsed.recommendations).toEqual([]);
+    expect(parsed.missing).toBe(false);
+    expect(parsed.invalid.join('\n')).toContain('not a list');
+  });
+
   it('requires the rejected ideas of the answer', () => {
     // The contract of the request asks for both lists; an answer that leaves
     // the rejected ideas out reads as "no idea was rejected", which is the

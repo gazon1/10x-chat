@@ -37,6 +37,21 @@ import {
 } from './schemas.js';
 import type { IssueRequirements, ReviewContext } from './types.js';
 
+/**
+ * The version of a prompt definition this version reads.
+ *
+ * The prompt format is versioned on its own: a version 2 prompt is rendered
+ * before it is asked for, and a profile of the version 1 format runs it the
+ * same way it ran its own prompt.
+ */
+export const PROMPT_FORMAT_VERSION = 2;
+
+/** The shape of the id of a definition — a name, never a path. */
+export const PROMPT_ID_PATTERN = /^[a-z0-9][a-z0-9-]{0,63}$/;
+
+/** What an id of a definition may be — the message of the schema. */
+export const PROMPT_ID_RULE = 'an id is a name in lowercase letters, digits and dashes';
+
 /** The stages of a review that own a prompt. */
 export const REVIEW_STAGE_IDS = Object.freeze([
   'correctness',
@@ -233,54 +248,78 @@ export const APPLICATION_CONTRACT: Readonly<Record<ReviewStageId, readonly strin
 /* ── the structured prompt of the version 2 format ───────────────────── */
 
 /**
- * A step of the workflow of a structured prompt.
+ * The shape of a prompt definition — one schema for the file and its model.
  *
- * The steps are ordered: the renderer numbers them, and the order is the
- * order the author gave them — never the order of the keys of a mapping.
+ * The catalog validates a file against it, and the model of the prompt the
+ * renderer reads is its inferred type: a prompt that reaches the renderer has
+ * already passed the schema, so there is no second description of the same
+ * document that could fall out of step with the one the file was read by.
+ *
+ * The schema is built by a function and not at import: Zod is loaded by the
+ * catalog when it reads a definition, and the commands that never touch a
+ * review definition do not pay for it.
  */
-export interface PromptWorkflowStep {
-  /** The id of the step — a name, never a path. */
-  readonly id: string;
-  /** What the step asks the role to do. */
-  readonly instruction: string;
-  /** The points the step asks the role to check. */
-  readonly checklist?: readonly string[];
+export function promptDefinitionSchema(z: typeof import('zod').z) {
+  // A text that is only whitespace carries no instruction: it would be read as
+  // an empty stage. The text itself is never trimmed — the instructions of the
+  // application are byte for byte the ones that were packaged.
+  const text = (what: string) =>
+    z
+      .string()
+      .min(1)
+      .refine((value) => value.trim().length > 0, `${what} carry nothing but whitespace`);
+
+  return z.strictObject({
+    version: z.literal(PROMPT_FORMAT_VERSION),
+    id: z.string().regex(PROMPT_ID_PATTERN, PROMPT_ID_RULE),
+    stage: z.enum(REVIEW_STAGE_IDS),
+    role: z
+      .strictObject({
+        title: text('the title of the role'),
+        objective: text('the objective of the role'),
+      })
+      .strict(),
+    workflow: z
+      .array(
+        z
+          .strictObject({
+            id: text('the id of a step of the workflow'),
+            instruction: text('the instruction of a step of the workflow'),
+            checklist: z.array(text('a checklist item')).optional(),
+          })
+          .strict(),
+      )
+      .min(1)
+      .refine(
+        (steps) => new Set(steps.map((step) => step.id)).size === steps.length,
+        'workflow step ids must be unique within a prompt definition',
+      ),
+    boundaries: z
+      .strictObject({
+        owns: z.array(text('a boundaries.owns item')),
+        excludes: z.array(text('a boundaries.excludes item')),
+      })
+      .strict(),
+  });
 }
 
 /**
- * The scope boundaries of a structured prompt.
+ * A structured prompt — the model the renderer reads, inferred from the schema.
  *
- * A role owns a kind of work and excludes another: the boundaries are what
- * the stage may not be asked to do, and they are rendered as such.
+ * The inferred type is readonly, the way the depth of a configuration is
+ * frozen everywhere else of the pipeline: nothing downstream may rewrite the
+ * instructions a run was resolved with.
  */
-export interface PromptBoundaries {
-  /** The work the stage owns — the kinds of defect it looks for. */
-  readonly owns: readonly string[];
-  /** The work the stage does not own — the redesigns and the plans. */
-  readonly excludes: readonly string[];
-}
+type PromptDefinition = import('zod').infer<ReturnType<typeof promptDefinitionSchema>>;
 
-/**
- * The structured prompt of the version 2 format — the internal model of a
- * prompt that is not the legacy text of the version 1 format.
- *
- * The format is JSON-compatible and strictly validated: the fields are the
- * small set the application needs, and every field that is not there is not
- * asked for. The renderer is the only way from this model to the text the
- * model reads, and it is a pure transformation — no template, no evaluation,
- * no interpolation of anything but the values the author wrote.
- */
-export interface StructuredPrompt {
-  /** The title and the objective of the role. */
-  readonly role: {
-    readonly title: string;
-    readonly objective: string;
-  };
-  /** The ordered steps of the work. */
-  readonly workflow: readonly PromptWorkflowStep[];
-  /** The work the stage owns, and the work it does not. */
-  readonly boundaries: PromptBoundaries;
-}
+/** A step of the workflow of a structured prompt. */
+export type PromptWorkflowStep = Readonly<PromptDefinition['workflow'][number]>;
+
+/** The scope boundaries of a structured prompt. */
+export type PromptBoundaries = Readonly<PromptDefinition['boundaries']>;
+
+/** The structured prompt of the version 2 format. */
+export type StructuredPrompt = Readonly<PromptDefinition>;
 
 /**
  * Render the structured prompt of a stage into the instructions of the stage.

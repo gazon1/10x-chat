@@ -460,8 +460,15 @@ export interface RejectedIdea {
 
 /** The advisory post-review assessment — separate from findings and steps. */
 export interface ReviewImprovements {
-  /** The outcome of the assessment. */
-  status: 'completed' | 'unavailable' | 'failed';
+  /**
+   * The outcome of the assessment.
+   *
+   * `completed` is a plan that was read whole. `incomplete` is a plan that was
+   * read in part: its items were judged one by one, the ones that could not be
+   * read are left out, and `detail` names them. It is not a failure — the
+   * advice that was read is still advice — and it never gates the verdict.
+   */
+  status: 'completed' | 'incomplete' | 'unavailable' | 'failed';
   /** The recommendations — empty when there are none. */
   recommendations: ReviewImprovement[];
   /** The ideas that were considered and left out of the plan. */

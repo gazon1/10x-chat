@@ -2272,10 +2272,14 @@ async function assessImprovements(options: {
     });
   }
   // A malformed entry is not a recommendation: the answer is read, and the
-  // invalid parts are named instead of being turned into advice.
+  // invalid parts are named instead of being turned into advice. The status
+  // says that the answer was only partly read — a "completed" assessment that
+  // silently dropped the items it could not read is a lie about the plan.
   const notes: string[] = [];
   if (parsed.invalid.length > 0) {
-    notes.push(`${parsed.invalid.length} invalid recommendation(s)`);
+    notes.push(
+      `${parsed.invalid.length} item(s) could not be read and are not in the plan: ${parsed.invalid.join('; ')}`,
+    );
   }
   // The required work of the plan is the fix of a confirmed finding: an item
   // that claims it and names none is demoted, and the demotion is named. An
@@ -2307,7 +2311,10 @@ async function assessImprovements(options: {
   }
   const detail = notes.length > 0 ? notes.join('; ') : undefined;
   return timed({
-    status: 'completed',
+    // An answer that lost items to its own syntax is not a clean answer: the
+    // plan is still the advice that was read, and the status says that it is
+    // incomplete.
+    status: parsed.invalid.length > 0 ? 'incomplete' : 'completed',
     recommendations: reconciled.items,
     ...(parsed.rejected && parsed.rejected.length > 0 ? { rejected: parsed.rejected } : {}),
     ...(detail ? { detail } : {}),

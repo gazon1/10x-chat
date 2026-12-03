@@ -309,6 +309,56 @@ prompt format is `2`, and the profile format is `1`.
 The stage of a prompt is the stage it may be used for: a prompt of the stage
 `correctness` cannot be referenced as the prompt of the stage `architecture`.
 
+### Migrating a prompt of the version 1 format
+
+The version 1 format is no longer read: a file of it is refused by the name of
+its version, with the shape to write instead. Nothing is converted for you —
+the old document was one block of prose, and a workflow cannot be recovered
+from it without inventing what its author meant.
+
+A version 1 file is a single `instructions` string:
+
+```text
+version: 1
+id: house-security
+stage: correctness
+instructions: |-
+  # Independent security reviewer
+
+  Look only for security defects: injection, authz, secrets, unsafe input.
+
+  Check the callers of every function the change touches.
+```
+
+The same prompt as version 2 — the heading becomes the title, the first
+paragraph the objective, and the remaining prose the steps it already
+described:
+
+```yaml
+version: 2
+id: house-security
+stage: correctness
+role:
+  title: Independent security reviewer
+  objective: Look only for security defects — injection, authz, secrets, unsafe input.
+workflow:
+  - id: defects
+    instruction: Look only for security defects — injection, authz, secrets, unsafe input.
+  - id: callers
+    instruction: Check the callers of every function the change touches.
+boundaries:
+  owns:
+    - security
+  excludes:
+    - redesign
+```
+
+The migration is mechanical but not automatic: the steps are the paragraphs
+that already named a piece of the work, and the boundaries are the sentence
+that said what the stage may not do. A prompt whose prose carries none of this
+is a prompt that asked a stage with a text and no structure — write the steps
+you meant.
+
 The **verification** is not a stage you can configure. The application owns
 it: it decides what a confirmed, a rejected and an unverified finding mean, and
 a definition that claims it is refused.
