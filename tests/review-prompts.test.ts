@@ -12,7 +12,7 @@ import { describe, expect, it } from 'vitest';
 import { parse } from 'yaml';
 import { z } from 'zod';
 import { builtinReviewCatalog, stageInstructions } from '../src/pipeline/catalog.js';
-import { PlanItemSchema } from '../src/pipeline/contracts.js';
+import { PlanItemSchema } from '../src/pipeline/contracts/index.js';
 import {
   APPLICATION_CONTRACT,
   CONFIGURABLE_REVIEW_STAGE_IDS,

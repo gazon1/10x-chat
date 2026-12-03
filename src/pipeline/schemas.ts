@@ -18,7 +18,7 @@ import {
   ReviewerOutputSchema,
   toJsonSchema,
   VerificationOutputSchema,
-} from './contracts.js';
+} from './contracts/index.js';
 
 export type StructuredStage = 'reviewer' | 'verification' | 'assessment';
 

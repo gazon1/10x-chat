@@ -776,7 +776,7 @@ part of the audit in the same way.
 
 The reviewer, verification and assessment stages ask for a **structured
 answer**. The contract of that answer is written once, in Zod
-([src/pipeline/contracts.ts](../src/pipeline/contracts.ts)): it emits the
+([src/pipeline/contracts/](../src/pipeline/contracts/)): it emits the
 stage-specific JSON Schema the request carries, it validates the value at the
 trust boundary of the application, and it yields the TypeScript types of the
 parsed answer. The request, the parser and the types are the same definition,

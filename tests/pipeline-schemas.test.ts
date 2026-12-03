@@ -8,7 +8,7 @@ import {
   ReviewerOutputSchema,
   toJsonSchema,
   VerificationOutputSchema,
-} from '../src/pipeline/contracts.js';
+} from '../src/pipeline/contracts/index.js';
 import {
   ASSESSMENT_OUTPUT_SCHEMA,
   isStructuredStage,

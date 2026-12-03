@@ -13,7 +13,7 @@ import type {
   FindingVerification,
   ImprovementKind,
   ImprovementPriority,
-} from './contracts.js';
+} from './contracts/index.js';
 import type { StructuredStage } from './schemas.js';
 
 /**
@@ -31,7 +31,7 @@ export type {
   FindingVerification,
   ImprovementKind,
   ImprovementPriority,
-} from './contracts.js';
+} from './contracts/index.js';
 
 /**
  * The reviewer roles of the pipeline — the perspectives of the review.
