@@ -6780,6 +6780,10 @@ describe('the review profiles', () => {
 
   describe('backend-aware scheduling (#102)', () => {
     it('does not start queued review work after the owning run is cancelled', async () => {
+      // The prompt is recorded whole: the assertion below reads a prefix of it
+      // that is longer than the window a truncated copy would keep, and a test
+      // that cuts the string it then matches against itself passes only while
+      // the prefix happens to be short.
       const asks: string[] = [];
       let releaseFirst: (() => void) | undefined;
       const firstHeld = new Promise<void>((resolve) => {
@@ -6790,7 +6794,7 @@ describe('the review profiles', () => {
         ...backend,
         capabilities: { ...backend.capabilities, maxConcurrentRequests: 1 },
         ask: async (request) => {
-          asks.push(request.prompt.slice(0, 20));
+          asks.push(request.prompt);
           if (request.prompt.startsWith('# Independent correctness reviewer')) {
             await firstHeld;
           }
