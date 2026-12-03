@@ -2311,10 +2311,11 @@ async function assessImprovements(options: {
   }
   const detail = notes.length > 0 ? notes.join('; ') : undefined;
   return timed({
-    // An answer that lost items to its own syntax is not a clean answer: the
-    // plan is still the advice that was read, and the status says that it is
-    // incomplete.
-    status: parsed.invalid.length > 0 ? 'incomplete' : 'completed',
+    // An answer that lost items — to its own syntax, to the graph of its
+    // dependencies or to the grounding — is not a clean answer: the plan is
+    // still the advice that was read, and the status says that it is
+    // incomplete. Every loss is named in `detail`.
+    status: notes.length > 0 ? 'incomplete' : 'completed',
     recommendations: reconciled.items,
     ...(parsed.rejected && parsed.rejected.length > 0 ? { rejected: parsed.rejected } : {}),
     ...(detail ? { detail } : {}),

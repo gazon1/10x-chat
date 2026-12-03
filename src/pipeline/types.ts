@@ -406,6 +406,15 @@ export interface ReviewProfileCoverage {
  * The kind of the work is not the priority of it. `REQUIRED` is the fix of a
  * confirmed finding; `RECOMMENDED` and `OPTIONAL` are improvements nobody is
  * blocked by, and an optional improvement never becomes required work.
+ *
+ * **Breaking, for a consumer of the package.** `kind`, `findingIds`,
+ * `acceptanceCriteria` and `nonGoals` were optional and are required, and
+ * `order` was removed — the position of an item is the order of the plan, not
+ * a field of the item. A `ReviewRun` built by a consumer with the previous
+ * shape does not compile until those fields are supplied. The change is the
+ * contract the assessment of the model is held to, so the type says what that
+ * contract says; a consumer that only reads a run it did not build is not
+ * affected.
  */
 export interface ReviewImprovement {
   /**
@@ -467,6 +476,11 @@ export interface ReviewImprovements {
    * read in part: its items were judged one by one, the ones that could not be
    * read are left out, and `detail` names them. It is not a failure — the
    * advice that was read is still advice — and it never gates the verdict.
+   *
+   * A consumer that switches over the three previous states exhaustively does
+   * not compile until the third one is handled: that is the point of the added
+   * state, and it is named here so the break is found at the build, not at run
+   * time.
    */
   status: 'completed' | 'incomplete' | 'unavailable' | 'failed';
   /** The recommendations — empty when there are none. */
