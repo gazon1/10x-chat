@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
 import { z } from 'zod';
 import {
-  AssessmentAnswerShellSchema,
+  AssessmentOutputSchema,
   DECISION_KINDS,
   DecisionSchema,
   decisionKindOf,
@@ -994,7 +994,10 @@ export function parseAssessmentFromValue(value: unknown): ParsedImprovements {
   // that judges it is the schema of the shell — not a hand-written copy of it.
   // A shell that fails is an answer of another shape: there is no list to
   // read, and the entries are never looked at.
-  const shell = AssessmentAnswerShellSchema.safeParse(value);
+  // The shell is the schema of the request itself — the one the backend
+  // validated the answer against — so there is nothing for the parser to
+  // forgive: the same contract judges the answer here.
+  const shell = AssessmentOutputSchema.safeParse(value);
   if (!shell.success) {
     // The shell is all-or-nothing: an answer whose lists are not there is an
     // answer of another shape, and nothing of it was read — not even the list

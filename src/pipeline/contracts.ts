@@ -313,36 +313,32 @@ export const PlanItemSchema = z.discriminatedUnion('kind', [
 ]);
 
 /**
- * The shell of the answer of the advisory assessment — its two lists.
+ * The answer of the advisory assessment — the one contract of the stage.
  *
- * The shell is the part of the answer the parser checks as a whole, and it is
- * the part the request asks for: a closed object that carries both lists and
- * nothing else. The entries are not read here — they are judged one by one,
- * so that a broken item costs its own entry and not the plan — but the shell
- * is all-or-nothing, because an answer without its lists is not a plan that
- * was partly read, it is an answer of another shape.
+ * This is the schema of the request: it is what `chatgpt-use --output-schema`
+ * validates the answer of the model against, before 10x-chat sees it. The
+ * answer is a closed object of two lists and nothing else.
+ *
+ * The entries are left open on purpose (`z.any()` — no constraint in the
+ * emitted JSON Schema). The plan is advice, and a plan item that misses a
+ * field is a defect of that item, not of the advice next to it: the parser
+ * judges each entry with `PlanItemSchema` / `RejectedIdeaSchema` and keeps
+ * the entries it can read. A request schema that required a whole
+ * `PlanItemSchema` would make the upstream validator reject the entire answer
+ * for one broken item, and the partial reading the parser implements would be
+ * unreachable through the real backend — two contracts that disagree about
+ * whether a partly readable answer is readable at all.
  *
  * Neither list has a default: a Zod default fills an absent key at parse time,
- * but the JSON Schema of a request has no such notion — `required` is the
- * contract — and a schema whose parser accepts what its request leaves out is
- * two contracts. An absent list is an absent list, reported as such.
- */
-export const AssessmentAnswerShellSchema = closed({
-  recommendations: z.array(z.unknown()),
-  rejected: z.array(z.unknown()),
-});
-
-/**
- * The answer of the advisory assessment — the contract of the request.
- *
- * The entries are the shapes of the plan, and the shell is the shape of the
- * answer: an answer of this contract is one the parser reads whole. The
- * parser judges the entries one by one as well, by the schemas of the entries
- * themselves, which is what makes a partly readable answer readable in part.
+ * but the schema of a request has no such notion — `required` is the
+ * contract — and a parser that accepts what its request leaves out is a second
+ * contract. An absent list is an absent list, reported as such: an answer
+ * without its lists is not a plan that was partly read, it is an answer of
+ * another shape, and nothing of it is read.
  */
 export const AssessmentOutputSchema = closed({
-  recommendations: z.array(PlanItemSchema),
-  rejected: z.array(RejectedIdeaSchema),
+  recommendations: z.array(z.any()),
+  rejected: z.array(z.any()),
 });
 
 /** An issue of a value that did not pass a contract. */
