@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto';
 import { z } from 'zod';
 import {
+  AssessmentAnswerShellSchema,
   DECISION_KINDS,
   DecisionSchema,
   decisionKindOf,
@@ -989,35 +990,30 @@ function parseVerdictEntries(entries: unknown[]): ParsedVerdicts {
  * of it are two fields, and neither stands in for the other.
  */
 export function parseAssessmentFromValue(value: unknown): ParsedImprovements {
-  if (!value || typeof value !== 'object' || Array.isArray(value)) {
+  // The shell first: the answer is an object of the two lists, and the schema
+  // that judges it is the schema of the shell — not a hand-written copy of it.
+  // A shell that fails is an answer of another shape: there is no list to
+  // read, and the entries are never looked at.
+  const shell = AssessmentAnswerShellSchema.safeParse(value);
+  if (!shell.success) {
+    // The shell is all-or-nothing: an answer whose lists are not there is an
+    // answer of another shape, and nothing of it was read — not even the list
+    // that happens to be present.
     return {
       recommendations: [],
-      invalid: ['the structured answer is not an object of recommendations'],
+      invalid: notesOf(shell.error),
       missing: true,
     };
   }
-  const record = value as Record<string, unknown>;
-  if (!('recommendations' in record)) {
-    return {
-      recommendations: [],
-      invalid: ['the structured answer carries no recommendations field'],
-      missing: true,
-    };
-  }
-  if (!Array.isArray(record.recommendations)) {
-    return {
-      recommendations: [],
-      invalid: ['recommendations is not a list'],
-      missing: false,
-    };
-  }
+
   // Every item is judged on its own: the plan is advice, and one broken item is
   // not a reason to throw away the advice that was read. The broken items are
   // named and left out — an item is never repaired into something its author
   // did not write.
   const recommendations: ReviewImprovement[] = [];
+  const rejected: RejectedIdea[] = [];
   const invalid: string[] = [];
-  record.recommendations.forEach((entry, index) => {
+  shell.data.recommendations.forEach((entry, index) => {
     const parsed = PlanItemSchema.safeParse(entry);
     if (!parsed.success) {
       invalid.push(`recommendations[${index}]: ${notesOf(parsed.error).join(', ')}`);
@@ -1025,24 +1021,14 @@ export function parseAssessmentFromValue(value: unknown): ParsedImprovements {
     }
     recommendations.push(toPlanItem(parsed.data));
   });
-
-  // The ideas that were left out are read on their own as well: the list is a
-  // part of the answer, and a broken idea does not cost the plan.
-  let rejected: RejectedIdea[] = [];
-  if (record.rejected !== undefined) {
-    const parsed = z.array(RejectedIdeaSchema).safeParse(record.rejected);
-    if (parsed.success) {
-      rejected = parsed.data;
-    } else if (Array.isArray(record.rejected)) {
-      record.rejected.forEach((entry, index) => {
-        const one = RejectedIdeaSchema.safeParse(entry);
-        if (one.success) rejected.push(one.data);
-        else invalid.push(`rejected[${index}]: ${notesOf(one.error).join(', ')}`);
-      });
-    } else {
-      invalid.push('rejected is not a list');
+  shell.data.rejected.forEach((entry, index) => {
+    const parsed = RejectedIdeaSchema.safeParse(entry);
+    if (!parsed.success) {
+      invalid.push(`rejected[${index}]: ${notesOf(parsed.error).join(', ')}`);
+      return;
     }
-  }
+    rejected.push(parsed.data);
+  });
 
   const plan = planGraph(recommendations);
   return {

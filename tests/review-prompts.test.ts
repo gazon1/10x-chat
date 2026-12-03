@@ -9,6 +9,7 @@
 import { readFileSync } from 'node:fs';
 import path from 'node:path';
 import { describe, expect, it } from 'vitest';
+import { parse } from 'yaml';
 import { builtinReviewCatalog, stageInstructions } from '../src/pipeline/catalog.js';
 import {
   APPLICATION_CONTRACT,
@@ -16,6 +17,7 @@ import {
   type ConfigurableReviewStageId,
   composeStagePrompt,
   REVIEW_STAGE_IDS,
+  renderPrompt,
 } from '../src/pipeline/prompts.js';
 
 /**
@@ -31,6 +33,29 @@ const LEGACY = JSON.parse(
 ) as Record<string, string>;
 
 const catalog = builtinReviewCatalog();
+
+/**
+ * The structured definition of a built-in prompt, read from its own file.
+ *
+ * The catalog keeps the rendered instructions of a stage, not the document
+ * they were rendered from: a test of what the document says reads the file.
+ */
+function builtinDefinition(id: string): {
+  role: { title: string; objective: string };
+  workflow: Array<{ id: string; instruction: string; checklist?: string[] }>;
+  boundaries: { owns: string[]; excludes: string[] };
+} {
+  const file = path.join(
+    import.meta.dirname,
+    '..',
+    'src',
+    'pipeline',
+    'builtin',
+    'prompts',
+    `${id}.yaml`,
+  );
+  return parse(readFileSync(file, 'utf8')) as ReturnType<typeof builtinDefinition>;
+}
 
 /**
  * The rendered instructions of the built-in stages.
@@ -79,7 +104,7 @@ describe('the prompts of a review', () => {
         'Simplify before the feature was implemented',
         'Reuse first',
         'stable, maintained library or tool',
-        'Never invent a package',
+        'name it precisely',
         'Explain when the custom implementation is preferred over a ready alternative',
       ],
       tests: [
@@ -92,14 +117,13 @@ describe('the prompts of a review', () => {
       ],
       assessment: [
         '# The remediation plan',
-        'ordered list of plan items',
+        'one ordered list of plan items',
         'dependency-ordered',
         'acceptance criteria',
         'non-goals',
         'Every item carries a stable `id`',
-        'Do not invent packages',
-        'does not change the verdict of the review',
-        'does not create GitHub Issues',
+        'changing findings or the verdict',
+        'creating GitHub Issues',
       ],
     };
     for (const stage of CONFIGURABLE_REVIEW_STAGE_IDS) {
@@ -121,6 +145,96 @@ describe('the prompts of a review', () => {
     ]) {
       expect(verification, phrase).toContain(phrase);
     }
+  });
+
+  it('keeps every prohibition out of the workflow and inside the boundaries', () => {
+    // A prohibition is a boundary. "Do not invent a package" inside a step
+    // reads as a suggestion the model may weigh; the same words in
+    // boundaries.excludes read as a limit of the stage. A prohibition that
+    // stays in the workflow is a prompt that asks for what it forbids.
+    // A prohibition is an order at the head of a sentence — "Do not create
+    // issues." A "never" in the middle of a sentence is a figure of speech
+    // ("real because the code shows it, never because it is convenient"), and
+    // the check does not mistake the two.
+    const prohibition = /(^|[.;:]\s+)(do not|never|don't|must not)\b/i;
+    for (const stage of CONFIGURABLE_REVIEW_STAGE_IDS) {
+      const instructions = stageInstructions(catalog, 'standard', stage);
+      const workflow = instructions.slice(
+        instructions.indexOf('## Workflow'),
+        instructions.indexOf('## Boundaries'),
+      );
+      const boundaries = instructions.slice(instructions.indexOf('## Boundaries'));
+      const inWorkflow = workflow.split('\n').filter((line) => prohibition.test(line));
+      // A step that states a negative requirement is the exception the stage
+      // depends on: the test names it instead of forbidding it outright.
+      expect(inWorkflow, `${stage}: ${inWorkflow.join(' | ')}`).toEqual([]);
+      expect(boundaries).toContain('Excludes:');
+    }
+  });
+
+  it('states every prohibition of a definition in its boundaries', () => {
+    // The definition, not only the rendered text: a prohibition the prompt
+    // states must be a boundary of the same definition.
+    for (const id of ['correctness', 'architecture', 'tests', 'assessment']) {
+      const definition = builtinDefinition(id);
+      const workflow = definition.workflow;
+      for (const step of workflow) {
+        expect(step.instruction, `${id}:${step.instruction.slice(0, 40)}`).not.toMatch(
+          /^.*\b(do not (create|invent|propose|modify)|never (invent|report))\b/i,
+        );
+      }
+      expect(definition.boundaries.excludes.length).toBeGreaterThan(0);
+    }
+  });
+
+  it('names only kinds of work it owns in owns, and never one it excludes', () => {
+    // owns and excludes contradict each other in one way: a stage that names
+    // the same kind on both sides owns nothing and forbids it at once.
+    for (const id of ['correctness', 'architecture', 'tests', 'assessment']) {
+      const definition = builtinDefinition(id);
+      const owns = definition.boundaries.owns.map((own) => own.toLowerCase());
+      const excludes = definition.boundaries.excludes.map((exclude) => exclude.toLowerCase());
+      for (const own of owns) {
+        const conflict = excludes.find(
+          (exclude) =>
+            exclude === own || exclude.startsWith(`${own} `) || exclude.includes(` ${own}`),
+        );
+        expect(conflict, `${id}: owns "${own}" but excludes "${conflict}"`).toBeUndefined();
+      }
+    }
+  });
+
+  it('renders a definition without changing what it says', () => {
+    // The renderer adds structure — a heading, the numbering, the two lists —
+    // and touches nothing else: every value reaches the model as the text the
+    // author wrote, byte for byte.
+    const definition = {
+      role: { title: 'A title', objective: 'An objective.' },
+      workflow: [
+        { id: 'first', instruction: 'Do the first thing.' },
+        { id: 'second', instruction: 'Do the second thing.', checklist: ['one', 'two'] },
+      ],
+      boundaries: { owns: ['a'], excludes: ['b'] },
+    };
+    const rendered = renderPrompt('correctness', definition);
+
+    expect(rendered).toContain('An objective.');
+    expect(rendered).toContain('1. **first** — Do the first thing.');
+    expect(rendered).toContain('2. **second** — Do the second thing.');
+    // The checklist belongs to the step above it, and it is not renumbered.
+    expect(rendered.indexOf('   - one')).toBeGreaterThan(rendered.indexOf('2. **second**'));
+    expect(rendered).toContain('## Boundaries');
+    expect(rendered).toContain('- a');
+    expect(rendered).toContain('- b');
+    // Nothing is escaped, templated or interpolated: the values are the text.
+    const quoted = renderPrompt('correctness', {
+      ...definition,
+      role: { title: 'A {title} with $shape', objective: 'An objective with %s and {value}.' },
+    });
+    expect(quoted).toContain('# A {title} with $shape');
+    expect(quoted).toContain('An objective with %s and {value}.');
+    // The stage is not a part of the text: the renderer never invents a line.
+    expect(rendered).not.toContain('correctness');
   });
 
   it('keeps the contract of the application after every configured stage', () => {
@@ -172,6 +286,10 @@ describe('the prompts of a review', () => {
     expect(architecture).toContain(
       'Explain when the custom implementation is preferred over a ready alternative',
     );
+    // The prohibition itself is a boundary of the definition, not a step.
+    expect(builtinDefinition('architecture').boundaries.excludes).toContain(
+      'a package or a dependency the reviewer invented',
+    );
   });
 
   it('keeps the contract of the assessment, and only the plan of it changed', () => {
@@ -212,7 +330,11 @@ describe('the prompts of a review', () => {
     expect(instructions('architecture')).toContain('Simplify before the feature was implemented');
     expect(instructions('architecture')).toContain('Reuse first');
     expect(instructions('architecture')).toContain('stable, maintained library or tool');
-    expect(instructions('architecture')).toContain('Never invent a package');
+    // The prohibition lives in the boundaries, which the renderer appends to
+    // the same prompt: the stage says what it may not do after what it does.
+    expect(instructions('architecture')).toContain(
+      'a package or a dependency the reviewer invented',
+    );
     expect(instructions('architecture')).toContain('evidence that it is real and relevant');
     expect(instructions('architecture')).toContain('cost to adopt');
 
@@ -228,9 +350,10 @@ describe('the prompts of a review', () => {
     expect(instructions('assessment')).toContain('non-goals');
     expect(instructions('assessment')).toContain('dependency-ordered');
     expect(instructions('assessment')).toContain('Every item carries a stable `id`');
-    expect(instructions('assessment')).toContain('Do not invent packages');
-    expect(instructions('assessment')).toContain('does not change the verdict of the review');
-    expect(instructions('assessment')).toContain('does not create GitHub Issues');
+    expect(instructions('assessment')).toContain('never because it would be convenient');
+    expect(instructions('assessment')).toContain('inventing packages');
+    expect(instructions('assessment')).toContain('changing findings or the verdict');
+    expect(instructions('assessment')).toContain('creating GitHub Issues');
   });
 
   it('puts the configured instructions of the stage first', () => {

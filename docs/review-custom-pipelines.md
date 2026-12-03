@@ -311,12 +311,16 @@ The stage of a prompt is the stage it may be used for: a prompt of the stage
 
 ### Migrating a prompt of the version 1 format
 
-The version 1 format is no longer read: a file of it is refused by the name of
-its version, with the shape to write instead. Nothing is converted for you —
-the old document was one block of prose, and a workflow cannot be recovered
-from it without inventing what its author meant.
+The version 1 format is **no longer supported**. A file of it is refused by
+the name of its version, and the refusal says which format to write instead.
+The file is never converted: the old format was a single block of prose, and
+there is no algorithm that recovers a workflow from prose. The migration is a
+**manual** task — you read what the old prompt said, and you write the
+structure that means it.
 
-A version 1 file is a single `instructions` string:
+#### What version 1 was
+
+One field, and one only:
 
 ```text
 version: 1
@@ -325,14 +329,39 @@ stage: correctness
 instructions: |-
   # Independent security reviewer
 
-  Look only for security defects: injection, authz, secrets, unsafe input.
+  Look only for security defects: injection, authz, secrets, unsafe input, and
+  never a missing null check — that is the correctness pass.
 
-  Check the callers of every function the change touches.
+  Check the callers of every function the change touches, and report only what
+  you can prove from the source. Do not propose a redesign of the module.
+
+  Answer with the JSON below, without prose around it: { "findings": [...],
+  "decisions": [...] }
 ```
 
-The same prompt as version 2 — the heading becomes the title, the first
-paragraph the objective, and the remaining prose the steps it already
-described:
+#### What each version 2 field is for
+
+| Field | What it is for | How to write it |
+|---|---|---|
+| `role.title` | The heading of the instructions — the name of the role as the model meets it. | The old heading, if it had one; otherwise the name of the stage and the role in one line. |
+| `role.objective` | The whole task in one paragraph, before the steps: who the model is and what it judges. | The opening paragraph that says what the role is for. It is a summary — the details belong in the steps, not here twice. |
+| `workflow[].id` | The name of a step — a short slug, unique in the prompt. | Invent one: the step is what you say it is, not what the old text called it. |
+| `workflow[].instruction` | **One** piece of the work the stage performs: a thing to look for, to check, or to do. | One paragraph of the old text that names one piece of work. Split at the point where the subject changes; never merge two pieces into one step. |
+| `workflow[].checklist` | The points under a step — what that step must not forget. | The list the old text already carried, if it carried one; the examples inside a paragraph, when they are a list of things of one kind. |
+| `boundaries.owns` | The kinds of work the stage owns — what it is allowed to report. | The kinds of defect the old text named as its own, as words: `security`, `correctness`, `tests`. When the old text named none, name the kind the stage is for. |
+| `boundaries.excludes` | The work the stage must **not** do: the redesigns, the other roles' work, the follow-up plan. | Every prohibition the old text stated — "do not propose a redesign", "that is the correctness pass", "do not create issues". A prohibition left in a step reads as a suggestion; a boundary reads as a limit. |
+
+Two rules decide where a sentence goes:
+
+1. **A prohibition is a boundary, never a step.** "Do not ...", "never ...",
+   "that is <another role>'s work" belong in `boundaries.excludes`. A step
+   asks for work; a boundary forbids it.
+2. **A step is one piece of work.** If a paragraph carries two verbs that act
+   on different things ("check the callers" and "report only what you can
+   prove"), it is two steps — or one step and one rule, when the second is the
+   standard the first is judged by.
+
+#### The same prompt as version 2
 
 ```yaml
 version: 2
@@ -340,24 +369,74 @@ id: house-security
 stage: correctness
 role:
   title: Independent security reviewer
-  objective: Look only for security defects — injection, authz, secrets, unsafe input.
+  objective: >-
+    You are an independent reviewer of a change. Look only for security
+    defects, and prove each one from the source.
 workflow:
   - id: defects
-    instruction: Look only for security defects — injection, authz, secrets, unsafe input.
+    instruction: Look only for security defects.
+    checklist:
+      - injection and unsafe deserialization
+      - authentication and authorization
+      - secrets in the logs and in the responses
   - id: callers
     instruction: Check the callers of every function the change touches.
+  - id: evidence
+    instruction: Report only what you can prove from the source.
 boundaries:
   owns:
     - security
   excludes:
-    - redesign
+    - the correctness pass and its missing null checks
+    - a redesign of the module
 ```
 
-The migration is mechanical but not automatic: the steps are the paragraphs
-that already named a piece of the work, and the boundaries are the sentence
-that said what the stage may not do. A prompt whose prose carries none of this
-is a prompt that asked a stage with a text and no structure — write the steps
-you meant.
+Why each piece of the old text landed where it did:
+
+- The heading became `role.title`, and the opening sentence
+  `role.objective` — the role, in one paragraph.
+- "Look only for security defects" stayed a step: it is the work. Its list of
+  kinds became its `checklist` — the same words, now nested under the step
+  they belong to.
+- "Check the callers ..." is a second kind of work, so it is a second step.
+- "Report only what you can prove from the source" is the standard a finding
+  is judged by. It is a step of its own and not a boundary: it asks for work,
+  it does not forbid any.
+- "never a missing null check — that is the correctness pass" **left the
+  workflow**: it is the other role's work, so it is a boundary, together with
+  "do not propose a redesign".
+- The JSON block of the old prompt **is not migrated at all**. The schema of
+  the answer is the contract of the application: it is added to every prompt
+  whether the definition carries it or not, and a copy of it in a definition
+  is a copy that drifts from the real one.
+
+#### Check the migration before you run it
+
+A migrated prompt is not correct because it validates: the schema proves the
+shape, not the meaning. Render it and read it as the model will:
+
+```bash
+10x-chat review prompts show house-security
+```
+
+Then walk the old prompt sentence by sentence and find each one in the
+rendered text:
+
+- every **requirement** of the old text is an `instruction` or an item of a
+  `checklist`, in the words that still mean it;
+- every **condition or exception** ("only when", "unless", "except") is still
+  attached to the requirement it limits;
+- every **prohibition** is in `boundaries.excludes`, and no prohibition is
+  left inside a step;
+- every **example** the model must follow is still there — an example that was
+  dropped is a requirement that was dropped;
+- the old answer schema, if it had one, is **not** in the definition: the
+  application's contract closes the prompt, and the copy would only disagree
+  with it.
+
+The rendered prompt ends with the contract of the application — the schema of
+the answer, the rules and the fencing of the untrusted data. That part is not
+yours to migrate and never was.
 
 The **verification** is not a stage you can configure. The application owns
 it: it decides what a confirmed, a rejected and an unverified finding mean, and

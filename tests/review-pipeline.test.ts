@@ -216,7 +216,7 @@ describe('the review pipeline', () => {
       },
       {
         prompt: '# The remediation plan',
-        answer: JSON.stringify({ recommendations: [] }),
+        answer: JSON.stringify({ recommendations: [], rejected: [] }),
       },
     ]);
     const backend = {
@@ -1061,7 +1061,7 @@ describe('the review pipeline', () => {
 
     const step = run.steps.find((candidate) => candidate.id === 'review-architecture');
     expect(step?.status).toBe('failed');
-    expect(step?.detail).toContain('needsHuman missing');
+    expect(step?.detail).toContain('needsHuman must be boolean');
     expect(run.decisions).toHaveLength(0);
   });
 
@@ -5249,7 +5249,9 @@ describe('the advisory follow-up improvements', () => {
   ];
 
   function improvementsAnswer(recommendations: unknown[] = RECOMMENDATIONS): string {
-    return JSON.stringify({ recommendations });
+    // The contract of the request asks for both lists, empty when they are
+    // empty: the helper answers the contract, not a shorter document.
+    return JSON.stringify({ recommendations, rejected: [] });
   }
 
   it('says that a plan was only partly read instead of claiming a clean review', async () => {
@@ -5330,7 +5332,7 @@ describe('the advisory follow-up improvements', () => {
     // A list of strings in the prose says nothing about the assessment: the
     // payload of the answer is not lost because the prose follows it.
     const answer = [
-      JSON.stringify({ recommendations: [RECOMMENDATIONS[0]] }),
+      JSON.stringify({ recommendations: [RECOMMENDATIONS[0]], rejected: [] }),
       'The files I looked at: ["src/pipeline/review.ts", "src/pipeline/report.ts"]',
     ].join('\n');
     const parsed = parseImprovementRecommendations(answer);
@@ -5553,6 +5555,11 @@ describe('the review profiles', () => {
     { prompt: '# Independent correctness reviewer', answer: answerWith([]) },
     { prompt: '# Independent architecture reviewer', answer: answerWith([]) },
     { prompt: '# Independent tests reviewer', answer: answerWith([]) },
+    // The assessment answers the contract of its request: both lists, empty.
+    {
+      prompt: '# The remediation plan',
+      answer: JSON.stringify({ recommendations: [], rejected: [] }),
+    },
   ];
 
   it('runs the full review by default, and names standard', async () => {
@@ -6669,6 +6676,7 @@ describe('the review profiles', () => {
                 nonGoals: ['No change to the gate.'],
               },
             ],
+            rejected: [],
           }),
         },
       ]);

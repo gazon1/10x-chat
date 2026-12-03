@@ -96,6 +96,7 @@ describe('the remediation plan', () => {
           separateWork: false,
         },
       ],
+      rejected: [],
     });
 
     // The kind is the discriminator of the item: without it no branch of the
@@ -110,6 +111,7 @@ describe('the remediation plan', () => {
     const { id: _id, findingIds: _ids, acceptanceCriteria: _criteria, ...rest } = ITEM;
     const parsed = parseImprovementRecommendationsFromValue({
       recommendations: [{ ...rest, nonGoals: [] }],
+      rejected: [],
     });
 
     expect(parsed.recommendations).toEqual([]);
@@ -124,10 +126,91 @@ describe('the remediation plan', () => {
     // reported, never silently read as a plan that lost a criterion.
     const parsed = parseImprovementRecommendationsFromValue({
       recommendations: [{ ...ITEM, acceptanceCriteria: ['ok', 42] }],
+      rejected: [],
     });
 
     expect(parsed.recommendations).toEqual([]);
     expect(parsed.invalid.join('\n')).toContain('acceptanceCriteria');
+  });
+
+  it('requires the rejected list of the shell', () => {
+    // The contract of the request asks for both lists, and the parser judges
+    // the shell by that contract: an answer that leaves the rejected ideas out
+    // is not the answer of this version.
+    const parsed = parseImprovementRecommendationsFromValue({ recommendations: [] });
+    expect(parsed.recommendations).toEqual([]);
+    // Nothing of the answer was read: the shell is all-or-nothing.
+    expect(parsed.missing).toBe(true);
+    expect(parsed.invalid.join('\n')).toContain('rejected missing');
+  });
+
+  it('refuses a shell whose rejected list is not a list', () => {
+    const parsed = parseImprovementRecommendationsFromValue({
+      recommendations: [],
+      rejected: 'none',
+    });
+    expect(parsed.recommendations).toEqual([]);
+    expect(parsed.invalid.join('\n')).toContain('rejected must be array, got string');
+  });
+
+  it('refuses a shell that carries a key the answer does not have', () => {
+    // The shell is closed on both sides: the JSON Schema of the request forbids
+    // the key, and the parser must not be more forgiving than the schema it
+    // asked the model for.
+    const parsed = parseImprovementRecommendationsFromValue({
+      recommendations: [],
+      rejected: [],
+      plan: 'an unknown key of the answer',
+    });
+    expect(parsed.recommendations).toEqual([]);
+    expect(parsed.missing).toBe(true);
+    expect(parsed.invalid.join('\n')).toContain('carries a key the answer does not have: plan');
+  });
+
+  it('keeps one invalid recommendation among the valid ones', () => {
+    // The shell is all-or-nothing and the entries are not: one broken item is
+    // reported and the plan keeps the items that were read.
+    const parsed = parseImprovementRecommendationsFromValue({
+      recommendations: [
+        { ...ITEM, dependsOn: [] },
+        { ...ITEM, id: 'broken-kind', dependsOn: [], kind: 'not-a-kind' },
+        { ...ITEM, id: 'broken-criteria', dependsOn: [], acceptanceCriteria: [] },
+        { ...ITEM, id: 'fine-again', dependsOn: [] },
+      ],
+      rejected: [],
+    });
+
+    expect(parsed.recommendations.map((item) => item.id)).toEqual([
+      'guard-the-empty-input',
+      'fine-again',
+    ]);
+    expect(parsed.invalid.join('\n')).toContain('recommendations[1]');
+    expect(parsed.invalid.join('\n')).toContain('recommendations[2]');
+    expect(parsed.invalid.join('\n')).not.toContain('recommendations[0]');
+    expect(parsed.invalid.join('\n')).not.toContain('recommendations[3]');
+  });
+
+  it('keeps one invalid rejected idea among the valid ones', () => {
+    // The ideas that were left out are judged on their own too: the plan is
+    // not lost because one idea of the answer is broken.
+    const parsed = parseImprovementRecommendationsFromValue({
+      recommendations: [{ ...ITEM, dependsOn: [] }],
+      rejected: [
+        { title: 'Keep the queue', reason: 'It is not the bottleneck yet.' },
+        { title: 'Only a title' },
+        { reason: 'Only a reason' },
+        'not an object',
+      ],
+    });
+
+    expect(parsed.recommendations).toHaveLength(1);
+    expect(parsed.rejected).toEqual([
+      { title: 'Keep the queue', reason: 'It is not the bottleneck yet.' },
+    ]);
+    expect(parsed.invalid.join('\n')).toContain('rejected[1]');
+    expect(parsed.invalid.join('\n')).toContain('rejected[2]');
+    expect(parsed.invalid.join('\n')).toContain('rejected[3]');
+    expect(parsed.invalid.join('\n')).not.toContain('rejected[0]');
   });
 
   it('keeps the items it could read and names the ones it could not', () => {
@@ -174,8 +257,8 @@ describe('the remediation plan', () => {
       rejected: [],
     });
     expect(parsed.recommendations).toEqual([]);
-    expect(parsed.missing).toBe(false);
-    expect(parsed.invalid.join('\n')).toContain('not a list');
+    expect(parsed.missing).toBe(true);
+    expect(parsed.invalid.join('\n')).toContain('recommendations must be array, got object');
   });
 
   it('requires the rejected ideas of the answer', () => {
@@ -184,6 +267,7 @@ describe('the remediation plan', () => {
     // meaning the schema declares for the absent list.
     const parsed = parseImprovementRecommendationsFromValue({
       recommendations: [{ ...ITEM, dependsOn: [] }],
+      rejected: [],
     });
     expect(parsed.rejected).toBeUndefined();
     expect(parsed.recommendations).toHaveLength(1);
@@ -192,6 +276,7 @@ describe('the remediation plan', () => {
   it('rejects the legacy blocking/optional kind in the current structured parser', () => {
     const parsed = parseImprovementRecommendationsFromValue({
       recommendations: [{ ...ITEM, dependsOn: [], kind: 'BLOCKING' }],
+      rejected: [],
     });
 
     expect(parsed.recommendations).toEqual([]);
@@ -201,6 +286,7 @@ describe('the remediation plan', () => {
   it('names a plan item whose field is malformed', () => {
     const parsed = parseImprovementRecommendationsFromValue({
       recommendations: [{ ...ITEM, dependsOn: [], kind: 'BLOCKING_MAYBE' }],
+      rejected: [],
     });
 
     expect(parsed.recommendations).toEqual([]);
@@ -210,6 +296,7 @@ describe('the remediation plan', () => {
   it('drops the item that depends on an item nobody can name', () => {
     const parsed = parseImprovementRecommendationsFromValue({
       recommendations: [{ ...ITEM, findingIds: [] }],
+      rejected: [],
     });
 
     expect(parsed.recommendations).toEqual([]);
@@ -219,6 +306,7 @@ describe('the remediation plan', () => {
   it('drops the item that depends on itself', () => {
     const parsed = parseImprovementRecommendationsFromValue({
       recommendations: [{ ...ITEM, dependsOn: [ITEM.id], findingIds: [] }],
+      rejected: [],
     });
 
     expect(parsed.recommendations).toEqual([]);
@@ -231,6 +319,7 @@ describe('the remediation plan', () => {
         { ...ITEM, id: 'a', title: 'A', dependsOn: ['b'], findingIds: [] },
         { ...ITEM, id: 'b', title: 'B', dependsOn: ['a'], findingIds: [] },
       ],
+      rejected: [],
     });
 
     expect(parsed.recommendations).toEqual([]);
@@ -252,6 +341,7 @@ describe('the remediation plan', () => {
         { ...ITEM, id: 'standalone', title: 'Standalone', dependsOn: [], findingIds: [] },
         ...chain,
       ],
+      rejected: [],
     });
 
     // Every item that waited for the item that is not there is dropped, and
@@ -281,6 +371,7 @@ describe('the remediation plan', () => {
         { ...ITEM, dependsOn: [], findingIds: [] },
         { ...ITEM, dependsOn: [], findingIds: [] },
       ],
+      rejected: [],
     });
 
     expect(parsed.recommendations).toEqual([]);
@@ -307,6 +398,7 @@ describe('the remediation plan', () => {
           findingIds: [],
         },
       ],
+      rejected: [],
     });
 
     expect(parsed.invalid).toEqual([]);
@@ -316,6 +408,7 @@ describe('the remediation plan', () => {
   it('drops the item without an id and names it', () => {
     const parsed = parseImprovementRecommendationsFromValue({
       recommendations: [{ ...ITEM, id: undefined, dependsOn: [], findingIds: [] }],
+      rejected: [],
     });
 
     expect(parsed.recommendations).toEqual([]);
@@ -325,6 +418,7 @@ describe('the remediation plan', () => {
   it('drops the item without acceptanceCriteria and names it', () => {
     const parsed = parseImprovementRecommendationsFromValue({
       recommendations: [{ ...ITEM, dependsOn: [], findingIds: [], acceptanceCriteria: undefined }],
+      rejected: [],
     });
 
     expect(parsed.recommendations).toEqual([]);
@@ -334,6 +428,7 @@ describe('the remediation plan', () => {
   it('drops the item without nonGoals and names it', () => {
     const parsed = parseImprovementRecommendationsFromValue({
       recommendations: [{ ...ITEM, dependsOn: [], findingIds: [], nonGoals: undefined }],
+      rejected: [],
     });
 
     expect(parsed.recommendations).toEqual([]);
@@ -343,6 +438,7 @@ describe('the remediation plan', () => {
   it('drops the item whose id is a text with a space in it', () => {
     const parsed = parseImprovementRecommendationsFromValue({
       recommendations: [{ ...ITEM, id: 'guard the empty input', dependsOn: [], findingIds: [] }],
+      rejected: [],
     });
 
     expect(parsed.recommendations).toEqual([]);
@@ -369,6 +465,7 @@ describe('the remediation plan', () => {
           priority: 'RECOMMENDED',
         },
       ],
+      rejected: [],
     });
 
     expect(parsed.invalid).toEqual([]);
@@ -396,6 +493,7 @@ describe('the remediation plan', () => {
       recommendations: [
         { ...ITEM, id: 'fix-f1', title: 'Fix F-1', findingIds: ['F-1'], dependsOn: [] },
       ],
+      rejected: [],
     });
     expect(parsed.invalid).toEqual([]);
     const grounded = groundRequirements(parsed.recommendations, {
@@ -409,6 +507,7 @@ describe('the remediation plan', () => {
   it('demotes REQUIRED work to RECOMMENDED when it names no confirmed finding id', () => {
     const parsed = parseImprovementRecommendationsFromValue({
       recommendations: [{ ...ITEM, id: 'no-proof', findingIds: [], dependsOn: [] }],
+      rejected: [],
     });
     expect(parsed.invalid).toEqual([]);
     const grounded = groundRequirements(parsed.recommendations, {

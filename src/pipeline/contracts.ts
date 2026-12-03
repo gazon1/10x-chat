@@ -312,13 +312,37 @@ export const PlanItemSchema = z.discriminatedUnion('kind', [
   closed({ ...planItemParts, kind: z.literal('docs'), existingSolution }),
 ]);
 
-/** The answer of the advisory assessment. */
+/**
+ * The shell of the answer of the advisory assessment — its two lists.
+ *
+ * The shell is the part of the answer the parser checks as a whole, and it is
+ * the part the request asks for: a closed object that carries both lists and
+ * nothing else. The entries are not read here — they are judged one by one,
+ * so that a broken item costs its own entry and not the plan — but the shell
+ * is all-or-nothing, because an answer without its lists is not a plan that
+ * was partly read, it is an answer of another shape.
+ *
+ * Neither list has a default: a Zod default fills an absent key at parse time,
+ * but the JSON Schema of a request has no such notion — `required` is the
+ * contract — and a schema whose parser accepts what its request leaves out is
+ * two contracts. An absent list is an absent list, reported as such.
+ */
+export const AssessmentAnswerShellSchema = closed({
+  recommendations: z.array(z.unknown()),
+  rejected: z.array(z.unknown()),
+});
+
+/**
+ * The answer of the advisory assessment — the contract of the request.
+ *
+ * The entries are the shapes of the plan, and the shell is the shape of the
+ * answer: an answer of this contract is one the parser reads whole. The
+ * parser judges the entries one by one as well, by the schemas of the entries
+ * themselves, which is what makes a partly readable answer readable in part.
+ */
 export const AssessmentOutputSchema = closed({
   recommendations: z.array(PlanItemSchema),
-  // The list is required of the model — the JSON Schema of the request says
-  // so — and an answer that leaves it out reads as "no idea was rejected":
-  // the default is the declared meaning of an absent list, not a fallback.
-  rejected: z.array(RejectedIdeaSchema).default([]),
+  rejected: z.array(RejectedIdeaSchema),
 });
 
 /** An issue of a value that did not pass a contract. */
@@ -353,10 +377,21 @@ function flattenIssues(issues: readonly Issue[]): Issue[] {
 /** What an issue says, in the words of the report. */
 function issueText(issue: Issue): string {
   // The message of a schema is its own: a slug, a rule the author wrote. Only
-  // the messages of the type system are replaced — they speak of "input".
+  // the messages of the type system are replaced — they speak of "input" and
+  // of a value the reader cannot see.
   if (issue.code === 'invalid_type') {
-    const received = (issue as Issue & { input?: unknown }).input;
-    return received === undefined ? 'missing' : 'malformed';
+    // A key that is not there and a key of another type are two mistakes, and
+    // the reader has to know which one it is.
+    const match = /expected (\w+), received (\w+)/.exec(issue.message);
+    if (match === null) return 'missing';
+    const [, expected, received] = match;
+    return received === 'undefined' ? 'missing' : `must be ${expected}, got ${received}`;
+  }
+  // A key the answer may not carry: the shell is closed, and a key that is not
+  // a part of the answer is not a field that was left out.
+  if (issue.code === 'unrecognized_keys') {
+    const keys = (issue as Issue & { keys?: string[] }).keys ?? [];
+    return `carries ${keys.length === 1 ? 'a key' : 'keys'} the answer does not have: ${keys.join(', ')}`;
   }
   if (issue.code === 'too_small') return 'is empty';
   // The kind of a plan item is the discriminator of its union: the option it

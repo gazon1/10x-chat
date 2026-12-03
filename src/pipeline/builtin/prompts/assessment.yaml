@@ -12,9 +12,9 @@ workflow:
       - "the worthwhile refactoring and simplification"
       - "the accepted reuse"
   - id: plan-item
-    instruction: "Every item carries a stable `id` — a slug of lowercase words and dashes, e.g. `guard-the-empty-input`, unique in the plan — and the dependencies of an item name those ids, never the titles. Give every item its acceptance criteria, and its non-goals; an item that leaves a required field out is a broken answer."
+    instruction: "Every item carries a stable `id` — a slug of lowercase words and dashes, e.g. `guard-the-empty-input`, unique in the plan — and the dependencies of an item name those ids rather than the titles. Give every item its acceptance criteria, and its non-goals; an item that leaves a required field out is a broken answer."
   - id: ground
-    instruction: "Ground every item in the reviewed code, the requirements, or the verified findings; Do not invent packages, and do not propose a speculative redesign. The plan does not change the verdict of the review, does not change the findings, and does not create GitHub Issues."
+    instruction: "Ground every item in the reviewed code, the requirements, or the verified findings: an item is real because the code or the requirements show it, never because it would be convenient. The plan is advisory: the boundaries of the stage say what it may not touch."
 boundaries:
   owns:
     - remediation
@@ -22,3 +22,5 @@ boundaries:
     - verdict
     - changing findings or the verdict
     - creating GitHub Issues
+    - inventing packages
+    - a speculative redesign

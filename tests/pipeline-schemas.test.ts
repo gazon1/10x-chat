@@ -3,6 +3,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import {
+  AssessmentAnswerShellSchema,
   AssessmentOutputSchema,
   ReviewerOutputSchema,
   toJsonSchema,
@@ -153,6 +154,44 @@ describe('the agreement of the contract with the schema', () => {
       const file = await schemaPathFor(stage);
       expect(JSON.parse(await readFile(file, 'utf8')), stage).toEqual(emitted);
     }
+  });
+
+  it('judges the shell of the answer by the contract of the request', () => {
+    // The parser must not be more forgiving than the schema the model was
+    // asked for: the shell it validates and the top level of the request are
+    // the same shape, down to the keys they require and the keys they refuse.
+    const request = toJsonSchema(AssessmentOutputSchema);
+    const shell = toJsonSchema(AssessmentAnswerShellSchema);
+    expect(shell.type).toBe(request.type);
+    expect(shell.additionalProperties).toBe(request.additionalProperties);
+    expect(shell.required).toEqual(request.required);
+    expect(Object.keys(shell.properties)).toEqual(Object.keys(request.properties));
+  });
+
+  it('refuses an answer the schema of the request refuses', () => {
+    // One rule for the answer and for its shell: a key the request forbids, a
+    // list the request requires and a shape the request names.
+    const cases: unknown[] = [
+      { recommendations: [] },
+      { recommendations: [], rejected: 'none' },
+      { recommendations: [], rejected: [], plan: 'unknown' },
+      { recommendations: {}, rejected: [] },
+      [],
+      'an answer of prose',
+    ];
+    for (const value of cases) {
+      expect(AssessmentAnswerShellSchema.safeParse(value).success, JSON.stringify(value)).toBe(
+        false,
+      );
+    }
+    // And the shell alone accepts the answer once its entries are there: the
+    // shape of the answer is not the shape of its entries.
+    expect(
+      AssessmentAnswerShellSchema.safeParse({ recommendations: [], rejected: [] }).success,
+    ).toBe(true);
+    expect(
+      AssessmentAnswerShellSchema.safeParse({ recommendations: [{}], rejected: [1] }).success,
+    ).toBe(true);
   });
 
   it('accepts a plan item the schema promises and refuses the ones it forbids', () => {
