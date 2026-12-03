@@ -25,7 +25,7 @@ import {
   dedupeDecisions,
   dedupeFindings,
   groundRequirements,
-  parseImprovementRecommendationsFromValue,
+  parseAssessmentFromValue,
   parseReviewerDecisionsFromValue,
   parseReviewerFindingsFromValue,
   parseVerdictsFromValue,
@@ -238,7 +238,7 @@ function cancelledOutcome(requestId: string): BackendOutcome<BackendResponse> {
   };
 }
 
-function throwIfAborted(signal: AbortSignal | undefined): void {
+function _throwIfAborted(signal: AbortSignal | undefined): void {
   if (!signal?.aborted) return;
   const reason = (signal as AbortSignal & { reason?: unknown }).reason;
   throw reason instanceof Error ? reason : new Error('Review run cancelled');
@@ -2263,7 +2263,7 @@ async function assessImprovements(options: {
       detail: 'the assessment answered without the validated structured result',
     });
   }
-  const parsed = parseImprovementRecommendationsFromValue(structured);
+  const parsed = parseAssessmentFromValue(structured);
   if (parsed.missing) {
     return timed({
       status: 'failed',

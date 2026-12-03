@@ -361,7 +361,11 @@ function definitionSchemas() {
           })
           .strict(),
       )
-      .min(1),
+      .min(1)
+      .refine(
+        (steps) => new Set(steps.map((s) => s.id)).size === steps.length,
+        'workflow step ids must be unique within a prompt definition',
+      ),
     boundaries: z
       .strictObject({
         owns: z.array(textSchema('a boundaries.owns item')),

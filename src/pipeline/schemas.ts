@@ -93,7 +93,7 @@ export const FINDING_SCHEMA = {
     },
     evidence: {
       type: 'array',
-      items: { type: 'string' },
+      items: { type: 'string', pattern: NON_EMPTY },
       description: 'The code, the trace or the reproduction that shows the failure.',
     },
     fix: { type: 'string', description: 'The minimal correction.' },
@@ -216,14 +216,20 @@ export const ASSESSMENT_OUTPUT_SCHEMA = {
           'benefit',
           'scope',
           'priority',
+          'kind',
+          'findingIds',
           'separateWork',
           'acceptanceCriteria',
           'nonGoals',
         ],
+        allOf: [
+          {
+            if: { properties: { kind: { const: 'reuse' } }, required: ['kind'] },
+            then: { required: ['existingSolution'] },
+          },
+        ],
         properties: {
           // The stable machine id of the item — the key the dependencies name.
-          // It is required in the current output contract; the parser keeps a
-          // tolerant boundary for legacy saved results that predate it.
           id: {
             type: 'string',
             minLength: 1,
@@ -269,31 +275,30 @@ export const ASSESSMENT_OUTPUT_SCHEMA = {
             description:
               'How urgent the work is: REQUIRED is the fix of a confirmed finding, RECOMMENDED and OPTIONAL are improvements nobody is blocked by.',
           },
-          existingSolution: {
-            type: 'string',
-            description: 'A maintained library or existing project capability, if applicable.',
-          },
-          separateWork: {
-            type: 'boolean',
-            description: 'Whether the work is a separate piece of work.',
-          },
           // The kind of the work: a fix, a refactoring, the adoption of an
-          // existing solution, a test or a documentation. The field is
-          // optional — an answer that carries the older shape is still read.
+          // existing solution, a test or a documentation.
           kind: {
             type: 'string',
             enum: ['fix', 'refactor', 'reuse', 'test', 'docs'],
             description: 'The kind of the work.',
           },
           // The ids of the findings the item fixes — the explicit link that
-          // grounds the required work. A required item names at least one
-          // confirmed finding here.
+          // grounds the required work. Required for every current item; allow
+          // an empty array for work that is not grounded in a finding.
           findingIds: {
             type: 'array',
             items: { type: 'string', pattern: NON_EMPTY },
-            description: 'The ids of the findings the item fixes.',
+            description: 'The ids of the findings the item fixes; [] when none.',
           },
-          order: { type: 'integer', minimum: 1, description: 'The order of the item in the plan.' },
+          existingSolution: {
+            type: 'string',
+            pattern: NON_EMPTY,
+            description: 'A maintained library or existing project capability, if applicable.',
+          },
+          separateWork: {
+            type: 'boolean',
+            description: 'Whether the work is a separate piece of work.',
+          },
           // The ids of the plan items that come before this one — the ids,
           // not the titles: the title is a text and two items may carry the
           // same one.

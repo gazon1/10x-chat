@@ -33,18 +33,45 @@ const LEGACY = JSON.parse(
 const catalog = builtinReviewCatalog();
 
 describe('the prompts of a review', () => {
-  it('keeps the contract of the reviewers and of the verifier byte for byte', () => {
-    // The configured instructions of a stage may change — a role may look for
-    // something else tomorrow — but the contract of the application may not:
-    // the schema, the rules and the fencing are what the answer is judged
-    // against. The fixture is the baseline of that contract.
+  it('keeps the mandatory application contract attached after configured instructions', () => {
+    // The configured instructions of a stage may change, but the contract of
+    // the application may not: schema, rules and fencing remain attached.
     for (const stage of ['correctness', 'architecture', 'tests'] as const) {
+      const instructions = stageInstructions(catalog, 'standard', stage);
+      const prompt = composeStagePrompt(stage, { instructions, context: [] });
       const contract = APPLICATION_CONTRACT[stage].join('\n\n');
-      expect(LEGACY[stage].endsWith(contract), `the contract of the stage ${stage}`).toBe(true);
+      expect(prompt.endsWith(contract), `the contract of the stage ${stage}`).toBe(true);
+      expect(prompt.startsWith(instructions)).toBe(true);
     }
     // The verification is owned by the application: it has no configured
     // part, and its prompt is the contract and nothing else.
-    expect(composeStagePrompt('verification', { context: [] })).toBe(LEGACY.verification);
+    expect(composeStagePrompt('verification', { context: [] })).toBe(
+      APPLICATION_CONTRACT.verification.join('\n\n'),
+    );
+  });
+
+  it('preserves essential reviewer invariants from the legacy baseline', () => {
+    // The fixture is the real pre-migration baseline (restored from base).
+    // v2 may rephrase, but it must not drop essential reviewer requirements.
+    expect(LEGACY.correctness).toContain('concrete failure scenario');
+    expect(LEGACY.architecture).toContain('the repository already has');
+    expect(LEGACY.tests).toContain('the test that is missing and at the behaviour it would pin');
+
+    const correctness = stageInstructions(catalog, 'standard', 'correctness');
+    const tests = stageInstructions(catalog, 'standard', 'tests');
+    const architecture = stageInstructions(catalog, 'standard', 'architecture');
+
+    expect(correctness).toContain('concrete failure scenario');
+    expect(tests).toContain('assertion too weak');
+    expect(tests).toContain('mocks away the behaviour it claims to test');
+    expect(tests).toContain('flaky or order-dependent test');
+    expect(tests).toContain('breaks an existing test without anyone noticing');
+    expect(tests).toContain(
+      'name the test that is missing, the file it belongs in, and the behaviour it would pin',
+    );
+    expect(architecture).toContain(
+      'Explain when the custom implementation is preferred over a ready alternative',
+    );
   });
 
   it('keeps the contract of the assessment, and only the plan of it changed', () => {

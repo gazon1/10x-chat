@@ -450,11 +450,10 @@ export interface ReviewImprovement {
    *
    * The link is explicit: a required item is the fix of a confirmed finding,
    * and the ids say which one. A substring of the title is not a link — the
-   * title is a text, and the same id may appear in it by accident.
+   * title is a text, and the same id may appear in it by accident. An empty
+   * array means the item is not grounded in a finding.
    */
   findingIds?: string[];
-  /** The position of the item in the dependency-ordered plan. */
-  order?: number;
   /** The ids of the plan items that come before this one. */
   dependsOn?: string[];
   /** What says that the item is done. */

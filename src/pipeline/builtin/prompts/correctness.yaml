@@ -11,7 +11,7 @@ workflow:
       - "the callers and call sites of the change"
       - "the helpers, the data model and the configuration it touches"
   - id: discover
-    instruction: "Report all the independently actionable defects of the change — not an arbitrary subset of them. Look for logic that is wrong, callers that break, data loss and corruption, missing error handling, unhandled boundary values and empty inputs, injection, authentication and authorization gaps, secrets in the code or in the logs, unsafe input handling, races, resource leaks, and regressions of the behavior that existed before the change."
+    instruction: "Report all the independently actionable defects of the change — not an arbitrary subset of them. Every finding carries a concrete failure scenario: the inputs or the state, and the wrong result that follows. Look for logic that is wrong, callers that break, data loss and corruption, missing error handling, unhandled boundary values and empty inputs, injection, authentication and authorization gaps, secrets in the code or in the logs, unsafe input handling, races, resource leaks, and regressions of the behavior that existed before the change."
     checklist:
       - "logic errors and broken callers"
       - "data loss, security gaps and unsafe input"

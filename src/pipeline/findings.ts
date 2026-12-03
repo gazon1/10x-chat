@@ -31,19 +31,8 @@ export const SEVERITIES: readonly FindingSeverity[] = ['BLOCKING', 'MAJOR', 'MIN
 /** The kinds of the work of a plan item — the categories the report knows. */
 const IMPROVEMENT_KINDS: readonly ImprovementKind[] = ['fix', 'refactor', 'reuse', 'test', 'docs'];
 
-/**
- * The kinds of the older shape of the answer.
- *
- * They named a priority instead of a category: an answer of that shape keeps
- * its recommendation and carries no kind.
- */
-const LEGACY_KINDS = new Set(['blocking', 'optional']);
-
-/** Whether a value is a kind of the older shape of the answer. */
-function isLegacyKind(value: unknown): boolean {
-  const text = textOf(value)?.trim().toLowerCase();
-  return text !== undefined && LEGACY_KINDS.has(text);
-}
+/** Legacy kind values that predate the current contract. */
+const _LEGACY_IMPROVEMENT_KINDS = new Set(['blocking', 'optional']);
 
 /** The categories a finding can carry. */
 export const CATEGORIES: readonly FindingCategory[] = [
@@ -1150,6 +1139,7 @@ function parseVerdictEntries(entries: unknown[]): ParsedVerdicts {
     const value = entry as Record<string, unknown>;
     const id = textOf(value.id);
     const verdict = textOf(value.verdict)?.toLowerCase();
+    const evidence = textOf(value.evidence);
     if (!id) {
       invalid.push(`verdicts[${index}]: id missing`);
       return;
@@ -1158,7 +1148,10 @@ function parseVerdictEntries(entries: unknown[]): ParsedVerdicts {
       invalid.push(`verdicts[${index}]: verdict missing or unknown`);
       return;
     }
-    const evidence = textOf(value.evidence) ?? '';
+    if (evidence === undefined) {
+      invalid.push(`verdicts[${index}]: evidence missing or malformed`);
+      return;
+    }
     const note = textOf(value.note);
     verdicts.push({
       id,
@@ -1195,31 +1188,13 @@ function separateWorkOf(value: unknown): boolean | undefined {
 /**
  * The kind of the work of a recommendation — a fix, a refactoring, the
  * adoption of an existing solution, a test or a documentation.
- *
- * The kind is not a priority: the two are separate fields, and an answer of
- * the older shape — `BLOCKING` or `OPTIONAL` as the kind — carries no kind.
- * Such an answer keeps its recommendation: the kind is an annotation, and a
- * missing annotation is not a broken recommendation.
  */
 function kindOf(value: unknown): ImprovementKind | undefined {
   const text = textOf(value)?.trim().toLowerCase();
   if (!text) return undefined;
-  if (text === 'blocking' || text === 'optional') return undefined;
   return IMPROVEMENT_KINDS.includes(text as ImprovementKind)
     ? (text as ImprovementKind)
     : undefined;
-}
-
-/**
- * The position of a plan item.
- *
- * A number, or a string that holds one. A malformed value is no order.
- */
-function orderOf(value: unknown): number | undefined {
-  if (value === undefined || value === null) return undefined;
-  const parsed = typeof value === 'string' ? Number(value.trim()) : value;
-  if (typeof parsed !== 'number' || !Number.isInteger(parsed) || parsed < 1) return undefined;
-  return parsed;
 }
 
 /**
@@ -1237,6 +1212,11 @@ function linesOf(value: unknown): string[] | undefined {
   return lines;
 }
 
+/** A list field that is present but not an array of strings. */
+function malformedLines(value: unknown): boolean {
+  return value !== undefined && !Array.isArray(value);
+}
+
 /**
  * The machine id of a plan item.
  *
@@ -1251,21 +1231,55 @@ function idOf(value: unknown): string | undefined {
 }
 
 /**
- * Parse the answer of the advisory improvement assessment.
+ * Parse the current structured assessment answer.
  *
- * An empty list is a valid answer: "nothing to recommend" is a completed
- * assessment. A malformed entry is reported and dropped; a missing payload is
- * not an empty answer.
- *
- * The answer is chosen like the answer of a reviewer: the last payload that is
- * not an example of the format. The answer is chosen before it is read: a
- * malformed answer is the answer, and it is reported instead of falling back
- * to an earlier payload.
+ * This is the pipeline boundary: it accepts only the current schema-shaped
+ * object. Legacy persisted results and free-form text use the compatibility
+ * adapters below, never this parser.
  */
-/** Parse assessment recommendations from a structured value (no text scraping). */
-export function parseImprovementRecommendationsFromValue(value: unknown): ParsedImprovements {
+export function parseAssessmentFromValue(value: unknown): ParsedImprovements {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) {
+    return {
+      recommendations: [],
+      invalid: ['the structured answer is not an object of recommendations'],
+      missing: true,
+    };
+  }
+  const record = value as Record<string, unknown>;
+  if (!('recommendations' in record)) {
+    return {
+      recommendations: [],
+      invalid: ['the structured answer carries no recommendations field'],
+      missing: true,
+    };
+  }
+  if (!Array.isArray(record.recommendations)) {
+    return {
+      recommendations: [],
+      invalid: ['the structured answer carries a recommendations field that is not a list'],
+      missing: false,
+    };
+  }
+  const parsed = parseImprovementEntries(record.recommendations, { legacy: false });
+  const rejected = parseRejectedIdeas(record.rejected);
+  return {
+    recommendations: parsed.recommendations,
+    invalid: [...parsed.invalid, ...rejected.invalid],
+    missing: false,
+    ...(rejected.rejected.length > 0 ? { rejected: rejected.rejected } : {}),
+  };
+}
+
+/**
+ * Parse legacy persisted assessment output.
+ *
+ * Older saved results may be a bare array or omit fields that the current
+ * contract requires. This adapter is for compatibility reads, not for the
+ * live pipeline boundary.
+ */
+export function parseLegacyAssessmentFromValue(value: unknown): ParsedImprovements {
   if (Array.isArray(value)) {
-    const parsed = parseImprovementEntries(value);
+    const parsed = parseImprovementEntries(value, { legacy: true });
     return { recommendations: parsed.recommendations, invalid: parsed.invalid, missing: false };
   }
   if (!value || typeof value !== 'object') {
@@ -1290,7 +1304,7 @@ export function parseImprovementRecommendationsFromValue(value: unknown): Parsed
       missing: false,
     };
   }
-  const parsed = parseImprovementEntries(record.recommendations);
+  const parsed = parseImprovementEntries(record.recommendations, { legacy: true });
   const rejected = parseRejectedIdeas(record.rejected);
   return {
     recommendations: parsed.recommendations,
@@ -1298,6 +1312,11 @@ export function parseImprovementRecommendationsFromValue(value: unknown): Parsed
     missing: false,
     ...(rejected.rejected.length > 0 ? { rejected: rejected.rejected } : {}),
   };
+}
+
+/** Backward-compatible alias: current structured value parser. */
+export function parseImprovementRecommendationsFromValue(value: unknown): ParsedImprovements {
+  return parseAssessmentFromValue(value);
 }
 
 export function parseImprovementRecommendations(text: string): ParsedImprovements {
@@ -1315,7 +1334,8 @@ export function parseImprovementRecommendations(text: string): ParsedImprovement
       missing: true,
     };
   }
-  const parsed = parseImprovementRecommendationsFromValue(answer.value);
+  // The public text parser reads hand-written/legacy answers; keep it tolerant.
+  const parsed = parseLegacyAssessmentFromValue(answer.value);
   return {
     recommendations: parsed.recommendations,
     invalid: [...parsed.invalid, ...notes],
@@ -1325,7 +1345,10 @@ export function parseImprovementRecommendations(text: string): ParsedImprovement
 }
 
 /** The recommendations of one payload of an answer. */
-function parseImprovementEntries(entries: unknown[]): Omit<ParsedImprovements, 'missing'> {
+function parseImprovementEntries(
+  entries: unknown[],
+  options: { legacy: boolean },
+): Omit<ParsedImprovements, 'missing'> {
   const recommendations: ReviewImprovement[] = [];
   const invalid: string[] = [];
   entries.forEach((entry, index) => {
@@ -1341,10 +1364,14 @@ function parseImprovementEntries(entries: unknown[]): Omit<ParsedImprovements, '
     const benefit = textOf(value.benefit) ?? textOf(value.expectedBenefit);
     const scope = textOf(value.scope) ?? textOf(value.suggestedScope);
     const priority = priorityOf(value.priority);
+    const kind = kindOf(value.kind);
     const separateWork = separateWorkOf(value.separateWork ?? value.separate);
-    const acceptanceCriteria =
-      value.acceptanceCriteria === undefined ? undefined : linesOf(value.acceptanceCriteria);
-    const nonGoals = value.nonGoals === undefined ? undefined : linesOf(value.nonGoals);
+    const findingIds = linesOf(value.findingIds);
+    const dependsOn = value.dependsOn === undefined ? [] : linesOf(value.dependsOn);
+    const acceptanceCriteria = linesOf(value.acceptanceCriteria);
+    const nonGoals = linesOf(value.nonGoals);
+    const existingSolution = textOf(value.existingSolution) ?? textOf(value.library);
+    const legacy = options.legacy;
     const missing = [
       id === undefined ? 'id' : undefined,
       title === undefined ? 'title' : undefined,
@@ -1353,11 +1380,16 @@ function parseImprovementEntries(entries: unknown[]): Omit<ParsedImprovements, '
       benefit === undefined ? 'benefit' : undefined,
       scope === undefined ? 'scope' : undefined,
       priority === undefined ? 'priority' : undefined,
+      !legacy && kind === undefined ? 'kind' : undefined,
+      !legacy && findingIds === undefined ? 'findingIds' : undefined,
       separateWork === undefined ? 'separateWork' : undefined,
-      acceptanceCriteria === undefined || acceptanceCriteria.length === 0
+      !legacy && (acceptanceCriteria === undefined || acceptanceCriteria.length === 0)
         ? 'acceptanceCriteria'
         : undefined,
-      nonGoals === undefined ? 'nonGoals' : undefined,
+      !legacy && nonGoals === undefined ? 'nonGoals' : undefined,
+      !legacy && kind === 'reuse' && existingSolution === undefined
+        ? 'existingSolution'
+        : undefined,
     ].filter((field): field is string => field !== undefined);
     if (
       missing.length > 0 ||
@@ -1368,27 +1400,23 @@ function parseImprovementEntries(entries: unknown[]): Omit<ParsedImprovements, '
       scope === undefined ||
       priority === undefined ||
       separateWork === undefined ||
-      acceptanceCriteria === undefined ||
-      acceptanceCriteria.length === 0 ||
-      nonGoals === undefined
+      (!legacy &&
+        (kind === undefined ||
+          findingIds === undefined ||
+          acceptanceCriteria === undefined ||
+          acceptanceCriteria.length === 0 ||
+          nonGoals === undefined ||
+          (kind === 'reuse' && existingSolution === undefined)))
     ) {
       invalid.push(`recommendations[${index}]: ${missing.join(', ')} missing or malformed`);
       return;
     }
-    const existingSolution = textOf(value.existingSolution) ?? textOf(value.library);
-    // The plan of the remediation: the fields are optional, and a field that
-    // is present but malformed is reported instead of being read as a plan.
-    const kind = value.kind === undefined ? undefined : kindOf(value.kind);
-    const order = value.order === undefined ? undefined : orderOf(value.order);
-    const dependsOn = value.dependsOn === undefined ? undefined : linesOf(value.dependsOn);
-    const findingIds = value.findingIds === undefined ? undefined : linesOf(value.findingIds);
     const malformed = [
-      value.kind !== undefined && kind === undefined && !isLegacyKind(value.kind)
-        ? 'kind'
-        : undefined,
-      value.order !== undefined && order === undefined ? 'order' : undefined,
-      value.dependsOn !== undefined && dependsOn === undefined ? 'dependsOn' : undefined,
-      value.findingIds !== undefined && findingIds === undefined ? 'findingIds' : undefined,
+      malformedLines(value.dependsOn) ? 'dependsOn' : undefined,
+      malformedLines(value.findingIds) ? 'findingIds' : undefined,
+      malformedLines(value.acceptanceCriteria) ? 'acceptanceCriteria' : undefined,
+      malformedLines(value.nonGoals) ? 'nonGoals' : undefined,
+      value.kind !== undefined && kind === undefined ? 'kind' : undefined,
     ].filter((field): field is string => field !== undefined);
     if (malformed.length > 0) {
       invalid.push(`recommendations[${index}]: ${malformed.join(', ')} malformed`);
@@ -1402,41 +1430,21 @@ function parseImprovementEntries(entries: unknown[]): Omit<ParsedImprovements, '
       benefit,
       scope,
       priority,
+      kind: kind ?? (legacy ? 'fix' : (undefined as unknown as ImprovementKind)),
+      findingIds: findingIds ?? [],
       ...(existingSolution ? { existingSolution } : {}),
       separateWork,
-      ...(kind ? { kind } : {}),
-      ...(order !== undefined ? { order } : {}),
-      ...(dependsOn ? { dependsOn } : {}),
-      ...(findingIds ? { findingIds } : {}),
-      ...(acceptanceCriteria ? { acceptanceCriteria } : {}),
-      ...(nonGoals ? { nonGoals } : {}),
+      ...(dependsOn && dependsOn.length > 0 ? { dependsOn } : {}),
+      acceptanceCriteria: acceptanceCriteria ?? [],
+      nonGoals: nonGoals ?? [],
     });
   });
 
   const plan = planGraph(recommendations);
   return {
     recommendations: plan.items,
-    invalid: [...invalid, ...duplicateOrders(plan.items), ...plan.invalid],
+    invalid: [...invalid, ...plan.invalid],
   };
-}
-
-/**
- * The order of the plan that two items claim.
- *
- * The order says where an item sits in the plan, and two items that claim the
- * same one do not say it any more. The items are kept — an item is advice,
- * and advice is not lost because of a number — but the ambiguity is named, so
- * that a reader knows that the plan says less about the order than it looks.
- */
-function duplicateOrders(items: readonly ReviewImprovement[]): string[] {
-  const orders = new Map<number, number>();
-  for (const item of items) {
-    if (item.order === undefined) continue;
-    orders.set(item.order, (orders.get(item.order) ?? 0) + 1);
-  }
-  return [...orders.entries()]
-    .filter(([, count]) => count > 1)
-    .map(([order]) => `recommendations: two items carry the order ${order}`);
 }
 
 /**
@@ -1533,10 +1541,8 @@ function planGraph(items: readonly ReviewImprovement[]): {
  * The order of the items of a plan that holds.
  *
  * An item comes after the items it depends on: the dependencies decide the
- * order, and the order of the answer is only the tie-breaker between the
- * items that wait for nothing of each other. An item whose dependency is not
- * in the plan is placed as it is, and never blocks the items that come after
- * it.
+ * order, and the original array order is the stable tie-breaker between
+ * independent items.
  */
 function orderOfPlan(items: readonly ReviewImprovement[]): ReviewImprovement[] {
   const byId = new Map<string, ReviewImprovement>();
@@ -1554,16 +1560,8 @@ function orderOfPlan(items: readonly ReviewImprovement[]): ReviewImprovement[] {
     // has already dropped the cycles, so this is the last guard — and the
     // items that are left out are named by the caller.
     if (ready.length === 0) break;
-    // Among the ready items the order of the answer decides: the smaller
-    // order comes first, and an item without an order comes last.
-    ready.sort((a, b) => {
-      const left = a.item.order;
-      const right = b.item.order;
-      if (left === undefined && right === undefined) return a.index - b.index;
-      if (left === undefined) return 1;
-      if (right === undefined) return -1;
-      return left - right || a.index - b.index;
-    });
+    // Independent ready items keep their original order.
+    ready.sort((a, b) => a.index - b.index);
     for (const entry of ready) {
       ordered.push(entry.item);
       placed.add(entry.item.id);
@@ -1642,10 +1640,10 @@ export function groundRequirements(
  * The plan in the order of its dependencies.
  *
  * An item comes after the items it depends on: the dependencies decide the
- * order, and the order of the answer is only the tie-breaker between the
- * items that wait for nothing of each other. An item whose dependency is not
- * in the plan — the graph of the plan has already refused it — is placed as
- * it is, and never blocks the items that come after it.
+ * order, and the original array order is the stable tie-breaker between
+ * independent items. An item whose dependency is not in the plan — the graph
+ * of the plan has already refused it — is placed as it is, and never blocks
+ * the items that come after it.
  *
  * The graph of the plan is the same operation that validates it: an item that
  * does not hold never gets an order, and a plan that cannot be read is empty

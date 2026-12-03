@@ -10,9 +10,9 @@ workflow:
   - id: simplify
     instruction: "Simplify before the feature was implemented — ask whether the change should have been built differently in the first place, before a line of it was written. Name the simplification concretely — the code that goes away, the code that moves, the contract that becomes clear."
   - id: reuse
-    instruction: "Reuse first — look for what already solves the task, in this order: the repository itself, then a stable, maintained library or tool that already solves the task and that the project could depend on responsibly."
+    instruction: "Reuse first — look for what already solves the task, in this order: the repository itself, then a stable, maintained library or tool that already solves the task and that the project could depend on responsibly. For every candidate, name it precisely, give evidence that it is real and relevant, and say what it would cost to adopt."
   - id: judge
-    instruction: "Judge the approach itself and not only the result, and give the evidence that it is real and relevant — what it does, how it is used elsewhere, and what it would cost to adopt. Never invent a package, and never recommend a dependency merely because it exists."
+    instruction: "Judge the approach itself and not only the result. Explain when the custom implementation is preferred over a ready alternative and when a ready alternative should replace custom code. Give evidence that is real and relevant — what it does, how it is used elsewhere, and what it would cost to adopt. Never invent a package, and never recommend a dependency merely because it exists."
 boundaries:
   owns:
     - architecture

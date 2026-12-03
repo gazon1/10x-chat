@@ -19,7 +19,6 @@ const ITEM = {
   priority: 'REQUIRED',
   separateWork: true,
   kind: 'fix',
-  order: 2,
   dependsOn: ['add-the-empty-input-test'],
   findingIds: ['f-finding'],
   acceptanceCriteria: ['The guard is in place and the test fails without it.'],
@@ -32,8 +31,9 @@ const FIRST = {
   id: 'add-the-empty-input-test',
   title: 'Add the test of the empty input',
   kind: 'test',
-  order: 1,
   dependsOn: [],
+  findingIds: [],
+  priority: 'RECOMMENDED' as const,
 };
 
 /** A run that holds nothing but a plan. */
@@ -60,11 +60,16 @@ describe('the remediation plan', () => {
 
     expect(parsed.missing).toBe(false);
     expect(parsed.invalid).toEqual([]);
+    // Array order is preserved as the stable tie-breaker among independent items.
+    expect(parsed.recommendations.map((item) => item.id)).toEqual([
+      'add-the-empty-input-test',
+      'guard-the-empty-input',
+    ]);
     const item = parsed.recommendations[1];
     expect(item?.kind).toBe('fix');
     expect(item?.priority).toBe('REQUIRED');
-    expect(item?.order).toBe(2);
     expect(item?.dependsOn).toEqual(['add-the-empty-input-test']);
+    expect(item?.findingIds).toEqual(['f-finding']);
     expect(item?.acceptanceCriteria).toEqual([
       'The guard is in place and the test fails without it.',
     ]);
@@ -98,16 +103,13 @@ describe('the remediation plan', () => {
     expect(parsed.invalid.join('\n')).toContain('nonGoals');
   });
 
-  it('keeps the recommendation of the older kind and reads no kind out of it', () => {
-    // The kind of the older shape named a priority: it is not a kind of the
-    // work, and the recommendation itself is not broken by it.
+  it('rejects the legacy blocking/optional kind in the current structured parser', () => {
     const parsed = parseImprovementRecommendationsFromValue({
       recommendations: [{ ...ITEM, dependsOn: [], kind: 'BLOCKING' }],
     });
 
-    expect(parsed.invalid).toEqual([]);
-    expect(parsed.recommendations).toHaveLength(1);
-    expect(parsed.recommendations[0]?.kind).toBeUndefined();
+    expect(parsed.recommendations).toEqual([]);
+    expect(parsed.invalid.join('\n')).toContain('kind');
   });
 
   it('names a plan item whose field is malformed', () => {
@@ -263,18 +265,30 @@ describe('the remediation plan', () => {
     expect(parsed.invalid.join('\n')).toContain('id');
   });
 
-  it('names the order that two items claim and keeps both of them', () => {
-    // The order says where an item sits; two items that claim the same one
-    // make the order ambiguous — the advice itself is not lost.
+  it('uses array order as the stable tie-breaker among independent items', () => {
     const parsed = parseImprovementRecommendationsFromValue({
       recommendations: [
-        { ...ITEM, id: 'one', dependsOn: [], order: 1, findingIds: [] },
-        { ...ITEM, id: 'two', title: 'Another item', dependsOn: [], order: 1, findingIds: [] },
+        {
+          ...ITEM,
+          id: 'second',
+          title: 'Second',
+          dependsOn: [],
+          findingIds: [],
+          priority: 'RECOMMENDED',
+        },
+        {
+          ...ITEM,
+          id: 'first',
+          title: 'First',
+          dependsOn: [],
+          findingIds: [],
+          priority: 'RECOMMENDED',
+        },
       ],
     });
 
-    expect(parsed.invalid.join('\n')).toContain('two items carry the order 1');
-    expect(parsed.recommendations).toHaveLength(2);
+    expect(parsed.invalid).toEqual([]);
+    expect(parsed.recommendations.map((item) => item.id)).toEqual(['second', 'first']);
   });
 
   it('demotes the required item that names no confirmed finding', () => {
@@ -370,9 +384,9 @@ describe('the remediation plan', () => {
     expect(reconciled.items.map((item) => item.id)).toEqual(['first', 'second']);
   });
 
-  it('orders the plan by its dependencies, not by the order of the answer', () => {
-    // The answer says that the item comes first, and its dependency says the
-    // other way round: the dependency decides.
+  it('orders the plan by its dependencies, not by array position', () => {
+    // The answer lists the item first, and its dependency says the other way
+    // round: dependsOn decides.
     const report = renderReviewReport(
       runWith({
         status: 'completed',
@@ -381,17 +395,17 @@ describe('the remediation plan', () => {
             ...ITEM,
             id: 'land-the-guard',
             title: 'Land the guard',
-            order: 1,
             dependsOn: ['add-the-test'],
             findingIds: [],
+            priority: 'RECOMMENDED',
           },
           {
             ...ITEM,
             id: 'add-the-test',
             title: 'Add the test',
-            order: 2,
             dependsOn: [],
             findingIds: [],
+            priority: 'RECOMMENDED',
           },
         ],
       }),
@@ -400,20 +414,20 @@ describe('the remediation plan', () => {
     expect(report.indexOf('Add the test')).toBeLessThan(report.indexOf('Land the guard'));
   });
 
-  it('renders the plan as a list of items in the order of the plan', () => {
+  it('renders the plan as a list of items in dependency order', () => {
     const report = renderReviewReport(
       runWith({
         status: 'completed',
         recommendations: [
-          { ...ITEM, order: 2, findingIds: [] },
+          { ...ITEM, priority: 'RECOMMENDED' },
           {
             ...ITEM,
             id: 'add-the-empty-input-test',
             title: 'Add the test of the empty input',
             kind: 'test',
-            order: 1,
             dependsOn: [],
             findingIds: [],
+            priority: 'RECOMMENDED',
           },
         ],
         rejected: [{ title: 'Replace the queue', reason: 'The queue is not the bottleneck yet.' }],
