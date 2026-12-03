@@ -11,6 +11,11 @@ import {
   PlanItemSchema,
   RejectedIdeaSchema,
   SEVERITIES,
+  StrictDecisionSchema,
+  StrictFindingSchema,
+  StrictReviewerShellSchema,
+  StrictVerdictSchema,
+  StrictVerificationShellSchema,
   VERIFICATIONS,
   VerdictSchema,
 } from './contracts.js';
@@ -619,25 +624,71 @@ function brokenDecisionsOf(value: unknown): string | undefined {
  * pool: a payload under the key of the format must not hide a bare list that
  * carries the findings.
  */
-/** Parse a reviewer answer from a structured value (no text scraping). */
+/**
+ * Parse a reviewer answer from a structured value (no text scraping).
+ *
+ * The answer is what the request asked for: a closed object of the findings
+ * and the decisions, and nothing else. A bare list, a missing list or a key
+ * the schema does not name is an answer of another shape — the request does
+ * not allow it, and the parser does not invent a second contract that does.
+ *
+ * The entries are still read one by one: the envelope is all-or-nothing, and
+ * a finding that does not parse is a finding that is named and left out.
+ */
 export function parseReviewerFindingsFromValue(value: unknown, role: ReviewRole): ParsedFindings {
-  if (Array.isArray(value)) {
-    return parseFindingEntries(value, role);
+  const shell = StrictReviewerShellSchema.safeParse(value);
+  if (!shell.success) {
+    return { findings: [], invalid: withWrittenKinds(notesOf(shell.error), value) };
   }
+  return parseFindingEntries(shell.data.findings, role, StrictFindingSchema);
+}
+
+/**
+ * The findings of an answer that a person or another tool wrote.
+ *
+ * The envelope is the one of the answer the text parser found — an object of
+ * findings, and a bare list when the writer left the key out — and the entries
+ * are normalised: a severity in any case is still a severity. The pipeline
+ * never reaches this: a stage that asked for a schema reads the strict one.
+ */
+function parseHandWrittenFindings(value: unknown, role: ReviewRole): ParsedFindings {
+  const shape = handWrittenReviewerAnswer(value);
+  if (shape.answer === undefined) return { findings: [], invalid: shape.invalid };
+  return parseFindingEntries(shape.answer.findings, role);
+}
+
+/**
+ * The two lists of an answer that was written by hand.
+ *
+ * A person writes the answer the prompt asks for — an object of the findings
+ * and the decisions — and also a bare list of findings when the key is left
+ * out. Neither is the contract of a structured request; both are what the text
+ * parsers have always read, and a bare list is still a list of findings.
+ */
+function handWrittenReviewerAnswer(value: unknown): {
+  answer?: { findings: unknown[]; decisions: unknown[] };
+  invalid: string[];
+} {
+  if (Array.isArray(value)) return { answer: { findings: value, decisions: [] }, invalid: [] };
   if (!value || typeof value !== 'object') {
-    return { findings: [], invalid: ['the structured answer is not an object of findings'] };
+    return { invalid: ['the structured answer is not an object of findings'] };
   }
   const record = value as Record<string, unknown>;
   if (!('findings' in record)) {
-    return { findings: [], invalid: ['the structured answer carries no findings field'] };
+    return { invalid: ['the structured answer carries no findings field'] };
   }
   if (!Array.isArray(record.findings)) {
     return {
-      findings: [],
       invalid: ['the structured answer carries a findings field that is not a list of findings'],
     };
   }
-  return parseFindingEntries(record.findings, role);
+  return {
+    answer: {
+      findings: record.findings,
+      decisions: Array.isArray(record.decisions) ? record.decisions : [],
+    },
+    invalid: [],
+  };
 }
 
 export function parseReviewerFindings(text: string, role: ReviewRole): ParsedFindings {
@@ -664,16 +715,28 @@ export function parseReviewerFindings(text: string, role: ReviewRole): ParsedFin
       ],
     };
   }
-  const parsed = parseReviewerFindingsFromValue(answer.value, role);
+  const parsed = parseHandWrittenFindings(answer.value, role);
   return { findings: parsed.findings, invalid: [...parsed.invalid, ...notes] };
 }
 
-/** The findings of one payload of an answer. */
-function parseFindingEntries(entries: unknown[], role: ReviewRole): ParsedFindings {
+/**
+ * The findings of one payload of an answer.
+ *
+ * The schema is the one of the caller: a structured answer is read strictly,
+ * by the contract of the request, and a hand-written one is normalised, so
+ * that a severity in any case is still a severity. The entries are judged one
+ * by one either way — a reviewer that lost one finding is a reviewer that did
+ * not finish, and the others are still the findings of the change.
+ */
+function parseFindingEntries(
+  entries: unknown[],
+  role: ReviewRole,
+  schema: typeof FindingSchema | typeof StrictFindingSchema = FindingSchema,
+): ParsedFindings {
   const findings: Finding[] = [];
   const invalid: string[] = [];
   entries.forEach((entry, index) => {
-    const parsed = FindingSchema.safeParse(entry);
+    const parsed = schema.safeParse(entry);
     if (!parsed.success) {
       // The line of a finding is a place, not a text: a line the schema
       // refuses is a malformed line, and it is named as one.
@@ -684,7 +747,18 @@ function parseFindingEntries(entries: unknown[], role: ReviewRole): ParsedFindin
       invalid.push(`findings[${index}]: ${notes.join(', ')}`);
       return;
     }
-    const value = parsed.data;
+    const value = parsed.data as {
+      title: string;
+      severity: Finding['severity'];
+      category: Finding['category'];
+      file?: string;
+      line?: number;
+      endLine?: number;
+      problem: string;
+      impact: string;
+      evidence: string[];
+      fix?: string;
+    };
     const file = value.file === '' ? undefined : value.file;
     findings.push({
       id: findingId({
@@ -781,8 +855,63 @@ export function decisionId(decision: string): string {
  * a model that repeats the format of the answer puts the format first, and
  * the answer that follows is the one that counts.
  */
-/** Parse reviewer decisions from a structured value (no text scraping). */
+/**
+ * Parse reviewer decisions from a structured value (no text scraping).
+ *
+ * The same envelope as the findings: the decisions travel in the answer the
+ * request asked for, and an answer of another shape is refused before its
+ * entries are read.
+ */
 export function parseReviewerDecisionsFromValue(value: unknown, role: ReviewRole): ParsedDecisions {
+  const shell = StrictReviewerShellSchema.safeParse(value);
+  if (!shell.success) {
+    return { decisions: [], invalid: withWrittenKinds(notesOf(shell.error), value) };
+  }
+  return parseDecisionEntries(shell.data.decisions, role, StrictDecisionSchema);
+}
+
+/**
+ * The notes of a refused answer, with the word the model wrote for a kind.
+ *
+ * The schema refuses a kind outside the four, and Zod reports the options but
+ * not the value it saw. The raw answer is still here, and the kind is the one
+ * field a model answers in prose: a report that says only "invalid option"
+ * hides the answer it judged — "Confirmed behavioral change" is recognisable,
+ * "invalid option" is not.
+ */
+function withWrittenKinds(notes: string[], value: unknown): string[] {
+  const decisions =
+    value && typeof value === 'object' && !Array.isArray(value)
+      ? (value as Record<string, unknown>).decisions
+      : undefined;
+  if (!Array.isArray(decisions)) return notes;
+  return decisions.reduce<string[]>(
+    (all, entry, index) => {
+      if (!entry || typeof entry !== 'object' || Array.isArray(entry)) return all;
+      const kind = (entry as Record<string, unknown>).kind;
+      // The kind that passed the schema is not reported: the strict contract
+      // reads one of the four words, and a phrase is not one of them — even
+      // when the normaliser of the text parsers would have known it.
+      if (typeof kind === 'string' && (DECISION_KINDS as readonly string[]).includes(kind)) {
+        return all;
+      }
+      const note = `decisions[${index}]: kind is not one of ${DECISION_KINDS.join('|')}${kindNoteOf(kind)}`;
+      // The note of the envelope already names the field, as `decisions.0.kind`:
+      // the word is appended to it, so the reader keeps the position and gets
+      // the value that did not belong there.
+      const named = all.findIndex(
+        (one) => one.includes(`decisions.${index}.kind`) || one.includes(`decisions[${index}]`),
+      );
+      if (named >= 0) all[named] = `${all[named]} — the answer wrote${kindNoteOf(kind)}`;
+      else all.push(note);
+      return all;
+    },
+    [...notes],
+  );
+}
+
+/** The decisions of an answer that a person or another tool wrote. */
+function parseHandWrittenDecisions(value: unknown, role: ReviewRole): ParsedDecisions {
   if (!value || typeof value !== 'object' || Array.isArray(value)) {
     return { decisions: [], invalid: ['the structured answer is not an object of decisions'] };
   }
@@ -820,27 +949,41 @@ export function parseReviewerDecisions(text: string, role: ReviewRole): ParsedDe
       ],
     };
   }
-  const parsed = parseReviewerDecisionsFromValue(answer.value, role);
+  const parsed = parseHandWrittenDecisions(answer.value, role);
   return { decisions: parsed.decisions, invalid: [...parsed.invalid, ...broken] };
 }
 
-/** The decisions of one payload of an answer. */
-function parseDecisionEntries(entries: unknown[], role: ReviewRole): ParsedDecisions {
+/**
+ * The decisions of one payload of an answer.
+ *
+ * The schema is the one of the caller, like the findings: the structured
+ * answer is read strictly and a hand-written one is normalised.
+ */
+function parseDecisionEntries(
+  entries: unknown[],
+  role: ReviewRole,
+  schema: typeof DecisionSchema | typeof StrictDecisionSchema = DecisionSchema,
+): ParsedDecisions {
   const decisions: Decision[] = [];
   const invalid: string[] = [];
   entries.forEach((entry, index) => {
-    const parsed = DecisionSchema.safeParse(entry);
+    const parsed = schema.safeParse(entry);
     if (!parsed.success) {
       // The kind is the one field of the audit the model answers in prose: the
       // report names the word the reviewer wrote, because "unknown" alone does
       // not say what it was.
-      const kindRefused =
-        !!entry &&
-        typeof entry === 'object' &&
-        !Array.isArray(entry) &&
-        decisionKindOf((entry as Record<string, unknown>).kind) === undefined;
+      const written =
+        entry && typeof entry === 'object' && !Array.isArray(entry)
+          ? (entry as Record<string, unknown>).kind
+          : undefined;
+      // A kind the schema refused is named with the word that was sent — the
+      // strict contract does not read a phrase as a kind, and a reader has to
+      // know the answer was "Confirmed behavioral change" and not a kind.
+      const kindRefused = parsed.error.issues.some(
+        (issue) => issue.path.at(-1) === 'kind' && issue.code === 'invalid_value',
+      );
       const note = kindRefused
-        ? `kind missing or unknown${kindNoteOf((entry as Record<string, unknown>).kind)}`
+        ? `kind is not one of ${DECISION_KINDS.join('|')}${kindNoteOf(written)}`
         : notesOf(parsed.error).join(', ');
       invalid.push(`decisions[${index}]: ${note}`);
       return;
@@ -896,8 +1039,24 @@ export function dedupeDecisions(decisions: Decision[]): Decision[] {
  * An answer may carry more than one payload: the payload that carries the
  * answer is the one that is read.
  */
-/** Parse verifier verdicts from a structured value (no text scraping). */
+/**
+ * Parse the answer of a verification pass from a structured value.
+ *
+ * The envelope is the contract of the request: a closed object of the
+ * verdicts. A bare list of them is what a hand-written answer may look like,
+ * and the text parser reads it; the pipeline asked for the object and gets
+ * the object or nothing.
+ */
 export function parseVerdictsFromValue(value: unknown): ParsedVerdicts {
+  const shell = StrictVerificationShellSchema.safeParse(value);
+  if (!shell.success) {
+    return { verdicts: [], invalid: notesOf(shell.error) };
+  }
+  return parseVerdictEntries(shell.data.verdicts, StrictVerdictSchema);
+}
+
+/** The payload of a verification answer before the envelope is judged. */
+function parseVerdictsUnchecked(value: unknown): ParsedVerdicts {
   if (Array.isArray(value)) {
     return parseVerdictEntries(value);
   }
@@ -939,12 +1098,20 @@ export function parseVerdicts(text: string): ParsedVerdicts {
       invalid: ['the answer contains no JSON payload of verdicts', ...notes],
     };
   }
-  const parsed = parseVerdictsFromValue(answer.value);
+  const parsed = parseVerdictsUnchecked(answer.value);
   return { verdicts: parsed.verdicts, invalid: [...parsed.invalid, ...notes] };
 }
 
-/** The verdicts of one payload of an answer. */
-function parseVerdictEntries(entries: unknown[]): ParsedVerdicts {
+/**
+ * The verdicts of one payload of an answer.
+ *
+ * The schema is the one of the caller: the structured answer is read strictly,
+ * and the text parser normalises the verdict a person wrote.
+ */
+function parseVerdictEntries(
+  entries: unknown[],
+  schema: typeof VerdictSchema | typeof StrictVerdictSchema = VerdictSchema,
+): ParsedVerdicts {
   const verdicts: VerificationVerdict[] = [];
   const invalid: string[] = [];
   entries.forEach((entry, index) => {

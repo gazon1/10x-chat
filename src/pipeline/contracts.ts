@@ -35,10 +35,23 @@ const NON_EMPTY = /\S/;
  * the disk, or an answer of the text parser, has not. The keys are therefore
  * dropped here, in the one definition both of them use: a closed schema in the
  * request and a closed schema in the parser cannot disagree.
+ *
+ * `z.strictObject` is the whole of it: it refuses an unknown key at parse
+ * time and emits `additionalProperties: false`, so a `.catchall(z.never())`
+ * beside it would restate the same rule and change nothing.
  */
-const closed = <T extends z.ZodRawShape>(shape: T) => z.strictObject(shape).catchall(z.never());
+const closed = <T extends z.ZodRawShape>(shape: T) => z.strictObject(shape);
 
-/** A text the pipeline reads: the ends are trimmed, and it is not empty. */
+/**
+ * A text the pipeline reads: the ends are trimmed, and it is not empty.
+ *
+ * The pattern is what the JSON Schema of the request carries: `minLength: 1`
+ * accepts a single space, and `trim()` alone leaves the emitted schema saying
+ * nothing about the whitespace the parser refuses. `.regex` is the only way
+ * to put `\S` into the schema, so it is not redundant — it is the contract
+ * the model is held to. Together they accept exactly a string of one character
+ * that is not whitespace, which is what `\S` and `minLength: 1` mean.
+ */
 const text = () => z.string().trim().min(1).regex(NON_EMPTY);
 
 /** A text that may be empty or absent. */
@@ -77,8 +90,10 @@ export const VERIFICATIONS = ['unverified', 'confirmed', 'rejected'] as const;
 /**
  * The kinds of an implicit decision.
  *
- * An unknown kind is an implicit one: a decision nobody could classify is a
- * decision that needs the attention of a human.
+ * A kind that is not one of these four is no kind: the schema refuses it, and
+ * the step of the role fails. It is not read as `implicit` — a value nobody
+ * could classify is a broken answer, and calling it implicit would hide the
+ * mistake behind the one kind that says "somebody should look at this".
  */
 export const DECISION_KINDS = ['behavior_change', 'intended', 'implicit', 'assumption'] as const;
 
@@ -146,6 +161,102 @@ const looseBoolean = (yes: readonly string[], no: readonly string[]) =>
     if (no.includes(word)) return false;
     return value;
   }, z.boolean());
+
+/* ── the strict contract of a structured answer ──────────────────────
+ *
+ * A stage that asked for a schema gets back the value the CLI validated
+ * against that schema. The parser of that value reads it strictly: the value
+ * is what the request promised, and a parser that accepts what the schema
+ * refuses is a second contract — the drift this file exists to prevent.
+ *
+ * The tolerant schemas below them read an answer that was written by hand or
+ * by another tool: a severity in any case, a category nobody knows, the
+ * evidence as one string, a line as a number in a string. Normalising such an
+ * answer is the point of the text parsers, and it is not the point of the
+ * pipeline.
+ */
+
+/** A severity as the report writes it: in capitals, one of the four. */
+const strictSeverity = z.enum(SEVERITIES);
+
+/** A category of the report: one of the known ones, nothing else. */
+const strictCategory = z.enum(CATEGORIES);
+
+/** A verdict as the report writes it. */
+const strictVerdict = z.enum(VERIFICATIONS);
+
+/** A line number: an integer of at least one, and not a text. */
+const strictLine = z.number().int().positive();
+
+/** One finding of a reviewer, read strictly. */
+export const StrictFindingSchema = closed({
+  title: text(),
+  severity: strictSeverity,
+  category: strictCategory,
+  file: z.string().optional(),
+  line: strictLine.optional(),
+  endLine: strictLine.optional(),
+  problem: text(),
+  impact: text(),
+  evidence: z.array(text()),
+  fix: z.string().optional(),
+});
+
+/** One implicit decision, read strictly: the kind is one of the four. */
+export const StrictDecisionSchema = closed({
+  decision: text(),
+  kind: z.enum(DECISION_KINDS),
+  previous: text(),
+  rationale: text(),
+  consequence: text(),
+  risk: text(),
+  needsHuman: z.boolean(),
+});
+
+/** The answer of a reviewer, read strictly: its two lists, and nothing else. */
+export const StrictReviewerOutputSchema = closed({
+  findings: z.array(StrictFindingSchema),
+  decisions: z.array(StrictDecisionSchema),
+});
+
+/**
+ * The shell of a reviewer answer — the shape the parser judges as a whole.
+ *
+ * The envelope is all-or-nothing and the entries are not: a reviewer that
+ * lost one finding produced the others, and the step fails while the findings
+ * it did produce stay. The entries are therefore open here and validated one
+ * by one with the strict schemas above — the request still asks for the
+ * closed object of both lists, and a bare list is an answer of another shape.
+ */
+export const StrictReviewerShellSchema = closed({
+  findings: z.array(z.unknown()),
+  decisions: z.array(z.unknown()),
+});
+
+/** One verdict of the verification, read strictly. */
+export const StrictVerdictSchema = closed({
+  id: text(),
+  verdict: strictVerdict,
+  evidence: text(),
+  note: z.string().optional(),
+});
+
+/** The answer of the verification, read strictly: its list of verdicts. */
+export const StrictVerificationOutputSchema = closed({
+  verdicts: z.array(StrictVerdictSchema),
+});
+
+/**
+ * The shell of the verification answer.
+ *
+ * The same rule as the reviewer and the assessment: the envelope is checked
+ * as a whole and the entries one by one, so a verifier that malformed one
+ * verdict still settles the others — a confirmation is not lost because a
+ * neighbour carried no evidence.
+ */
+export const StrictVerificationShellSchema = closed({
+  verdicts: z.array(z.unknown()),
+});
 
 /**
  * One finding of a reviewer.
@@ -398,6 +509,17 @@ function issueText(issue: Issue): string {
   ) {
     const options = ((issue as Issue & { options?: unknown[] }).options ?? []).join('|');
     return `is not one of ${options}`;
+  }
+  // A value outside an enumeration: the options are the contract, and the
+  // word that was sent is what the reader has to recognise. A model answers
+  // "Confirmed behavioral change" where the schema asked for a kind, and a
+  // report that says only "invalid option" hides the answer it judged.
+  if (issue.code === 'invalid_value') {
+    const [only] = (issue as Issue & { values?: unknown[] }).values ?? [];
+    const options = ((issue as Issue & { values?: unknown[] }).values ?? []).join('|');
+    const word = only === undefined ? undefined : (issue as Issue & { input?: unknown }).input;
+    const wrote = typeof word === 'string' && word.length > 0 ? ` ("${word.slice(0, 80)}")` : '';
+    return `is not one of ${options}${wrote}`;
   }
   return issue.message;
 }

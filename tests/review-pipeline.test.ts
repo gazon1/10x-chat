@@ -874,7 +874,7 @@ describe('the review pipeline', () => {
 
     const step = run.steps.find((candidate) => candidate.id === 'review-architecture');
     expect(step?.status).toBe('failed');
-    expect(step?.detail).toContain('the property is not an array');
+    expect(step?.detail).toContain('decisions must be array, got string');
     expect(run.decisions).toHaveLength(0);
   });
 
@@ -913,14 +913,15 @@ describe('the review pipeline', () => {
     expect(run.decisions).toHaveLength(0);
     const step = run.steps.find((candidate) => candidate.id === 'review-architecture');
     expect(step?.status).toBe('failed');
-    expect(step?.detail).toContain('kind missing or unknown');
+    expect(step?.detail).toContain('kind is not one of');
   });
 
-  it('takes a qualified kind as the kind it qualifies', async () => {
+  it('refuses a kind written as a phrase, and names the phrase', async () => {
     // Observed against the real backend: a reviewer answers "a confirmed
-    // behavioral change", which the map did not know. Rejecting that phrase
-    // failed the step of the role and threw away a review that had done its
-    // work — 18 of the 22 runs of one pull request died on it.
+    // behavioral change" where the schema asks for a kind. The structured
+    // contract is strict — the value the CLI validated against the schema is
+    // the value the parser reads, and a phrase is not a kind. The step fails,
+    // and the detail quotes the phrase so that the answer can be recognised.
     const backend = createFakeBackend([
       { prompt: '# Independent correctness reviewer', answer: answerWith([]) },
       {
@@ -936,9 +937,25 @@ describe('the review pipeline', () => {
       collect: async () => contextOf(),
     });
 
-    expect(run.steps.find((step) => step.id === 'review-architecture')?.status).toBe('passed');
-    expect(run.decisions).toHaveLength(1);
-    expect(run.decisions[0].kind).toBe('behavior_change');
+    const step = run.steps.find((candidate) => candidate.id === 'review-architecture');
+    expect(step?.status).toBe('failed');
+    // The word the model wrote, not "unknown": a reader has to see the phrase.
+    expect(step?.detail).toContain('Confirmed behavioral change');
+    expect(step?.detail).toContain('kind is not one of');
+    expect(run.decisions).toHaveLength(0);
+  });
+
+  it('reads a kind written as a phrase from a hand-written answer', () => {
+    // The same phrase, read from text: the text parsers normalise what a
+    // person writes, and that is what they are for. The pipeline does not
+    // reach this path.
+    const parsed = parseReviewerDecisions(
+      answerWithDecisions([{ ...DECISION, kind: 'Confirmed behavioral change' }]),
+      'architecture',
+    );
+
+    expect(parsed.invalid).toHaveLength(0);
+    expect(parsed.decisions[0]?.kind).toBe('behavior_change');
   });
 
   it('takes the kind of a phrase that carries one family of a kind', () => {
@@ -983,7 +1000,7 @@ describe('the review pipeline', () => {
       );
 
       expect(parsed.decisions).toHaveLength(0);
-      expect(parsed.invalid[0]).toContain('kind missing or unknown');
+      expect(parsed.invalid[0]).toContain('kind is not one of');
     }
   });
 
@@ -1080,7 +1097,10 @@ describe('the review pipeline', () => {
     expect(parsed.invalid.join(' ')).toContain('the property is not an array');
   });
 
-  it('accepts a kind that the reviewer wrote in the words of the report', async () => {
+  it('refuses a kind the reviewer wrote in the words of the report, and names it', async () => {
+    // A person writes the kind as a phrase; the schema asks for the word.
+    // The structured answer is held to the schema, and the detail quotes
+    // the words so that the step is not a silent failure.
     const backend = createFakeBackend([
       { prompt: '# Independent correctness reviewer', answer: answerWith([]) },
       {
@@ -1096,8 +1116,20 @@ describe('the review pipeline', () => {
       collect: async () => contextOf(),
     });
 
-    expect(run.decisions).toHaveLength(1);
-    expect(run.decisions[0].kind).toBe('assumption');
+    const step = run.steps.find((candidate) => candidate.id === 'review-architecture');
+    expect(step?.status).toBe('failed');
+    expect(step?.detail).toContain('unverified assumption');
+    expect(run.decisions).toHaveLength(0);
+  });
+
+  it('reads the words of the report from a hand-written answer', () => {
+    const parsed = parseReviewerDecisions(
+      answerWithDecisions([{ ...DECISION, kind: 'unverified assumption' }]),
+      'architecture',
+    );
+
+    expect(parsed.invalid).toHaveLength(0);
+    expect(parsed.decisions[0]?.kind).toBe('assumption');
   });
 
   it('sends the page of the change instead of the diff', async () => {
@@ -3282,10 +3314,65 @@ describe('the review pipeline', () => {
     expect(run.findings[0].verificationNote).toContain('no line');
   });
 
+  it('reads a structured answer strictly, and a hand-written one tolerantly', async () => {
+    // The two contracts share the words of the reason but not their
+    // readers: the pipeline asked for a schema, and the value it gets back
+    // is the value that schema accepted. A severity in lower case, a
+    // category nobody knows and a line of text are not that value.
+    const wrongCase = { ...FINDING, severity: 'blocking' };
+    const backend = createFakeBackend([
+      { prompt: '# Independent correctness reviewer', answer: answerWith([wrongCase]) },
+      { prompt: '# Independent architecture reviewer', answer: answerWith([]) },
+      { prompt: '# Independent tests reviewer', answer: answerWith([]) },
+    ]);
+
+    const run = await runReviewPipeline({
+      backend,
+      target: { cwd: repo },
+      collect: async () => contextOf(),
+    });
+
+    const step = run.steps.find((candidate) => candidate.id === 'review-correctness');
+    expect(step?.status).toBe('failed');
+    expect(step?.detail).toContain('severity');
+    expect(run.findings).toHaveLength(0);
+  });
+
+  it('settles the verdicts that parsed while it reports the one that did not', async () => {
+    // A verifier that malformed one verdict still answered for the other:
+    // the confirmation is not lost because a neighbour carried no evidence.
+    const id = findingId({ file: FINDING.file, line: FINDING.line, title: FINDING.title });
+    const backend = createFakeBackend([
+      { prompt: '# Independent correctness reviewer', answer: answerWith([FINDING]) },
+      { prompt: '# Independent architecture reviewer', answer: answerWith([]) },
+      { prompt: '# Independent tests reviewer', answer: answerWith([]) },
+      {
+        prompt: '# Verification',
+        answer: JSON.stringify({
+          verdicts: [
+            { id, verdict: 'confirmed', evidence: '   ' },
+            { id, verdict: 'confirmed', evidence: 'the code shows it' },
+          ],
+        }),
+      },
+    ]);
+
+    const run = await runReviewPipeline({
+      backend,
+      target: { cwd: repo },
+      collect: async () => contextOf(),
+    });
+
+    expect(run.findings[0].verification).toBe('confirmed');
+    expect(run.findings[0].evidence).toContain('the code shows it');
+  });
   it('does not settle a finding by the order of two verdicts that agree', async () => {
+    // A verdict without evidence proves nothing, and the strict contract of
+    // the stage refuses it before it is read: neither order of the two
+    // verdicts settles the finding.
     const id = findingId({ file: FINDING.file, line: FINDING.line, title: FINDING.title });
     const verdicts = [
-      { id, verdict: 'confirmed', evidence: '' },
+      { id, verdict: 'confirmed', evidence: '   ' },
       { id, verdict: 'confirmed', evidence: 'the code shows it' },
     ];
 
@@ -3303,6 +3390,8 @@ describe('the review pipeline', () => {
         collect: async () => contextOf(),
       });
 
+      // The one verdict that carries evidence is the one that settles it —
+      // and the verdict of spaces is refused, so it is not a second opinion.
       expect(run.findings[0].verification).toBe('confirmed');
       expect(run.findings[0].evidence).toContain('the code shows it');
     }
