@@ -6990,8 +6990,7 @@ role:
   title: Independent correctness reviewer
   objective: Look for security defects and nothing else.
 workflow:
-  - id: review
-    instruction: Look for security defects and nothing else.
+  - instruction: Look for security defects and nothing else.
 boundaries:
   owns: [correctness]
   excludes: [redesign]
@@ -7019,8 +7018,7 @@ role:
   title: Independent architecture reviewer
   objective: The original architecture instructions.
 workflow:
-  - id: review
-    instruction: The original architecture instructions.
+  - instruction: The original architecture instructions.
 boundaries:
   owns: [architecture]
   excludes: [redesign]
@@ -7033,8 +7031,7 @@ role:
   title: Independent architecture reviewer
   objective: The edited architecture instructions.
 workflow:
-  - id: review
-    instruction: The edited architecture instructions.
+  - instruction: The edited architecture instructions.
 boundaries:
   owns: [architecture]
   excludes: [redesign]
@@ -7072,7 +7069,7 @@ boundaries:
     await mkdir(directory, { recursive: true });
     await writeFile(
       path.join(directory, 'security.yaml'),
-      'version: 2\nid: security\nstage: correctness\nrole:\n  title: Repository role\n  objective: From the repository.\nworkflow:\n  - id: step\n    instruction: From the repository.\nboundaries:\n  owns: [own]\n  excludes: [other]\n',
+      'version: 2\nid: security\nstage: correctness\nrole:\n  title: Repository role\n  objective: From the repository.\nworkflow:\n  - instruction: From the repository.\nboundaries:\n  owns: [own]\n  excludes: [other]\n',
       'utf-8',
     );
 

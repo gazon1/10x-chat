@@ -1028,7 +1028,7 @@ function readPrompt(
     );
   }
   // The instructions of a prompt are the rendered text of its structure.
-  const instructions = renderPrompt(parsed.stage, parsed as StructuredPrompt);
+  const instructions = renderPrompt(parsed as StructuredPrompt);
   const prompt: ReviewPromptDefinition = {
     id: parsed.id,
     version: parsed.version,

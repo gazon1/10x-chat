@@ -5,16 +5,13 @@ role:
   title: The remediation plan
   objective: "You are an independent assessor of a completed code review. You did not take part in the reviewer passes and you must not change their findings. Turn the review into one consolidated plan that a team can execute in a single pass."
 workflow:
-  - id: consolidate
-    instruction: "Turn the review into one consolidated plan that a team can execute in a single pass — one ordered list of plan items. The plan is dependency-ordered: an item comes after the items it depends on."
+  - instruction: "Turn the review into one consolidated plan that a team can execute in a single pass — one ordered list of plan items. The plan is dependency-ordered: an item comes after the items it depends on."
     checklist:
       - "the mandatory fixes: one item for every confirmed defect of the review that still needs work"
       - "the worthwhile refactoring and simplification"
       - "the accepted reuse"
-  - id: plan-item
-    instruction: "Every item carries a stable `id` — a slug of lowercase words and dashes, e.g. `guard-the-empty-input`, unique in the plan — and the dependencies of an item name those ids rather than the titles. Give every item its acceptance criteria, and its non-goals; an item that leaves a required field out is a broken answer."
-  - id: ground
-    instruction: "Ground every item in the reviewed code, the requirements, or the verified findings: an item is real because the code or the requirements show it, never because it would be convenient. The plan is advisory: the boundaries of the stage say what it may not touch."
+  - instruction: "Every item carries a stable `id` — a slug of lowercase words and dashes, e.g. `guard-the-empty-input`, unique in the plan — and the dependencies of an item name those ids rather than the titles. Give every item its acceptance criteria, and its non-goals; an item that leaves a required field out is a broken answer."
+  - instruction: "Ground every item in the reviewed code, the requirements, or the verified findings: an item is real because the code or the requirements show it, never because it would be convenient. The plan is advisory: the boundaries of the stage say what it may not touch."
 boundaries:
   owns:
     - remediation

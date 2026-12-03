@@ -27,8 +27,7 @@ role:
   title: Security reviewer
   objective: Look for security defects.
 workflow:
-  - id: look
-    instruction: Look for security defects.
+  - instruction: Look for security defects.
 boundaries:
   owns: [security]
   excludes: [redesign]
@@ -306,7 +305,7 @@ describe('the catalog commands of the review', () => {
     await mkdir(directory, { recursive: true });
     await writeFile(
       path.join(directory, 'security.yaml'),
-      'version: 2\nid: security\nstage: correctness\nrole:\n  title: Repository role\n  objective: From the repository.\nworkflow:\n  - id: step\n    instruction: From the repository.\nboundaries:\n  owns: [own]\n  excludes: [other]\n',
+      'version: 2\nid: security\nstage: correctness\nrole:\n  title: Repository role\n  objective: From the repository.\nworkflow:\n  - instruction: From the repository.\nboundaries:\n  owns: [own]\n  excludes: [other]\n',
       'utf-8',
     );
 

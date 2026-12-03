@@ -77,7 +77,7 @@ describe('the editable copies of the packaged definitions', () => {
     const edited = fileOf(home, 'prompts', 'correctness');
     writeFileSync(
       edited,
-      'version: 2\nid: correctness\nstage: correctness\nrole:\n  title: Mine\n  objective: Mine.\nworkflow:\n  - id: mine\n    instruction: Mine.\nboundaries:\n  owns: [mine]\n  excludes: []\n',
+      'version: 2\nid: correctness\nstage: correctness\nrole:\n  title: Mine\n  objective: Mine.\nworkflow:\n  - instruction: Mine.\nboundaries:\n  owns: [mine]\n  excludes: []\n',
     );
     chmodSync(edited, 0o600);
 
@@ -123,7 +123,7 @@ describe('the editable copies of the packaged definitions', () => {
     const sibling = path.join(home, 'review', 'prompts', 'correctness.yml');
     writeFileSync(
       sibling,
-      'version: 2\nid: correctness\nstage: correctness\nrole:\n  title: X\n  objective: X.\nworkflow:\n  - id: x\n    instruction: X.\nboundaries:\n  owns: [x]\n  excludes: []\n',
+      'version: 2\nid: correctness\nstage: correctness\nrole:\n  title: X\n  objective: X.\nworkflow:\n  - instruction: X.\nboundaries:\n  owns: [x]\n  excludes: []\n',
     );
 
     resetBuiltinDefinition('prompts', 'correctness', home);

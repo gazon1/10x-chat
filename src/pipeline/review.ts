@@ -238,12 +238,6 @@ function cancelledOutcome(requestId: string): BackendOutcome<BackendResponse> {
   };
 }
 
-function _throwIfAborted(signal: AbortSignal | undefined): void {
-  if (!signal?.aborted) return;
-  const reason = (signal as AbortSignal & { reason?: unknown }).reason;
-  throw reason instanceof Error ? reason : new Error('Review run cancelled');
-}
-
 /**
  * Deterministic, collision-resistant ChatGPT session id for one Issue in one
  * review run. Different Issues and different runs get different sessions by

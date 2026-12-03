@@ -266,14 +266,11 @@ role:
   objective: >-
     You are an independent reviewer of a change. Focus on security: authentication and authorization, secrets in the logs and in the responses, injection, unsafe deserialization, path traversal, SSRF, and the handling of untrusted input. Ignore everything that is not a security defect.
 workflow:
-  - id: inspect
-    instruction: Read the repository before you judge — inspect the current state of the code the change touches, before you propose a correction.
+  - instruction: Read the repository before you judge — inspect the current state of the code the change touches, before you propose a correction.
     checklist:
       - the callers and call sites of the change
-  - id: discover
-    instruction: Report all the independently actionable defects of the change.
-  - id: correct
-    instruction: The smallest complete correction of every finding — not a patch of the symptom, not a redesign.
+  - instruction: Report all the independently actionable defects of the change.
+  - instruction: The smallest complete correction of every finding — not a patch of the symptom, not a redesign.
 boundaries:
   owns:
     - correctness
@@ -289,7 +286,7 @@ boundaries:
 | `stage` | The stage the prompt belongs to: `correctness`, `architecture`, `tests` or `assessment`. |
 | `role.title` | The title of the role — the heading of the instructions the stage is asked with. |
 | `role.objective` | The objective of the role — the first paragraph of the instructions. |
-| `workflow` | The ordered steps of the work: each one carries an `id`, an `instruction` and an optional `checklist` of the points the step asks to check. |
+| `workflow` | The ordered steps of the work: each one carries an `instruction` and an optional `checklist` of the points the step asks to check. The steps are numbered in the order of the file, and the number is how a step is named. |
 | `boundaries.owns` | The work the stage owns — the kinds of defect it looks for. |
 | `boundaries.excludes` | The work the stage does not own — the redesigns and the plans. |
 
@@ -345,7 +342,6 @@ instructions: |-
 |---|---|---|
 | `role.title` | The heading of the instructions — the name of the role as the model meets it. | The old heading, if it had one; otherwise the name of the stage and the role in one line. |
 | `role.objective` | The whole task in one paragraph, before the steps: who the model is and what it judges. | The opening paragraph that says what the role is for. It is a summary — the details belong in the steps, not here twice. |
-| `workflow[].id` | The name of a step — a short slug, unique in the prompt. | Invent one: the step is what you say it is, not what the old text called it. |
 | `workflow[].instruction` | **One** piece of the work the stage performs: a thing to look for, to check, or to do. | One paragraph of the old text that names one piece of work. Split at the point where the subject changes; never merge two pieces into one step. |
 | `workflow[].checklist` | The points under a step — what that step must not forget. | The list the old text already carried, if it carried one; the examples inside a paragraph, when they are a list of things of one kind. |
 | `boundaries.owns` | The kinds of work the stage owns — what it is allowed to report. | The kinds of defect the old text named as its own, as words: `security`, `correctness`, `tests`. When the old text named none, name the kind the stage is for. |
@@ -373,16 +369,13 @@ role:
     You are an independent reviewer of a change. Look only for security
     defects, and prove each one from the source.
 workflow:
-  - id: defects
-    instruction: Look only for security defects.
+  - instruction: Look only for security defects.
     checklist:
       - injection and unsafe deserialization
       - authentication and authorization
       - secrets in the logs and in the responses
-  - id: callers
-    instruction: Check the callers of every function the change touches.
-  - id: evidence
-    instruction: Report only what you can prove from the source.
+  - instruction: Check the callers of every function the change touches.
+  - instruction: Report only what you can prove from the source.
 boundaries:
   owns:
     - security
@@ -527,14 +520,11 @@ role:
   objective: >-
     You are an independent reviewer of a change. Focus on security: authentication and authorization, secrets in the logs and in the responses, injection, unsafe deserialization, path traversal, SSRF, and the handling of untrusted input. Ignore everything that is not a security defect.
 workflow:
-  - id: inspect
-    instruction: Read the repository before you judge — inspect the current state of the code the change touches, before you propose a correction.
+  - instruction: Read the repository before you judge — inspect the current state of the code the change touches, before you propose a correction.
     checklist:
       - the callers and call sites of the change
-  - id: discover
-    instruction: Report all the independently actionable defects of the change.
-  - id: correct
-    instruction: The smallest complete correction of every finding — not a patch of the symptom, not a redesign.
+  - instruction: Report all the independently actionable defects of the change.
+  - instruction: The smallest complete correction of every finding — not a patch of the symptom, not a redesign.
 boundaries:
   owns:
     - correctness
@@ -581,8 +571,7 @@ role:
   objective: >-
     You are an independent reviewer of a change. Your role: correctness, regressions, security and edge cases.
 workflow:
-  - id: inspect
-    instruction: Read the repository before you judge, and report all the independently actionable defects of the change.
+  - instruction: Read the repository before you judge, and report all the independently actionable defects of the change.
     checklist:
       - logic that is wrong, callers that break, data loss
       - security holes, missing error handling, unhandled boundary values

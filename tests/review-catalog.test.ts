@@ -67,8 +67,7 @@ role:
   title: Security reviewer
   objective: Review the change for security defects.
 workflow:
-  - id: look
-    instruction: Look for security defects.
+  - instruction: Look for security defects.
 boundaries:
   owns: [security]
   excludes: [redesign]
@@ -79,7 +78,7 @@ const LIMIT = 256 * 1024;
 
 /** A definition of the user whose file is exactly `size` bytes long. */
 function promptOfSize(id: string, size: number): string {
-  const head = `version: 2\nid: ${id}\nstage: correctness\nrole:\n  title: Role\n  objective: Objective\nworkflow:\n  - id: step\n    instruction: `;
+  const head = `version: 2\nid: ${id}\nstage: correctness\nrole:\n  title: Role\n  objective: Objective\nworkflow:\n  - instruction: `;
   const tail = '\nboundaries:\n  owns: [own]\n  excludes: [other]\n';
   return `${head}${'a'.repeat(size - Buffer.byteLength(head) - Buffer.byteLength(tail))}${tail}`;
 }
@@ -190,9 +189,9 @@ describe('the catalog of the review definitions', () => {
       'duplicate.yaml':
         'version: 2\nid: duplicate\nstage: correctness\ninstructions: a\ninstructions: b\n',
       'documents.yaml':
-        'version: 2\nid: documents\nstage: correctness\nrole:\n  title: R\n  objective: O\nworkflow:\n  - id: s\n    instruction: a\n---\nversion: 2\n',
+        'version: 2\nid: documents\nstage: correctness\nrole:\n  title: R\n  objective: O\nworkflow:\n  - instruction: a\n---\nversion: 2\n',
       'unknown.yaml':
-        'version: 2\nid: unknown\nstage: correctness\nrole:\n  title: R\n  objective: O\nworkflow:\n  - id: s\n    instruction: a\nsurprise: true\n',
+        'version: 2\nid: unknown\nstage: correctness\nrole:\n  title: R\n  objective: O\nworkflow:\n  - instruction: a\nsurprise: true\n',
       'tag.yaml': 'version: 2\nid: tag\nstage: correctness\nrole: !!js/function (){}\n',
       'version.yaml': 'version: 1\nid: version\nstage: correctness\ninstructions: a\n',
     };
@@ -383,8 +382,7 @@ prompts:
         '  title: A role',
         '  objective: An objective.',
         'workflow:',
-        '  - id: step',
-        '    instruction: Do it.',
+        '  - instruction: Do it.',
         'boundaries:',
         '  owns: [own]',
         '  excludes: [other]',
@@ -625,7 +623,7 @@ role: ${'a'.repeat(300 * 1024)}
   it('decodes a definition whose characters the chunks split in two', () => {
     // The chunk is 64 KiB: a character that lies on the border of two chunks
     // must be decoded whole.
-    const head = `version: 2\nid: split\nstage: correctness\nrole:\n  title: Role\n  objective: Objective\nworkflow:\n  - id: step\n    instruction: `;
+    const head = `version: 2\nid: split\nstage: correctness\nrole:\n  title: Role\n  objective: Objective\nworkflow:\n  - instruction: `;
     const border = 64 * 1024;
     const tail = '\nboundaries:\n  owns: [own]\n  excludes: [other]\n';
     const content = `${head}${'a'.repeat(border - Buffer.byteLength(head) - 1)}é${'a'.repeat(100)}${tail}`;
@@ -697,8 +695,7 @@ role:
   title: Verification
   objective: ${instructions}
 workflow:
-  - id: check
-    instruction: ${instructions}
+  - instruction: ${instructions}
 boundaries:
   owns: [verification]
   excludes: []

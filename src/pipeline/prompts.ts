@@ -284,21 +284,22 @@ export function promptDefinitionSchema(z: typeof import('zod').z) {
         objective: text('the objective of the role'),
       })
       .strict(),
+    // A step carries no id: nothing addresses a step, and the renderer
+    // numbers the steps in the order of the file. The id was a name the YAML
+    // had to invent for a reader that never asked for it, and the validator
+    // could not promise the slug the guide described — an id with a space or a
+    // newline passed it, and the renderer then put that text into the heading
+    // of a step.
     workflow: z
       .array(
         z
           .strictObject({
-            id: text('the id of a step of the workflow'),
             instruction: text('the instruction of a step of the workflow'),
             checklist: z.array(text('a checklist item')).optional(),
           })
           .strict(),
       )
-      .min(1)
-      .refine(
-        (steps) => new Set(steps.map((step) => step.id)).size === steps.length,
-        'workflow step ids must be unique within a prompt definition',
-      ),
+      .min(1),
     boundaries: z
       .strictObject({
         owns: z.array(text('a boundaries.owns item')),
@@ -331,11 +332,12 @@ export type StructuredPrompt = Readonly<PromptDefinition>;
  *
  * The rendering is deterministic and readable: a heading, the objective, the
  * ordered workflow with its checklists, and the boundaries. The order of the
- * steps is the order of the definition, the checklist of a step is nested under
- * it, and no value is transformed beyond what the text needs — the configured
- * values reach the model as the text they are.
+ * steps is the order of the definition and their number is that order, the
+ * checklist of a step is nested under it, and no value is transformed beyond
+ * what the text needs — the configured values reach the model as the text they
+ * are, and the renderer adds the numbering and the two lists and nothing else.
  */
-export function renderPrompt(_stage: ReviewStageId, prompt: StructuredPrompt): string {
+export function renderPrompt(prompt: StructuredPrompt): string {
   const lines: string[] = [
     `# ${prompt.role.title}`,
     '',
@@ -345,7 +347,9 @@ export function renderPrompt(_stage: ReviewStageId, prompt: StructuredPrompt): s
     '',
   ];
   prompt.workflow.forEach((step, index) => {
-    lines.push(`${index + 1}. **${step.id}** — ${step.instruction}`);
+    // The number of a step is its place in the list: a step is addressed by
+    // its order, and a name of it would be a second address to keep in step.
+    lines.push(`${index + 1}. ${step.instruction}`);
     for (const item of step.checklist ?? []) lines.push(`   - ${item}`);
     lines.push('');
   });

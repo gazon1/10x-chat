@@ -10,6 +10,7 @@ import { readFileSync } from 'node:fs';
 import path from 'node:path';
 import { describe, expect, it } from 'vitest';
 import { parse } from 'yaml';
+import { z } from 'zod';
 import { builtinReviewCatalog, stageInstructions } from '../src/pipeline/catalog.js';
 import { PlanItemSchema } from '../src/pipeline/contracts.js';
 import {
@@ -17,6 +18,7 @@ import {
   CONFIGURABLE_REVIEW_STAGE_IDS,
   type ConfigurableReviewStageId,
   composeStagePrompt,
+  promptDefinitionSchema,
   REVIEW_STAGE_IDS,
   renderPrompt,
 } from '../src/pipeline/prompts.js';
@@ -43,7 +45,7 @@ const catalog = builtinReviewCatalog();
  */
 function builtinDefinition(id: string): {
   role: { title: string; objective: string };
-  workflow: Array<{ id: string; instruction: string; checklist?: string[] }>;
+  workflow: Array<{ instruction: string; checklist?: string[] }>;
   boundaries: { owns: string[]; excludes: string[] };
 } {
   const file = path.join(
@@ -205,6 +207,34 @@ describe('the prompts of a review', () => {
     }
   });
 
+  it('accepts a step without an id, and refuses the one it used to carry', () => {
+    // A step carries no id: nothing addresses a step, and the renderer numbers
+    // the steps in the order of the file. An id was a name the YAML had to
+    // invent, and the validator could not promise the slug the guide described
+    // — a step named "Step one" or one holding a newline passed it, and the
+    // renderer then put that text into the heading of a step.
+    const definition = builtinDefinition('tests');
+    for (const step of definition.workflow) {
+      expect(step).not.toHaveProperty('id');
+    }
+
+    const promptSchema = promptDefinitionSchema(z);
+    const document = {
+      version: 2,
+      id: 'tests',
+      stage: 'tests',
+      role: { title: 'A role', objective: 'An objective.' },
+      workflow: [{ instruction: 'Do it.' }],
+      boundaries: { owns: ['a'], excludes: ['b'] },
+    };
+    expect(promptSchema.safeParse(document).success).toBe(true);
+    // The key a step may not carry: the schema is closed, and the id is gone.
+    const withId = { ...document, workflow: [{ id: 'step', instruction: 'Do it.' }] };
+    const parsed = promptSchema.safeParse(withId);
+    expect(parsed.success).toBe(false);
+    expect(JSON.stringify(parsed.error?.issues)).toContain('id');
+  });
+
   it('renders a definition without changing what it says', () => {
     // The renderer adds structure — a heading, the numbering, the two lists —
     // and touches nothing else: every value reaches the model as the text the
@@ -212,23 +242,27 @@ describe('the prompts of a review', () => {
     const definition = {
       role: { title: 'A title', objective: 'An objective.' },
       workflow: [
-        { id: 'first', instruction: 'Do the first thing.' },
-        { id: 'second', instruction: 'Do the second thing.', checklist: ['one', 'two'] },
+        { instruction: 'Do the first thing.' },
+        { instruction: 'Do the second thing.', checklist: ['one', 'two'] },
       ],
       boundaries: { owns: ['a'], excludes: ['b'] },
     };
-    const rendered = renderPrompt('correctness', definition);
+    const rendered = renderPrompt(definition);
 
     expect(rendered).toContain('An objective.');
-    expect(rendered).toContain('1. **first** — Do the first thing.');
-    expect(rendered).toContain('2. **second** — Do the second thing.');
+    // The number of a step is its place in the list: the renderer numbers the
+    // steps and invents no name for one.
+    expect(rendered).toContain('1. Do the first thing.');
+    expect(rendered).toContain('2. Do the second thing.');
     // The checklist belongs to the step above it, and it is not renumbered.
-    expect(rendered.indexOf('   - one')).toBeGreaterThan(rendered.indexOf('2. **second**'));
+    expect(rendered.indexOf('   - one')).toBeGreaterThan(
+      rendered.indexOf('2. Do the second thing.'),
+    );
     expect(rendered).toContain('## Boundaries');
     expect(rendered).toContain('- a');
     expect(rendered).toContain('- b');
     // Nothing is escaped, templated or interpolated: the values are the text.
-    const quoted = renderPrompt('correctness', {
+    const quoted = renderPrompt({
       ...definition,
       role: { title: 'A {title} with $shape', objective: 'An objective with %s and {value}.' },
     });
@@ -453,9 +487,9 @@ describe('the prompts of a review', () => {
 
   it('uses the role title as the heading for every configurable stage', async () => {
     const { renderPrompt } = await import('../src/pipeline/prompts.js');
-    const rendered = renderPrompt('correctness', {
+    const rendered = renderPrompt({
       role: { title: 'Custom role title', objective: 'Objective.' },
-      workflow: [{ id: 'step', instruction: 'Do it' }],
+      workflow: [{ instruction: 'Do it' }],
       boundaries: { owns: ['a'], excludes: ['b'] },
     });
     expect(rendered.startsWith('# Custom role title')).toBe(true);

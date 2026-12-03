@@ -27,7 +27,7 @@ function writeDefinition(directory: string, name: string, content: string): stri
 
 /** A prompt of a layer. */
 function prompt(id: string, instructions: string): string {
-  return `version: 2\nid: ${id}\nstage: correctness\nrole:\n  title: A role\n  objective: An objective.\nworkflow:\n  - id: step\n    instruction: ${instructions}\nboundaries:\n  owns: [own]\n  excludes: [other]\n`;
+  return `version: 2\nid: ${id}\nstage: correctness\nrole:\n  title: A role\n  objective: An objective.\nworkflow:\n  - instruction: ${instructions}\nboundaries:\n  owns: [own]\n  excludes: [other]\n`;
 }
 
 /**
