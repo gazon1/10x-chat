@@ -3,6 +3,12 @@ import os from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import {
+  AssessmentOutputSchema,
+  ReviewerOutputSchema,
+  toJsonSchema,
+  VerificationOutputSchema,
+} from '../src/pipeline/contracts.js';
+import {
   ASSESSMENT_OUTPUT_SCHEMA,
   isStructuredStage,
   REVIEWER_OUTPUT_SCHEMA,
@@ -132,6 +138,59 @@ describe('the stage schemas of the review', () => {
   });
 });
 
+describe('the agreement of the contract with the schema', () => {
+  it('writes the schema of the parser, and never a second copy of it', async () => {
+    // The schema the CLI validates the answer against and the schema the
+    // parser validates it against are one definition: the JSON Schema of the
+    // request is the one the contract emits, so the two cannot drift apart.
+    const pairs = [
+      ['reviewer', toJsonSchema(ReviewerOutputSchema), REVIEWER_OUTPUT_SCHEMA],
+      ['verification', toJsonSchema(VerificationOutputSchema), VERIFICATION_OUTPUT_SCHEMA],
+      ['assessment', toJsonSchema(AssessmentOutputSchema), ASSESSMENT_OUTPUT_SCHEMA],
+    ] as const;
+    for (const [stage, emitted, written] of pairs) {
+      expect(JSON.stringify(written), stage).toBe(JSON.stringify(emitted));
+      const file = await schemaPathFor(stage);
+      expect(JSON.parse(await readFile(file, 'utf8')), stage).toEqual(emitted);
+    }
+  });
+
+  it('accepts a plan item the schema promises and refuses the ones it forbids', () => {
+    // The conditional field of the contract is structural: the work that
+    // adopts an existing solution must name it, and no other kind may.
+    const item = {
+      id: 'guard-the-empty-input',
+      title: 'Guard the empty input',
+      rationale: 'why',
+      evidence: ['src/app.ts'],
+      benefit: 'the benefit',
+      scope: 'the scope',
+      priority: 'REQUIRED',
+      kind: 'fix',
+      findingIds: [],
+      separateWork: true,
+      acceptanceCriteria: ['the guard is in place'],
+      nonGoals: [],
+    };
+    expect(
+      AssessmentOutputSchema.safeParse({ recommendations: [item], rejected: [] }).success,
+    ).toBe(true);
+    for (const broken of [
+      { ...item, id: 'Guard the empty input' },
+      { ...item, id: 'guard the empty input' },
+      { ...item, kind: 'reuse' },
+      { ...item, findingIds: undefined },
+      { ...item, acceptanceCriteria: [] },
+      { ...item, extra: true },
+    ]) {
+      expect(
+        AssessmentOutputSchema.safeParse({ recommendations: [broken], rejected: [] }).success,
+        JSON.stringify(broken),
+      ).toBe(false);
+    }
+  });
+});
+
 describe('the names of the stages', () => {
   it('knows the stages the application owns and refuses the others', () => {
     // The kinds of the stages are closed and owned by the application: a name
@@ -174,27 +233,40 @@ describe('the texts of the stage schemas', () => {
     // and a text of spaces is no evidence at all.
     expect(verdicts.items.properties.evidence?.pattern).toBe('\\S');
 
+    // The kind of the work is the discriminator of the item: the schema is a
+    // union of one branch per kind, and every branch carries the fields the
+    // contract requires.
     const recommendations = ASSESSMENT_OUTPUT_SCHEMA.properties.recommendations as {
       items: {
-        required: string[];
-        properties: Record<
-          string,
-          { pattern?: string; minItems?: number; items?: { pattern?: string } }
-        >;
+        oneOf: Array<{
+          required: string[];
+          properties: Record<
+            string,
+            { pattern?: string; minItems?: number; items?: { pattern?: string }; const?: string }
+          >;
+        }>;
       };
     };
-    expect(recommendations.items.required).toEqual(
-      expect.arrayContaining(['id', 'acceptanceCriteria', 'nonGoals']),
-    );
-    for (const field of ['id', 'title', 'rationale', 'benefit', 'scope']) {
-      expect(recommendations.items.properties[field]?.pattern, field).toBe('\\S');
+    expect(recommendations.items.oneOf.length).toBeGreaterThan(1);
+    for (const branch of recommendations.items.oneOf) {
+      expect(branch.required).toEqual(
+        expect.arrayContaining(['id', 'kind', 'findingIds', 'acceptanceCriteria', 'nonGoals']),
+      );
+      for (const field of ['title', 'rationale', 'benefit', 'scope']) {
+        expect(branch.properties[field]?.pattern, field).toBe('\\S');
+      }
+      // The evidence of a recommendation is a list of texts: every one of them
+      // is a text the parser reads, and a list of spaces is no evidence at all.
+      expect(branch.properties.evidence?.items?.pattern).toBe('\\S');
+      expect(branch.properties.acceptanceCriteria?.minItems).toBe(1);
+      expect(branch.properties.acceptanceCriteria?.items?.pattern).toBe('\\S');
+      expect(branch.properties.nonGoals?.items?.pattern).toBe('\\S');
     }
-    // The evidence of a recommendation is a list of texts: every one of them
-    // is a text the parser reads, and a list of spaces is no evidence at all.
-    expect(recommendations.items.properties.evidence?.items?.pattern).toBe('\\S');
-    expect(recommendations.items.properties.acceptanceCriteria?.minItems).toBe(1);
-    expect(recommendations.items.properties.acceptanceCriteria?.items?.pattern).toBe('\\S');
-    expect(recommendations.items.properties.nonGoals?.items?.pattern).toBe('\\S');
+    // The adoption of an existing solution names it: that branch requires it.
+    const reuse = recommendations.items.oneOf.find(
+      (branch) => branch.properties.kind?.const === 'reuse',
+    );
+    expect(reuse?.required).toContain('existingSolution');
   });
 
   it('writes the pattern of the texts into the file of the schema', async () => {
@@ -202,10 +274,14 @@ describe('the texts of the stage schemas', () => {
     const written = JSON.parse(await readFile(file, 'utf8')) as {
       properties: {
         recommendations: {
-          items: { properties: { evidence: { items: { pattern?: string } } } };
+          items: {
+            oneOf: Array<{ properties: { evidence: { items: { pattern?: string } } } }>;
+          };
         };
       };
     };
-    expect(written.properties.recommendations.items.properties.evidence.items.pattern).toBe('\\S');
+    for (const branch of written.properties.recommendations.items.oneOf) {
+      expect(branch.properties.evidence.items.pattern).toBe('\\S');
+    }
   });
 });

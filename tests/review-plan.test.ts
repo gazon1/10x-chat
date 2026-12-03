@@ -79,10 +79,11 @@ describe('the remediation plan', () => {
     ]);
   });
 
-  it('drops the older answer shape that is missing required plan fields', () => {
-    // The current assessment contract requires id, acceptanceCriteria and
-    // nonGoals. Older saved results may be read by other compatibility paths,
-    // but the structured answer parser enforces the current contract.
+  it('refuses an item that leaves out a field the contract requires', () => {
+    // The contract of the assessment requires id, kind, findingIds,
+    // acceptanceCriteria and nonGoals. There is one parser and one contract:
+    // an answer of another shape is a broken answer, never an item with the
+    // fields of another version filled in.
     const parsed = parseImprovementRecommendationsFromValue({
       recommendations: [
         {
@@ -97,10 +98,47 @@ describe('the remediation plan', () => {
       ],
     });
 
+    // The kind is the discriminator of the item: without it no branch of the
+    // contract can be read at all, so the kind is what the answer is told
+    // about. The entry is refused whole — it is never an item of a shorter
+    // shape with the fields of another version filled in.
     expect(parsed.recommendations).toEqual([]);
-    expect(parsed.invalid.join('\n')).toContain('id');
+    expect(parsed.invalid.join('\n')).toContain('recommendations[0]: kind');
+  });
+
+  it('names every required field an item with a kind leaves out', () => {
+    const { id: _id, findingIds: _ids, acceptanceCriteria: _criteria, ...rest } = ITEM;
+    const parsed = parseImprovementRecommendationsFromValue({
+      recommendations: [{ ...rest, nonGoals: [] }],
+    });
+
+    expect(parsed.recommendations).toEqual([]);
+    const notes = parsed.invalid.join('\n');
+    expect(notes).toContain('id missing');
+    expect(notes).toContain('findingIds missing');
+    expect(notes).toContain('acceptanceCriteria missing');
+  });
+
+  it('refuses a list that carries a broken entry instead of shortening it', () => {
+    // A list with one broken entry is not a shorter list: the answer is
+    // reported, never silently read as a plan that lost a criterion.
+    const parsed = parseImprovementRecommendationsFromValue({
+      recommendations: [{ ...ITEM, acceptanceCriteria: ['ok', 42] }],
+    });
+
+    expect(parsed.recommendations).toEqual([]);
     expect(parsed.invalid.join('\n')).toContain('acceptanceCriteria');
-    expect(parsed.invalid.join('\n')).toContain('nonGoals');
+  });
+
+  it('requires the rejected ideas of the answer', () => {
+    // The contract of the request asks for both lists; an answer that leaves
+    // the rejected ideas out reads as "no idea was rejected", which is the
+    // meaning the schema declares for the absent list.
+    const parsed = parseImprovementRecommendationsFromValue({
+      recommendations: [{ ...ITEM, dependsOn: [] }],
+    });
+    expect(parsed.rejected).toBeUndefined();
+    expect(parsed.recommendations).toHaveLength(1);
   });
 
   it('rejects the legacy blocking/optional kind in the current structured parser', () => {
@@ -210,7 +248,6 @@ describe('the remediation plan', () => {
           ...ITEM,
           id: 'first',
           title: 'Guard the empty input',
-          order: 1,
           dependsOn: [],
           findingIds: [],
         },
@@ -218,7 +255,6 @@ describe('the remediation plan', () => {
           ...ITEM,
           id: 'second',
           title: 'Guard the empty input',
-          order: 2,
           dependsOn: [],
           findingIds: [],
         },

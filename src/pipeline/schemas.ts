@@ -1,16 +1,24 @@
 /**
- * JSON Schemas for structured review stage outputs.
+ * The JSON Schemas of the structured stages of a review.
  *
- * These schemas are passed to `chatgpt-use --output-schema` so the upstream
- * CLI validates the model output before 10x-chat sees it. 10x-chat still
- * validates the decoded envelope and critical invariants at its trust
- * boundary; it does not scrape JSON from free-form text for these stages.
+ * The schemas are passed to `chatgpt-use --output-schema`, so the CLI
+ * validates the answer of the model before 10x-chat sees it. They are not
+ * written here: they are the same contract the parser of the pipeline validates
+ * against (`contracts.ts`), emitted as JSON Schema. One definition of the
+ * answer serves the request, the parser and the types, so the three cannot
+ * disagree about what an answer is.
  */
 
 import { createHash, randomUUID } from 'node:crypto';
 import { chmod, mkdir, rename, rm, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { getAppDir } from '../paths.js';
+import {
+  AssessmentOutputSchema,
+  ReviewerOutputSchema,
+  toJsonSchema,
+  VerificationOutputSchema,
+} from './contracts.js';
 
 export type StructuredStage = 'reviewer' | 'verification' | 'assessment';
 
@@ -26,328 +34,16 @@ export function isStructuredStage(stage: unknown): stage is StructuredStage {
   return stage === 'reviewer' || stage === 'verification' || stage === 'assessment';
 }
 
-/**
- * The pattern of a text that is not only whitespace.
- *
- * The parsers of the pipeline read a text with its ends trimmed: a value of
- * spaces is no text at all. `minLength: 1` does not say that — a single space
- * is a string of one character — so the schema asked the model for a value
- * that its own parser then refused. The pattern closes that gap upstream: the
- * CLI rejects the answer before it reaches the parser.
- */
-const NON_EMPTY = '\\S';
+/** The schema of a reviewer answer — the findings and the decisions. */
+export const REVIEWER_OUTPUT_SCHEMA = toJsonSchema(ReviewerOutputSchema);
 
-/**
- * Finding schema shared by reviewer roles.
- *
- * The `description` of a field is an annotation for the model: it tells the
- * reader what the field is for, and says nothing about what the application
- * accepts — the `required`, the `enum` and the `additionalProperties` of the
- * schema are the contract, and the descriptions never narrow or widen it.
- */
-export const FINDING_SCHEMA = {
-  type: 'object',
-  additionalProperties: false,
-  required: ['title', 'severity', 'category', 'problem', 'impact'],
-  properties: {
-    title: {
-      type: 'string',
-      minLength: 1,
-      pattern: NON_EMPTY,
-      description: 'A short title that names the defect.',
-    },
-    severity: {
-      type: 'string',
-      enum: ['BLOCKING', 'MAJOR', 'MINOR', 'INFO'],
-      description:
-        'How bad the defect is: BLOCKING blocks the change, MAJOR is a significant defect, MINOR a small one, INFO an observation that is not blocking.',
-    },
-    category: {
-      type: 'string',
-      enum: [
-        'correctness',
-        'security',
-        'architecture',
-        'maintainability',
-        'tests',
-        'compatibility',
-        'scope',
-        'other',
-      ],
-      description: 'The kind of the defect.',
-    },
-    file: { type: 'string', description: 'The path of the file the defect is in.' },
-    line: { type: 'integer', minimum: 1, description: 'The line the defect is at.' },
-    endLine: { type: 'integer', minimum: 1, description: 'The last line the defect is at.' },
-    problem: {
-      type: 'string',
-      minLength: 1,
-      pattern: NON_EMPTY,
-      description: 'One or two sentences: what is wrong.',
-    },
-    impact: {
-      type: 'string',
-      minLength: 1,
-      pattern: NON_EMPTY,
-      description: 'The concrete failure scenario — inputs or state -> wrong result.',
-    },
-    evidence: {
-      type: 'array',
-      items: { type: 'string', pattern: NON_EMPTY },
-      description: 'The code, the trace or the reproduction that shows the failure.',
-    },
-    fix: { type: 'string', description: 'The minimal correction.' },
-  },
-} as const;
+/** The schema of a verification answer — the verdict of every finding. */
+export const VERIFICATION_OUTPUT_SCHEMA = toJsonSchema(VerificationOutputSchema);
 
-export const DECISION_SCHEMA = {
-  type: 'object',
-  additionalProperties: false,
-  required: ['decision', 'kind', 'previous', 'rationale', 'consequence', 'risk', 'needsHuman'],
-  properties: {
-    decision: {
-      type: 'string',
-      minLength: 1,
-      pattern: NON_EMPTY,
-      description: 'What was decided.',
-    },
-    kind: {
-      type: 'string',
-      enum: ['behavior_change', 'intended', 'implicit', 'assumption'],
-      description:
-        'What kind of attention the decision needs: a change of behavior that is observed, a decision that is stated, a decision that nobody asked for, or an assumption that nobody checked.',
-    },
-    previous: {
-      type: 'string',
-      minLength: 1,
-      pattern: NON_EMPTY,
-      description: 'The previous behavior or the alternative that was available.',
-    },
-    rationale: {
-      type: 'string',
-      minLength: 1,
-      pattern: NON_EMPTY,
-      description: 'The evidence and the rationale.',
-    },
-    consequence: {
-      type: 'string',
-      minLength: 1,
-      pattern: NON_EMPTY,
-      description: 'What changes because of it.',
-    },
-    risk: {
-      type: 'string',
-      minLength: 1,
-      pattern: NON_EMPTY,
-      description: 'The failure scenario or the unresolved risk.',
-    },
-    needsHuman: { type: 'boolean', description: 'Whether a human has to confirm it.' },
-  },
-} as const;
+/** The schema of the advisory assessment — the remediation plan. */
+export const ASSESSMENT_OUTPUT_SCHEMA = toJsonSchema(AssessmentOutputSchema);
 
-export const REVIEWER_OUTPUT_SCHEMA = {
-  $schema: 'https://json-schema.org/draft/2020-12/schema',
-  type: 'object',
-  additionalProperties: false,
-  required: ['findings', 'decisions'],
-  properties: {
-    findings: { type: 'array', items: FINDING_SCHEMA },
-    decisions: { type: 'array', items: DECISION_SCHEMA },
-  },
-} as const;
-
-export const VERIFICATION_OUTPUT_SCHEMA = {
-  $schema: 'https://json-schema.org/draft/2020-12/schema',
-  type: 'object',
-  additionalProperties: false,
-  required: ['verdicts'],
-  properties: {
-    verdicts: {
-      type: 'array',
-      items: {
-        type: 'object',
-        additionalProperties: false,
-        required: ['id', 'verdict', 'evidence'],
-        properties: {
-          id: {
-            type: 'string',
-            minLength: 1,
-            pattern: NON_EMPTY,
-            description: 'The id of the finding.',
-          },
-          verdict: {
-            type: 'string',
-            enum: ['confirmed', 'rejected', 'unverified'],
-            description:
-              'What the verifier made of the finding: confirmed when the scenario is proven, rejected when it is not, unverified when the material does not settle the question.',
-          },
-          // The evidence is required, and the parser of the pipeline reads a
-          // text with its ends trimmed: an evidence of spaces is no evidence
-          // at all. The pattern says that upstream.
-          evidence: {
-            type: 'string',
-            minLength: 1,
-            pattern: NON_EMPTY,
-            description: 'The lines that show it.',
-          },
-          note: { type: 'string', description: 'Why the verdict was reached.' },
-        },
-      },
-    },
-  },
-} as const;
-
-export const ASSESSMENT_OUTPUT_SCHEMA = {
-  $schema: 'https://json-schema.org/draft/2020-12/schema',
-  type: 'object',
-  additionalProperties: false,
-  required: ['recommendations'],
-  properties: {
-    recommendations: {
-      type: 'array',
-      items: {
-        type: 'object',
-        additionalProperties: false,
-        required: [
-          'id',
-          'title',
-          'rationale',
-          'evidence',
-          'benefit',
-          'scope',
-          'priority',
-          'kind',
-          'findingIds',
-          'separateWork',
-          'acceptanceCriteria',
-          'nonGoals',
-        ],
-        allOf: [
-          {
-            if: { properties: { kind: { const: 'reuse' } }, required: ['kind'] },
-            then: { required: ['existingSolution'] },
-          },
-        ],
-        properties: {
-          // The stable machine id of the item — the key the dependencies name.
-          id: {
-            type: 'string',
-            minLength: 1,
-            pattern: NON_EMPTY,
-            description: 'The stable machine id of the item.',
-          },
-          title: {
-            type: 'string',
-            minLength: 1,
-            pattern: NON_EMPTY,
-            description: 'A short title of the work.',
-          },
-          rationale: {
-            type: 'string',
-            minLength: 1,
-            pattern: NON_EMPTY,
-            description: 'Why the work is worth considering.',
-          },
-          evidence: {
-            type: 'array',
-            items: { type: 'string', pattern: NON_EMPTY },
-            minItems: 1,
-            description: 'The path, symbol or finding id that grounds the work.',
-          },
-          benefit: {
-            type: 'string',
-            minLength: 1,
-            pattern: NON_EMPTY,
-            description: 'The expected benefit.',
-          },
-          scope: {
-            type: 'string',
-            minLength: 1,
-            pattern: NON_EMPTY,
-            description: 'The suggested scope of the work.',
-          },
-          // `REQUIRED` is the fix of a confirmed finding — the work the
-          // change cannot ship without. `RECOMMENDED` and `OPTIONAL` are
-          // improvements nobody is blocked by.
-          priority: {
-            type: 'string',
-            enum: ['REQUIRED', 'RECOMMENDED', 'OPTIONAL'],
-            description:
-              'How urgent the work is: REQUIRED is the fix of a confirmed finding, RECOMMENDED and OPTIONAL are improvements nobody is blocked by.',
-          },
-          // The kind of the work: a fix, a refactoring, the adoption of an
-          // existing solution, a test or a documentation.
-          kind: {
-            type: 'string',
-            enum: ['fix', 'refactor', 'reuse', 'test', 'docs'],
-            description: 'The kind of the work.',
-          },
-          // The ids of the findings the item fixes — the explicit link that
-          // grounds the required work. Required for every current item; allow
-          // an empty array for work that is not grounded in a finding.
-          findingIds: {
-            type: 'array',
-            items: { type: 'string', pattern: NON_EMPTY },
-            description: 'The ids of the findings the item fixes; [] when none.',
-          },
-          existingSolution: {
-            type: 'string',
-            pattern: NON_EMPTY,
-            description: 'A maintained library or existing project capability, if applicable.',
-          },
-          separateWork: {
-            type: 'boolean',
-            description: 'Whether the work is a separate piece of work.',
-          },
-          // The ids of the plan items that come before this one — the ids,
-          // not the titles: the title is a text and two items may carry the
-          // same one.
-          dependsOn: {
-            type: 'array',
-            items: { type: 'string', pattern: NON_EMPTY },
-            description: 'The ids of the plan items that come before this one.',
-          },
-          acceptanceCriteria: {
-            type: 'array',
-            items: { type: 'string', pattern: NON_EMPTY },
-            minItems: 1,
-            description: 'What says that the item is done.',
-          },
-          nonGoals: {
-            type: 'array',
-            items: { type: 'string', pattern: NON_EMPTY },
-            description: 'What the item deliberately does not do.',
-          },
-        },
-      },
-    },
-    // The ideas that were considered and left out, with the reason.
-    rejected: {
-      type: 'array',
-      items: {
-        type: 'object',
-        additionalProperties: false,
-        required: ['title', 'reason'],
-        properties: {
-          title: {
-            type: 'string',
-            minLength: 1,
-            pattern: NON_EMPTY,
-            description: 'The idea that was left out.',
-          },
-          reason: {
-            type: 'string',
-            minLength: 1,
-            pattern: NON_EMPTY,
-            description: 'Why it was not taken.',
-          },
-        },
-      },
-    },
-  },
-} as const;
-
-const SCHEMAS: Record<StructuredStage, unknown> = {
+const SCHEMAS: Record<StructuredStage, Record<string, unknown>> = {
   reviewer: REVIEWER_OUTPUT_SCHEMA,
   verification: VERIFICATION_OUTPUT_SCHEMA,
   assessment: ASSESSMENT_OUTPUT_SCHEMA,

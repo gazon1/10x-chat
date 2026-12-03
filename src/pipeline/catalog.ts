@@ -96,16 +96,6 @@ function zod(): typeof import('zod') {
 export const PROMPT_FORMAT_VERSION = 2;
 
 /**
- * The version of the legacy format of a prompt definition — the version whose
- * whole of the document is the instructions of the stage.
- *
- * The legacy format is read through the same compatibility adapter: the
- * instructions are the whole of the document, and they are preserved exactly
- * as the file wrote them, without any re-interpretation of their shape.
- */
-export const LEGACY_PROMPT_FORMAT_VERSION = 1;
-
-/**
  * The version of the format of a profile definition this version reads.
  *
  * The prompt format does not reach the profile format: a version 2 prompt is
@@ -329,20 +319,11 @@ function definitionSchemas() {
   // application does not read is refused with a message that names the
   // version, and not with the message of a malformed document.
   //
-  // The prompt format has two shapes, and the version is the discriminator:
-  // the version 2 of the structured format carries the role, the workflow and
-  // the boundaries of the stage, and the version 1 — the legacy format — carries
-  // the instructions as the whole of it. The two are read by different schemas
-  // and never mixed: a document that names one shape and carries the other is a
-  // mistake the schema names, and not a prompt that was quietly reinterpreted.
-  const legacyPromptSchema = z.strictObject({
-    version: z.literal(1),
-    id: idSchema,
-    stage: z.enum(REVIEW_STAGE_IDS),
-    instructions: textSchema('the instructions'),
-  });
+  // There is one shape of a prompt: the structured format, whose version is
+  // the discriminator of the document. A file of any other version is refused
+  // by the name of that version.
   const structuredPromptSchema = z.strictObject({
-    version: z.literal(2),
+    version: z.literal(PROMPT_FORMAT_VERSION),
     id: idSchema,
     stage: z.enum(REVIEW_STAGE_IDS),
     role: z
@@ -373,7 +354,7 @@ function definitionSchemas() {
       })
       .strict(),
   });
-  const promptSchema = z.union([legacyPromptSchema, structuredPromptSchema]);
+  const promptSchema = structuredPromptSchema;
 
   const coverageSchema = z.strictObject({
     roles: z
@@ -781,13 +762,11 @@ function validate<T extends ZodType>(
  * version: the reader is told which format the file carries and which ones it
  * reads, and not only that the document does not match a schema.
  *
- * The version 2 of the structured format is read, and so is the version 1 of
- * the legacy format — the instructions of the version 1 are the whole of it,
- * and they are kept exactly as the file wrote them.
+ * There is one format of a prompt — the structured one — and the version of a
+ * file is how the reader tells it apart from a format of another version.
  */
 function checkPromptFormatVersion(version: number, file: string): void {
-  const known = version === LEGACY_PROMPT_FORMAT_VERSION || version === PROMPT_FORMAT_VERSION;
-  if (known) return;
+  if (version === PROMPT_FORMAT_VERSION) return;
   throw new ReviewCatalogError(
     `carries the format version ${version}, which this version of the application does not read — the format version is ${PROMPT_FORMAT_VERSION}`,
     file,
@@ -1061,13 +1040,8 @@ function readPrompt(
       file.path,
     );
   }
-  // The instructions of a version 2 prompt are the rendered text of its
-  // structured shape; the instructions of a version 1 prompt are the whole of
-  // it, preserved exactly as the legacy format wrote them.
-  const instructions =
-    parsed.version === LEGACY_PROMPT_FORMAT_VERSION
-      ? parsed.instructions
-      : renderPrompt(parsed.stage, parsed as StructuredPrompt);
+  // The instructions of a prompt are the rendered text of its structure.
+  const instructions = renderPrompt(parsed.stage, parsed as StructuredPrompt);
   const prompt: ReviewPromptDefinition = {
     id: parsed.id,
     version: parsed.version,

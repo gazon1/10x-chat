@@ -1,13 +1,21 @@
 import { createHash } from 'node:crypto';
+import {
+  AssessmentOutputSchema,
+  DECISION_KINDS,
+  DecisionSchema,
+  decisionKindOf,
+  FindingSchema,
+  notesOf,
+  type PlanItemOutput,
+  SEVERITIES,
+  VERIFICATIONS,
+  VerdictSchema,
+} from './contracts.js';
 import type {
   Decision,
-  DecisionKind,
   Finding,
-  FindingCategory,
   FindingSeverity,
   FindingVerification,
-  ImprovementKind,
-  ImprovementPriority,
   RejectedIdea,
   ReviewImprovement,
   ReviewRole,
@@ -25,46 +33,7 @@ import type {
  * covered by their own tests.
  */
 
-/** The severities of the report format, from the most to the least grave. */
-export const SEVERITIES: readonly FindingSeverity[] = ['BLOCKING', 'MAJOR', 'MINOR', 'INFO'];
-
-/** The kinds of the work of a plan item — the categories the report knows. */
-const IMPROVEMENT_KINDS: readonly ImprovementKind[] = ['fix', 'refactor', 'reuse', 'test', 'docs'];
-
-/** Legacy kind values that predate the current contract. */
-const _LEGACY_IMPROVEMENT_KINDS = new Set(['blocking', 'optional']);
-
-/** The categories a finding can carry. */
-export const CATEGORIES: readonly FindingCategory[] = [
-  'correctness',
-  'security',
-  'architecture',
-  'maintainability',
-  'tests',
-  'compatibility',
-  'scope',
-  'other',
-];
-
-/** The states a verification can produce. */
-export const VERIFICATIONS: readonly FindingVerification[] = [
-  'unverified',
-  'confirmed',
-  'rejected',
-];
-
-/**
- * The kinds of an implicit decision.
- *
- * An unknown kind is an implicit one: a decision nobody could classify is a
- * decision that needs the attention of a human.
- */
-export const DECISION_KINDS: readonly DecisionKind[] = [
-  'behavior_change',
-  'intended',
-  'implicit',
-  'assumption',
-];
+export { SEVERITIES, DECISION_KINDS, VERIFICATIONS };
 
 /** The result of parsing the answer of a reviewer. */
 export interface ParsedFindings {
@@ -377,46 +346,6 @@ function textOf(value: unknown): string | undefined {
   if (typeof value !== 'string') return undefined;
   const text = value.trim();
   return text === '' ? undefined : text;
-}
-
-/**
- * A line number — a number, or a string that holds one.
- *
- * A malformed value is no line: `12garbage` and `12.9` are not a line 12.
- */
-function lineOf(value: unknown): number | undefined {
-  const parsed = typeof value === 'string' ? Number(value.trim()) : value;
-  if (typeof parsed !== 'number' || !Number.isInteger(parsed) || parsed <= 0) return undefined;
-  return parsed;
-}
-
-/** A value that is there but is not a line number. */
-function malformedLine(value: unknown): boolean {
-  if (value === undefined || value === null) return false;
-  if (typeof value === 'string' && value.trim() === '') return false;
-  return lineOf(value) === undefined;
-}
-
-/** The severity of a finding — unknown ones are `INFO`. */
-function severityOf(value: unknown): FindingSeverity | undefined {
-  const text = textOf(value)?.toUpperCase();
-  return SEVERITIES.find((severity) => severity === text);
-}
-
-/** The category of a finding — unknown ones are `other`. */
-function categoryOf(value: unknown): FindingCategory {
-  const text = textOf(value)?.toLowerCase();
-  return CATEGORIES.find((category) => category === text) ?? 'other';
-}
-
-/** The evidence of a finding — one string or a list of them. */
-function evidenceOf(value: unknown): string[] {
-  if (typeof value === 'string') {
-    const text = value.trim();
-    return text === '' ? [] : [text];
-  }
-  if (!Array.isArray(value)) return [];
-  return value.map((item) => textOf(item)).filter((item): item is string => item !== undefined);
 }
 
 /**
@@ -741,50 +670,35 @@ function parseFindingEntries(entries: unknown[], role: ReviewRole): ParsedFindin
   const findings: Finding[] = [];
   const invalid: string[] = [];
   entries.forEach((entry, index) => {
-    if (!entry || typeof entry !== 'object') {
-      invalid.push(`findings[${index}]: the entry is not an object`);
+    const parsed = FindingSchema.safeParse(entry);
+    if (!parsed.success) {
+      // The line of a finding is a place, not a text: a line the schema
+      // refuses is a malformed line, and it is named as one.
+      const refused = notesOf(parsed.error);
+      const notes = refused.some((note) => note.startsWith('line '))
+        ? [...refused.filter((note) => !note.startsWith('line ')), 'line malformed']
+        : refused;
+      invalid.push(`findings[${index}]: ${notes.join(', ')}`);
       return;
     }
-    const value = entry as Record<string, unknown>;
-    const title = textOf(value.title);
-    const severity = severityOf(value.severity);
-    const problem = textOf(value.problem);
-    const impact = textOf(value.impact);
-    const missing = [
-      title === undefined ? 'title' : undefined,
-      severity === undefined ? 'severity' : undefined,
-      problem === undefined ? 'problem' : undefined,
-      impact === undefined ? 'impact' : undefined,
-    ].filter((field): field is string => field !== undefined);
-    if (
-      missing.length > 0 ||
-      title === undefined ||
-      problem === undefined ||
-      impact === undefined
-    ) {
-      invalid.push(`findings[${index}]: ${missing.join(', ')} missing or malformed`);
-      return;
-    }
-    const file = textOf(value.file);
-    if (malformedLine(value.line) || malformedLine(value.endLine)) {
-      invalid.push(`findings[${index}]: line malformed`);
-      return;
-    }
-    const line = lineOf(value.line);
-    const endLine = lineOf(value.endLine);
-    const fix = textOf(value.fix);
+    const value = parsed.data;
+    const file = value.file === '' ? undefined : value.file;
     findings.push({
-      id: findingId({ ...(file ? { file } : {}), ...(line ? { line } : {}), title }),
-      title,
-      severity: severity as FindingSeverity,
-      category: categoryOf(value.category),
+      id: findingId({
+        ...(file ? { file } : {}),
+        ...(value.line ? { line: value.line } : {}),
+        title: value.title,
+      }),
+      title: value.title,
+      severity: value.severity,
+      category: value.category,
       ...(file ? { file } : {}),
-      ...(line ? { line } : {}),
-      ...(endLine ? { endLine } : {}),
-      problem,
-      impact,
-      evidence: evidenceOf(value.evidence),
-      ...(fix ? { fix } : {}),
+      ...(value.line ? { line: value.line } : {}),
+      ...(value.endLine ? { endLine: value.endLine } : {}),
+      problem: value.problem,
+      impact: value.impact,
+      evidence: value.evidence,
+      ...(value.fix ? { fix: value.fix } : {}),
       // A finding is not confirmed because it parsed: the verification pass
       // is what decides.
       verification: 'unverified',
@@ -793,83 +707,6 @@ function parseFindingEntries(entries: unknown[], role: ReviewRole): ParsedFindin
   });
 
   return { findings, invalid };
-}
-
-/**
- * The words a reviewer may use for a kind of decision.
- *
- * The kind of a decision is required, like the severity of a finding: a
- * decision that carries an unknown kind is malformed, and the step of the role
- * fails. A reviewer that writes the kind in the words of the report — "an
- * implicit decision" — still says a kind.
- */
-const DECISION_KIND_WORDS: Record<string, DecisionKind> = {
-  behaviorchange: 'behavior_change',
-  // A reviewer that answers in prose writes the kind as a phrase, and the
-  // qualifier is not a second kind: "a confirmed behavioral change" is the
-  // behavior change the schema names. Rejecting it failed the step of the
-  // role and lost a review that had done its work.
-  behavioralchange: 'behavior_change',
-  confirmedbehavioralchange: 'behavior_change',
-  behaviourchange: 'behavior_change',
-  confirmedbehaviourchange: 'behavior_change',
-  intended: 'intended',
-  intendeddecision: 'intended',
-  implicit: 'implicit',
-  implicitdecision: 'implicit',
-  assumption: 'assumption',
-  unverifiedassumption: 'assumption',
-};
-
-/**
- * The family of the words of a kind.
- *
- * A reviewer that answers in prose writes the kind as a phrase — "an explicit
- * behavioral change", "an intentional decision" — and the phrase is still the
- * kind the schema names. The family is what the phrase carries: the word of
- * the kind and its inflections.
- */
-const DECISION_KIND_FAMILIES: ReadonlyArray<readonly [string, DecisionKind]> = [
-  ['behavio', 'behavior_change'],
-  ['intent', 'intended'],
-  ['implicit', 'implicit'],
-  ['assum', 'assumption'],
-];
-
-/**
- * The kind of a decision — an unknown kind is no kind.
- *
- * The example of the format carries the union of the kinds, and it is not a
- * kind: an answer that echoes the example of the schema fails the step of the
- * role instead of reporting the example as a decision of the change.
- *
- * The words of the kind are read in two steps: the exact word of the map
- * first, and then the family of the kind for the phrase a reviewer writes
- * ("an explicit behavioral change"). A phrase that carries one family is that
- * kind, and a phrase that carries two is the kind of its head — "an implicit
- * assumption" is an assumption. The union of the kinds carries all of them,
- * and it is the example of the schema, not a kind.
- */
-function decisionKindOf(value: unknown): DecisionKind | undefined {
-  const raw = textOf(value)?.toLowerCase().trim();
-  if (!raw) return undefined;
-  // The union of the kinds is written with a separator: it is the example of
-  // the schema, and it is never a kind.
-  if (raw.includes('|')) return undefined;
-  const text = raw.replace(/[^a-z0-9]/g, '');
-  const exact = DECISION_KIND_WORDS[text];
-  if (exact) return exact;
-  const families = DECISION_KIND_FAMILIES.filter(([word]) => text.includes(word));
-  if (families.length === 1) return families[0]?.[1];
-  if (families.length === 2) {
-    // The head of the phrase is its last word: "an implicit assumption" is an
-    // assumption and not an implicit kind of one.
-    const head = families.reduce((later, family) =>
-      text.lastIndexOf(family[0]) > text.lastIndexOf(later[0]) ? family : later,
-    );
-    return head[1];
-  }
-  return undefined;
 }
 
 /**
@@ -989,55 +826,31 @@ function parseDecisionEntries(entries: unknown[], role: ReviewRole): ParsedDecis
   const decisions: Decision[] = [];
   const invalid: string[] = [];
   entries.forEach((entry, index) => {
-    if (!entry || typeof entry !== 'object' || Array.isArray(entry)) {
-      invalid.push(`decisions[${index}]: the entry is not an object`);
+    const parsed = DecisionSchema.safeParse(entry);
+    if (!parsed.success) {
+      // The kind is the one field of the audit the model answers in prose: the
+      // report names the word the reviewer wrote, because "unknown" alone does
+      // not say what it was.
+      const kindRefused =
+        !!entry &&
+        typeof entry === 'object' &&
+        !Array.isArray(entry) &&
+        decisionKindOf((entry as Record<string, unknown>).kind) === undefined;
+      const note = kindRefused
+        ? `kind missing or unknown${kindNoteOf((entry as Record<string, unknown>).kind)}`
+        : notesOf(parsed.error).join(', ');
+      invalid.push(`decisions[${index}]: ${note}`);
       return;
     }
-    const value = entry as Record<string, unknown>;
-    const decision = textOf(value.decision);
-    if (!decision) {
-      invalid.push(`decisions[${index}]: decision missing or malformed`);
-      return;
-    }
-    const kind = decisionKindOf(value.kind);
-    if (!kind) {
-      invalid.push(`decisions[${index}]: kind missing or unknown${kindNoteOf(value.kind)}`);
-      return;
-    }
-    const previous = textOf(value.previous);
-    if (!previous) {
-      invalid.push(`decisions[${index}]: previous missing or malformed`);
-      return;
-    }
-    const rationale = textOf(value.rationale);
-    if (!rationale) {
-      invalid.push(`decisions[${index}]: rationale missing or malformed`);
-      return;
-    }
-    const consequence = textOf(value.consequence);
-    if (!consequence) {
-      invalid.push(`decisions[${index}]: consequence missing or malformed`);
-      return;
-    }
-    const risk = textOf(value.risk);
-    if (!risk) {
-      invalid.push(`decisions[${index}]: risk missing or malformed`);
-      return;
-    }
-    // The flag of the human is a flag: a value that is not a boolean is not
-    // replaced by a default, it is a broken answer.
-    if (typeof value.needsHuman !== 'boolean') {
-      invalid.push(`decisions[${index}]: needsHuman missing or malformed`);
-      return;
-    }
+    const value = parsed.data;
     decisions.push({
-      id: decisionId(decision),
-      kind,
-      decision,
-      previous,
-      rationale,
-      consequence,
-      risk,
+      id: decisionId(value.decision),
+      kind: value.kind,
+      decision: value.decision,
+      previous: value.previous,
+      rationale: value.rationale,
+      consequence: value.consequence,
+      risk: value.risk,
       needsHuman: value.needsHuman,
       reportedBy: [role],
     });
@@ -1136,28 +949,24 @@ function parseVerdictEntries(entries: unknown[]): ParsedVerdicts {
       invalid.push(`verdicts[${index}]: the entry is not an object`);
       return;
     }
-    const value = entry as Record<string, unknown>;
-    const id = textOf(value.id);
-    const verdict = textOf(value.verdict)?.toLowerCase();
-    const evidence = textOf(value.evidence);
-    if (!id) {
-      invalid.push(`verdicts[${index}]: id missing`);
+    const parsedVerdict = VerdictSchema.safeParse(entry);
+    if (!parsedVerdict.success) {
+      // The state of a finding is the word the verifier answers in prose: a
+      // state nobody knows is named as such, and the rest of the entry with it.
+      const raw = (entry ?? {}) as Record<string, unknown>;
+      const known = typeof raw.verdict === 'string' ? raw.verdict.trim().toLowerCase() : '';
+      const note = (VERIFICATIONS as readonly string[]).includes(known)
+        ? notesOf(parsedVerdict.error).join(', ')
+        : 'verdict missing or unknown';
+      invalid.push(`verdicts[${index}]: ${note}`);
       return;
     }
-    if (!verdict || !VERIFICATIONS.includes(verdict as FindingVerification)) {
-      invalid.push(`verdicts[${index}]: verdict missing or unknown`);
-      return;
-    }
-    if (evidence === undefined) {
-      invalid.push(`verdicts[${index}]: evidence missing or malformed`);
-      return;
-    }
-    const note = textOf(value.note);
+    const value = parsedVerdict.data;
     verdicts.push({
-      id,
-      verdict: verdict as FindingVerification,
-      evidence,
-      ...(note ? { note } : {}),
+      id: value.id,
+      verdict: value.verdict,
+      evidence: value.evidence,
+      ...(value.note ? { note: value.note } : {}),
     });
   });
 
@@ -1165,77 +974,17 @@ function parseVerdictEntries(entries: unknown[]): ParsedVerdicts {
 }
 
 /**
- * The priority of a recommendation.
+ * Parse the answer of the advisory assessment.
  *
- * `REQUIRED` is the fix of a confirmed finding; `RECOMMENDED` and `OPTIONAL`
- * are improvements nobody is blocked by. An optional improvement never
- * becomes required work.
- */
-function priorityOf(value: unknown): ImprovementPriority | undefined {
-  const text = textOf(value)?.toUpperCase();
-  return text === 'REQUIRED' || text === 'RECOMMENDED' || text === 'OPTIONAL' ? text : undefined;
-}
-
-/** Whether a recommendation should become separate follow-up work. */
-function separateWorkOf(value: unknown): boolean | undefined {
-  if (typeof value === 'boolean') return value;
-  const text = textOf(value)?.toLowerCase();
-  if (text === 'true' || text === 'yes') return true;
-  if (text === 'false' || text === 'no') return false;
-  return undefined;
-}
-
-/**
- * The kind of the work of a recommendation — a fix, a refactoring, the
- * adoption of an existing solution, a test or a documentation.
- */
-function kindOf(value: unknown): ImprovementKind | undefined {
-  const text = textOf(value)?.trim().toLowerCase();
-  if (!text) return undefined;
-  return IMPROVEMENT_KINDS.includes(text as ImprovementKind)
-    ? (text as ImprovementKind)
-    : undefined;
-}
-
-/**
- * A list of lines of a plan item — the acceptance criteria, the non-goals,
- * the items it depends on.
+ * The answer is the contract of the stage (`AssessmentOutputSchema`) and
+ * nothing else: one reading of the answer for the request, the parser and the
+ * types. An entry that does not pass it is named as a whole — an item whose
+ * list is half readable is not a plan item with half a list, it is a broken
+ * answer — and it never becomes advice.
  *
- * A list that is not a list of text is no list: the caller reads the absence
- * of the field, not a broken one.
- */
-function linesOf(value: unknown): string[] | undefined {
-  if (!Array.isArray(value)) return undefined;
-  const lines = value
-    .map((item) => textOf(item))
-    .filter((item): item is string => item !== undefined);
-  return lines;
-}
-
-/** A list field that is present but not an array of strings. */
-function malformedLines(value: unknown): boolean {
-  return value !== undefined && !Array.isArray(value);
-}
-
-/**
- * The machine id of a plan item.
- *
- * The id is a key: it names one item of the plan, and the dependencies of the
- * other items name it. A key with a space in it is a text that pretends to be
- * a key, and the dependencies of it would never match — so it is no id.
- */
-function idOf(value: unknown): string | undefined {
-  const text = textOf(value);
-  if (text === undefined) return undefined;
-  return /\s/.test(text) ? undefined : text;
-}
-
-/**
- * Parse the current structured assessment answer.
- *
- * This is the pipeline boundary: it accepts only the current schema-shaped
- * object. Legacy persisted results and free-form text use the compatibility
- * adapters below, never this parser.
+ * A plan item is the work, not the priority: an item that omits its kind is
+ * broken like an item that omits its title. The kind of a work and the urgency
+ * of it are two fields, and neither stands in for the other.
  */
 export function parseAssessmentFromValue(value: unknown): ParsedImprovements {
   if (!value || typeof value !== 'object' || Array.isArray(value)) {
@@ -1253,72 +1002,59 @@ export function parseAssessmentFromValue(value: unknown): ParsedImprovements {
       missing: true,
     };
   }
-  if (!Array.isArray(record.recommendations)) {
+  const parsed = AssessmentOutputSchema.safeParse(record);
+  if (!parsed.success) {
+    const recommendations = Array.isArray(record.recommendations) ? record.recommendations : [];
     return {
       recommendations: [],
-      invalid: ['the structured answer carries a recommendations field that is not a list'],
+      invalid: notesOf(parsed.error, {
+        key: 'recommendations',
+        count: recommendations.length,
+      }),
       missing: false,
     };
   }
-  const parsed = parseImprovementEntries(record.recommendations, { legacy: false });
-  const rejected = parseRejectedIdeas(record.rejected);
+  const plan = planGraph(parsed.data.recommendations.map(toPlanItem));
   return {
-    recommendations: parsed.recommendations,
-    invalid: [...parsed.invalid, ...rejected.invalid],
+    recommendations: plan.items,
+    invalid: plan.invalid,
     missing: false,
-    ...(rejected.rejected.length > 0 ? { rejected: rejected.rejected } : {}),
+    ...(parsed.data.rejected.length > 0 ? { rejected: parsed.data.rejected } : {}),
   };
 }
 
-/**
- * Parse legacy persisted assessment output.
- *
- * Older saved results may be a bare array or omit fields that the current
- * contract requires. This adapter is for compatibility reads, not for the
- * live pipeline boundary.
- */
-export function parseLegacyAssessmentFromValue(value: unknown): ParsedImprovements {
-  if (Array.isArray(value)) {
-    const parsed = parseImprovementEntries(value, { legacy: true });
-    return { recommendations: parsed.recommendations, invalid: parsed.invalid, missing: false };
-  }
-  if (!value || typeof value !== 'object') {
-    return {
-      recommendations: [],
-      invalid: ['the structured answer is not an object of recommendations'],
-      missing: true,
-    };
-  }
-  const record = value as Record<string, unknown>;
-  if (!('recommendations' in record)) {
-    return {
-      recommendations: [],
-      invalid: ['the structured answer carries no recommendations field'],
-      missing: true,
-    };
-  }
-  if (!Array.isArray(record.recommendations)) {
-    return {
-      recommendations: [],
-      invalid: ['the structured answer carries a recommendations field that is not a list'],
-      missing: false,
-    };
-  }
-  const parsed = parseImprovementEntries(record.recommendations, { legacy: true });
-  const rejected = parseRejectedIdeas(record.rejected);
+/** The plan item of the answer, as the model of the pipeline. */
+function toPlanItem(item: PlanItemOutput): ReviewImprovement {
   return {
-    recommendations: parsed.recommendations,
-    invalid: [...parsed.invalid, ...rejected.invalid],
-    missing: false,
-    ...(rejected.rejected.length > 0 ? { rejected: rejected.rejected } : {}),
+    id: item.id,
+    title: item.title,
+    rationale: item.rationale,
+    evidence: item.evidence,
+    benefit: item.benefit,
+    scope: item.scope,
+    priority: item.priority,
+    kind: item.kind,
+    findingIds: item.findingIds,
+    separateWork: item.separateWork,
+    ...(item.existingSolution ? { existingSolution: item.existingSolution } : {}),
+    ...(item.dependsOn && item.dependsOn.length > 0 ? { dependsOn: item.dependsOn } : {}),
+    acceptanceCriteria: item.acceptanceCriteria,
+    nonGoals: item.nonGoals,
   };
 }
 
-/** Backward-compatible alias: current structured value parser. */
+/** Backward-compatible alias: the answer of the assessment, parsed once. */
 export function parseImprovementRecommendationsFromValue(value: unknown): ParsedImprovements {
   return parseAssessmentFromValue(value);
 }
 
+/**
+ * The answer of the assessment, read from the text a tool or a person wrote.
+ *
+ * The payload is the last one of the answer that carries the key — an example
+ * of the format is not the answer — and it is read by the same contract as the
+ * structured answer.
+ */
 export function parseImprovementRecommendations(text: string): ParsedImprovements {
   const { candidates, exhausted } = jsonCandidates(text);
   const notes = exhausted
@@ -1334,117 +1070,8 @@ export function parseImprovementRecommendations(text: string): ParsedImprovement
       missing: true,
     };
   }
-  // The public text parser reads hand-written/legacy answers; keep it tolerant.
-  const parsed = parseLegacyAssessmentFromValue(answer.value);
-  return {
-    recommendations: parsed.recommendations,
-    invalid: [...parsed.invalid, ...notes],
-    missing: parsed.missing,
-    ...(parsed.rejected && parsed.rejected.length > 0 ? { rejected: parsed.rejected } : {}),
-  };
-}
-
-/** The recommendations of one payload of an answer. */
-function parseImprovementEntries(
-  entries: unknown[],
-  options: { legacy: boolean },
-): Omit<ParsedImprovements, 'missing'> {
-  const recommendations: ReviewImprovement[] = [];
-  const invalid: string[] = [];
-  entries.forEach((entry, index) => {
-    if (!entry || typeof entry !== 'object') {
-      invalid.push(`recommendations[${index}]: the entry is not an object`);
-      return;
-    }
-    const value = entry as Record<string, unknown>;
-    const id = idOf(value.id);
-    const title = textOf(value.title);
-    const rationale = textOf(value.rationale);
-    const evidence = evidenceOf(value.evidence);
-    const benefit = textOf(value.benefit) ?? textOf(value.expectedBenefit);
-    const scope = textOf(value.scope) ?? textOf(value.suggestedScope);
-    const priority = priorityOf(value.priority);
-    const kind = kindOf(value.kind);
-    const separateWork = separateWorkOf(value.separateWork ?? value.separate);
-    const findingIds = linesOf(value.findingIds);
-    const dependsOn = value.dependsOn === undefined ? [] : linesOf(value.dependsOn);
-    const acceptanceCriteria = linesOf(value.acceptanceCriteria);
-    const nonGoals = linesOf(value.nonGoals);
-    const existingSolution = textOf(value.existingSolution) ?? textOf(value.library);
-    const legacy = options.legacy;
-    const missing = [
-      id === undefined ? 'id' : undefined,
-      title === undefined ? 'title' : undefined,
-      rationale === undefined ? 'rationale' : undefined,
-      evidence.length === 0 ? 'evidence' : undefined,
-      benefit === undefined ? 'benefit' : undefined,
-      scope === undefined ? 'scope' : undefined,
-      priority === undefined ? 'priority' : undefined,
-      !legacy && kind === undefined ? 'kind' : undefined,
-      !legacy && findingIds === undefined ? 'findingIds' : undefined,
-      separateWork === undefined ? 'separateWork' : undefined,
-      !legacy && (acceptanceCriteria === undefined || acceptanceCriteria.length === 0)
-        ? 'acceptanceCriteria'
-        : undefined,
-      !legacy && nonGoals === undefined ? 'nonGoals' : undefined,
-      !legacy && kind === 'reuse' && existingSolution === undefined
-        ? 'existingSolution'
-        : undefined,
-    ].filter((field): field is string => field !== undefined);
-    if (
-      missing.length > 0 ||
-      id === undefined ||
-      title === undefined ||
-      rationale === undefined ||
-      benefit === undefined ||
-      scope === undefined ||
-      priority === undefined ||
-      separateWork === undefined ||
-      (!legacy &&
-        (kind === undefined ||
-          findingIds === undefined ||
-          acceptanceCriteria === undefined ||
-          acceptanceCriteria.length === 0 ||
-          nonGoals === undefined ||
-          (kind === 'reuse' && existingSolution === undefined)))
-    ) {
-      invalid.push(`recommendations[${index}]: ${missing.join(', ')} missing or malformed`);
-      return;
-    }
-    const malformed = [
-      malformedLines(value.dependsOn) ? 'dependsOn' : undefined,
-      malformedLines(value.findingIds) ? 'findingIds' : undefined,
-      malformedLines(value.acceptanceCriteria) ? 'acceptanceCriteria' : undefined,
-      malformedLines(value.nonGoals) ? 'nonGoals' : undefined,
-      value.kind !== undefined && kind === undefined ? 'kind' : undefined,
-    ].filter((field): field is string => field !== undefined);
-    if (malformed.length > 0) {
-      invalid.push(`recommendations[${index}]: ${malformed.join(', ')} malformed`);
-      return;
-    }
-    recommendations.push({
-      id,
-      title,
-      rationale,
-      evidence,
-      benefit,
-      scope,
-      priority,
-      kind: kind ?? (legacy ? 'fix' : (undefined as unknown as ImprovementKind)),
-      findingIds: findingIds ?? [],
-      ...(existingSolution ? { existingSolution } : {}),
-      separateWork,
-      ...(dependsOn && dependsOn.length > 0 ? { dependsOn } : {}),
-      acceptanceCriteria: acceptanceCriteria ?? [],
-      nonGoals: nonGoals ?? [],
-    });
-  });
-
-  const plan = planGraph(recommendations);
-  return {
-    recommendations: plan.items,
-    invalid: [...invalid, ...plan.invalid],
-  };
+  const parsed = parseAssessmentFromValue(answer.value);
+  return { ...parsed, invalid: [...parsed.invalid, ...notes] };
 }
 
 /**
@@ -1685,37 +1312,6 @@ export function orderPlan(items: readonly ReviewImprovement[]): ReviewImprovemen
 }
 
 /**
- * The ideas that were considered and left out of the plan.
- *
- * A malformed entry is named and dropped: the plan itself stays readable.
- */
-function parseRejectedIdeas(value: unknown): { rejected: RejectedIdea[]; invalid: string[] } {
-  if (value === undefined || value === null) return { rejected: [], invalid: [] };
-  if (!Array.isArray(value)) {
-    return { rejected: [], invalid: ['the answer carries a rejected field that is not a list'] };
-  }
-  const rejected: RejectedIdea[] = [];
-  const invalid: string[] = [];
-  value.forEach((entry, index) => {
-    if (!entry || typeof entry !== 'object') {
-      invalid.push(`rejected[${index}]: the entry is not an object`);
-      return;
-    }
-    const record = entry as Record<string, unknown>;
-    const title = textOf(record.title);
-    const reason = textOf(record.reason);
-    if (title === undefined || reason === undefined) {
-      invalid.push(
-        `rejected[${index}]: ${['title', 'reason'].filter((f) => !textOf(record[f])).join(', ')} missing or malformed`,
-      );
-      return;
-    }
-    rejected.push({ title, reason });
-  });
-  return { rejected, invalid };
-}
-
-/**
  * Whether a payload carries the shape of an answer of the assessment.
  *
  * A bare list is the answer of an assessment that answered without the key.
@@ -1736,12 +1332,11 @@ function carriesTheShapeOfARecommendationAnswer(value: unknown): boolean {
   return 'recommendations' in (value as Record<string, unknown>);
 }
 
-/** The order of the severities — the first one is the most grave. */
-const SEVERITY_ORDER: readonly FindingSeverity[] = ['BLOCKING', 'MAJOR', 'MINOR', 'INFO'];
-
 /** The severity of the most grave of two severities. */
 function worstSeverity(a: FindingSeverity, b: FindingSeverity): FindingSeverity {
-  return SEVERITY_ORDER.indexOf(a) <= SEVERITY_ORDER.indexOf(b) ? a : b;
+  // The order of the severities is the order of the contract: the first one
+  // is the most grave.
+  return SEVERITIES.indexOf(a) <= SEVERITIES.indexOf(b) ? a : b;
 }
 
 /**

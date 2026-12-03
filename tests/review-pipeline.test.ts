@@ -1036,7 +1036,7 @@ describe('the review pipeline', () => {
 
       const step = run.steps.find((candidate) => candidate.id === 'review-architecture');
       expect(step?.status).toBe('failed');
-      expect(step?.detail).toContain(`${field} missing or malformed`);
+      expect(step?.detail).toContain(`${field} missing`);
       expect(run.decisions).toHaveLength(0);
     }
   });
@@ -1061,7 +1061,7 @@ describe('the review pipeline', () => {
 
     const step = run.steps.find((candidate) => candidate.id === 'review-architecture');
     expect(step?.status).toBe('failed');
-    expect(step?.detail).toContain('needsHuman missing or malformed');
+    expect(step?.detail).toContain('needsHuman missing');
     expect(run.decisions).toHaveLength(0);
   });
 
@@ -1380,7 +1380,7 @@ describe('the review pipeline', () => {
 
     const step = run.steps.find((candidate) => candidate.id === 'review-correctness');
     expect(step?.status).toBe('failed');
-    expect(step?.detail).toContain('problem, impact missing');
+    expect(step?.detail).toContain('problem missing, impact missing');
     expect(run.findings).toHaveLength(0);
   });
 
@@ -3758,9 +3758,12 @@ describe('the parsing of the answers', () => {
         ],
       }),
     );
-    expect(parsed.verdicts).toHaveLength(2);
-    expect(parsed.invalid).toHaveLength(1);
-    expect(parsed.invalid[0]).toContain('verdict missing or unknown');
+    // The evidence is required and it is not a text of spaces: a verdict
+    // without it proves nothing, and it is not a verdict of the answer.
+    expect(parsed.verdicts).toHaveLength(1);
+    expect(parsed.invalid).toHaveLength(2);
+    expect(parsed.invalid.join('\n')).toContain('verdict missing or unknown');
+    expect(parsed.invalid.join('\n')).toContain('evidence is empty');
   });
 
   it('reads the verdicts of a verification in a fence', () => {
@@ -5255,21 +5258,34 @@ describe('the advisory follow-up improvements', () => {
     // malformed list is the answer, and it is reported instead of being
     // dropped in favour of the payload that came before it.
     const answer = [
-      JSON.stringify({ recommendations: [RECOMMENDATIONS[0]] }),
-      JSON.stringify([null]),
+      JSON.stringify({ recommendations: [RECOMMENDATIONS[0]], rejected: [] }),
+      JSON.stringify({ recommendations: [null], rejected: [] }),
     ].join('\n');
     const parsed = parseImprovementRecommendations(answer);
     expect(parsed.recommendations).toEqual([]);
     expect(parsed.missing).toBe(false);
-    expect(parsed.invalid).toContain('recommendations[0]: the entry is not an object');
+    expect(parsed.invalid.join('\n')).toContain('recommendations[0]');
   });
 
   it('reports the malformed entries of the answer of the assessment', () => {
-    const answer = JSON.stringify([{ title: 'Extract the prompt builder' }, 'invalid']);
+    const answer = JSON.stringify({
+      recommendations: [{ title: 'Extract the prompt builder' }, 'invalid'],
+      rejected: [],
+    });
     const parsed = parseImprovementRecommendations(answer);
     expect(parsed.recommendations).toEqual([]);
     expect(parsed.missing).toBe(false);
     expect(parsed.invalid).toHaveLength(2);
+  });
+
+  it('does not read a bare list as the plan of an answer', () => {
+    // A bare list is the shape of an answer of another version: the answer of
+    // this contract names its two lists, and a list on its own is no answer.
+    const parsed = parseImprovementRecommendations(
+      JSON.stringify([RECOMMENDATIONS[0], RECOMMENDATIONS[1]]),
+    );
+    expect(parsed.recommendations).toEqual([]);
+    expect(parsed.missing).toBe(true);
   });
 
   it('does not take a list of the prose for the answer of the assessment', () => {
@@ -5621,7 +5637,7 @@ describe('the review profiles', () => {
             {
               id: findingId({ file: minor.file, line: minor.line, title: minor.title }),
               verdict: 'unverified',
-              evidence: '',
+              evidence: 'the excerpt names the file but not the reuse',
               note: 'the excerpt does not settle it',
             },
           ],
@@ -6608,7 +6624,11 @@ describe('the review profiles', () => {
                 benefit: 'Speed.',
                 scope: 'Small.',
                 priority: 'RECOMMENDED',
+                kind: 'refactor',
+                findingIds: [],
                 separateWork: false,
+                acceptanceCriteria: ['The advice is on the page.'],
+                nonGoals: ['No change to the gate.'],
               },
             ],
           }),
@@ -6917,13 +6937,18 @@ prompts:
   correctness: security
 `;
 
-  const USER_PROMPT = `version: 1
+  const USER_PROMPT = `version: 2
 id: security
 stage: correctness
-instructions: |-
-  # Independent correctness reviewer
-
-  Look for security defects and nothing else.
+role:
+  title: Independent correctness reviewer
+  objective: Look for security defects and nothing else.
+workflow:
+  - id: review
+    instruction: Look for security defects and nothing else.
+boundaries:
+  owns: [correctness]
+  excludes: [redesign]
 `;
 
   /** A profile of the user that runs two passes, each with a prompt of its own. */
@@ -6941,22 +6966,32 @@ prompts:
   architecture: security-architecture
 `;
 
-  const USER_ARCHITECTURE_PROMPT = `version: 1
+  const USER_ARCHITECTURE_PROMPT = `version: 2
 id: security-architecture
 stage: architecture
-instructions: |-
-  # Independent architecture reviewer
-
-  The original architecture instructions.
+role:
+  title: Independent architecture reviewer
+  objective: The original architecture instructions.
+workflow:
+  - id: review
+    instruction: The original architecture instructions.
+boundaries:
+  owns: [architecture]
+  excludes: [redesign]
 `;
 
-  const EDITED_ARCHITECTURE_PROMPT = `version: 1
+  const EDITED_ARCHITECTURE_PROMPT = `version: 2
 id: security-architecture
 stage: architecture
-instructions: |-
-  # Independent architecture reviewer
-
-  The edited architecture instructions.
+role:
+  title: Independent architecture reviewer
+  objective: The edited architecture instructions.
+workflow:
+  - id: review
+    instruction: The edited architecture instructions.
+boundaries:
+  owns: [architecture]
+  excludes: [redesign]
 `;
 
   /** Write a definition of the user under the home of the application. */
@@ -6991,7 +7026,7 @@ instructions: |-
     await mkdir(directory, { recursive: true });
     await writeFile(
       path.join(directory, 'security.yaml'),
-      'version: 1\nid: security\nstage: correctness\ninstructions: From the repository.\n',
+      'version: 2\nid: security\nstage: correctness\nrole:\n  title: Repository role\n  objective: From the repository.\nworkflow:\n  - id: step\n    instruction: From the repository.\nboundaries:\n  owns: [own]\n  excludes: [other]\n',
       'utf-8',
     );
 

@@ -6,29 +6,32 @@
  */
 
 import type { BackendFailureKind, BackendSubmission } from '../backend/contract.js';
+import type {
+  DecisionKind,
+  FindingCategory,
+  FindingSeverity,
+  FindingVerification,
+  ImprovementKind,
+  ImprovementPriority,
+} from './contracts.js';
 import type { StructuredStage } from './schemas.js';
 
-/** The severities of the report format of the repository. */
-export type FindingSeverity = 'BLOCKING' | 'MAJOR' | 'MINOR' | 'INFO';
-
 /**
- * The state of a finding.
+ * The words of the contract — the kinds the pipeline and the schemas share.
  *
- * A finding is `unverified` until a verification pass has checked it against
- * the source: a model that produced valid JSON has not proven anything.
+ * They are declared once, beside the Zod schema that emits the JSON Schema of
+ * the answer and validates it. A severity, a category, a verification, a kind
+ * of decision and a kind of work that a type of this model names are the words
+ * of the contract, so a type cannot promise a value the schema refuses.
  */
-export type FindingVerification = 'unverified' | 'confirmed' | 'rejected';
-
-/** The categories a finding can carry. */
-export type FindingCategory =
-  | 'correctness'
-  | 'security'
-  | 'architecture'
-  | 'maintainability'
-  | 'tests'
-  | 'compatibility'
-  | 'scope'
-  | 'other';
+export type {
+  DecisionKind,
+  FindingCategory,
+  FindingSeverity,
+  FindingVerification,
+  ImprovementKind,
+  ImprovementPriority,
+} from './contracts.js';
 
 /**
  * The reviewer roles of the pipeline — the perspectives of the review.
@@ -40,15 +43,6 @@ export const REVIEW_ROLES = Object.freeze(['correctness', 'architecture', 'tests
 
 /** The reviewer roles of the pipeline. */
 export type ReviewRole = (typeof REVIEW_ROLES)[number];
-
-/**
- * The kinds of an implicit decision.
- *
- * A decision is not a defect: it is what the implementation chose where the
- * requirements said nothing. The kind says how much attention it needs — a
- * change of behavior is observed, an assumption is not.
- */
-export type DecisionKind = 'behavior_change' | 'intended' | 'implicit' | 'assumption';
 
 /**
  * An implicit decision of a change — what the implementation chose on its own.
@@ -401,24 +395,18 @@ export interface ReviewProfileCoverage {
 }
 
 /**
- * The priority of a plan item of the remediation plan.
+ * A plan item of the remediation plan — a fix or an improvement.
  *
- * `REQUIRED` is the fix of a confirmed finding — the work the change cannot
- * ship without. `RECOMMENDED` and `OPTIONAL` are improvements nobody is
- * blocked by: an optional improvement never becomes required work.
- */
-export type ImprovementPriority = 'REQUIRED' | 'RECOMMENDED' | 'OPTIONAL';
-
-/**
- * What a plan item of the remediation plan is — the kind of the work.
+ * The item is the answer of the assessment stage, and its fields are the ones
+ * the contract of that answer requires: an item without a kind, without the
+ * findings it fixes, without its acceptance criteria or without its non-goals
+ * is an answer the contract refuses, so the model of the pipeline cannot say
+ * that such an item may exist.
  *
- * It is not a priority: a fix, a refactoring, the adoption of an existing
- * solution, a test and a documentation are kinds of work, and the priority
- * of the item says how urgent it is.
+ * The kind of the work is not the priority of it. `REQUIRED` is the fix of a
+ * confirmed finding; `RECOMMENDED` and `OPTIONAL` are improvements nobody is
+ * blocked by, and an optional improvement never becomes required work.
  */
-export type ImprovementKind = 'fix' | 'refactor' | 'reuse' | 'test' | 'docs';
-
-/** A plan item of the remediation plan — a fix or an improvement. */
 export interface ReviewImprovement {
   /**
    * The stable machine id of the item — the key the dependencies name.
@@ -444,7 +432,7 @@ export interface ReviewImprovement {
   /** Whether it should be a separate Issue/PR. */
   separateWork: boolean;
   /** The kind of the work of the item — a fix, a refactoring, a reuse, a test, a documentation. */
-  kind?: ImprovementKind;
+  kind: ImprovementKind;
   /**
    * The ids of the findings the item fixes.
    *
@@ -453,13 +441,13 @@ export interface ReviewImprovement {
    * title is a text, and the same id may appear in it by accident. An empty
    * array means the item is not grounded in a finding.
    */
-  findingIds?: string[];
+  findingIds: string[];
   /** The ids of the plan items that come before this one. */
   dependsOn?: string[];
   /** What says that the item is done. */
-  acceptanceCriteria?: string[];
+  acceptanceCriteria: string[];
   /** What the item deliberately does not do. */
-  nonGoals?: string[];
+  nonGoals: string[];
 }
 
 /** An idea that was considered and left out of the plan. */

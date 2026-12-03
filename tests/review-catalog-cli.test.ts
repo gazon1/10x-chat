@@ -20,10 +20,18 @@ prompts:
   correctness: security
 `;
 
-const USER_PROMPT = `version: 1
+const USER_PROMPT = `version: 2
 id: security
 stage: correctness
-instructions: Look for security defects.
+role:
+  title: Security reviewer
+  objective: Look for security defects.
+workflow:
+  - id: look
+    instruction: Look for security defects.
+boundaries:
+  owns: [security]
+  excludes: [redesign]
 `;
 
 /**
@@ -126,7 +134,7 @@ describe('the catalog commands of the review', () => {
 
     const prompts = await run(['prompts', 'list']);
     expect(prompts.code).toBe(0);
-    expect(prompts.output).toMatch(/security\s+user\s+1\s+correctness/);
+    expect(prompts.output).toMatch(/security\s+user\s+2\s+correctness/);
     expect(prompts.output).toContain(path.join(home, 'review', 'prompts', 'security.yaml'));
   });
 
@@ -264,7 +272,7 @@ describe('the catalog commands of the review', () => {
     await mkdir(directory, { recursive: true });
     await writeFile(
       path.join(directory, 'security.yaml'),
-      'version: 1\nid: security\nstage: correctness\ninstructions: From the repository.\n',
+      'version: 2\nid: security\nstage: correctness\nrole:\n  title: Repository role\n  objective: From the repository.\nworkflow:\n  - id: step\n    instruction: From the repository.\nboundaries:\n  owns: [own]\n  excludes: [other]\n',
       'utf-8',
     );
 

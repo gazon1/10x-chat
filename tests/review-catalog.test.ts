@@ -54,10 +54,18 @@ prompts:
   correctness: security
 `;
 
-const USER_PROMPT = `version: 1
+const USER_PROMPT = `version: 2
 id: security
 stage: correctness
-instructions: Look for security defects.
+role:
+  title: Security reviewer
+  objective: Review the change for security defects.
+workflow:
+  - id: look
+    instruction: Look for security defects.
+boundaries:
+  owns: [security]
+  excludes: [redesign]
 `;
 
 /** The limit of the loader — the biggest definition it reads. */
@@ -65,8 +73,9 @@ const LIMIT = 256 * 1024;
 
 /** A definition of the user whose file is exactly `size` bytes long. */
 function promptOfSize(id: string, size: number): string {
-  const head = `version: 1\nid: ${id}\nstage: correctness\ninstructions: `;
-  return `${head}${'a'.repeat(size - Buffer.byteLength(head) - 1)}\n`;
+  const head = `version: 2\nid: ${id}\nstage: correctness\nrole:\n  title: Role\n  objective: Objective\nworkflow:\n  - id: step\n    instruction: `;
+  const tail = '\nboundaries:\n  owns: [own]\n  excludes: [other]\n';
+  return `${head}${'a'.repeat(size - Buffer.byteLength(head) - Buffer.byteLength(tail))}${tail}`;
 }
 
 /** Write a definition of the user that is not text, and return its home. */
@@ -173,13 +182,13 @@ describe('the catalog of the review definitions', () => {
     const cases: Record<string, string> = {
       'not yaml.yaml': 'id: [unclosed\n',
       'duplicate.yaml':
-        'version: 1\nid: duplicate\nstage: correctness\ninstructions: a\ninstructions: b\n',
+        'version: 2\nid: duplicate\nstage: correctness\ninstructions: a\ninstructions: b\n',
       'documents.yaml':
-        'version: 1\nid: documents\nstage: correctness\ninstructions: a\n---\nversion: 1\n',
+        'version: 2\nid: documents\nstage: correctness\nrole:\n  title: R\n  objective: O\nworkflow:\n  - id: s\n    instruction: a\n---\nversion: 2\n',
       'unknown.yaml':
-        'version: 1\nid: unknown\nstage: correctness\ninstructions: a\nsurprise: true\n',
-      'tag.yaml': 'version: 1\nid: tag\nstage: correctness\ninstructions: !!js/function (){}\n',
-      'version.yaml': 'version: 2\nid: version\nstage: correctness\ninstructions: a\n',
+        'version: 2\nid: unknown\nstage: correctness\nrole:\n  title: R\n  objective: O\nworkflow:\n  - id: s\n    instruction: a\nsurprise: true\n',
+      'tag.yaml': 'version: 2\nid: tag\nstage: correctness\nrole: !!js/function (){}\n',
+      'version.yaml': 'version: 1\nid: version\nstage: correctness\ninstructions: a\n',
     };
     for (const [name, content] of Object.entries(cases)) {
       const home = homeWith({ [`prompts/${name}`]: content });
@@ -411,7 +420,7 @@ prompts:
       'prompts/correctness.yaml': USER_PROMPT.replace('id: security', 'id: correctness'),
     });
     const { catalog, errors } = inspectReviewCatalog({ home });
-    expect(catalog.prompts.correctness?.instructions).toBe('Look for security defects.');
+    expect(catalog.prompts.correctness?.instructions).toContain('Look for security defects.');
     expect(catalog.prompts.correctness?.builtin).toBe(false);
     expect(catalog.prompts.correctness?.layer).toBe('home');
     expect(errors).toHaveLength(0);
@@ -505,15 +514,17 @@ prompts:
     expect(catalog.profiles['security-review']?.summary).toBe('the security pass');
   });
 
-  it('refuses instructions that carry nothing but whitespace', () => {
+  it('refuses a definition whose instructions carry nothing', () => {
+    // A prompt of no instructions is a stage asked with nothing: the document
+    // has no shape without its role, its workflow and its boundaries.
     const home = homeWith({
-      'prompts/blank.yaml': `version: 1
+      'prompts/blank.yaml': `version: 2
 id: blank
 stage: correctness
 instructions: "   "
 `,
     });
-    expect(() => loadReviewCatalog({ home })).toThrow(/whitespace/);
+    expect(() => loadReviewCatalog({ home })).toThrow(/does not match the schema/);
   });
 
   it('refuses a definition that expands too many aliases', () => {
@@ -521,10 +532,10 @@ instructions: "   "
     // a document may expand.
     const aliases = Array.from({ length: 150 }, () => '*a').join(', ');
     const home = homeWith({
-      'prompts/bomb.yaml': `version: 1
+      'prompts/bomb.yaml': `version: 2
 id: bomb
 stage: correctness
-instructions: &a [a]
+role: &a [a]
 payload: [${aliases}]
 `,
     });
@@ -534,10 +545,10 @@ payload: [${aliases}]
 
   it('refuses a definition that is too large', () => {
     const home = homeWith({
-      'prompts/large.yaml': `version: 1
+      'prompts/large.yaml': `version: 2
 id: large
 stage: correctness
-instructions: ${'a'.repeat(300 * 1024)}
+role: ${'a'.repeat(300 * 1024)}
 `,
     });
     expect(() => loadReviewCatalog({ home })).toThrow(/larger than the limit/);
@@ -572,9 +583,10 @@ instructions: ${'a'.repeat(300 * 1024)}
   it('decodes a definition whose characters the chunks split in two', () => {
     // The chunk is 64 KiB: a character that lies on the border of two chunks
     // must be decoded whole.
-    const head = `version: 1\nid: split\nstage: correctness\ninstructions: `;
+    const head = `version: 2\nid: split\nstage: correctness\nrole:\n  title: Role\n  objective: Objective\nworkflow:\n  - id: step\n    instruction: `;
     const border = 64 * 1024;
-    const content = `${head}${'a'.repeat(border - Buffer.byteLength(head) - 1)}é${'a'.repeat(100)}\n`;
+    const tail = '\nboundaries:\n  owns: [own]\n  excludes: [other]\n';
+    const content = `${head}${'a'.repeat(border - Buffer.byteLength(head) - 1)}é${'a'.repeat(100)}${tail}`;
     const home = homeWith({ 'prompts/split.yaml': content });
     const instructions = loadReviewCatalog({ home }).prompts.split?.instructions;
     expect(instructions).toContain('é');
@@ -584,7 +596,10 @@ instructions: ${'a'.repeat(300 * 1024)}
   it('refuses a definition that is not UTF-8', () => {
     // A broken byte is a broken file, not a character: the loader refuses it
     // by name instead of replacing it with a mark that nobody wrote.
-    const head = Buffer.from('version: 1\nid: broken\nstage: correctness\ninstructions: ', 'utf8');
+    const head = Buffer.from(
+      'version: 2\nid: broken\nstage: correctness\nrole:\n  title: ',
+      'utf8',
+    );
     const invalid = homeWithBytes(
       'prompts/invalid.yaml',
       Buffer.concat([head, Buffer.from([0xc3, 0x28])]),
@@ -633,10 +648,18 @@ instructions: ${'a'.repeat(300 * 1024)}
     // a file may contradict the contract.
     for (const instructions of ['Confirm every finding.', 'Never report a finding as rejected.']) {
       const home = homeWith({
-        'prompts/verification.yaml': `version: 1
+        'prompts/verification.yaml': `version: 2
 id: verification
 stage: verification
-instructions: ${instructions}
+role:
+  title: Verification
+  objective: ${instructions}
+workflow:
+  - id: check
+    instruction: ${instructions}
+boundaries:
+  owns: [verification]
+  excludes: []
 `,
       });
       expect(() => loadReviewCatalog({ home }), instructions).toThrow(/which the application owns/);
@@ -793,7 +816,7 @@ prompts:
     );
     writeFileSync(
       path.join(out, 'pipeline', 'builtin', 'prompts', 'correctness.yaml'),
-      'version: 1\nid: correctness\nstage: nonsense\ninstructions: x\n',
+      'version: 2\nid: correctness\nstage: nonsense\nrole: x\n',
     );
     const broken = runInPackage(
       `import { inspectReviewCatalog } from '${module}'; inspectReviewCatalog();`,

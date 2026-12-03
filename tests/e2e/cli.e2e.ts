@@ -396,9 +396,14 @@ if (prompt.indexOf('# The remediation plan') >= 0) {
         benefit: 'The coverage of a review is visible where it is stored.',
         scope: 'One field of the workflow review record.',
         priority: 'RECOMMENDED',
+        kind: 'refactor',
+        findingIds: [],
         separateWork: true,
+        acceptanceCriteria: ['The record names the profile of the run.'],
+        nonGoals: ['No change to the gate of the verdict.'],
       },
     ],
+    rejected: [],
   });
 } else if (prompt.indexOf('# Verification') >= 0) {
   const ids = Array.from(new Set(prompt.match(/f-[0-9a-f]{8}/g) || []));
@@ -976,13 +981,18 @@ it('asks the backend with the prompt of the user and keeps its snapshot', async 
       await writeFile(
         path.join(prompts, 'security.yaml'),
         [
-          'version: 1',
+          'version: 2',
           'id: security',
           'stage: correctness',
-          'instructions: |-',
-          '  # Independent correctness reviewer',
-          '',
-          '  Look for security defects and nothing else.',
+          'role:',
+          '  title: Independent correctness reviewer',
+          '  objective: Look for security defects and nothing else.',
+          'workflow:',
+          '  - id: review',
+          '    instruction: Look for security defects and nothing else.',
+          'boundaries:',
+          '  owns: [correctness]',
+          '  excludes: [redesign]',
           '',
         ].join('\n'),
         'utf-8',

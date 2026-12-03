@@ -1,0 +1,418 @@
+/**
+ * The output contract of the stages of a review — one definition for three jobs.
+ *
+ * A stage of the pipeline asks the backend for a structured answer, and the
+ * answer is read at the trust boundary of the application. Both of those are
+ * the same contract, so it is written once, in Zod:
+ *
+ * - the schema of the request comes from it (`z.toJSONSchema`), so the value
+ *   the CLI validates and the value the parser accepts cannot drift apart;
+ * - the parser validates with it (`safeParse`), so what the parser reads is
+ *   what the schema promised — there is no second reading of the shape;
+ * - the TypeScript types of the parsed value are inferred from it
+ *   (`z.infer`), so the model of the answer is the schema and not a copy of
+ *   it that may fall out of date.
+ *
+ * The parsing schema is more forgiving than the JSON Schema of the request —
+ * it accepts a severity in any case and a single string of evidence as a list
+ * of one — because the text parsers read answers that were written by hand.
+ * The strict part of the schema is the part the model is asked for, and
+ * `io: 'output'` of Zod emits it: the request asks the model for the values
+ * the parser stores.
+ */
+
+import { z } from 'zod';
+
+/** The pattern of a text that is not only whitespace. */
+const NON_EMPTY = /\S/;
+
+/**
+ * The keys of an answer and nothing else.
+ *
+ * A closed schema forbids the keys it does not declare. The JSON Schema of the
+ * request says so already, but an answer that reaches the parser has passed
+ * it only when the CLI of the backend did the validation — a plain object off
+ * the disk, or an answer of the text parser, has not. The keys are therefore
+ * dropped here, in the one definition both of them use: a closed schema in the
+ * request and a closed schema in the parser cannot disagree.
+ */
+const closed = <T extends z.ZodRawShape>(shape: T) => z.strictObject(shape).catchall(z.never());
+
+/** A text the pipeline reads: the ends are trimmed, and it is not empty. */
+const text = () => z.string().trim().min(1).regex(NON_EMPTY);
+
+/** A text that may be empty or absent. */
+const freeText = () => z.string().trim();
+
+/** A list of texts, each one not empty. */
+const texts = () => z.array(text());
+
+/** A value the very schema above emits, as a JSON Schema. */
+export function toJsonSchema(schema: z.ZodType<unknown>): Record<string, unknown> {
+  return z.toJSONSchema(schema, {
+    target: 'draft-2020-12',
+    io: 'output',
+    reused: 'inline',
+  }) as Record<string, unknown>;
+}
+
+/** The severities of the report format, from the most to the least grave. */
+export const SEVERITIES = ['BLOCKING', 'MAJOR', 'MINOR', 'INFO'] as const;
+
+/** The categories a finding can carry. */
+export const CATEGORIES = [
+  'correctness',
+  'security',
+  'architecture',
+  'maintainability',
+  'tests',
+  'compatibility',
+  'scope',
+  'other',
+] as const;
+
+/** The states a verification can produce. */
+export const VERIFICATIONS = ['unverified', 'confirmed', 'rejected'] as const;
+
+/**
+ * The kinds of an implicit decision.
+ *
+ * An unknown kind is an implicit one: a decision nobody could classify is a
+ * decision that needs the attention of a human.
+ */
+export const DECISION_KINDS = ['behavior_change', 'intended', 'implicit', 'assumption'] as const;
+
+/** The kinds of the work of a plan item. */
+export const IMPROVEMENT_KINDS = ['fix', 'refactor', 'reuse', 'test', 'docs'] as const;
+
+/** How urgent the work of a plan item is. */
+export const IMPROVEMENT_PRIORITIES = ['REQUIRED', 'RECOMMENDED', 'OPTIONAL'] as const;
+
+export type FindingSeverity = (typeof SEVERITIES)[number];
+export type FindingCategory = (typeof CATEGORIES)[number];
+export type FindingVerification = (typeof VERIFICATIONS)[number];
+export type DecisionKind = (typeof DECISION_KINDS)[number];
+export type ImprovementKind = (typeof IMPROVEMENT_KINDS)[number];
+export type ImprovementPriority = (typeof IMPROVEMENT_PRIORITIES)[number];
+
+/** A severity in any case — the report writes it in capitals. */
+const severitySchema = z.preprocess(
+  (value) => (typeof value === 'string' ? value.trim().toUpperCase() : value),
+  z.enum(SEVERITIES),
+);
+
+/** A category in any case — a category nobody knows is `other`. */
+const categorySchema = z.preprocess((value) => {
+  if (typeof value !== 'string') return value === undefined || value === null ? 'other' : value;
+  const known = value.trim().toLowerCase();
+  return (CATEGORIES as readonly string[]).includes(known) ? known : 'other';
+}, z.enum(CATEGORIES));
+
+/** A verdict in any case. */
+const verdictSchema = z.preprocess(
+  (value) => (typeof value === 'string' ? value.trim().toLowerCase() : value),
+  z.enum(VERIFICATIONS),
+);
+
+/** The evidence: one string is a list of one, and a text of spaces is no evidence. */
+const evidenceSchema = z.preprocess((value) => {
+  if (typeof value === 'string') {
+    const one = value.trim();
+    return one === '' ? [] : [one];
+  }
+  return value;
+}, z.array(text()));
+
+/**
+ * A line number — a number, or a string that holds one.
+ *
+ * A value that is there but is not a line is left as it is, so the schema says
+ * what is wrong with it: `12garbage` is not a line 12, and a line of the text
+ * `12` is. An absent value is absent.
+ */
+const lineSchema = z.preprocess((value) => {
+  if (value === undefined || value === null) return undefined;
+  if (typeof value !== 'string') return value;
+  const trimmed = value.trim();
+  return trimmed === '' ? undefined : /^\d+$/.test(trimmed) ? Number(trimmed) : trimmed;
+}, z.number().int().positive().optional());
+
+/** A boolean that a hand-written answer may carry as a word. */
+const looseBoolean = (yes: readonly string[], no: readonly string[]) =>
+  z.preprocess((value) => {
+    if (typeof value !== 'string') return value;
+    const word = value.trim().toLowerCase();
+    if (yes.includes(word)) return true;
+    if (no.includes(word)) return false;
+    return value;
+  }, z.boolean());
+
+/**
+ * One finding of a reviewer.
+ *
+ * The kind of the work is the words of the report: a severity in any case, a
+ * category nobody knows is `other`, and the evidence as one string or a list.
+ */
+export const FindingSchema = closed({
+  title: text(),
+  severity: severitySchema,
+  category: categorySchema,
+  file: freeText().optional(),
+  line: lineSchema,
+  endLine: lineSchema,
+  problem: text(),
+  impact: text(),
+  evidence: evidenceSchema,
+  fix: freeText().optional(),
+});
+
+/** The words a reviewer may use for a kind of decision. */
+const DECISION_KIND_WORDS: Record<string, DecisionKind> = {
+  behaviorchange: 'behavior_change',
+  behavioralchange: 'behavior_change',
+  confirmedbehavioralchange: 'behavior_change',
+  behaviourchange: 'behavior_change',
+  confirmedbehaviourchange: 'behavior_change',
+  intended: 'intended',
+  intendeddecision: 'intended',
+  implicit: 'implicit',
+  implicitdecision: 'implicit',
+  assumption: 'assumption',
+  unverifiedassumption: 'assumption',
+};
+
+/** The family of the words of a kind — what a phrase about it carries. */
+const DECISION_KIND_FAMILIES: ReadonlyArray<readonly [string, DecisionKind]> = [
+  ['behavio', 'behavior_change'],
+  ['intent', 'intended'],
+  ['implicit', 'implicit'],
+  ['assum', 'assumption'],
+];
+
+/**
+ * The kind of a decision — an unknown kind is no kind.
+ *
+ * A reviewer that answers in prose writes the kind as a phrase ("an explicit
+ * behavioral change"), and the phrase is still the kind the schema names. A
+ * phrase that carries two families is the kind of its head: "an implicit
+ * assumption" is an assumption. The union of the kinds is the example of the
+ * schema and never a kind — it carries all of them.
+ */
+export function decisionKindOf(value: unknown): DecisionKind | undefined {
+  if (typeof value !== 'string') return undefined;
+  const raw = value.toLowerCase().trim();
+  if (!raw) return undefined;
+  if (raw.includes('|')) return undefined;
+  const word = raw.replace(/[^a-z0-9]/g, '');
+  const exact = DECISION_KIND_WORDS[word];
+  if (exact) return exact;
+  const families = DECISION_KIND_FAMILIES.filter(([marker]) => word.includes(marker));
+  if (families.length === 1) return families[0]?.[1];
+  if (families.length === 2) {
+    const head = families.reduce((later, family) =>
+      word.lastIndexOf(family[0]) > word.lastIndexOf(later[0]) ? family : later,
+    );
+    return head[1];
+  }
+  return undefined;
+}
+
+/** A kind of a decision, read in the words of the report. */
+const decisionKindSchema = z.preprocess(decisionKindOf, z.enum(DECISION_KINDS));
+
+/** One implicit decision of the change. */
+export const DecisionSchema = closed({
+  decision: text(),
+  kind: decisionKindSchema,
+  previous: text(),
+  rationale: text(),
+  consequence: text(),
+  risk: text(),
+  needsHuman: z.boolean(),
+});
+
+/** The answer of a reviewer. */
+export const ReviewerOutputSchema = closed({
+  findings: z.array(FindingSchema),
+  decisions: z.array(DecisionSchema),
+});
+
+/** One verdict of a verification pass. */
+export const VerdictSchema = closed({
+  id: text(),
+  verdict: verdictSchema,
+  evidence: text(),
+  note: freeText().optional(),
+});
+
+/** The answer of a verification pass. */
+export const VerificationOutputSchema = closed({
+  verdicts: z.array(VerdictSchema),
+});
+
+/** An idea that was considered and left out of the plan. */
+export const RejectedIdeaSchema = closed({
+  title: text(),
+  reason: text(),
+});
+
+/**
+ * The id of a plan item — a key, not a text.
+ *
+ * The id is a key: the dependencies of the other items name it. A key with a
+ * space in it is a text that pretends to be a key, and the dependencies of it
+ * would never match — so it is no id. The prompt asks for a short slug in
+ * lower case and dashes, and the schema says so.
+ */
+const planIdSchema = z
+  .string()
+  .trim()
+  .regex(/^[a-z0-9]+(-[a-z0-9]+)*$/, 'an id is a slug of lowercase words and dashes');
+
+/** The part of a plan item every kind of work carries. */
+const planItemParts = {
+  id: planIdSchema,
+  title: text(),
+  rationale: text(),
+  evidence: texts().min(1),
+  benefit: text(),
+  scope: text(),
+  priority: z.preprocess(
+    (value) => (typeof value === 'string' ? value.trim().toUpperCase() : value),
+    z.enum(IMPROVEMENT_PRIORITIES),
+  ),
+  findingIds: texts(),
+  separateWork: looseBoolean(['true', 'yes'], ['false', 'no']),
+  dependsOn: texts().optional(),
+  acceptanceCriteria: texts().min(1),
+  nonGoals: texts(),
+};
+
+/** A maintained library or an existing capability of the project, if any. */
+const existingSolution = z
+  .preprocess(
+    (value) => (typeof value === 'string' && value.trim() === '' ? undefined : value),
+    text(),
+  )
+  .optional();
+
+/**
+ * One item of the remediation plan.
+ *
+ * The work that adopts an existing solution names it, and the schema says so
+ * structurally: the `reuse` branch requires `existingSolution`, so the
+ * conditional field of the JSON Schema is a discriminated union here and not a
+ * rule the parser has to remember.
+ */
+export const PlanItemSchema = z.discriminatedUnion('kind', [
+  closed({ ...planItemParts, kind: z.literal('reuse'), existingSolution: text() }),
+  closed({ ...planItemParts, kind: z.literal('fix'), existingSolution }),
+  closed({ ...planItemParts, kind: z.literal('refactor'), existingSolution }),
+  closed({ ...planItemParts, kind: z.literal('test'), existingSolution }),
+  closed({ ...planItemParts, kind: z.literal('docs'), existingSolution }),
+]);
+
+/** The answer of the advisory assessment. */
+export const AssessmentOutputSchema = closed({
+  recommendations: z.array(PlanItemSchema),
+  // The list is required of the model — the JSON Schema of the request says
+  // so — and an answer that leaves it out reads as "no idea was rejected":
+  // the default is the declared meaning of an absent list, not a fallback.
+  rejected: z.array(RejectedIdeaSchema).default([]),
+});
+
+/** An issue of a value that did not pass a contract. */
+interface Issue {
+  path: PropertyKey[];
+  code: string;
+  message: string;
+}
+
+/**
+ * The issues of a value, with the branches of a union flattened.
+ *
+ * A union of shapes answers with one issue per branch, and the message of the
+ * union ("Invalid input") says nothing: the branch that got furthest says what
+ * is wrong with the value. The branch with the fewest issues is that one — a
+ * value that fails every branch of a union fails the one that fits it best the
+ * least — and its issues are the issues of the value.
+ */
+function flattenIssues(issues: readonly Issue[]): Issue[] {
+  return issues.flatMap((issue) => {
+    const branches = (issue as Issue & { errors?: Issue[][] }).errors;
+    if (issue.code !== 'invalid_union' || !Array.isArray(branches) || branches.length === 0) {
+      return [issue];
+    }
+    const best = branches.reduce((fewest, branch) =>
+      flattenIssues(branch).length < flattenIssues(fewest).length ? branch : fewest,
+    );
+    return flattenIssues(best);
+  });
+}
+
+/** What an issue says, in the words of the report. */
+function issueText(issue: Issue): string {
+  // The message of a schema is its own: a slug, a rule the author wrote. Only
+  // the messages of the type system are replaced — they speak of "input".
+  if (issue.code === 'invalid_type') {
+    const received = (issue as Issue & { input?: unknown }).input;
+    return received === undefined ? 'missing' : 'malformed';
+  }
+  if (issue.code === 'too_small') return 'is empty';
+  // The kind of a plan item is the discriminator of its union: the option it
+  // was given is not one of the kinds of the work.
+  if (
+    issue.code === 'invalid_union' &&
+    (issue as Issue & { discriminator?: string }).discriminator
+  ) {
+    const options = ((issue as Issue & { options?: unknown[] }).options ?? []).join('|');
+    return `is not one of ${options}`;
+  }
+  return issue.message;
+}
+
+/**
+ * The issues of an answer, grouped by the entry of the list they belong to.
+ *
+ * A reader is told which entry is broken and what is broken in it: the fields
+ * of one entry are one note. An issue outside the list — the answer itself —
+ * is a note of its own.
+ */
+export function notesOf(
+  error: { issues: readonly Issue[] },
+  list?: { key: string; count: number },
+): string[] {
+  const entries = new Map<number, string[]>();
+  const rest: string[] = [];
+  for (const issue of flattenIssues(error.issues)) {
+    const [head, index, ...tail] = issue.path;
+    const field = tail.join('.');
+    const text = field === '' ? issueText(issue) : `${field} ${issueText(issue)}`;
+    if (
+      list === undefined ||
+      head !== list.key ||
+      typeof index !== 'number' ||
+      index >= list.count
+    ) {
+      rest.push(issue.path.length === 0 ? text : `${issue.path.join('.')} ${issueText(issue)}`);
+      continue;
+    }
+    const known = entries.get(index);
+    if (known) known.push(text);
+    else entries.set(index, [text]);
+  }
+  const notes = [...entries]
+    .sort((a, b) => a[0] - b[0])
+    .map(([index, fields]) => `${list?.key}[${index}]: ${fields.join(', ')}`);
+  return [...notes, ...rest];
+}
+
+/** The parsed values of the contracts — the types of the pipeline. */
+export type FindingOutput = z.infer<typeof FindingSchema>;
+export type DecisionOutput = z.infer<typeof DecisionSchema>;
+export type ReviewerOutput = z.infer<typeof ReviewerOutputSchema>;
+export type VerdictOutput = z.infer<typeof VerdictSchema>;
+export type VerificationOutput = z.infer<typeof VerificationOutputSchema>;
+export type PlanItemOutput = z.infer<typeof PlanItemSchema>;
+export type RejectedIdeaOutput = z.infer<typeof RejectedIdeaSchema>;
+export type AssessmentOutput = z.infer<typeof AssessmentOutputSchema>;
