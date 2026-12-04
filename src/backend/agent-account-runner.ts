@@ -74,12 +74,17 @@ const KILL_SIGNAL: Record<string, string> = { SIGTERM: 'TERM', SIGKILL: 'KILL' }
  * may run, and the launcher of the machine resolves it against its
  * root-owned policy. 10x-chat never writes it and never resolves it — it
  * only tells the launcher which project the run belongs to, when the
- * project has one and the launcher can read one.
+ * project has one and the launcher can apply one.
  */
 const PROJECT_MANIFEST = '.agent-isolation.yaml';
 
 function message(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
+}
+
+/** The last line of a text — the part of a diagnostic that says why. */
+function lastLine(text: string): string {
+  return text.trim().split('\n').at(-1)?.trim() ?? '';
 }
 
 /** The uid of the developer — the owner of the worktrees. */
@@ -263,6 +268,67 @@ function groupAlive(pgid: number): boolean {
 }
 
 /**
+ * Did a check of the launcher end the way a check ends?
+ *
+ * The exit code alone does not prove it: a launcher that hangs, that is
+ * cancelled, that leaves a process behind or whose answer was cut off did
+ * not finish the check — whatever it answered.
+ */
+function checkEnded(result: ProcessResult): boolean {
+  return (
+    result.code !== null &&
+    !result.timedOut &&
+    result.cancelled !== true &&
+    result.orphaned !== true &&
+    result.cleanupError === undefined &&
+    result.truncated !== true
+  );
+}
+
+/** Why a check did not end the way a check ends — every reason is named. */
+function whyNotEnded(result: ProcessResult): string {
+  const reasons: string[] = [];
+  if (result.timedOut) reasons.push('it did not answer in time');
+  if (result.cancelled) reasons.push('it was cancelled');
+  if (result.orphaned) reasons.push('it left a process behind');
+  if (result.cleanupError) reasons.push(`the cleanup failed (${result.cleanupError})`);
+  if (result.truncated) reasons.push('its answer was cut off');
+  if (reasons.length === 0) reasons.push(`it answered with the exit code ${result.code}`);
+  return reasons.join('; ');
+}
+
+/**
+ * The identity the launcher names in its own verdict.
+ *
+ * The verdict of the launcher is the answer of the boundary itself: it
+ * names the account and the uid it runs the programs as. A launcher that
+ * does not name it cannot be compared with the account of a run.
+ */
+const EXPECTED_IDENTITY = /(\S+)\s+is a distinct unprivileged uid \((\d+)\)/;
+
+/** The identity the launcher names, when it names one. */
+function expectedIdentityOf(verdict: string): { user: string; uid: number } | undefined {
+  const match = EXPECTED_IDENTITY.exec(verdict);
+  if (!match?.[1] || !match[2]) return undefined;
+  const uid = Number.parseInt(match[2], 10);
+  if (!Number.isInteger(uid)) return undefined;
+  return { user: match[1], uid };
+}
+
+/**
+ * The account of a run: the uid and the gid it really had.
+ *
+ * The program that runs under the account is asked for its own identity —
+ * not the launcher, not the output of a program of the agent.
+ */
+export interface AccountIdentity {
+  /** The uid of the account. */
+  uid: number;
+  /** The gid of the account. */
+  gid: number;
+}
+
+/**
  * What the launcher of the account can do — measured, never declared.
  *
  * The launcher publishes no version, so its contract is what it does. Every
@@ -280,35 +346,38 @@ export interface AgentAccountProbe {
   /** The launcher answers `run --help` with the exit code 0. */
   runnable: boolean;
   /**
-   * A trivial run answered with the uid of the account — not the one of the
-   * developer. The account is really enforced.
+   * The identity of the account of a run: the uid and the gid it had.
+   */
+  account?: AccountIdentity;
+  /**
+   * The identity the launcher names — the one that is expected.
+   */
+  expected?: { user: string; uid: number };
+  /**
+   * The account is really enforced.
+   *
+   * The uid of a run is the uid the launcher names, it is not the uid of
+   * the developer, and it is not root: a different uid is not enough — a
+   * run as root is a run with more rights, not with fewer.
    */
   accountEnforced: boolean;
-  /** The uid of the account, when the probe saw it. */
-  agentUid?: number;
   /**
    * The verdict of the launcher on its own invariants.
    *
    * `true` — every invariant holds; `false` — at least one does not;
-   * undefined — the launcher could not say (it does not know the command).
+   * undefined — the launcher could not say (it does not know the command,
+   * or a boundary could not be verified).
    */
   invariants?: boolean;
   /**
-   * The launcher reads the manifest of a project.
+   * The exit code the launcher answered its verdict with.
    *
-   * The project isolation of the host is the manifest of the project
-   * resolved against the root-owned policy of the launcher: 10x-chat names
-   * the project of the run and lets the launcher resolve it.
+   * It is the exit code of a check that ENDED: a check that did not end
+   * normally has none, and a caller tells the two apart — a verdict outside
+   * the contract of the launcher is a broken contract, a verdict that could
+   * not be made is a machine that could not answer.
    */
-  projectIsolation: boolean;
-  /**
-   * The launcher exposes a lifecycle of its own — a scope that it stops by
-   * itself.
-   *
-   * No version of the launcher does: the unit of a cleanup is the group of
-   * the invocation, and the stop of it goes through the account.
-   */
-  scopeLifecycle: boolean;
+  verdict?: number;
   /** Why the probe found what it found — every problem is named. */
   problems: string[];
 }
@@ -322,19 +391,56 @@ export interface AgentAccountProbeOptions {
 }
 
 /**
+ * The identity of a program that runs under the account.
+ *
+ * The program is asked for its own uid and gid, and the answer is only
+ * taken when the call ended the way a call ends.
+ */
+async function accountOf(
+  runner: ProcessRunner,
+  program: string,
+): Promise<{ identity?: AccountIdentity; problem?: string }> {
+  let uid: ProcessResult;
+  let gid: ProcessResult;
+  try {
+    uid = await runner.run(program, ['run', '--', '/usr/bin/id', '-u'], {
+      timeoutMs: PROBE_TIMEOUT_MS,
+    });
+    gid = await runner.run(program, ['run', '--', '/usr/bin/id', '-g'], {
+      timeoutMs: PROBE_TIMEOUT_MS,
+    });
+  } catch (error) {
+    return { problem: `a trivial run did not answer: ${message(error)}` };
+  }
+  if (!checkEnded(uid) || !checkEnded(gid) || uid.code !== 0 || gid.code !== 0) {
+    return {
+      problem: `a trivial run did not end normally: ${whyNotEnded(uid.code !== 0 ? uid : gid)}`,
+    };
+  }
+  const parsedUid = Number.parseInt(uid.stdout.trim(), 10);
+  const parsedGid = Number.parseInt(gid.stdout.trim(), 10);
+  if (!Number.isInteger(parsedUid) || !Number.isInteger(parsedGid)) {
+    return { problem: 'a trivial run did not answer with a uid and a gid' };
+  }
+  return { identity: { uid: parsedUid, gid: parsedGid } };
+}
+
+/**
  * Measure the launcher of the account.
  *
  * The probe asks the launcher what it can do:
  *
  * - is it there, and may it be run (the trust check)?
  * - does it answer `run --help`?
- * - does a trivial run really answer with another uid?
- * - does it say that every invariant of the isolation holds (`check`)?
- * - does it read the manifest of a project (`--project` in its help)?
+ * - does it say that every invariant of the isolation holds (`check`), and
+ *   which account it names?
+ * - does a trivial run really answer with the uid and the gid of that
+ *   account?
  *
  * A launcher that is not there is `installed: false`; a launcher that is
  * there but does not work is named with the reason — the probe never calls
- * a broken launcher working.
+ * a broken launcher working, and a check that did not end normally is not a
+ * check that passed.
  */
 export async function probeAgentAccount(
   options: AgentAccountProbeOptions = {},
@@ -347,8 +453,6 @@ export async function probeAgentAccount(
     trusted: trust.trusted,
     runnable: false,
     accountEnforced: false,
-    projectIsolation: false,
-    scopeLifecycle: false,
     problems: [],
   };
   if (!trust.present) {
@@ -363,55 +467,74 @@ export async function probeAgentAccount(
   // The help of the launcher: the contract it offers.
   try {
     const help = await runner.run(trust.path, ['run', '--help'], { timeoutMs: PROBE_TIMEOUT_MS });
-    probe.runnable = help.code === 0;
-    probe.projectIsolation =
-      help.code === 0 && /(?:^|[\s[])--project(?:[=\s]|$)/m.test(`${help.stdout}\n${help.stderr}`);
-    if (!probe.runnable) {
-      probe.problems.push(`'run --help' answered with the exit code ${help.code}`);
+    if (checkEnded(help) && help.code === 0) {
+      probe.runnable = true;
+    } else {
+      probe.problems.push(`'run --help' did not answer normally: ${whyNotEnded(help)}`);
     }
   } catch (error) {
     probe.problems.push(`the launcher did not answer its help: ${message(error)}`);
   }
-  // The verdict of the launcher on the invariants of the isolation.
+  // The verdict of the launcher on the invariants of the isolation, and the
+  // identity of the account it names.
   try {
     const verdict = await runner.run(trust.path, ['check'], { timeoutMs: PROBE_TIMEOUT_MS });
-    if (verdict.code === 0) probe.invariants = true;
-    else if (verdict.code === 1) {
-      probe.invariants = false;
-      probe.problems.push('the launcher says that an invariant of the isolation does not hold');
+    const expected = expectedIdentityOf(`${verdict.stdout}\n${verdict.stderr}`);
+    if (expected) probe.expected = expected;
+    if (!checkEnded(verdict)) {
+      probe.problems.push(
+        `the verdict of the launcher did not end normally: ${whyNotEnded(verdict)}`,
+      );
     } else {
-      probe.problems.push(`'check' answered with the exit code ${verdict.code}`);
+      // The check ended: the launcher answered with an exit code, and the
+      // code is what says whether it is a verdict or an unknown answer.
+      probe.verdict = verdict.code ?? undefined;
+      if (verdict.code === 0) {
+        probe.invariants = true;
+      } else if (verdict.code === 1) {
+        probe.invariants = false;
+        probe.problems.push('the launcher says that an invariant of the isolation does not hold');
+      } else if (verdict.code === 3) {
+        probe.problems.push('a boundary of the isolation could not be verified by the launcher');
+      } else {
+        probe.problems.push(`'check' answered with the exit code ${verdict.code}`);
+      }
     }
   } catch (error) {
     probe.problems.push(`the launcher did not answer its verdict: ${message(error)}`);
   }
-  // The account is really enforced: a trivial run answers with another uid.
-  try {
-    const trivial = await runner.run(trust.path, ['run', '--', '/usr/bin/id', '-u'], {
-      timeoutMs: PROBE_TIMEOUT_MS,
-    });
-    const uid = Number.parseInt(trivial.stdout.trim(), 10);
-    if (trivial.code === 0 && Number.isInteger(uid)) {
-      probe.agentUid = uid;
-      probe.accountEnforced = uid !== developerUid();
-      if (!probe.accountEnforced) {
-        probe.problems.push('a program of the account ran as the developer');
-      }
+  // The account is really enforced: the uid and the gid of a run.
+  const account = await accountOf(runner, trust.path);
+  if (account.identity) {
+    probe.account = account.identity;
+    const expected = probe.expected;
+    if (account.identity.uid === 0 || account.identity.gid === 0) {
+      probe.problems.push('a program of the account ran as root');
+    } else if (account.identity.uid === developerUid()) {
+      probe.problems.push('a program of the account ran as the developer');
+    } else if (!expected) {
+      probe.problems.push('the launcher does not name the identity of the account it runs as');
+    } else if (expected.uid !== account.identity.uid) {
+      probe.problems.push(
+        `a program of the account ran with the uid ${account.identity.uid}, and the launcher names the uid ${expected.uid}`,
+      );
     } else {
-      probe.problems.push(`a trivial run answered with the exit code ${trivial.code}`);
+      probe.accountEnforced = true;
     }
-  } catch (error) {
-    probe.problems.push(`a trivial run did not answer: ${message(error)}`);
+  } else if (account.problem) {
+    probe.problems.push(account.problem);
   }
   return probe;
 }
 
 /**
- * The verdict of the launcher on a worktree — the approval of the operator.
+ * The verdict of the launcher on a worktree — a DIAGNOSTIC, not a check.
  *
  * The launcher is asked about the worktree itself (`check <worktree>`): it
  * answers whether the account may reach it. The verdict is the state of the
- * approval, and the launcher owns it — 10x-chat never grants it.
+ * approval, and the launcher owns it — 10x-chat never grants it and never
+ * enforces it. The name says so: this is what the launcher thinks of the
+ * tree, not a guarantee that 10x-chat gave.
  */
 export interface WorktreeVerdict {
   /** The launcher says that the worktree is approved: every invariant of it holds. */
@@ -423,12 +546,14 @@ export interface WorktreeVerdict {
 }
 
 /**
- * Ask the launcher about a worktree.
+ * Ask the launcher about a worktree — a diagnostic.
  *
  * The exit codes of the launcher are its own: 0 — every invariant holds, 1 —
- * at least one does not, 2 — the path is not one the launcher can judge.
+ * at least one does not, 2 — the path is not one the launcher can judge, 3 —
+ * a boundary could not be verified. Every answer but the first is a verdict
+ * that 10x-chat reports, never a guarantee that it gives.
  */
-export async function checkWorktree(
+export async function diagnoseWorktree(
   worktree: string,
   options: { command?: string; runner?: ProcessRunner } = {},
 ): Promise<WorktreeVerdict> {
@@ -449,9 +574,156 @@ export async function checkWorktree(
     .split('\n')
     .filter((line) => line.startsWith('FAIL'))
     .map((line) => line.slice('FAIL'.length).trim());
+  if (!checkEnded(verdict)) {
+    return {
+      approved: false,
+      unknown: true,
+      failures: [...failures, `the verdict did not end normally: ${whyNotEnded(verdict)}`],
+    };
+  }
   if (verdict.code === 0) return { approved: true, unknown: false, failures: [] };
   if (verdict.code === 1) return { approved: false, unknown: false, failures };
-  return { approved: false, unknown: true, failures };
+  return {
+    approved: false,
+    unknown: true,
+    failures: [...failures, `the launcher answered with the exit code ${verdict.code}`],
+  };
+}
+
+/**
+ * The state of the project isolation of a run.
+ *
+ * The three states are told apart, because they are three different
+ * guarantees:
+ *
+ * - `none` — the project has no manifest: there is no policy of a project,
+ *   and the run is under the account alone;
+ * - `unavailable` — the policy of the project is NOT in force: the
+ *   manifest could not be read, or the launcher could not apply it. It is
+ *   never the same as "there is no project";
+ * - `active` — the launcher applies the manifest of the project, and the
+ *   agent is limited to what it allows.
+ */
+export type ProjectIsolationState = 'none' | 'unavailable' | 'active';
+
+/** The state of the project isolation of a run. */
+export interface ProjectIsolation {
+  /** The state of the isolation of the project. */
+  state: ProjectIsolationState;
+  /** The project the launcher was told about — the root of the manifest. */
+  project?: string;
+  /** Why the state is what it is — the reason is always there. */
+  reason: string;
+}
+
+/**
+ * The project of a run: the nearest directory at or above the working
+ * directory that holds a manifest.
+ *
+ * A manifest that is there but cannot be read is a problem, not the absence
+ * of a project: the two are told apart, because only the second one means
+ * that there is no policy to apply.
+ */
+async function projectManifestOf(
+  cwd: string,
+): Promise<{ root?: string; problem?: string; reason: string }> {
+  let current: string;
+  try {
+    current = await realpath(cwd);
+  } catch (error) {
+    const problem = `the working directory could not be resolved: ${message(error)}`;
+    return { problem, reason: problem };
+  }
+  for (;;) {
+    const manifest = path.join(current, PROJECT_MANIFEST);
+    try {
+      const info = await stat(manifest);
+      if (!info.isFile()) {
+        const problem = `${manifest} is not a regular file`;
+        return { root: current, problem, reason: problem };
+      }
+      return { root: current, reason: `the project holds a manifest (${PROJECT_MANIFEST})` };
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') {
+        const problem = `the manifest of the project could not be read: ${message(error)}`;
+        return { root: current, problem, reason: problem };
+      }
+    }
+    const parent = path.dirname(current);
+    if (parent === current) break;
+    current = parent;
+  }
+  return { reason: `the project holds no manifest (${PROJECT_MANIFEST})` };
+}
+
+/**
+ * The state of the project isolation of a run.
+ *
+ * The capability of the launcher is confirmed by a REAL RUN of it, never by
+ * the help of it: a help text names a flag, and only a run shows that the
+ * policy of the project is in force behind it.
+ */
+async function projectIsolationOf(
+  program: string,
+  cwd: string | undefined,
+  runner: ProcessRunner,
+): Promise<ProjectIsolation> {
+  if (cwd === undefined) {
+    return { state: 'none', reason: 'the run has no directory' };
+  }
+  const manifest = await projectManifestOf(cwd);
+  if (manifest.problem) {
+    return { state: 'unavailable', reason: manifest.problem };
+  }
+  if (manifest.root === undefined) {
+    return { state: 'none', reason: manifest.reason };
+  }
+  let confirmation: ProcessResult;
+  try {
+    confirmation = await runner.run(
+      program,
+      ['run', '--project', manifest.root, '--', '/usr/bin/id', '-u'],
+      { timeoutMs: PROBE_TIMEOUT_MS, cwd: manifest.root },
+    );
+  } catch (error) {
+    return {
+      state: 'unavailable',
+      project: manifest.root,
+      reason: `the launcher could not be asked about the project: ${message(error)}`,
+    };
+  }
+  if (checkEnded(confirmation) && confirmation.code === 0) {
+    return {
+      state: 'active',
+      project: manifest.root,
+      reason: 'the launcher applies the manifest of the project',
+    };
+  }
+  return {
+    state: 'unavailable',
+    project: manifest.root,
+    reason: `the launcher does not apply the manifest of the project: ${
+      lastLine(confirmation.stderr) || lastLine(confirmation.stdout) || whyNotEnded(confirmation)
+    }`,
+  };
+}
+
+/**
+ * The state of the project isolation of a run — for the doctor and for the
+ * callers that want to know before they ask.
+ */
+export async function resolveProjectIsolation(
+  options: { command?: string; runner?: ProcessRunner; cwd?: string } = {},
+): Promise<ProjectIsolation> {
+  const runner = options.runner ?? nodeProcessRunner;
+  const trust = await resolveLauncher(options.command);
+  if (!trust.trusted) {
+    return {
+      state: 'unavailable',
+      reason: `the launcher of the agent account is not usable — ${trust.problems.join('; ')}`,
+    };
+  }
+  return projectIsolationOf(trust.path, options.cwd, runner);
 }
 
 /** The options of the runner of the agent account. */
@@ -470,6 +742,16 @@ export interface AgentAccountRunnerOptions {
    * trusted host-side. The program it starts runs as the agent.
    */
   hostRunner?: ProcessRunner;
+  /**
+   * Whether the policy of the project is required.
+   *
+   * It is by default: a project that holds a manifest is run under that
+   * manifest, and a run that cannot have it is refused — a program of an
+   * agent that runs without the policy of its project is a program that
+   * runs everywhere the account may reach. A project without a manifest is
+   * run under the account alone, and the result of the run says so.
+   */
+  requireProjectIsolation?: boolean;
 }
 
 /**
@@ -500,10 +782,12 @@ export function createAgentAccountRunner(options: AgentAccountRunnerOptions = {}
   const host = options.hostRunner ?? nodeProcessRunner;
   /** The launcher that was resolved and checked — the program that opens the account. */
   let launcher: string | undefined;
-  /** Whether the launcher of this machine can read a manifest of a project. */
-  let manifestSupport: boolean | undefined;
+  /** The state of the project isolation, per directory of a run. */
+  const projects = new Map<string, ProjectIsolation>();
   /** The worktrees whose verdict the runner already knows. */
   const verdicts = new Map<string, WorktreeVerdict>();
+  /** The projects whose warning was already printed. */
+  const warned = new Set<string>();
 
   /**
    * The launcher of the account, resolved and checked once.
@@ -525,61 +809,48 @@ export function createAgentAccountRunner(options: AgentAccountRunnerOptions = {}
     return launcher;
   };
 
-  /** Whether the launcher of this machine can read a manifest of a project. */
-  const supportsManifest = async (program: string): Promise<boolean> => {
-    if (manifestSupport !== undefined) return manifestSupport;
-    try {
-      const help = await host.run(program, ['run', '--help'], { timeoutMs: PROBE_TIMEOUT_MS });
-      manifestSupport =
-        help.code === 0 &&
-        /(?:^|[\s[])--project(?:[=\s]|$)/m.test(`${help.stdout}\n${help.stderr}`);
-    } catch {
-      manifestSupport = false;
-    }
-    return manifestSupport;
+  /** The state of the project isolation of a run — asked once per directory. */
+  const projectOf = async (program: string, cwd: string | undefined): Promise<ProjectIsolation> => {
+    if (cwd === undefined) return { state: 'none', reason: 'the run has no directory' };
+    const known = projects.get(cwd);
+    if (known) return known;
+    const isolation = await projectIsolationOf(program, cwd, host);
+    projects.set(cwd, isolation);
+    return isolation;
   };
 
   /**
-   * The project the launcher is asked for.
+   * Say it out loud: the run is under the account alone.
    *
-   * The project is named only when the run has a directory, the project has
-   * a manifest and the launcher can read one: the manifest and the
-   * root-owned policy of the host are the configuration of the operator, and
-   * 10x-chat only points the launcher at the project of the run.
-   *
-   * The path is the resolved one: the launcher reads the manifest of the
-   * tree it names, and a link in the middle of it is not the tree.
+   * The policy of the project is not in force, and the agent is not limited
+   * to the tree of the project. A run that says nothing about it would
+   * promise a boundary that is not there.
    */
-  const projectOf = async (
-    program: string,
-    cwd: string | undefined,
-  ): Promise<string | undefined> => {
-    if (cwd === undefined) return undefined;
-    let root: string;
-    try {
-      root = await realpath(cwd);
-    } catch {
-      return undefined;
-    }
-    try {
-      await stat(path.join(root, PROJECT_MANIFEST));
-    } catch {
-      // The project has no manifest: the account alone is asked for.
-      return undefined;
-    }
-    if (!(await supportsManifest(program))) return undefined;
-    return root;
+  const warnAboutProject = (project: ProjectIsolation): void => {
+    const key = project.project ?? 'the run';
+    if (warned.has(key)) return;
+    warned.add(key);
+    console.error(
+      `WARNING: the run is UID-only — ${project.reason} The agent is not limited to the tree of the project.`,
+    );
   };
 
   /**
    * Say it out loud: the worktree of the run is not approved.
    *
-   * The approval is the state of the launcher — the operator grants it with
-   * `agent-account apply`. The run itself is not refused: the isolation
+   * The verdict is a diagnostic of the launcher, not a check of 10x-chat:
+   * the approval is the state of the launcher — the operator grants it with
+   * `agent-account apply`. The run itself is not refused: the account
    * still holds, the agent simply cannot reach the tree.
    */
   const warnAboutWorktree = (worktree: string, verdict: WorktreeVerdict): void => {
-    if (verdict.approved || verdict.unknown) return;
+    if (verdict.approved) return;
+    if (verdict.unknown) {
+      console.error(
+        `WARNING: the launcher could not judge the worktree ${worktree} — ${verdict.failures.join('; ')}.`,
+      );
+      return;
+    }
     console.error(
       `WARNING: the worktree ${worktree} is not approved — the agent cannot reach it: ` +
         `${verdict.failures.join('; ')}. The operator approves it with 'agent-account apply ${worktree}'.`,
@@ -593,17 +864,29 @@ export function createAgentAccountRunner(options: AgentAccountRunnerOptions = {}
     run(command, args, runOptions = {}) {
       return (async () => {
         const program = await resolveLauncherPath();
-        const launchArgs = ['run'];
         const project = await projectOf(program, runOptions.cwd);
-        if (project !== undefined) launchArgs.push('--project', project);
+        if (project.state === 'unavailable') {
+          if (options.requireProjectIsolation !== false) {
+            throw new Error(
+              `The policy of the project is not in force — ${project.reason}. ` +
+                `The run is refused: a program of an agent does not run without the policy of its project.`,
+            );
+          }
+          warnAboutProject(project);
+        }
+        const launchArgs = ['run'];
+        if (project.state === 'active' && project.project !== undefined) {
+          launchArgs.push('--project', project.project);
+        }
         // The argv of the agent program is handed over as it is: the
         // launcher runs it without a shell, so a prompt or a path is never
         // interpolated into a command line.
         launchArgs.push('--', command, ...args);
-        // The verdict of the worktree of the run, asked once: the approval of
-        // the operator is the state of the launcher.
+        // The verdict of the worktree of the run, asked once: it is the
+        // diagnostic of the launcher about the tree, never a check of
+        // 10x-chat that could refuse the run.
         if (runOptions.cwd !== undefined && !verdicts.has(runOptions.cwd)) {
-          const verdict = await checkWorktree(runOptions.cwd, {
+          const verdict = await diagnoseWorktree(runOptions.cwd, {
             ...(options.command ? { command: options.command } : {}),
             runner: host,
           });
@@ -627,12 +910,16 @@ export function createAgentAccountRunner(options: AgentAccountRunnerOptions = {}
             // developer may not signal the processes of the account. The
             // argv is built here — the program under the account never names
             // a command that 10x-chat runs.
+            //
+            // The stop does not depend on the directory of the invocation:
+            // the tree may be gone by the time the cleanup runs, and a
+            // cleanup that needs it fails exactly when it is needed.
             const killed = await host.run(
               program,
               ['run', '--', '/bin/kill', `-${name}`, `-${invocation.pgid}`],
               {
                 timeoutMs: STOP_TIMEOUT_MS,
-                ...(invocation.cwd ? { cwd: invocation.cwd } : {}),
+                cwd: path.dirname(program),
               },
             );
             if (killed.code === 0) return;
@@ -644,13 +931,19 @@ export function createAgentAccountRunner(options: AgentAccountRunnerOptions = {}
             );
           },
         };
-        return host.run(program, launchArgs, {
+        const result = await host.run(program, launchArgs, {
           ...(runOptions.timeoutMs !== undefined ? { timeoutMs: runOptions.timeoutMs } : {}),
           ...(runOptions.input !== undefined ? { input: runOptions.input } : {}),
           ...(runOptions.signal ? { signal: runOptions.signal } : {}),
           ...(runOptions.cwd ? { cwd: runOptions.cwd } : {}),
           lifecycle,
         });
+        return {
+          ...result,
+          // The level of the isolation the run really had — never a promise
+          // that the policy of the project is in force when it is not.
+          isolationLevel: project.state === 'active' ? ('project' as const) : ('uid-only' as const),
+        };
       })();
     },
   };
@@ -662,7 +955,7 @@ export function agentAccountDisabled(): boolean {
 }
 
 /** Whether the warning about the disabled account was already printed. */
-let warned = false;
+let accountWarningPrinted = false;
 
 /**
  * Say it out loud: the agent-controlled programs run as the developer.
@@ -672,8 +965,8 @@ let warned = false;
  * nobody reads is not a warning.
  */
 export function warnAboutDisabledAccount(): void {
-  if (warned) return;
-  warned = true;
+  if (accountWarningPrinted) return;
+  accountWarningPrinted = true;
   console.error(
     `WARNING: the account of the agent is off (${AGENT_ACCOUNT_ENV}=${OFF}) — the agent-controlled programs run as the developer.`,
   );

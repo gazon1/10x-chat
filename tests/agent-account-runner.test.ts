@@ -1,21 +1,38 @@
 import { spawn } from 'node:child_process';
 import { chmod, mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import path from 'node:path';
-import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 import {
   AGENT_ACCOUNT_ENV,
   agentAccountDisabled,
-  checkWorktree,
   createAgentAccountRunner,
   defaultProcessRunner,
+  diagnoseWorktree,
   inspectLauncher,
   probeAgentAccount,
+  resolveProjectIsolation,
 } from '../src/backend/agent-account-runner.js';
 import {
   nodeProcessRunner,
   type ProcessResult,
   type ProcessRunner,
 } from '../src/backend/process-runner.js';
+
+/**
+ * The uid and the gid the fake account of the agent answers with.
+ *
+ * They are never the uid of the developer who runs the suite: a machine whose
+ * developer is 1001 (a CI runner, for instance) would otherwise make the
+ * account of the agent and the account of the developer the same one, and
+ * every scenario of the isolation would hold for the wrong reason.
+ */
+const AGENT_UID = (process.getuid?.() ?? 0) + 1;
+
+/**
+ * An uid that is never the one of the account of the agent — the one a
+ * launcher names when it names another one.
+ */
+const OTHER_UID = AGENT_UID + 1;
 
 /** A call of the runner that starts the launcher. */
 interface HostCall {
@@ -34,6 +51,12 @@ interface FakeLauncher {
   checkOut?: string;
   /** The uid a trivial run answers with. */
   uid?: string;
+  /** The gid a trivial run answers with. */
+  gid?: string;
+  /** The exit code of a run that names a project. */
+  projectCode?: number;
+  /** The stderr of a run that names a project. */
+  projectStderr?: string;
   /** The exit code of the launch of a program. */
   runCode?: number;
   /** The stderr of the launch of a program — the forged text of a program. */
@@ -66,11 +89,24 @@ function fakeHost(options: FakeLauncher = {}): { runner: ProcessRunner; calls: H
       if (args[0] === 'check') {
         return answer({
           code: options.checkCode ?? 0,
-          stdout: options.checkOut ?? 'PASS agent is a distinct unprivileged uid (1001)',
+          stdout: options.checkOut ?? `PASS agent is a distinct unprivileged uid (${AGENT_UID})`,
+        });
+      }
+      // A run that names a project: the launcher of a machine that does not
+      // know the flag answers with a usage error.
+      if (args[0] === 'run' && args.includes('--project')) {
+        return answer({
+          code: options.projectCode ?? 0,
+          stdout: options.uid ?? String(AGENT_UID),
+          ...(options.projectStderr !== undefined ? { stderr: options.projectStderr } : {}),
         });
       }
       if (args[0] === 'run' && args.includes('/usr/bin/id')) {
-        return answer({ stdout: options.uid ?? '1001' });
+        return answer({
+          stdout: args.includes('-g')
+            ? (options.gid ?? String(AGENT_UID))
+            : (options.uid ?? String(AGENT_UID)),
+        });
       }
       if (args[0] === 'run' && args.includes('/bin/kill')) {
         return answer({ code: 0 });
@@ -146,6 +182,7 @@ describe('the trust check of the launcher', () => {
 describe('the runner of the agent account', () => {
   afterEach(() => {
     delete process.env[AGENT_ACCOUNT_ENV];
+    vi.restoreAllMocks();
   });
 
   it('hands the program over to the launcher with its argv as it is', async () => {
@@ -221,14 +258,29 @@ describe('the runner of the agent account', () => {
     const stop = host.calls.at(-1)?.options?.lifecycle?.stop;
     expect(stop).toBeTypeOf('function');
 
-    await stop?.({ pgid: 4_242, signal: 'SIGTERM', cwd: DIRECTORY });
+    await stop?.({ pgid: 4_242, signal: 'SIGTERM' });
 
     // The account owns the group: the developer may not signal it.
     const kill = host.calls.at(-1);
     expect(kill?.command).toBe(LAUNCHER);
     expect(kill?.args).toEqual(['run', '--', '/bin/kill', '-TERM', '-4242']);
-    // The directory of the run travels with the stop.
+  });
+
+  it('does not stop the invocation through the directory of the run', async () => {
+    // The tree may be gone by the time the cleanup runs: a cleanup that
+    // needs it fails exactly when it is needed.
+    const host = fakeHost();
+    const runner = createAgentAccountRunner({ command: LAUNCHER, hostRunner: host.runner });
+    const tree = path.join(DIRECTORY, 'tree-of-the-run');
+    await mkdir(tree, { recursive: true });
+
+    await runner.run('chatgpt-use', [], { cwd: tree });
+    const stop = host.calls.at(-1)?.options?.lifecycle?.stop;
+    await stop?.({ pgid: 4_242, signal: 'SIGTERM' });
+
+    const kill = host.calls.at(-1);
     expect(kill?.options?.cwd).toBe(DIRECTORY);
+    expect(kill?.options?.cwd).not.toBe(tree);
   });
 
   it('never runs a command that a program under the account names', async () => {
@@ -307,26 +359,85 @@ describe('the runner of the agent account', () => {
     }
   });
 
-  it('names the project of the run when the launcher reads a manifest', async () => {
+  it('names the project of the run when the launcher applies its manifest', async () => {
     const host = fakeHost({ help: 'usage: agent-account run [--project DIR] [--] PROGRAM' });
     const project = path.join(DIRECTORY, 'project');
     await mkdir(project, { recursive: true });
     await writeFile(path.join(project, '.agent-isolation.yaml'), 'capabilities: []\n');
     const runner = createAgentAccountRunner({ command: LAUNCHER, hostRunner: host.runner });
 
-    await runner.run('chatgpt-use', [], { cwd: project });
+    const result = await runner.run('chatgpt-use', [], { cwd: project });
 
     const launch = host.calls.at(-1);
     expect(launch?.args.slice(0, 3)).toEqual(['run', '--project', project]);
+    // The level of the isolation is what the run really had.
+    expect(result.isolationLevel).toBe('project');
+  });
+
+  it('does not name a project because the help of the launcher mentions the flag', async () => {
+    // The help names a flag; only a run shows that the policy of the
+    // project is in force behind it.
+    const host = fakeHost({
+      help: 'usage: agent-account run [--project DIR] [--] PROGRAM',
+      projectCode: 127,
+      projectStderr: "env: '--project': No such file or directory",
+    });
+    const project = path.join(DIRECTORY, 'project');
+    await mkdir(project, { recursive: true });
+    await writeFile(path.join(project, '.agent-isolation.yaml'), 'capabilities: []\n');
+    const runner = createAgentAccountRunner({
+      command: LAUNCHER,
+      hostRunner: host.runner,
+      requireProjectIsolation: false,
+    });
+
+    const result = await runner.run('chatgpt-use', [], { cwd: project });
+
+    expect(host.calls.at(-1)?.args).toEqual(['run', '--', 'chatgpt-use']);
+    expect(result.isolationLevel).toBe('uid-only');
+  });
+
+  it('refuses a run whose project policy is not in force', async () => {
+    const host = fakeHost({
+      projectCode: 127,
+      projectStderr: "env: '--project': No such file or directory",
+    });
+    const project = path.join(DIRECTORY, 'project');
+    await mkdir(project, { recursive: true });
+    await writeFile(path.join(project, '.agent-isolation.yaml'), 'capabilities: []\n');
+    const runner = createAgentAccountRunner({ command: LAUNCHER, hostRunner: host.runner });
+
+    await expect(runner.run('chatgpt-use', [], { cwd: project })).rejects.toThrow(
+      /policy of the project is not in force/,
+    );
+  });
+
+  it('says out loud that a run without the policy of its project is UID-only', async () => {
+    const warning = vi.spyOn(console, 'error').mockImplementation(() => {});
+    const host = fakeHost({ projectCode: 127 });
+    const project = path.join(DIRECTORY, 'project');
+    await mkdir(project, { recursive: true });
+    await writeFile(path.join(project, '.agent-isolation.yaml'), 'capabilities: []\n');
+    const runner = createAgentAccountRunner({
+      command: LAUNCHER,
+      hostRunner: host.runner,
+      requireProjectIsolation: false,
+    });
+
+    await runner.run('chatgpt-use', [], { cwd: project });
+
+    expect(warning.mock.calls.flat().join(' ')).toMatch(/UID-only/);
   });
 
   it('does not name a project when the project has no manifest', async () => {
     const host = fakeHost({ help: 'usage: agent-account run [--project DIR] [--] PROGRAM' });
     const runner = createAgentAccountRunner({ command: LAUNCHER, hostRunner: host.runner });
 
-    await runner.run('chatgpt-use', [], { cwd: DIRECTORY });
+    const result = await runner.run('chatgpt-use', [], { cwd: DIRECTORY });
 
     expect(host.calls.at(-1)?.args).toEqual(['run', '--', 'chatgpt-use']);
+    // No manifest, no policy of a project: the level is the account alone.
+    expect(result.isolationLevel).toBe('uid-only');
   });
 
   it('does not start a program through its descriptor', () => {
@@ -346,17 +457,11 @@ describe('the probe of the launcher', () => {
     expect(probe.trusted).toBe(true);
     expect(probe.runnable).toBe(true);
     expect(probe.accountEnforced).toBe(true);
-    expect(probe.agentUid).toBe(1001);
+    // The identity of the account and the one the launcher names.
+    expect(probe.account).toEqual({ uid: AGENT_UID, gid: AGENT_UID });
+    expect(probe.expected).toEqual({ user: 'agent', uid: AGENT_UID });
     expect(probe.invariants).toBe(true);
-    expect(probe.projectIsolation).toBe(false);
     expect(probe.problems).toEqual([]);
-  });
-
-  it('sees the manifest of a project in the help of the launcher', async () => {
-    const host = fakeHost({ help: 'usage: agent-account run [--project DIR] <program>' });
-    const probe = await probeAgentAccount({ command: LAUNCHER, runner: host.runner });
-
-    expect(probe.projectIsolation).toBe(true);
   });
 
   it('reports a launcher that is not there', async () => {
@@ -379,13 +484,13 @@ describe('the probe of the launcher', () => {
       if (args[0] === 'run' && args[1] === '--help') {
         return { code: 2, stdout: '', stderr: 'usage error', timedOut: false };
       }
-      return { code: 0, stdout: '1001', stderr: '', timedOut: false };
+      return { code: 0, stdout: String(AGENT_UID), stderr: '', timedOut: false };
     };
 
     const probe = await probeAgentAccount({ command: LAUNCHER, runner: host.runner });
 
     expect(probe.runnable).toBe(false);
-    expect(probe.problems.join(' ')).toMatch(/exit code 2/);
+    expect(probe.problems.join(' ')).toMatch(/exit code 2|did not answer normally/);
   });
 
   it('does not call an account that is not enforced working', async () => {
@@ -395,12 +500,85 @@ describe('the probe of the launcher', () => {
     expect(probe.accountEnforced).toBe(false);
     expect(probe.problems.join(' ')).toMatch(/ran as the developer/);
   });
+
+  it('does not call an account enforced when the launcher names another uid', async () => {
+    // A different uid is not the account: the account is the one the
+    // launcher names.
+    const host = fakeHost({
+      checkOut: `PASS agent is a distinct unprivileged uid (${OTHER_UID})`,
+    });
+    const probe = await probeAgentAccount({ command: LAUNCHER, runner: host.runner });
+
+    expect(probe.accountEnforced).toBe(false);
+    expect(probe.problems.join(' ')).toMatch(new RegExp(`the launcher names the uid ${OTHER_UID}`));
+  });
+
+  it('does not call an account enforced when the program ran as root', async () => {
+    const host = fakeHost({ uid: '0', gid: '0' });
+    const probe = await probeAgentAccount({ command: LAUNCHER, runner: host.runner });
+
+    expect(probe.accountEnforced).toBe(false);
+    expect(probe.problems.join(' ')).toMatch(/as root/);
+  });
+
+  it('does not call an account enforced when the launcher names no account', async () => {
+    const host = fakeHost({ checkOut: 'PASS nothing to say about an account' });
+    const probe = await probeAgentAccount({ command: LAUNCHER, runner: host.runner });
+
+    expect(probe.accountEnforced).toBe(false);
+    expect(probe.problems.join(' ')).toMatch(/does not name the identity/);
+  });
+
+  it('does not take a verdict that timed out for a verdict', async () => {
+    const host = fakeHost();
+    host.runner.run = async (command, args, runOptions) => {
+      host.calls.push({ command, args, options: runOptions });
+      if (args[0] === 'check') {
+        // A launcher that hangs, takes the signal and answers with the exit
+        // code 0 did not finish its verdict.
+        return {
+          code: 0,
+          stdout: `PASS agent is a distinct unprivileged uid (${AGENT_UID})`,
+          stderr: '',
+          timedOut: true,
+        };
+      }
+      return { code: 0, stdout: String(AGENT_UID), stderr: '', timedOut: false };
+    };
+
+    const probe = await probeAgentAccount({ command: LAUNCHER, runner: host.runner });
+
+    expect(probe.invariants).toBeUndefined();
+    expect(probe.problems.join(' ')).toMatch(/did not answer in time|did not end normally/);
+  });
+
+  it('does not take a verdict whose answer was cut off for a verdict', async () => {
+    const host = fakeHost();
+    host.runner.run = async (command, args, runOptions) => {
+      host.calls.push({ command, args, options: runOptions });
+      if (args[0] === 'check') {
+        return {
+          code: 0,
+          stdout: `PASS agent is a distinct unprivileged uid (${AGENT_UID})`,
+          stderr: '',
+          timedOut: false,
+          truncated: true,
+        };
+      }
+      return { code: 0, stdout: String(AGENT_UID), stderr: '', timedOut: false };
+    };
+
+    const probe = await probeAgentAccount({ command: LAUNCHER, runner: host.runner });
+
+    expect(probe.invariants).toBeUndefined();
+    expect(probe.problems.join(' ')).toMatch(/cut off/);
+  });
 });
 
-describe('the verdict of the launcher on a worktree', () => {
+describe('the diagnostic of the launcher about a worktree', () => {
   it('says that an approved worktree is approved', async () => {
     const host = fakeHost();
-    const verdict = await checkWorktree(DIRECTORY, { command: LAUNCHER, runner: host.runner });
+    const verdict = await diagnoseWorktree(DIRECTORY, { command: LAUNCHER, runner: host.runner });
 
     expect(verdict.approved).toBe(true);
     expect(verdict.unknown).toBe(false);
@@ -409,9 +587,9 @@ describe('the verdict of the launcher on a worktree', () => {
   it('names the invariants that do not hold', async () => {
     const host = fakeHost({
       checkCode: 1,
-      checkOut: 'PASS agent is a distinct unprivileged uid (1001)\nFAIL /work/tree: no group grant',
+      checkOut: `PASS agent is a distinct unprivileged uid (${AGENT_UID})\nFAIL /work/tree: no group grant`,
     });
-    const verdict = await checkWorktree(DIRECTORY, { command: LAUNCHER, runner: host.runner });
+    const verdict = await diagnoseWorktree(DIRECTORY, { command: LAUNCHER, runner: host.runner });
 
     expect(verdict.approved).toBe(false);
     expect(verdict.unknown).toBe(false);
@@ -420,10 +598,86 @@ describe('the verdict of the launcher on a worktree', () => {
 
   it('says that it cannot judge a path', async () => {
     const host = fakeHost({ checkCode: 2 });
-    const verdict = await checkWorktree(DIRECTORY, { command: LAUNCHER, runner: host.runner });
+    const verdict = await diagnoseWorktree(DIRECTORY, { command: LAUNCHER, runner: host.runner });
 
     expect(verdict.approved).toBe(false);
     expect(verdict.unknown).toBe(true);
+  });
+
+  it('does not approve a worktree on a verdict that did not end', async () => {
+    const host = fakeHost();
+    host.runner.run = async (command, args, runOptions) => {
+      host.calls.push({ command, args, options: runOptions });
+      return {
+        code: 0,
+        stdout: `PASS agent is a distinct unprivileged uid (${AGENT_UID})`,
+        stderr: '',
+        timedOut: true,
+      };
+    };
+
+    const verdict = await diagnoseWorktree(DIRECTORY, { command: LAUNCHER, runner: host.runner });
+
+    expect(verdict.approved).toBe(false);
+    expect(verdict.unknown).toBe(true);
+  });
+});
+
+describe('the state of the project isolation', () => {
+  it('says that a project without a manifest has no policy', async () => {
+    const host = fakeHost();
+    const project = await resolveProjectIsolation({
+      command: LAUNCHER,
+      runner: host.runner,
+      cwd: DIRECTORY,
+    });
+
+    expect(project.state).toBe('none');
+    expect(project.reason).toMatch(/no manifest/);
+  });
+
+  it('says that the policy of a project is in force when a run confirms it', async () => {
+    const host = fakeHost();
+    const directory = path.join(DIRECTORY, 'project');
+    await mkdir(directory, { recursive: true });
+    await writeFile(path.join(directory, '.agent-isolation.yaml'), 'capabilities: []\n');
+
+    const project = await resolveProjectIsolation({
+      command: LAUNCHER,
+      runner: host.runner,
+      cwd: directory,
+    });
+
+    expect(project.state).toBe('active');
+    expect(project.project).toBe(directory);
+  });
+
+  it('says that the policy of a project is not in force when the launcher refuses it', async () => {
+    const host = fakeHost({ projectCode: 127, projectStderr: 'no such option' });
+    const directory = path.join(DIRECTORY, 'project');
+    await mkdir(directory, { recursive: true });
+    await writeFile(path.join(directory, '.agent-isolation.yaml'), 'capabilities: []\n');
+
+    const project = await resolveProjectIsolation({
+      command: LAUNCHER,
+      runner: host.runner,
+      cwd: directory,
+    });
+
+    expect(project.state).toBe('unavailable');
+    expect(project.reason).toMatch(/no such option/);
+  });
+
+  it('does not turn a directory that cannot be resolved into a project without a manifest', async () => {
+    const host = fakeHost();
+    const project = await resolveProjectIsolation({
+      command: LAUNCHER,
+      runner: host.runner,
+      cwd: path.join(DIRECTORY, 'a-tree-that-is-not-there'),
+    });
+
+    expect(project.state).toBe('unavailable');
+    expect(project.reason).toMatch(/could not be resolved/);
   });
 });
 

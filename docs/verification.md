@@ -1596,7 +1596,7 @@ model runs as the account, never as the developer. The contract of the boundary 
 | Item of the issue | State | Notes |
 |---|---|---|
 | A runner of the account over the existing seam | **done** | `src/backend/agent-account-runner.ts` implements `ProcessRunner` — the seam (`src/backend/process-runner.ts`) stays the only place that starts a process; there is no second supervisor |
-| The project context of a run | **done** | `cwd` on the options of the runner and on the request of the backend; the three stages of a review carry the worktree of their Issue. The project of the run is named to the launcher (`--project <resolved absolute path>`) only where the launcher reads the manifest of a project and advertises it |
+| The project context of a run | **done** | `cwd` on the options of the runner and on the request of the backend; the three stages of a review carry the worktree of their Issue. The project of the run is named to the launcher (`--project <resolved absolute path>`) only where a **real run** of the launcher confirmed that it applies the manifest of the project — the help text of a launcher names a flag, only a run shows the policy behind it |
 | The CLIs of the providers run under the account | **done** | `chatgpt-use` and `notebooklm` go through `defaultProcessRunner()` |
 | The sandbox of #161 | **not in this PR** | the hand-rolled `SandboxBackendProtocolV2` adapter was dropped: #161 pins the version of DeepAgents and subclasses the official `BaseSandbox` (its file operations, its deadlines, its cancellation) — a second protocol in this PR would only be replaced by it |
 | The properties of the process survive | **done** | the argv, the stdin, the stdout, the stderr, the exit status, the bound of the output (8 MiB), the timeout and the cancellation — verified against the real launcher |
@@ -1605,14 +1605,20 @@ model runs as the account, never as the developer. The contract of the boundary 
 | The lifecycle of a run has one owner | **done** | the seam owns the timeout, the cancellation, the escalation and the wait for the group; the stop is a **fixed argv** built by 10x-chat and executed through the account (`agent-account run -- /bin/kill -<SIG> -<pgid>`), it is **awaited**, and its failure is reported as `cleanupError`. Nothing of the stop is taken from the output of a program under the account: a controlled program cannot forge the stop |
 | fd 3 and the integrity of the executable | **done (degraded, documented)** | the handover drops the descriptor, so the program runs **by its path** under the account; the hash of the file around the run stays (a program that was written in place is refused, an answer of a program that changed is not trusted) as a **diagnostic**, and the guarantee of the file is the one of the shared toolchain |
 | The cleanup and the report of an orphan | **done** | SIGTERM and then SIGKILL, each signal once, both through the account; a group that outlives the forced kill is reported as `orphaned` — the cleanup is not confirmed |
-| The compatibility of the launcher | **done (measured)** | the launcher publishes no version, so its contract is **what it does**: `probeAgentAccount()` asks the launcher alone and measures whether it is installed, trusted, runnable, whether the account is really enforced (the uid of a trivial run), whether the invariants of the isolation hold and whether it reads the manifest of a project. `10x-chat doctor` names the path, the trust verdict and the level it measured, and never reports `ok` for a guarantee it could not verify |
+| The compatibility of the launcher | **done (measured)** | the launcher publishes no version, so its contract is **what it does**: `probeAgentAccount()` asks the launcher alone and measures whether it is installed, trusted, runnable, whether the account is really enforced (the uid of a trivial run, compared with the identity the launcher names itself — root and the uid of the developer are ruled out), and whether the invariants of the isolation hold. A check counts **only when it ended normally**: a verdict that timed out, was cancelled, left a process behind, failed its cleanup or was cut off is a check that could not be made, and the doctor says `unreachable` instead of `ok` |
+| The two levels of the isolation | **done** | the **account of the agent** (a separate uid) and the **policy of the project** (the manifest, applied by the launcher) are told apart everywhere — in the probe, in the doctor (`agent-account` and `agent-account:project`), in the result of a run (`isolationLevel`) and in the tests. A manifest that is there and cannot be applied is `unavailable`, never a silent "no project" |
+| The policy of the project is required | **done** | a run whose project policy is not in force is **refused** — a program of an agent that runs without the policy of its project runs everywhere the account may reach. `requireProjectIsolation: false` is the explicit UID-only mode: it warns loudly and the result of the run says `uid-only` |
+| The verdict on the worktree | **done (diagnostic)** | `diagnoseWorktree()` asks the launcher about the tree (`agent-account check <tree>`) and reports what it says. The approval of a tree is the state of the launcher — the operator grants it with `agent-account apply` — and 10x-chat never grants it: an unknown verdict is `unreachable`, never `ok` |
+| The report of the processes that outlive a run | **done** | a program that ends **on its own** and leaves a live group behind is reported as `leftBehind` — the run is over and the processes that outlive it are named. A group that outlives the forced kill of a timed-out run stays `orphaned`: the cleanup of it is not confirmed |
+| The stop does not depend on the directory | **done** | the stop of the invocation carries the pgid and the signal, and nothing else: the tree may be gone by the time the cleanup runs, and a cleanup that needs the directory of the invocation fails exactly when it is needed |
+| The isolation is exercised by the CI | **done (job)** | the job `agent-account` of `.github/workflows/ci.yml` installs the launcher of `agent-isolation`, provisions the account, asks the launcher for its verdict and runs the scenarios with `TEN_X_CHAT_AGENT_ACCOUNT_E2E=1` — a missing launcher is a failure of the environment, not a skip |
 | The trusted host-side programs are classified apart | **done** | `hostProcessRunner` names them: the git and the `gh` of the developer, the probes of the doctor, the login, the orchestration of the worktrees |
 | Linux only | **done** | the launcher, the lock of the profiles and the `/proc/self/fd/3` of the host are Linux |
 
 The check set of the change: typecheck, lint (0 errors, 49 warnings of the base), knip,
-test (70 files / **1515 tests**), e2e (**47** scenarios passed, 12 skipped — the live
-provider scenarios and the project isolation of a launcher without a manifest) and build —
-all pass.
+test (70 files / **1533 tests**), e2e (**46** scenarios passed, 13 skipped — the live
+provider scenarios and the project isolation of a launcher whose policy could not be
+confirmed) and build — all pass.
 
 **The limits, named as they are:**
 
@@ -1650,11 +1656,22 @@ all pass.
   the account, not merely a uid that differs), the argv, the stdin, the stderr and the
   exit status survive, the directory of the run is the one that was named, a cancelled
   run leaves no process behind, the escalation kills a program that ignores the SIGTERM,
-  the account cannot read the file of another developer, and a symlink out of the tree of
-  the run does not open it. The scenarios of the **project isolation are skipped on a
-  machine whose launcher has no manifest**, and the suite skips itself on a machine
-  without the launcher — `TEN_X_CHAT_AGENT_ACCOUNT_E2E=1` turns the missing launcher into
-  a **failure** of the environment, for a CI job that is meant to check the isolation.
+  the account cannot read the file of another developer, and the scenarios of the
+  **project isolation** — a symlink out of the tree of the project, whose target is
+  outside it and readable (`0644`), so the block can only come from the policy of the
+  launcher — run where a **real run** confirmed that the launcher applies the manifest of
+  the project. The root of the fixtures is the first one the account can really read, and
+  the suite skips itself on a machine without the launcher — `TEN_X_CHAT_AGENT_ACCOUNT_E2E=1`
+  turns the missing launcher into a **failure** of the environment, for a CI job that is
+  meant to check the isolation.
 - The **worktree of the run has to be approved by the launcher** (`agent-account check
   <tree>`): a tree whose invariants do not hold is reported by the doctor and warned
   about by the runner — the isolation still holds, the agent simply cannot reach the tree.
+  The verdict is a **diagnostic**: the approval is the state of the launcher, and 10x-chat
+  never grants it nor refuses a run on it.
+- The **policy of the project is not in force on this machine**: the launcher installed here
+  is a build without `--project`, without a scope and without a namespace. A run of a
+  project that holds a manifest is therefore **refused** by the runner (the policy cannot
+  be confirmed), and the scenarios of the project isolation are skipped — the capability is
+  confirmed by a real run, and this machine has none. The **CI job** `agent-account` is the
+  place where the launcher with the manifest is exercised.

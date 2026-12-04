@@ -43,3 +43,88 @@ jobs:
 
       - name: Build
         run: bun run build
+
+  # The account of the agent — the isolation the agent-controlled programs
+  # run behind. It is a job of its own: the launcher needs root, bubblewrap
+  # and the account of the agent, and the scenarios of the isolation are
+  # only meaningful with it. The job is mandatory: an isolation that is not
+  # exercised is an isolation that only exists in the documentation.
+  agent-account:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: oven-sh/setup-bun@v2
+        with:
+          # The version the lockfile was written with.
+          bun-version: 1.3.14
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - uses: astral-sh/setup-uv@v5
+
+      - name: Put uv in /usr/bin
+        # The installer of the launcher resolves `uv` from the system PATH
+        # on purpose: a uv that a user may write is refused by the trust
+        # check of the launcher.
+        run: sudo install -m 0755 "$(command -v uv)" /usr/bin/uv
+
+      - name: Install bubblewrap and the ACL tools
+        # `run` builds a mount namespace with bubblewrap, and the launcher
+        # refuses a launch it cannot isolate. The ACL of a path is written
+        # with setfacl, and the snapshot the rollback needs is taken with
+        # getfacl.
+        run: sudo apt-get update && sudo apt-get install -y bubblewrap acl
+
+      - name: Install the launcher of the agent account
+        run: |
+          # The image of the runner leaves /usr/local/bin world-writable, and
+          # the installer of the launcher refuses a directory a non-root user
+          # may replace a file in. The launcher is installed there, root-owned.
+          sudo chown root:root /usr/local /usr/local/bin
+          sudo chmod 0755 /usr/local /usr/local/bin
+          git clone --depth 1 https://github.com/gazon1/agent-isolation.git /tmp/agent-isolation
+          cd /tmp/agent-isolation
+          uv sync --locked --group dev
+          sudo ./install.sh
+
+      - name: Put the checkout outside the home of the developer
+        # The launcher closes the home of the developer to the account of the
+        # agent, and the workspace of the runner is inside that home: a
+        # worktree there cannot be reached by the account at all. The
+        # checkout is copied to a directory the home does not hold, and the
+        # scenarios run there.
+        run: |
+          sudo install -d -m 0755 -o "$(id -un)" -g "$(id -gn)" /workspace
+          cp -a "$GITHUB_WORKSPACE" /workspace/10x-chat
+
+      - name: Create the account of the agent
+        # The account is created by the operator of the machine: the job
+        # provisions the worktree of the checkout it runs in.
+        run: sudo agent-account apply /workspace/10x-chat
+
+      - name: Give the agent its own systemd manager
+        # The scope that owns the process tree of the agent is created by the
+        # manager of the agent, and the account has no session of its own:
+        # the manager is started because the account lingers.
+        run: |
+          sudo loginctl enable-linger agent
+          sudo systemctl start "user@$(id -u agent).service"
+
+      - name: The verdict of the launcher
+        # The invariants of the isolation, answered by the launcher itself.
+        # A verdict that could not be made is a failure of the job: the
+        # check runs through sudo, because reading the sudo rules of the
+        # agent needs root, and a boundary that could not be examined is
+        # not a boundary that holds (the launcher answers 3 then).
+        run: sudo agent-account check /workspace/10x-chat
+
+      - name: Install dependencies
+        run: cd /workspace/10x-chat && bun install --frozen-lockfile
+
+      - name: End-to-end (the account of the agent)
+        run: cd /workspace/10x-chat && bun run test:e2e tests/e2e/agent-account.e2e.ts
+        env:
+          TEN_X_CHAT_AGENT_ACCOUNT_E2E: "1"

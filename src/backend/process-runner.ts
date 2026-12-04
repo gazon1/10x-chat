@@ -1,6 +1,16 @@
 import { spawn } from 'node:child_process';
 import { StringDecoder } from 'node:string_decoder';
 
+/**
+ * The isolation a run really had.
+ *
+ * `uid-only` is the account of the agent and nothing else: the program runs
+ * as the account, but nothing limits it to the tree of a project.
+ * `project` is the account plus the policy of the manifest of the project —
+ * the launcher enforces it, and the program may run only what it allows.
+ */
+export type IsolationLevel = 'uid-only' | 'project';
+
 /** The result of a process of the runner. */
 export interface ProcessResult {
   /** The exit code of the process — `null` when it was killed. */
@@ -30,6 +40,23 @@ export interface ProcessResult {
    * still be running, even though the SIGKILL was sent to the group.
    */
   orphaned?: boolean;
+  /**
+   * The leader of the invocation ended, but its group is still alive.
+   *
+   * The processes that were left behind are reported, not hidden: the
+   * invocation ended on its own and the descendants of it outlive it — the
+   * browser of a session, for instance. The cleanup of the invocation is
+   * not confirmed by this run, and it does not claim to be.
+   */
+  leftBehind?: boolean;
+  /**
+   * The isolation the run really had.
+   *
+   * The runner of the host does not know it: only the runner that hands
+   * the program over to the account of the agent knows which boundary the
+   * program ran behind.
+   */
+  isolationLevel?: IsolationLevel;
   /**
    * The stop of the invocation did not go through.
    *
@@ -69,8 +96,6 @@ export interface ProcessLifecycle {
     pgid: number;
     /** The signal that was asked for. */
     signal: NodeJS.Signals;
-    /** The directory the invocation runs in. */
-    cwd?: string;
   }): Promise<void>;
 }
 
@@ -319,11 +344,10 @@ export const nodeProcessRunner: ProcessRunner = {
           // confirmed cleanup while the stop is on its way is a wrong report.
           const stop = (async (): Promise<void> => {
             try {
-              await lifecycle.stop({
-                pgid: pid,
-                signal,
-                ...(options.cwd ? { cwd: options.cwd } : {}),
-              });
+              // The stop does not carry the directory of the invocation:
+              // the tree may be gone by the time the cleanup runs, and a
+              // cleanup that depends on it fails exactly when it is needed.
+              await lifecycle.stop({ pgid: pid, signal });
             } catch (error) {
               cleanupError ??= error instanceof Error ? error.message : String(error);
             }
@@ -487,9 +511,11 @@ export const nodeProcessRunner: ProcessRunner = {
           return;
         }
         // A process that ended on its own leaves its group behind on purpose
-        // (the browser of a session, for instance): the invocation is over.
+        // (the browser of a session, for instance): the invocation is over,
+        // and the processes that outlive it are reported — a run that hid
+        // them claimed a cleanup it did not do.
         if (!timedOut && !cancelled) {
-          void settle(result);
+          void settle(result, { leftBehind: true });
           return;
         }
         waitForGroupGone(result);

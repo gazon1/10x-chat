@@ -56,12 +56,21 @@ compare a number against, so its contract is **what it does** — and it is
 **measured**, not declared. `10x-chat doctor` asks the launcher alone (no
 program under the account takes part in it) and names what it found: whether the
 launcher is installed, trusted, runnable, whether the account is really
-enforced (the uid of a trivial run), whether the invariants of the isolation
-hold and whether the launcher reads the manifest of a project. The doctor never
-reports `ok` for a guarantee it could not verify. The **minimum** that 10x-chat
-needs is that the launcher is there, trusted and enforces the account: the
-handover `agent-account run -- <program> <args...>` must run the program as
-the account.
+enforced (the uid of a trivial run, compared with the identity the launcher
+names itself — root and the uid of the developer are ruled out) and whether the
+invariants of the isolation hold. The doctor never reports `ok` for a
+guarantee it could not verify: a verdict that timed out, was cancelled or was
+cut off is a check that could not be made, not a check that passed. The
+**minimum** that 10x-chat needs is that the launcher is there, trusted and
+enforces the account: the handover `agent-account run -- <program> <args...>`
+must run the program as the account.
+
+The **policy of the project** is a second guarantee and a second check of the
+doctor (`agent-account:project`): the manifest of the project is applied by the
+launcher, and the capability of `--project` is confirmed by a **real run** of
+it — never by its help text. A manifest that is there and cannot be applied is
+`unavailable`, not "no project", and the policy of the project is required by
+default: a run whose project policy is not in force is refused.
 
 The launcher is resolved from an **absolute path** — `TEN_X_CHAT_AGENT_ACCOUNT_BIN`,
 then `/usr/local/bin/agent-account`, then `/usr/bin/agent-account` — and never

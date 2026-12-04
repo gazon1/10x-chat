@@ -6,6 +6,16 @@ import { AGENT_ACCOUNT_BIN_ENV } from '../src/backend/agent-account-runner.js';
 import type { ProcessRunner } from '../src/backend/process-runner.js';
 import { type DoctorCheck, isVersionSupported, runDoctor } from '../src/core/doctor.js';
 
+/**
+ * The uid and the gid the fake account of the agent answers with.
+ *
+ * They are never the uid of the developer who runs the suite: a machine whose
+ * developer is 1001 (a CI runner, for instance) would otherwise make the
+ * account of the agent and the account of the developer the same one, and
+ * every scenario of the isolation would hold for the wrong reason.
+ */
+const AGENT_UID = (process.getuid?.() ?? 0) + 1;
+
 interface Call {
   command: string;
   args: string[];
@@ -96,8 +106,16 @@ interface FakeOptions {
     check?: string;
     /** The exit code of that verdict. */
     checkExit?: number;
+    /** The verdict of the launcher about a worktree. */
+    worktree?: string;
+    /** The exit code of that verdict. */
+    worktreeExit?: number;
     /** The uid that a trivial run of the account answers with. */
     uid?: string;
+    /** The gid that a trivial run of the account answers with. */
+    gid?: string;
+    /** The exit code of a run that names a project. */
+    projectExit?: number;
   };
   /** The help calls that did not answer in time — `command subcommand` is the key. */
   helpTimeout?: string[];
@@ -133,14 +151,35 @@ function fakeRunner(options: FakeOptions = {}): { runner: ProcessRunner; calls: 
           return ok(options.agentAccount?.help ?? AGENT_ACCOUNT_HELP);
         }
         if (args[0] === 'check') {
+          // The verdict about the invariants of the isolation, and the
+          // diagnostic about one worktree: two different questions.
+          if (args.length > 1) {
+            return ok(
+              options.agentAccount?.worktree ?? 'PASS the worktree is approved',
+              '',
+              options.agentAccount?.worktreeExit ?? 0,
+            );
+          }
           return ok(
-            options.agentAccount?.check ?? 'PASS agent is a distinct unprivileged uid (1001)',
+            options.agentAccount?.check ??
+              `PASS agent is a distinct unprivileged uid (${AGENT_UID})`,
             '',
             options.agentAccount?.checkExit ?? 0,
           );
         }
+        if (args[0] === 'run' && args.includes('--project')) {
+          return ok(
+            options.agentAccount?.uid ?? String(AGENT_UID),
+            '',
+            options.agentAccount?.projectExit ?? 0,
+          );
+        }
         if (args[0] === 'run' && args.includes('/usr/bin/id')) {
-          return ok(options.agentAccount?.uid ?? '1001');
+          return ok(
+            args.includes('-g')
+              ? (options.agentAccount?.gid ?? String(AGENT_UID))
+              : (options.agentAccount?.uid ?? String(AGENT_UID)),
+          );
         }
         if (args[0] === 'run') {
           return ok('', options.agentAccount?.diagnostics ?? '');
@@ -250,12 +289,78 @@ describe('the doctor of 10x-chat', () => {
     expect(check.status).toBe('ok');
     // The path of the launcher and the account it enforces are named.
     expect(check.detail).toContain(launcherPath);
-    expect(check.detail).toContain('uid 1001');
-    expect(check.detail).toContain('the manifest of the project decides');
+    expect(check.detail).toContain(`uid ${AGENT_UID}`);
     // No launcher exposes a lifecycle of its own: the unit of a cleanup is
     // the group of the invocation.
     expect(check.detail).toContain('the process group of the invocation');
-    expect(check.detail).toContain('worktree of this project is approved');
+  });
+
+  it('tells the account of the agent and the policy of the project apart', async () => {
+    const { runner } = fakeRunner();
+
+    const report = await runDoctor({ runner, chatgptTokenPath: tokenPath, cwd: workDir });
+
+    // The account of the agent is verified; the policy of the project is a
+    // second guarantee, and it has a check of its own.
+    const project = checkOf(report, 'agent-account:project');
+    expect(project.status).toBe('ok');
+    expect(project.detail).toContain('no manifest');
+    expect(project.detail).toContain('worktree of this project is approved');
+  });
+
+  it('does not report ok when the launcher could not judge the worktree', async () => {
+    // An unknown verdict is not an approved worktree: the check that does
+    // not end is not a check that passed.
+    const { runner } = fakeRunner({ agentAccount: { worktreeExit: 2 } });
+
+    const report = await runDoctor({ runner, chatgptTokenPath: tokenPath, cwd: workDir });
+
+    const project = checkOf(report, 'agent-account:project');
+    expect(project.status).toBe('unreachable');
+    expect(report.ok).toBe(false);
+  });
+
+  it('reports a worktree that is not approved', async () => {
+    const { runner } = fakeRunner({
+      agentAccount: {
+        worktreeExit: 1,
+        worktree: 'PASS the worktree is approved\nFAIL /work/tree: no group grant',
+      },
+    });
+
+    const report = await runDoctor({ runner, chatgptTokenPath: tokenPath, cwd: workDir });
+
+    const project = checkOf(report, 'agent-account:project');
+    expect(project.status).toBe('unsupported');
+    expect(project.detail).toContain('no group grant');
+    expect(report.ok).toBe(false);
+  });
+
+  it('reports a project whose policy is not in force', async () => {
+    const project = await mkdtemp(path.join(os.tmpdir(), 'ten-x-chat-doctor-project-'));
+    await writeFile(path.join(project, '.agent-isolation.yaml'), 'capabilities: []\n');
+    const { runner } = fakeRunner({ agentAccount: { projectExit: 127 } });
+
+    try {
+      const report = await runDoctor({ runner, chatgptTokenPath: tokenPath, cwd: project });
+
+      const check = checkOf(report, 'agent-account:project');
+      expect(check.status).toBe('unsupported');
+      expect(check.detail).toContain('NOT in force');
+      expect(report.ok).toBe(false);
+    } finally {
+      await rm(project, { recursive: true, force: true });
+    }
+  });
+
+  it('does not report an account that ran as the developer as enforced', async () => {
+    const { runner } = fakeRunner({ agentAccount: { uid: String(process.getuid?.() ?? 0) } });
+
+    const report = await runDoctor({ runner, chatgptTokenPath: tokenPath, cwd: workDir });
+
+    const check = checkOf(report, 'agent-account');
+    expect(check.status).toBe('unsupported');
+    expect(report.ok).toBe(false);
   });
 
   it('reports a launcher of the account that is not there', async () => {

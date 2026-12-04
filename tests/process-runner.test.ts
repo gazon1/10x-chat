@@ -46,6 +46,22 @@ const child = spawn(process.execPath, [
 setInterval(() => {}, 1000);
 `;
 
+/**
+ * The script of an invocation whose leader ends on its own while a
+ * descendant keeps running: the invocation is over, and the group of it is
+ * not — the processes that outlive the leader are reported, not hidden.
+ */
+const LEFT_BEHIND_TREE_SCRIPT = `
+const { spawn } = require('child_process');
+const child = spawn(process.execPath, [
+  '-e',
+  "const { writeFileSync } = require('fs'); writeFileSync(process.argv[1], String(process.pid)); setInterval(() => {}, 1000);",
+  process.argv[1],
+], { stdio: 'ignore' });
+// The leader ends on its own: it does not wait for the descendant.
+child.unref();
+`;
+
 /** Wait until the predicate is true — the child processes work on their own. */
 async function waitFor(predicate: () => Promise<boolean>, timeoutMs = 10_000): Promise<void> {
   const deadline = Date.now() + timeoutMs;
@@ -404,26 +420,6 @@ describe('the stop of the invocation', () => {
     expect(result.cleanupError).toContain('the scope did not stop');
   });
 
-  it('hands the directory of the invocation to the stop', async () => {
-    const seen: (string | undefined)[] = [];
-    await nodeProcessRunner.run(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], {
-      timeoutMs: 100,
-      cwd: os.tmpdir(),
-      lifecycle: {
-        stop: async (invocation) => {
-          seen.push(invocation.cwd);
-          try {
-            process.kill(-invocation.pgid, 'SIGKILL');
-          } catch {
-            // The group may be gone already.
-          }
-        },
-      },
-    });
-
-    expect(seen[0]).toBe(os.tmpdir());
-  });
-
   it('escalates to the SIGKILL when the SIGTERM is ignored', async () => {
     // A process that ignores the SIGTERM is the reason the escalation
     // exists: the second signal is a stop of its own, not a repetition.
@@ -454,6 +450,33 @@ describe('the stop of the invocation', () => {
     expect(signals).toContain('SIGKILL');
     expect(result.timedOut).toBe(true);
     expect(result.orphaned).toBeUndefined();
+  }, 20_000);
+
+  it('reports a group that outlives the leader that ended on its own', async () => {
+    // The invocation ends on its own and leaves a descendant behind: the
+    // run says so, instead of looking like a run whose cleanup is
+    // confirmed. A run that hid the processes it left claimed a cleanup it
+    // did not do.
+    const dir = await mkdtemp(path.join(os.tmpdir(), 'ten-x-chat-process-'));
+    const pidFile = path.join(dir, 'child.pid');
+    const result = await nodeProcessRunner.run(
+      process.execPath,
+      ['-e', LEFT_BEHIND_TREE_SCRIPT, pidFile],
+      { timeoutMs: 30_000 },
+    );
+
+    expect(result.leftBehind).toBe(true);
+    // The run ended on its own: it is not a run that was killed.
+    expect(result.timedOut).toBe(false);
+    expect(result.cancelled).toBeUndefined();
+    // A group that outlives its leader is not an orphan of a cleanup that
+    // did not happen: the two are told apart.
+    expect(result.orphaned).toBeUndefined();
+    const childPid = await waitForPidFile(pidFile);
+    expect(await isAlive(childPid)).toBe(true);
+    process.kill(childPid, 'SIGKILL');
+    await waitFor(() => isGone(childPid));
+    await rm(dir, { recursive: true, force: true });
   }, 20_000);
 
   it('kills a process that ignores the SIGTERM when no account owns it', async () => {

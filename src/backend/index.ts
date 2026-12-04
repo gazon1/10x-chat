@@ -1,4 +1,5 @@
 export {
+  type AccountIdentity,
   AGENT_ACCOUNT_BIN_ENV,
   AGENT_ACCOUNT_COMMAND,
   AGENT_ACCOUNT_ENV,
@@ -6,13 +7,16 @@ export {
   type AgentAccountProbeOptions,
   type AgentAccountRunnerOptions,
   agentAccountDisabled,
-  checkWorktree,
   createAgentAccountRunner,
   DEFAULT_LAUNCHER_PATHS,
   defaultProcessRunner,
+  diagnoseWorktree,
   inspectLauncher,
   type LauncherTrust,
+  type ProjectIsolation,
+  type ProjectIsolationState,
   probeAgentAccount,
+  resolveProjectIsolation,
   type WorktreeVerdict,
   warnAboutDisabledAccount,
 } from './agent-account-runner.js';
@@ -43,6 +47,7 @@ export {
 } from './fake.js';
 export {
   hostProcessRunner,
+  type IsolationLevel,
   nodeProcessRunner,
   type ProcessLifecycle,
   type ProcessResult,

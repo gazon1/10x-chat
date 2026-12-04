@@ -88,13 +88,22 @@ A provider is a **name** and a **backend**:
   (`src/backend/process-runner.ts`) signals the group of the invocation **through the
   account** (`agent-account run -- /bin/kill -<SIG> -<pgid>`), escalates from SIGTERM to
   SIGKILL (each signal once), and **awaits** the stop; a failed stop is reported as
-  `cleanupError` and a group that outlives the forced kill as `orphaned`. **Nothing of
+  `cleanupError` and a group that outlives the forced kill as `orphaned`; a program that ends
+  on its own and leaves a live group behind is reported as `leftBehind`. **Nothing of
   the stop is taken from the output of a program under the account** — a controlled program
-  cannot forge the stop. The capabilities of the launcher are **measured**
-  (`probeAgentAccount()`), never declared: the doctor names the path, the trust verdict
-  and the level of the isolation, and never reports `ok` for a guarantee it could not
-  verify. A separate UID is **not** a project boundary — the project isolation is the
-  launcher’s, and 10x-chat names the project only where the launcher reads the manifest.
+  cannot forge the stop, and it does not depend on the directory of the invocation. The
+  capabilities of the launcher are **measured** (`probeAgentAccount()`), never declared: the
+  doctor names the path, the trust verdict and the level of the isolation, and never reports
+  `ok` for a guarantee it could not verify — a check that did not end normally (a timeout, a
+  cancellation, a cut answer) is **not** a check that passed. The **two levels** of the
+  isolation are told apart everywhere: the **account of the agent** (a separate uid) and the
+  **policy of the project** (the manifest of the project, applied by the launcher). The
+  capability of `--project` is confirmed by a **real run** of the launcher, never by its
+  help text; a manifest that is there and cannot be applied is `unavailable`, not "no
+  project". The policy of the project is **required by default** — a run whose project policy
+  is not in force is refused — and `requireProjectIsolation: false` is the explicit UID-only
+  mode: it warns loudly and the result of the run says `isolationLevel: 'uid-only'`. A
+  separate UID is **not** a project boundary — the project isolation is the launcher’s.
   The descriptor of the program does **not** survive the handover, so the program runs by
   its path under the account and the guarantee of the file is the one of the shared
   toolchain — the hash of the file around the run stays a diagnostic. Linux only. See
