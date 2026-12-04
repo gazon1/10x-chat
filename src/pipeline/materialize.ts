@@ -194,6 +194,21 @@ export interface MaterializeOptions {
    * and before the replacement is written, with the file it is about.
    */
   readonly beforeReplace?: (target: string) => void;
+  /**
+   * Called after the copy of a release was moved aside and before the packaged
+   * bytes are published at the name.
+   *
+   * It is the window in which the name is free — another writer may take it,
+   * and the publish is exclusive because of that.
+   */
+  readonly beforePublish?: (target: string) => void;
+  /**
+   * Called instead of the publish of the packaged bytes, when it is given.
+   *
+   * It is the seam of the failure path: a caller that returns `true` says the
+   * publish happened, and one that throws is a publish that failed.
+   */
+  readonly publish?: (target: string, content: string) => boolean;
 }
 
 export function materializeBuiltinDefinitions(
@@ -201,6 +216,8 @@ export function materializeBuiltinDefinitions(
   options: MaterializeOptions = {},
 ): MaterializeResult {
   const beforeReplace = options.beforeReplace;
+  const beforePublish = options.beforePublish;
+  const publish = options.publish;
   const written: string[] = [];
   const kept: string[] = [];
   const upgraded: string[] = [];
@@ -229,7 +246,7 @@ export function materializeBuiltinDefinitions(
         // file that was moved aside judged: unchanged means it was the copy
         // of a release and it goes; changed means somebody wrote their own
         // definition in the meantime, and it is put back.
-        if (replaceCopy(target, definition.content, copy)) {
+        if (replaceCopy(target, definition.content, copy, { beforePublish, publish })) {
           upgraded.push(target);
           continue;
         }
@@ -289,7 +306,13 @@ function supersededCopyOf(target: string, packaged: string): { content: string }
  *
  * @returns whether the packaged definition is now the file at the target
  */
-function replaceCopy(target: string, packaged: string, copy: { content: string }): boolean {
+function replaceCopy(
+  target: string,
+  packaged: string,
+  copy: { content: string },
+  seams: MaterializeOptions = {},
+): boolean {
+  const { beforePublish, publish } = seams;
   const aside = path.join(path.dirname(target), `.${path.basename(target)}.${randomUUID()}.copy`);
   // The move is a link and an unlink: the bytes are at two names for a moment,
   // and at one of them after. A failure leaves the file where it was.
@@ -304,20 +327,60 @@ function replaceCopy(target: string, packaged: string, copy: { content: string }
     rmSync(aside, { force: true });
     throw error;
   }
-  // The packaged bytes are published exclusively: if another writer put a file
-  // at the name in the meantime, that file is kept and the copy goes back.
-  const published = publishDefinition(target, packaged, false);
-  const unchanged = readFileSync(aside, 'utf-8') === copy.content;
-  if (published && unchanged) {
+  // From here the name is free, and the only copy of the bytes is the one that
+  // was moved aside. A failure of the publish, of the read or of the restore
+  // must not leave that file under a name nobody knows: it is put back at the
+  // target before the error leaves, and only then is the temporary name gone.
+  try {
+    // The name is free: another writer may take it from here, and the publish
+    // below is exclusive because of that.
+    beforePublish?.(target);
+    const published =
+      publish === undefined
+        ? publishDefinition(target, packaged, false)
+        : publish(target, packaged);
+    const asideBytes = readFileSync(aside, 'utf-8');
+    const unchanged = asideBytes === copy.content;
+
+    if (published && unchanged) {
+      // The copy of a release, and nothing else was written: it is replaced.
+      rmSync(aside, { force: true });
+      return true;
+    }
+
+    if (!published) {
+      // Another writer took the name while the copy was aside. Their file is
+      // the newer one and it is not touched — the removal below is of the
+      // temporary name the command made, never of the file at the target.
+      rmSync(aside, { force: true });
+      return false;
+    }
+
+    // The writer reached the copy itself, after it was classified: the bytes
+    // that were read are put back, over the packaged ones the command just
+    // published. This is the window a bare `rename` had, and it is the only
+    // one that is left.
+    publishDefinition(target, asideBytes, true);
     rmSync(aside, { force: true });
-    return true;
+    return false;
+  } catch (error) {
+    // The bytes that were read are put back, unless another writer owns the
+    // name now — the file that is there is theirs, and the temporary copy is
+    // removed only when it is not the last one there is.
+    try {
+      if (!existsSync(target)) linkSync(aside, target);
+      rmSync(aside, { force: true });
+    } catch {
+      // The temporary name holds the only copy and could not be moved back: it
+      // is left on the disk and named, because a file nobody can find is worse
+      // than a file with an odd name.
+      throw new Error(
+        `The copy of ${target} could not be replaced and could not be put back — its bytes are at ${aside}`,
+        { cause: error },
+      );
+    }
+    throw error;
   }
-  // Something was written after the classification. The file that was moved
-  // aside is the newer of the two — it is the one that was read last — and it
-  // goes back at the target, over whatever appeared there.
-  publishDefinition(target, readFileSync(aside, 'utf-8'), true);
-  rmSync(aside, { force: true });
-  return false;
 }
 
 /**

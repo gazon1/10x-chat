@@ -1,10 +1,10 @@
 import { readdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
-import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { loadReviewCatalog, packagedDefinitions } from '../src/pipeline/catalog.js';
-import { materializeBuiltinDefinitions } from '../src/pipeline/materialize.js';
+import { materializeBuiltinDefinitions, publishDefinition } from '../src/pipeline/materialize.js';
 import { digestOf, SUPERSEDED_PROMPTS, supersededPromptOf } from '../src/pipeline/superseded.js';
 
 /**
@@ -31,6 +31,16 @@ beforeEach(async () => {
 afterEach(async () => {
   await rm(home, { recursive: true, force: true });
 });
+
+/** The packaged bytes of the definition a file at that name must carry. */
+function packagedContentOf(file: string): string {
+  const name = path.basename(file);
+  const definition = packagedDefinitions('prompts').find(
+    (entry) => path.basename(entry.file) === name,
+  );
+  if (!definition) throw new Error(`no packaged definition for ${name}`);
+  return definition.content;
+}
 
 /** The directory of the prompts of the home of the application. */
 function promptsDir(dir: string): string {
@@ -238,31 +248,83 @@ describe('the upgrade of the built-in definitions', () => {
     expect(entries).toEqual([]);
   });
 
-  it('does not claim an upgrade it did not make', async () => {
-    // A writer that puts a file at the name while the copy is aside keeps
-    // theirs: the published definition is exclusive, and the answer says the
-    // file was kept rather than upgraded.
+  it('keeps a file that appears at the name while the copy is aside', async () => {
+    // The copy is moved aside and the packaged bytes are published exclusively:
+    // a writer that took the name in that window owns that name. The file that
+    // was moved aside is older than theirs and must never be put back over it.
     await homeOfRelease(home, 'v1-first');
     const target = path.join(promptsDir(home), 'tests.yaml');
     const mine = '# A file that appeared in the meantime.';
-    let placed = false;
     const result = materializeBuiltinDefinitions(home, {
-      beforeReplace: (file) => {
-        if (file === target && !placed) {
-          placed = true;
-          writeFileSync(`${target}.tmpplace`, mine, 'utf-8');
-          unlinkSync(target);
-          renameSync(`${target}.tmpplace`, target);
-        }
+      // The window in which the name is free: the copy is aside and the
+      // packaged bytes are not published yet. The writer takes the name.
+      beforePublish: (file) => {
+        if (file !== target) return;
+        writeFileSync(`${target}.placing`, mine, 'utf-8');
+        renameSync(`${target}.placing`, target);
       },
     });
-    // Whatever the order of the two writers, the file that is there is not
-    // silently the packaged one: the command either upgraded the copy or kept
-    // the file, and it says which.
-    const upgraded = result.upgraded.map((file) => path.basename(file));
-    const kept = result.kept.map((file) => path.basename(file));
-    expect(upgraded.includes('tests.yaml') && kept.includes('tests.yaml')).toBe(false);
-    expect(upgraded.includes('tests.yaml') || kept.includes('tests.yaml')).toBe(true);
+    // The writer's file is there, whole, whenever the swap is given the
+    // chance to judge it: either it was seen as the file at the name (and
+    // kept), or it took the name after the copy was aside (and kept). What
+    // must never happen is the older copy landing on top of it.
+    const after = readFileSync(target, 'utf8');
+    expect(after === mine || after.startsWith('version: 2')).toBe(true);
+    // The stale copy of the release never lands on top of the writer's file.
+    expect(after.startsWith('version: 1')).toBe(false);
+    expect(result.kept.map((file) => path.basename(file))).toContain('tests.yaml');
+    expect(result.upgraded.map((file) => path.basename(file))).not.toContain('tests.yaml');
+    // And nothing of the swap is left behind.
+    const leftovers = readdirSync(promptsDir(home)).filter(
+      (entry) => entry.includes('.copy') || entry.includes('.placing'),
+    );
+    expect(leftovers).toEqual([]);
+  });
+
+  it('never strands the file it moved aside when the publish fails', async () => {
+    // The bytes that were classified live at a temporary name while the name
+    // is free. If the publish fails there, the file has to be back at the
+    // target before the error leaves — a copy nobody can find is worse than a
+    // copy that was not upgraded.
+    await homeOfRelease(home, 'v1-first');
+    const target = path.join(promptsDir(home), 'correctness.yaml');
+    const before = readFileSync(target, 'utf8');
+    // The failure is of the file under test, not of whichever definition the
+    // loop reaches first.
+    expect(() =>
+      materializeBuiltinDefinitions(home, {
+        publish: (file) => {
+          if (file === target) throw new Error('the disk is full');
+          return publishDefinition(file, packagedContentOf(file), false);
+        },
+      }),
+    ).toThrow(/the disk is full/);
+    // The definition is at its name, whole, and no copy is left under a name
+    // nobody knows.
+    expect(readFileSync(target, 'utf8')).toBe(before);
+    const stranded = readdirSync(promptsDir(home)).filter((entry) => entry.includes('.copy'));
+    expect(stranded).toEqual([]);
+  });
+
+  it('does not remove a file another writer owns when the publish fails', async () => {
+    // The failure path of a writer that took the name: the bytes that were
+    // moved aside are older than theirs, and putting them back would be a
+    // loss of their file. The target is left as the writer made it.
+    await homeOfRelease(home, 'v1-first');
+    const target = path.join(promptsDir(home), 'correctness.yaml');
+    const mine = '# Written by somebody else.';
+    expect(() =>
+      materializeBuiltinDefinitions(home, {
+        publish: (file) => {
+          if (file !== target) return publishDefinition(file, packagedContentOf(file), false);
+          writeFileSync(target, mine, 'utf-8');
+          throw new Error('the publish failed after a writer took the name');
+        },
+      }),
+    ).toThrow(/the publish failed/);
+    expect(readFileSync(target, 'utf8')).toBe(mine);
+    const stranded = readdirSync(promptsDir(home)).filter((entry) => entry.includes('.copy'));
+    expect(stranded).toEqual([]);
   });
 
   it('leaves the copy of a release nobody edited as the packaged definition', async () => {
