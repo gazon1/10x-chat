@@ -1,4 +1,3 @@
-import { execFileSync } from 'node:child_process';
 import { readFileSync, writeFileSync } from 'node:fs';
 import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import os from 'node:os';
@@ -39,22 +38,23 @@ function promptsDir(dir: string): string {
 }
 
 /**
- * The bytes a previous release shipped — read from the history of the
- * repository.
+ * The bytes a previous release shipped, as a file of the repository.
  *
- * The table of `superseded.ts` is what the loader uses; reading the release
- * commits of the repository is what proves that the table is the one those
- * releases wrote and not a guess about them.
+ * The table of `superseded.ts` is what the loader uses; these files are what
+ * proves the table holds what those releases wrote rather than a guess about
+ * them. They are checked in and not read from the history of the checkout: a
+ * run of the suite has the checkout it was given, and that checkout may be
+ * shallow — it has no release commits in it at all.
  */
 function shippedPrompt(release: string, id: string): string {
-  return execFileSync('git', ['show', `${release}:src/pipeline/builtin/prompts/${id}.yaml`], {
-    cwd: path.join(import.meta.dirname, '..'),
-    encoding: 'utf8',
-  });
+  return readFileSync(
+    path.join(import.meta.dirname, 'fixtures', 'released-prompts', release, `${id}.yaml`),
+    'utf8',
+  );
 }
 
-/** The releases that shipped a version 1 prompt definition. */
-const V1_RELEASES = ['e609a0b', '1b820ab'];
+/** The releases that shipped a version 1 prompt definition, by fixture name. */
+const V1_RELEASES = ['v1-first', 'v1-editable'];
 
 const PROMPT_IDS = ['correctness', 'architecture', 'tests', 'assessment'] as const;
 
@@ -130,9 +130,9 @@ describe('the upgrade of the built-in definitions', () => {
     // One file the user edited, the rest untouched — the case the issue is
     // about. The untouched copies follow the format they came from; the edited
     // one stays exactly as its author left it, and the catalog says so.
-    await homeOfRelease(home, '1b820ab');
+    await homeOfRelease(home, 'v1-editable');
     const edited = path.join(promptsDir(home), 'tests.yaml');
-    const mine = `${shippedPrompt('1b820ab', 'tests')}\n# The user's own note.\n`;
+    const mine = `${shippedPrompt('v1-editable', 'tests')}\n# The user's own note.\n`;
     writeFileSync(edited, mine, 'utf-8');
 
     const result = materializeBuiltinDefinitions(home);
@@ -187,7 +187,7 @@ describe('the upgrade of the built-in definitions', () => {
   it('leaves the copy of a release nobody edited as the packaged definition', async () => {
     // The whole home was untouched: `init` brings every copy up to date, and
     // the second run has nothing to do — the command stays idempotent.
-    await homeOfRelease(home, 'e609a0b');
+    await homeOfRelease(home, 'v1-first');
     const first = materializeBuiltinDefinitions(home);
     expect(first.upgraded).toHaveLength(PROMPT_IDS.length);
     // The prompts were all there and are all upgraded; the profiles were not
@@ -247,7 +247,7 @@ describe('the upgrade of the built-in definitions', () => {
     // reads the file as the definition of the user it is.
     const misplaced = path.join(promptsDir(home), 'mine.yaml');
     await mkdir(promptsDir(home), { recursive: true });
-    await writeFile(misplaced, shippedPrompt('1b820ab', 'tests'), 'utf-8');
+    await writeFile(misplaced, shippedPrompt('v1-editable', 'tests'), 'utf-8');
     const errors: { source: string }[] = [];
     const catalog = loadReviewCatalog({ home, errors: errors as never });
     expect(catalog.profiles.standard).toBeDefined();
