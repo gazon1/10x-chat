@@ -103,12 +103,13 @@ others).
 The launcher of the account is a **security boundary**, and the version it is
 checked against is **pinned** in the CI: the job fetches the audited commit
 `0ee13eef8b49857a9d43f51897a6254290a46c67` of
-[agent-isolation](https://github.com/gazon1/agent-isolation) — the head of the pull
-request [#69](https://github.com/gazon1/agent-isolation/pull/69), which carries the
-session API below — asserts that the ref still holds that commit, and installs
-**that** tree with root rights. A floating `main` would be a boundary that changes
-under the job: two runs of a pull request would check two different isolations, and
-nobody could say what was checked.
+[agent-isolation](https://github.com/gazon1/agent-isolation) — the commit of the pull
+request [#69](https://github.com/gazon1/agent-isolation/pull/69) that carries the
+session API below — **by its own name**, asserts that the tree it checked out is
+that commit, and installs **that** tree with root rights. A floating `main` would be
+a boundary that changes under the job: two runs of a pull request would check two
+different isolations, and nobody could say what was checked. The commit does not
+move; the head of the pull request does, and it is not what the job installs.
 
 The **session API** of the launcher is the handle of the lifecycle of a run:
 

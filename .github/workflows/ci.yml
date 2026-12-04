@@ -84,12 +84,12 @@ jobs:
           # rights, so a floating `main` is a boundary that changes under the
           # job: two runs of the PR would check two different isolations, and
           # nobody could say what was checked. The commit is audited — it is
-          # the head of the upstream pull request #69, which carries the
-          # session API (the lifecycle of the scope that owns a run) that the
-          # released tag does not have yet. The job FAILS when the ref does
-          # not hold this commit: a new commit is a new version, and a new
-          # version has to be audited before it runs with root rights.
-          AGENT_ISOLATION_REF: refs/pull/69/head
+          # the commit of the upstream pull request #69 that carries the
+          # session API (the lifecycle of the scope that owns a run) which
+          # the released tag does not have yet. The job FAILS when the
+          # commit cannot be fetched or is not the one that was audited: a
+          # new commit is a new version, and a new version has to be audited
+          # before it runs with root rights.
           AGENT_ISOLATION_SHA: 0ee13eef8b49857a9d43f51897a6254290a46c67
         run: |
           # The image of the runner leaves /usr/local/bin world-writable, and
@@ -100,7 +100,10 @@ jobs:
           git init -q /tmp/agent-isolation
           cd /tmp/agent-isolation
           git remote add origin https://github.com/gazon1/agent-isolation.git
-          git fetch --depth 1 origin "$AGENT_ISOLATION_REF"
+          # The audited commit ITSELF, fetched by its own name: the head of a
+          # pull request moves, and a boundary that moves under the job is not
+          # a boundary. The commit does not move, or the job fails.
+          git fetch --depth 1 origin "$AGENT_ISOLATION_SHA"
           git checkout --detach FETCH_HEAD
           # The version that is verified is the version that is installed.
           test "$(git rev-parse HEAD)" = "$AGENT_ISOLATION_SHA"
