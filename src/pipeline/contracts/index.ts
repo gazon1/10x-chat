@@ -9,6 +9,14 @@
  *   the CLI validates and the shell the parser accepts cannot drift apart;
  * - the parser validates with it (`safeParse`), so what the parser reads is
  *   what the schema promised — there is no second reading of the shape;
+ *
+ * The shell of a stage and the entry of the shell are two levels, and the
+ * names say which is which: the shell is the **envelope** — the shape of the
+ * answer, which is what the backend validates — and the entry is judged by
+ * the **strict** schema, one entry at a time. The envelope admits an entry
+ * the strict schema refuses (that is the point of the partial reading), so
+ * the upstream validation guarantees the shape of the answer and not the
+ * correctness of every entry of it;
  * - the TypeScript types of the parsed value are inferred from it
  *   (`z.infer`), so the model of the answer is the schema and not a copy of
  *   it that may fall out of date.

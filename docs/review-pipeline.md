@@ -811,6 +811,27 @@ against that file, and the pipeline reads the validated value.
   a string of one character — and the schema asked the model for a value that
   its own parser then refused. The pattern closes that gap upstream: the CLI
   rejects the answer before it reaches the parser.
+### The envelope and the entries
+
+The schema of a stage is the **envelope**: the shape of the answer, and
+nothing else. Its entries are open — `findings` is a list of anything — and
+that is deliberate: the CLI validates the answer against the envelope, and an
+envelope that bound every entry to the whole strict schema would let it
+reject the entire answer for one malformed finding, so the partial reading
+the pipeline implements would never run.
+
+The **entries** are read by the parser, one by one, with the strict schemas of
+the same module (`StrictFindingSchema`, `StrictDecisionSchema`,
+`StrictVerdictSchema`). The envelope guarantees the shape of the answer; the
+parser guarantees the correctness of an entry. An entry the envelope admits
+may be an entry the parser refuses — a severity nobody knows, a finding
+without evidence — and the pipeline names that entry and keeps the rest of the
+answer.
+
+The two levels are one definition, but they are not the same contract, and
+the upstream validation does not judge `StrictFindingSchema`: it judges the
+envelope.
+
 - A backend that cannot answer with a validated structured result cannot
   serve a review at all: the pipeline refuses it **before** the context is
   collected and before the first request is issued, and the message names the

@@ -10,7 +10,10 @@
  *
  * - **nothing is overwritten by accident** — `init` never replaces a file that
  *   is already there, and `reset` only replaces the file of the id it was
- *   asked about.
+ *   asked about. An untouched copy of a built-in definition of an older
+ *   format is not replaced either: the packaged definition runs in its place
+ *   (the catalog reads it that way) and the user is told which files are
+ *   behind — `reset` is the way to bring one up to date.
  * - **nothing is written in place** — a definition is written beside its final
  *   name and moved onto it, so a reader never sees half a file. The file is
  *   private (`0600`) and its directory is private (`0700`) from the start.
@@ -24,7 +27,6 @@ import {
   lstatSync,
   mkdirSync,
   readdirSync,
-  readFileSync,
   realpathSync,
   renameSync,
   rmSync,
@@ -35,7 +37,6 @@ import path from 'node:path';
 import { isMissing } from '../core/trusted-files.js';
 import { getAppDir, getReviewProfilesDir, getReviewPromptsDir } from '../paths.js';
 import { packagedDefinitions, type ReviewDefinitionKind } from './catalog.js';
-import { supersededPromptOf } from './superseded.js';
 
 /** What a materialization did. */
 export interface MaterializeResult {
@@ -43,16 +44,6 @@ export interface MaterializeResult {
   readonly written: readonly string[];
   /** The files that were already there and were left alone. */
   readonly kept: readonly string[];
-  /**
-   * The copies of a built-in definition that a previous version wrote and that
-   * were replaced by the packaged bytes.
-   *
-   * They are apart from the written files: a file that was there was kept —
-   * which is the rule of the command — and it was kept because nobody edited
-   * it, not because the user had a say in it. The reader is told which ones
-   * they were, because those are the files the format change moved.
-   */
-  readonly upgraded: readonly string[];
 }
 
 /** The directory of the definitions of a kind in the home of the application. */
@@ -178,49 +169,20 @@ export function publishDefinition(file: string, content: string, replace: boolea
  * The command is idempotent: a file that is already there is left alone, and
  * an edit is never overwritten by an initialization. The packaged definitions
  * stay the defaults — a home that holds no copy of them resolves to them.
- */
-/**
- * The seam of the test of the race: called after a copy was classified and
- * before it is replaced.
  *
- * It is the moment another writer of the home can reach the file — an editor
- * saving, a second `init`, a user restoring a backup — and it is the moment the
- * replacement has to survive. It is a parameter of the function and not a
- * global, so nothing of the production path can call it.
+ * A file that is already there is kept whatever it is: an edit of the user, a
+ * copy of a built-in definition of an older format, a link. The command
+ * writes no file of its own over a file of somebody else, and it never
+ * follows a link — the file it names is not of the home and is not touched.
+ *
+ * The copies of an older format are named by the catalog, which reads the
+ * packaged definition in their place: a review runs, and the user is told
+ * which files are behind. Bringing one up to date is the `reset` of that id —
+ * a command the user asks for by name.
  */
-export interface MaterializeOptions {
-  /**
-   * Called after a copy of a built-in definition was classified as replaceable
-   * and before the replacement is written, with the file it is about.
-   */
-  readonly beforeReplace?: (target: string) => void;
-  /**
-   * Called after the copy of a release was moved aside and before the packaged
-   * bytes are published at the name.
-   *
-   * It is the window in which the name is free — another writer may take it,
-   * and the publish is exclusive because of that.
-   */
-  readonly beforePublish?: (target: string) => void;
-  /**
-   * Called instead of the publish of the packaged bytes, when it is given.
-   *
-   * It is the seam of the failure path: a caller that returns `true` says the
-   * publish happened, and one that throws is a publish that failed.
-   */
-  readonly publish?: (target: string, content: string) => boolean;
-}
-
-export function materializeBuiltinDefinitions(
-  home: string = getAppDir(),
-  options: MaterializeOptions = {},
-): MaterializeResult {
-  const beforeReplace = options.beforeReplace;
-  const beforePublish = options.beforePublish;
-  const publish = options.publish;
+export function materializeBuiltinDefinitions(home: string = getAppDir()): MaterializeResult {
   const written: string[] = [];
   const kept: string[] = [];
-  const upgraded: string[] = [];
   for (const kind of ['prompts', 'profiles'] as const) {
     const directory = definitionDir(kind, home);
     ensureDefinitionDir(home, directory);
@@ -232,155 +194,10 @@ export function materializeBuiltinDefinitions(
         written.push(target);
         continue;
       }
-      // A file that is already there is kept — and an untouched copy of a
-      // built-in definition of a format this version no longer reads is not an
-      // edit of the user: it is what an older `init` wrote, and the packaged
-      // bytes replace it. A file the user changed is still theirs, and it is
-      // kept as it is.
-      const copy = kind === 'prompts' ? supersededCopyOf(target, definition.content) : undefined;
-      if (copy !== undefined) {
-        beforeReplace?.(target);
-        // The replacement keeps every byte it finds. The file that was
-        // classified is moved aside — atomically, and it stays on the disk —
-        // the packaged bytes are published at the name, and only then is the
-        // file that was moved aside judged: unchanged means it was the copy
-        // of a release and it goes; changed means somebody wrote their own
-        // definition in the meantime, and it is put back.
-        if (replaceCopy(target, definition.content, copy, { beforePublish, publish })) {
-          upgraded.push(target);
-          continue;
-        }
-      }
       kept.push(target);
     }
   }
-  return { written, kept, upgraded };
-}
-
-/**
- * The shipped copy a file is — or nothing, when it is not one.
- *
- * Two things make a file a copy: the bytes are the ones a previous release
- * wrote (the table of `superseded.ts`), and the file is named after the
- * definition those bytes declared. A file that cannot be read is not a copy
- * of a built-in definition — it is a file nobody can vouch for, and it is
- * kept. The bytes that were read are returned with the answer: they are what
- * the replacement is conditional on.
- */
-function supersededCopyOf(target: string, packaged: string): { content: string } | undefined {
-  let content: string;
-  try {
-    content = readFileSync(target, 'utf-8');
-  } catch {
-    return undefined;
-  }
-  // A file that is already the packaged bytes is up to date: there is nothing
-  // to replace, and it is kept as it is.
-  if (content === packaged) return undefined;
-  return supersededPromptOf(target, content) === undefined ? undefined : { content };
-}
-
-/**
- * Replace the copy of a release with the packaged bytes, and keep every byte.
- *
- * The sequence is built so that no write of another process can be lost:
- *
- * 1. the file that was classified as a copy is **moved** aside, under a
- *    temporary name of its own. The move is a `link` and an `unlink`, so the
- *    bytes are at the temporary name and then at the target — never gone;
- * 2. the packaged bytes are published at the target, exclusively: a writer
- *    that put their file there in the meantime keeps it, and the answer is
- *    that nothing was upgraded;
- * 3. the file that was moved aside is judged: unchanged means it was the copy
- *    of a release, and it is deleted; changed means a writer reached the file
- *    after it was classified, and it is **put back** at the target.
- *
- * The window that remains is the one in which a writer writes and the swap
- * puts the old file back over the new one — a write that the writer also
- * loses its own `rename` to. There is no sequence of `rename` calls on a file
- * without a compare-and-swap that closes that, and the alternative — never
- * upgrading a copy — does not serve the install the copy belongs to. What the
- * sequence does guarantee, and a bare `rename` over the target does not, is
- * that the bytes that were classified are never destroyed: they are moved,
- * and they are deleted only when they are the ones that were read.
- *
- * @returns whether the packaged definition is now the file at the target
- */
-function replaceCopy(
-  target: string,
-  packaged: string,
-  copy: { content: string },
-  seams: MaterializeOptions = {},
-): boolean {
-  const { beforePublish, publish } = seams;
-  const aside = path.join(path.dirname(target), `.${path.basename(target)}.${randomUUID()}.copy`);
-  // The move is a link and an unlink: the bytes are at two names for a moment,
-  // and at one of them after. A failure leaves the file where it was.
-  try {
-    linkSync(target, aside);
-  } catch {
-    return false;
-  }
-  try {
-    unlinkSync(target);
-  } catch (error) {
-    rmSync(aside, { force: true });
-    throw error;
-  }
-  // From here the name is free, and the only copy of the bytes is the one that
-  // was moved aside. A failure of the publish, of the read or of the restore
-  // must not leave that file under a name nobody knows: it is put back at the
-  // target before the error leaves, and only then is the temporary name gone.
-  try {
-    // The name is free: another writer may take it from here, and the publish
-    // below is exclusive because of that.
-    beforePublish?.(target);
-    const published =
-      publish === undefined
-        ? publishDefinition(target, packaged, false)
-        : publish(target, packaged);
-    const asideBytes = readFileSync(aside, 'utf-8');
-    const unchanged = asideBytes === copy.content;
-
-    if (published && unchanged) {
-      // The copy of a release, and nothing else was written: it is replaced.
-      rmSync(aside, { force: true });
-      return true;
-    }
-
-    if (!published) {
-      // Another writer took the name while the copy was aside. Their file is
-      // the newer one and it is not touched — the removal below is of the
-      // temporary name the command made, never of the file at the target.
-      rmSync(aside, { force: true });
-      return false;
-    }
-
-    // The writer reached the copy itself, after it was classified: the bytes
-    // that were read are put back, over the packaged ones the command just
-    // published. This is the window a bare `rename` had, and it is the only
-    // one that is left.
-    publishDefinition(target, asideBytes, true);
-    rmSync(aside, { force: true });
-    return false;
-  } catch (error) {
-    // The bytes that were read are put back, unless another writer owns the
-    // name now — the file that is there is theirs, and the temporary copy is
-    // removed only when it is not the last one there is.
-    try {
-      if (!existsSync(target)) linkSync(aside, target);
-      rmSync(aside, { force: true });
-    } catch {
-      // The temporary name holds the only copy and could not be moved back: it
-      // is left on the disk and named, because a file nobody can find is worse
-      // than a file with an odd name.
-      throw new Error(
-        `The copy of ${target} could not be replaced and could not be put back — its bytes are at ${aside}`,
-        { cause: error },
-      );
-    }
-    throw error;
-  }
+  return { written, kept };
 }
 
 /**

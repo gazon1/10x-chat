@@ -122,8 +122,9 @@ function inspectionOrExit(projectConfig?: boolean): ReviewCatalogInspection {
  *
  * They are not a problem of the catalog — the packaged definition runs in
  * their place — but the reader sees those files in the directory, and a file
- * that is not the one that runs has to be named. `review init` replaces the
- * ones nobody edited, and a copy the user edited is theirs to migrate.
+ * that is not the one that runs has to be named. The `reset` of that id
+ * replaces the one nobody edited, and a copy the user edited is theirs to
+ * migrate.
  */
 function describeSuperseded(catalog: ReviewCatalog): string[] {
   const copies = catalog.superseded ?? [];
@@ -137,7 +138,7 @@ function describeSuperseded(catalog: ReviewCatalog): string[] {
     );
   }
   lines.push(
-    'Run `10x-chat review init` to bring the copies nobody edited up to date. A copy you edited is kept: rewrite it as the current format (see docs/review-custom-pipelines.md).',
+    'Run `10x-chat review prompts reset <id>` to bring a copy up to date. A copy you edited is kept: rewrite it as the current format (see docs/review-custom-pipelines.md).',
   );
   return lines;
 }
@@ -447,13 +448,14 @@ export function createReviewInitCommand(): Command {
       try {
         const result = materializeBuiltinDefinitions();
         for (const file of result.written) console.log(`Wrote ${file}`);
-        for (const file of result.upgraded) console.log(`Upgraded ${file}`);
         console.log(
-          `Materialized ${result.written.length} definition(s); ${result.kept.length} were already there and were left alone` +
-            (result.upgraded.length > 0
-              ? `; ${result.upgraded.length} were an untouched copy of an older built-in definition and were brought up to date.`
-              : '.'),
+          `Materialized ${result.written.length} definition(s); ${result.kept.length} were already there and were left alone`,
         );
+        // The copies of a built-in definition of an older format are files that
+        // are there: the command never replaces a file it finds, and the
+        // packaged definition runs in their place. They are named, and the
+        // reset of the id is the way to bring one up to date.
+        for (const line of describeSuperseded(inspectionOrExit().catalog)) console.log(line);
       } catch (error) {
         console.error(
           chalk.red(`Error: ${error instanceof Error ? error.message : String(error)}`),

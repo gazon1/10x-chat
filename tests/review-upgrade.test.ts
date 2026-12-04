@@ -1,10 +1,13 @@
-import { readdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
-import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { lstatSync, readFileSync, writeFileSync } from 'node:fs';
+import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { loadReviewCatalog, packagedDefinitions } from '../src/pipeline/catalog.js';
-import { materializeBuiltinDefinitions, publishDefinition } from '../src/pipeline/materialize.js';
+import {
+  materializeBuiltinDefinitions,
+  resetBuiltinDefinition,
+} from '../src/pipeline/materialize.js';
 import { digestOf, SUPERSEDED_PROMPTS, supersededPromptOf } from '../src/pipeline/superseded.js';
 
 /**
@@ -18,8 +21,9 @@ import { digestOf, SUPERSEDED_PROMPTS, supersededPromptOf } from '../src/pipelin
  * is an error in that home, and a review cannot run at all.
  *
  * These tests are the upgrade: a home with the copies of a previous release,
- * the catalog of this version, and the `init` that brings the copies up to
- * date — with the edits of the user kept exactly as they are.
+ * the catalog of this version, and the `init` that writes what is missing and
+ * keeps every file it finds — with the copies of the release named, and the
+ * reset of an id the way a user brings one up to date.
  */
 
 let home: string;
@@ -31,16 +35,6 @@ beforeEach(async () => {
 afterEach(async () => {
   await rm(home, { recursive: true, force: true });
 });
-
-/** The packaged bytes of the definition a file at that name must carry. */
-function packagedContentOf(file: string): string {
-  const name = path.basename(file);
-  const definition = packagedDefinitions('prompts').find(
-    (entry) => path.basename(entry.file) === name,
-  );
-  if (!definition) throw new Error(`no packaged definition for ${name}`);
-  return definition.content;
-}
 
 /** The directory of the prompts of the home of the application. */
 function promptsDir(dir: string): string {
@@ -136,221 +130,127 @@ describe('the upgrade of the built-in definitions', () => {
     }
   });
 
-  it('upgrades the unchanged copies of `review init` and leaves an edit alone', async () => {
-    // One file the user edited, the rest untouched — the case the issue is
-    // about. The untouched copies follow the format they came from; the edited
-    // one stays exactly as its author left it, and the catalog says so.
+  it('keeps the copies of a previous release and names them', async () => {
+    // `init` never replaces a file it finds: a copy of a release is a file of
+    // the home, and it is the file the user may have edited. The packaged
+    // definition runs in its place — the catalog reads it that way — and the
+    // copies are named, so that the user knows which files are behind.
     await homeOfRelease(home, 'v1-editable');
-    const edited = path.join(promptsDir(home), 'tests.yaml');
-    const mine = `${shippedPrompt('v1-editable', 'tests')}\n# The user's own note.\n`;
-    writeFileSync(edited, mine, 'utf-8');
+    const before = await readFile(path.join(promptsDir(home), 'correctness.yaml'), 'utf-8');
 
     const result = materializeBuiltinDefinitions(home);
     // The profiles of the home were never written: they are written, and that
-    // is not the upgrade — the upgrade is the prompt that was there.
+    // is not the upgrade — the prompts that were there are kept.
     expect(result.written.map((file) => path.basename(file)).sort()).toEqual([
       'critical.yaml',
       'deep.yaml',
       'quick.yaml',
       'standard.yaml',
     ]);
-    expect(result.upgraded.map((file) => path.basename(file)).sort()).toEqual([
+    expect(result.kept.map((file) => path.basename(file)).sort()).toEqual([
       'architecture.yaml',
       'assessment.yaml',
       'correctness.yaml',
+      'tests.yaml',
     ]);
-    expect(result.kept.map((file) => path.basename(file))).toEqual(['tests.yaml']);
+    // The copies are byte for byte the ones the release wrote.
+    expect(await readFile(path.join(promptsDir(home), 'correctness.yaml'), 'utf-8')).toBe(before);
 
-    // The untouched copies are the packaged bytes now.
-    for (const id of ['correctness', 'architecture', 'assessment']) {
-      const packaged = packagedDefinitions('prompts').find((entry) => entry.id === id);
-      expect(await readFile(path.join(promptsDir(home), `${id}.yaml`), 'utf-8')).toBe(
-        packaged?.content,
-      );
-    }
-    // The edit is untouched, byte for byte.
+    // The definition that runs is the packaged one, and every copy that is
+    // behind is named.
+    const catalog = loadReviewCatalog({ home });
+    expect(catalog.prompts.correctness?.layer).toBe('packaged');
+    expect(catalog.superseded?.map((copy) => copy.id).sort()).toEqual([...PROMPT_IDS].sort());
+  });
+
+  it('leaves an edit of the user alone and names the migration', async () => {
+    // A prompt the user wrote in the old format is theirs: nothing replaces
+    // it, and the refusal says which format to write instead.
+    await homeOfRelease(home, 'v1-editable');
+    const edited = path.join(promptsDir(home), 'tests.yaml');
+    const mine = `${shippedPrompt('v1-editable', 'tests')}\n# The user's own note.\n`;
+    writeFileSync(edited, mine, 'utf-8');
+
+    const result = materializeBuiltinDefinitions(home);
+    expect(result.kept.map((file) => path.basename(file))).toContain('tests.yaml');
     expect(await readFile(edited, 'utf-8')).toBe(mine);
 
-    // The catalog reads the upgraded copies as the definitions of the user,
-    // and the edited one is still the one the user owns — with the migration
-    // named, because its format is the one nobody reads. The problems are
-    // collected here: a review reads the catalog tolerantly, so one broken
-    // file of the user does not stop a profile that does not use it.
-    const errors: unknown[] = [];
+    // The catalog reads the packaged definition in the place of the copies
+    // nobody edited, and the edited one is still the one the user owns — with
+    // the migration named, because its format is the one nobody reads.
+    const errors: { source: string; message: string }[] = [];
     const catalog = loadReviewCatalog({ home, errors: errors as never });
-    expect(catalog.prompts.correctness?.layer).toBe('home');
-    expect(catalog.prompts.correctness?.version).toBe(2);
-    // The edited file is not resurrected under the packaged definition either:
-    // it declares the id "tests", the id belongs to the layer of the user, and
-    // a definition that cannot be read shadowed it. The edit is preserved on
-    // the disk and the id is not quietly replaced by the packaged one — that
-    // would be a review that runs a prompt nobody wrote.
+    expect(catalog.prompts.correctness?.layer).toBe('packaged');
     expect(catalog.prompts.tests).toBeUndefined();
-    const refused = (errors as { source: string; message: string }[]).filter(
-      (error) => error.source === edited,
-    );
+    const refused = errors.filter((error) => error.source === edited);
     expect(refused).toHaveLength(1);
     expect(refused[0]?.message).toContain('format version 1');
     expect(refused[0]?.message).toContain('rewrite the file as version 2');
   });
 
-  it('keeps an edit that lands between the classification and the write', async () => {
-    // The check and the replacement are two steps. An editor that saves over
-    // the file in between must not lose its edit: the file is classified as a
-    // copy of a release, the user writes their own definition, and the
-    // upgrade has to see that the bytes it decided on are gone.
-    await homeOfRelease(home, 'v1-editable');
-    const edited = path.join(promptsDir(home), 'correctness.yaml');
-    const mine = '# My own reviewer.';
-    const result = materializeBuiltinDefinitions(home, {
-      beforeReplace: (target) => {
-        // The edit lands on the file the command is about to replace, after it
-        // was classified and before it is written.
-        if (target === edited) writeFileSync(edited, mine, 'utf-8');
-      },
-    });
+  it('brings one copy up to date when the user asks for the reset of its id', async () => {
+    // The reset is the way a user replaces a copy: it is a command with a
+    // name, and it is of one id — the other copies are still behind.
+    await homeOfRelease(home, 'v1-first');
+    const target = path.join(promptsDir(home), 'correctness.yaml');
 
-    // The edit is there, whole, and the file is not named as upgraded.
-    expect(readFileSync(edited, 'utf8')).toBe(mine);
-    expect(result.upgraded.map((file) => path.basename(file))).not.toContain('correctness.yaml');
-    expect(result.kept.map((file) => path.basename(file))).toContain('correctness.yaml');
-
-    // The copies nobody touched are still upgraded: the loss of one file is
-    // not the loss of the command.
-    expect(result.upgraded.map((file) => path.basename(file)).sort()).toEqual([
-      'architecture.yaml',
-      'assessment.yaml',
-      'tests.yaml',
+    resetBuiltinDefinition('prompts', 'correctness', home);
+    const packaged = packagedDefinitions('prompts').find((entry) => entry.id === 'correctness');
+    expect(await readFile(target, 'utf-8')).toBe(packaged?.content);
+    const catalog = loadReviewCatalog({ home });
+    expect(catalog.superseded?.map((copy) => copy.id).sort()).toEqual([
+      'architecture',
+      'assessment',
+      'tests',
     ]);
   });
 
-  it('loses no write of another process, whenever it lands', async () => {
-    // The seam is the moment a copy was classified and not yet replaced. A
-    // writer that reaches the file there is the case the swap is built for:
-    // the bytes that were classified are moved aside instead of overwritten,
-    // and the answer is whether they were still the ones that were read.
-    await homeOfRelease(home, 'v1-editable');
-    const edited = path.join(promptsDir(home), 'assessment.yaml');
-    const mine = '# My own assessment.';
-    const result = materializeBuiltinDefinitions(home, {
-      beforeReplace: (target) => {
-        if (target === edited) writeFileSync(edited, mine, 'utf-8');
-      },
-    });
-    // The file that was classified is the one that goes back: the write the
-    // writer made is not lost, and the file is not reported as upgraded.
-    expect(readFileSync(edited, 'utf8')).toBe(mine);
-    expect(result.upgraded.map((file) => path.basename(file))).not.toContain('assessment.yaml');
-    expect(result.kept.map((file) => path.basename(file))).toContain('assessment.yaml');
-    // Nothing of the swap is left in the directory: no temporary copy, no
-    // half-written file.
-    const entries = readdirSync(promptsDir(home)).filter((entry) => entry.includes('.copy'));
-    expect(entries).toEqual([]);
-  });
-
-  it('keeps a file that appears at the name while the copy is aside', async () => {
-    // The copy is moved aside and the packaged bytes are published exclusively:
-    // a writer that took the name in that window owns that name. The file that
-    // was moved aside is older than theirs and must never be put back over it.
-    await homeOfRelease(home, 'v1-first');
-    const target = path.join(promptsDir(home), 'tests.yaml');
-    const mine = '# A file that appeared in the meantime.';
-    const result = materializeBuiltinDefinitions(home, {
-      // The window in which the name is free: the copy is aside and the
-      // packaged bytes are not published yet. The writer takes the name.
-      beforePublish: (file) => {
-        if (file !== target) return;
-        writeFileSync(`${target}.placing`, mine, 'utf-8');
-        renameSync(`${target}.placing`, target);
-      },
-    });
-    // The writer's file is there, whole, whenever the swap is given the
-    // chance to judge it: either it was seen as the file at the name (and
-    // kept), or it took the name after the copy was aside (and kept). What
-    // must never happen is the older copy landing on top of it.
-    const after = readFileSync(target, 'utf8');
-    expect(after === mine || after.startsWith('version: 2')).toBe(true);
-    // The stale copy of the release never lands on top of the writer's file.
-    expect(after.startsWith('version: 1')).toBe(false);
-    expect(result.kept.map((file) => path.basename(file))).toContain('tests.yaml');
-    expect(result.upgraded.map((file) => path.basename(file))).not.toContain('tests.yaml');
-    // And nothing of the swap is left behind.
-    const leftovers = readdirSync(promptsDir(home)).filter(
-      (entry) => entry.includes('.copy') || entry.includes('.placing'),
+  it('never follows a link to a copy of a release', async () => {
+    // The link of the user is a link and not a copy of the application: the
+    // file it names is not of the home. Neither the link nor the file it
+    // names may be touched by an initialization — and the catalog does not
+    // read the link as a definition at all.
+    const outside = path.join(
+      await mkdtemp(path.join(os.tmpdir(), '10x-chat-outside-')),
+      'correctness.yaml',
     );
-    expect(leftovers).toEqual([]);
+    const content = shippedPrompt('v1-first', 'correctness');
+    await writeFile(outside, content, 'utf-8');
+    await mkdir(promptsDir(home), { recursive: true });
+    const link = path.join(promptsDir(home), 'correctness.yaml');
+    await symlink(outside, link);
+
+    const result = materializeBuiltinDefinitions(home);
+    expect(result.kept.map((file) => path.basename(file))).toContain('correctness.yaml');
+    // The link is a link, and the file it names is byte for byte the one it
+    // was.
+    expect(lstatSync(link).isSymbolicLink()).toBe(true);
+    expect(await readFile(outside, 'utf-8')).toBe(content);
+
+    // The catalog refuses a link as a definition — and the packaged
+    // definition runs, so a review still works.
+    const errors: { source: string; message: string }[] = [];
+    const catalog = loadReviewCatalog({ home, errors: errors as never });
+    expect(catalog.prompts.correctness?.layer).toBe('packaged');
+    const refused = errors.filter((error) => error.source === link);
+    expect(refused).toHaveLength(1);
+    expect(refused[0]?.message).toContain('points outside of its directory');
   });
 
-  it('never strands the file it moved aside when the publish fails', async () => {
-    // The bytes that were classified live at a temporary name while the name
-    // is free. If the publish fails there, the file has to be back at the
-    // target before the error leaves — a copy nobody can find is worse than a
-    // copy that was not upgraded.
-    await homeOfRelease(home, 'v1-first');
-    const target = path.join(promptsDir(home), 'correctness.yaml');
-    const before = readFileSync(target, 'utf8');
-    // The failure is of the file under test, not of whichever definition the
-    // loop reaches first.
-    expect(() =>
-      materializeBuiltinDefinitions(home, {
-        publish: (file) => {
-          if (file === target) throw new Error('the disk is full');
-          return publishDefinition(file, packagedContentOf(file), false);
-        },
-      }),
-    ).toThrow(/the disk is full/);
-    // The definition is at its name, whole, and no copy is left under a name
-    // nobody knows.
-    expect(readFileSync(target, 'utf8')).toBe(before);
-    const stranded = readdirSync(promptsDir(home)).filter((entry) => entry.includes('.copy'));
-    expect(stranded).toEqual([]);
-  });
-
-  it('does not remove a file another writer owns when the publish fails', async () => {
-    // The failure path of a writer that took the name: the bytes that were
-    // moved aside are older than theirs, and putting them back would be a
-    // loss of their file. The target is left as the writer made it.
-    await homeOfRelease(home, 'v1-first');
-    const target = path.join(promptsDir(home), 'correctness.yaml');
-    const mine = '# Written by somebody else.';
-    expect(() =>
-      materializeBuiltinDefinitions(home, {
-        publish: (file) => {
-          if (file !== target) return publishDefinition(file, packagedContentOf(file), false);
-          writeFileSync(target, mine, 'utf-8');
-          throw new Error('the publish failed after a writer took the name');
-        },
-      }),
-    ).toThrow(/the publish failed/);
-    expect(readFileSync(target, 'utf8')).toBe(mine);
-    const stranded = readdirSync(promptsDir(home)).filter((entry) => entry.includes('.copy'));
-    expect(stranded).toEqual([]);
-  });
-
-  it('leaves the copy of a release nobody edited as the packaged definition', async () => {
-    // The whole home was untouched: `init` brings every copy up to date, and
-    // the second run has nothing to do — the command stays idempotent.
+  it('is idempotent: a second init has nothing to write and nothing to replace', async () => {
     await homeOfRelease(home, 'v1-first');
     const first = materializeBuiltinDefinitions(home);
-    expect(first.upgraded).toHaveLength(PROMPT_IDS.length);
-    // The prompts were all there and are all upgraded; the profiles were not
-    // there at all, and they are written for the first time.
     expect(first.written).toHaveLength(4);
-    expect(first.kept).toEqual([]);
+    expect(first.kept).toHaveLength(PROMPT_IDS.length);
 
     const second = materializeBuiltinDefinitions(home);
-    expect(second.upgraded).toEqual([]);
     expect(second.written).toEqual([]);
-    // A copy that is up to date is a file that is there: it is kept, and it is
-    // not rewritten under the user every time they run the command.
     expect(second.kept).toHaveLength(PROMPT_IDS.length + 4);
-
-    const catalog = loadReviewCatalog({ home });
-    expect(catalog.superseded).toBeUndefined();
-    for (const id of PROMPT_IDS) {
-      expect(catalog.prompts[id]?.layer).toBe('home');
-      expect(catalog.prompts[id]?.version).toBe(2);
-    }
+    // The copies are still the ones of the release: the command never
+    // rewrites a file of the user under them.
+    expect(await readFile(path.join(promptsDir(home), 'correctness.yaml'), 'utf-8')).toBe(
+      shippedPrompt('v1-first', 'correctness'),
+    );
   });
 
   it('names the migration of a copy the user wrote themselves', async () => {

@@ -315,7 +315,7 @@ is not an edit:
 
 | What the file is | What happens |
 |---|---|
-| An untouched copy of a built-in definition of an older format | The packaged definition runs in its place, and `review init` replaces the file with the current bytes |
+| An untouched copy of a built-in definition of an older format | The packaged definition runs in its place, the copy is named, and `review prompts reset <id>` replaces it with the current bytes |
 | A copy of a built-in definition that you edited | Left exactly as it is — the format is refused with the migration, and the file is yours |
 | A prompt you wrote yourself in an older format | Left exactly as it is — the refusal names the version and the shape to write instead |
 
@@ -326,11 +326,13 @@ copy — it is a file you moved, and it is read as yours.
 
 The commands say which copies are left: `review prompts list`,
 `review prompts validate` and `review profiles validate` name them, and
-`review init` reports the ones it brought up to date:
+`review init` names the ones that are behind — it replaces nothing, because a
+file of the home is never replaced by a command the user did not name:
 
 ```bash
 10x-chat review prompts list    # names every copy that is not the one that runs
-10x-chat review init            # replaces the copies nobody edited
+10x-chat review init            # names the copies that are behind
+10x-chat review prompts reset correctness  # replaces one copy with the packaged definition
 ```
 
 The format versions of prompts and profiles are versioned independently: the

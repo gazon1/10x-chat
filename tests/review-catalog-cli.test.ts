@@ -346,6 +346,32 @@ describe('the lifecycle of the editable definitions', () => {
     expect(profile).toContain('id: standard');
   });
 
+  it('names the copies of an older format and points at the reset', async () => {
+    // A home that holds the copies of a release: `init` keeps every file it
+    // finds, the packaged definition runs in the place of the copies, and the
+    // user is told which files are behind and how to bring one up to date.
+    const v1 = await readFile(
+      path.join(
+        import.meta.dirname,
+        'fixtures',
+        'released-prompts',
+        'v1-first',
+        'correctness.yaml',
+      ),
+      'utf-8',
+    );
+    await writeDefinition('prompts', 'correctness.yaml', v1);
+
+    const { output, code } = await run(['init']);
+    expect(code).toBe(0);
+    expect(output).toContain('correctness');
+    expect(output).toContain('review prompts reset');
+    // The copy is kept: the file of the home is never replaced by the command.
+    expect(await readFile(path.join(home, 'review', 'prompts', 'correctness.yaml'), 'utf-8')).toBe(
+      v1,
+    );
+  });
+
   it('never overwrites an edit when it is initialized again', async () => {
     await run(['init']);
     const file = path.join(home, 'review', 'prompts', 'correctness.yaml');

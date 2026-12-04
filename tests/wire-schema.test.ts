@@ -1,3 +1,4 @@
+import Ajv2020 from 'ajv/dist/2020.js';
 import { describe, expect, it } from 'vitest';
 import { z } from 'zod';
 import {
@@ -23,106 +24,29 @@ import {
  * parser; it proves nothing about the answer ever reaching it.
  *
  * These tests read the emitted JSON Schema and judge a document with it, and
- * then hand the same document to the parser. The reader below is a validator of
- * the keywords these schemas use — `type`, `properties`, `required`,
- * `additionalProperties`, `items`, `enum`, `minLength`, `pattern` and the two
- * bounds — and not the validator of the backend: they establish that the
- * contract this application emits admits a partly readable answer, not that
- * every JSON Schema implementation would read it the same way. A keyword the
- * reader does not know is an error, so it can never pass a schema it did not
- * understand.
+ * then hand the same document to the parser. The judge is Ajv — the schema of
+ * the request is a document of the standard, and this repository does not
+ * write a second reader of the standard. Ajv reads draft 2020-12, which is
+ * the target the contract emits, and it refuses a keyword it does not know: a
+ * schema it did not understand never passes.
+ *
+ * The schema is the **envelope**: it says the shape of the answer and nothing
+ * about the correctness of an entry. The entries are read by the parser, one
+ * by one, with the strict schemas of the contract — a finding the envelope
+ * admits may be a finding the parser refuses.
  */
+const ajv = new Ajv2020({ allErrors: true });
 
 /**
- * A validator for the subset of JSON Schema the stage schemas are written in.
+ * Judge a document with the emitted schema — the errors it found, or none.
  *
- * It is not a general validator, and it should not become one: it reads the
- * keywords the emitted schemas use, and a keyword it does not know is an
- * error rather than a silent pass — a validator that ignored `items` would
- * "accept" every answer and prove nothing.
+ * The errors name the place they are at, so a test can say which entry of the
+ * answer the schema refused.
  */
-type Schema = Record<string, unknown>;
-
-const KNOWN = new Set([
-  '$schema',
-  'type',
-  'properties',
-  'required',
-  'additionalProperties',
-  'items',
-  'enum',
-  'minLength',
-  'exclusiveMinimum',
-  'maximum',
-  'pattern',
-]);
-
-function validate(schema: Schema, value: unknown, at = '(root)'): string[] {
-  for (const keyword of Object.keys(schema)) {
-    if (!KNOWN.has(keyword)) throw new Error(`the validator does not know "${keyword}" at ${at}`);
-  }
-  // The empty schema accepts every value — that is how an open entry is
-  // written, and it is the case the whole test rests on.
-  if (Object.keys(schema).length === 0) return [];
-  const errors: string[] = [];
-
-  if (schema.type !== undefined) {
-    const ok =
-      (schema.type === 'object' &&
-        value !== null &&
-        typeof value === 'object' &&
-        !Array.isArray(value)) ||
-      (schema.type === 'array' && Array.isArray(value)) ||
-      (schema.type === 'string' && typeof value === 'string') ||
-      (schema.type === 'number' && typeof value === 'number') ||
-      (schema.type === 'boolean' && typeof value === 'boolean');
-    if (!ok) return [`${at}: must be ${String(schema.type)}`];
-  }
-
-  if (Array.isArray(schema.enum) && !schema.enum.some((option) => option === value)) {
-    errors.push(`${at}: is not one of ${schema.enum.join('|')}`);
-  }
-  if (typeof schema.minLength === 'number' && typeof value === 'string') {
-    if (value.length < schema.minLength) errors.push(`${at}: is shorter than ${schema.minLength}`);
-  }
-  if (typeof schema.exclusiveMinimum === 'number' && typeof value === 'number') {
-    if (!(value > schema.exclusiveMinimum)) {
-      errors.push(`${at}: is not greater than ${schema.exclusiveMinimum}`);
-    }
-  }
-  if (typeof schema.maximum === 'number' && typeof value === 'number') {
-    if (!(value <= schema.maximum)) errors.push(`${at}: is greater than ${schema.maximum}`);
-  }
-  if (typeof schema.pattern === 'string' && typeof value === 'string') {
-    if (!new RegExp(schema.pattern, 'u').test(value))
-      errors.push(`${at}: does not match the pattern`);
-  }
-
-  if (Array.isArray(value) && schema.items !== undefined) {
-    value.forEach((entry, index) => {
-      errors.push(...validate(schema.items as Schema, entry, `${at}[${index}]`));
-    });
-  }
-
-  if (value !== null && typeof value === 'object' && !Array.isArray(value)) {
-    const record = value as Record<string, unknown>;
-    const properties = (schema.properties ?? {}) as Record<string, Schema>;
-    for (const key of (schema.required ?? []) as string[]) {
-      if (!Object.hasOwn(record, key)) errors.push(`${at}: has no "${key}"`);
-    }
-    for (const [key, entry] of Object.entries(record)) {
-      const property = properties[key];
-      if (property !== undefined) {
-        errors.push(...validate(property, entry, `${at}.${key}`));
-        continue;
-      }
-      if (schema.additionalProperties === false) {
-        errors.push(`${at}: carries a key it does not have: ${key}`);
-      }
-    }
-  }
-
-  return errors;
+function validate(schema: Record<string, unknown>, value: unknown): string[] {
+  const judge = ajv.compile(schema);
+  if (judge(value)) return [];
+  return (judge.errors ?? []).map((error) => `${error.instancePath} ${error.message ?? ''}`);
 }
 
 /** A finding the model wrote well. */
@@ -171,7 +95,7 @@ describe('the schema the backend validates', () => {
     };
     const refused = validate(toJsonSchema(pinned), answer);
     expect(refused.length).toBeGreaterThan(0);
-    expect(refused.join(' ')).toContain('findings[1]');
+    expect(refused.join(' ')).toContain('/findings/1');
     // The schema of the request itself admits the same answer.
     expect(validate(toJsonSchema(ReviewerOutputSchema), answer)).toEqual([]);
   });
