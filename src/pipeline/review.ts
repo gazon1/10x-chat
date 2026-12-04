@@ -21,16 +21,18 @@ import {
   normalizeRepoPath,
   revisionEntry,
 } from './context.js';
+import { dedupeDecisions, dedupeFindings } from './findings.js';
+// The structured side of the review: a value a schema-driven request was
+// validated by, and the plan it carries. The tolerant parsers of a
+// hand-written answer are not reachable through this import.
 import {
-  dedupeDecisions,
-  dedupeFindings,
   groundRequirements,
-  parseAssessmentFromValue,
-  parseReviewerDecisionsFromValue,
-  parseReviewerFindingsFromValue,
-  parseVerdictsFromValue,
+  parseStructuredAssessment,
+  parseStructuredDecisions,
+  parseStructuredFindings,
+  parseStructuredVerdicts,
   reconcilePlan,
-} from './findings.js';
+} from './parsing/structured.js';
 import { DEFAULT_REVIEW_PROFILE, gateOf, resolveCatalogProfile } from './profiles.js';
 import { composeStagePrompt, contextBlock, requirementsBlock } from './prompts.js';
 import { renderReviewReport, verdictOf } from './report.js';
@@ -921,7 +923,7 @@ async function verifyCandidates(options: {
     material.push(prepared.material);
   }
 
-  type ParsedVerdict = ReturnType<typeof parseVerdictsFromValue>['verdicts'][number];
+  type ParsedVerdict = ReturnType<typeof parseStructuredVerdicts>['verdicts'][number];
   const resolveFinding = (
     finding: Finding,
     verdict: ParsedVerdict | undefined,
@@ -1162,7 +1164,7 @@ async function verifyCandidates(options: {
       ),
     };
   }
-  const parsed = parseVerdictsFromValue(structured);
+  const parsed = parseStructuredVerdicts(structured);
   // Two verdicts for one finding that contradict each other settle nothing:
   // the order of the answer must not decide the state of a finding.
   const verdicts = new Map<string, (typeof parsed.verdicts)[number]>();
@@ -1439,8 +1441,8 @@ async function runReviewerStage(
   }
   // Structured output comes from the upstream schema-validated envelope.
   // Do not scrape JSON from free-form text for structured stages.
-  const parsed = parseReviewerFindingsFromValue(structured, role);
-  const parsedDecisions = parseReviewerDecisionsFromValue(structured, role);
+  const parsed = parseStructuredFindings(structured, role);
+  const parsedDecisions = parseStructuredDecisions(structured, role);
   const invalidEntries = [...parsed.invalid, ...parsedDecisions.invalid];
   const invalid = invalidEntries.length > 0 ? `, ${invalidEntries.length} invalid` : '';
   return {
@@ -2257,7 +2259,7 @@ async function assessImprovements(options: {
       detail: 'the assessment answered without the validated structured result',
     });
   }
-  const parsed = parseAssessmentFromValue(structured);
+  const parsed = parseStructuredAssessment(structured);
   if (parsed.missing) {
     return timed({
       status: 'failed',
