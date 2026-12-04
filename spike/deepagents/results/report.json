@@ -1,0 +1,743 @@
+{
+  "issue": 155,
+  "generatedAt": "2026-12-04T03:12:42.543Z",
+  "environment": {
+    "node": "v24.22.3",
+    "platform": "linux x64",
+    "os": "Linux 7.2.10-200.fc44.x86_64",
+    "agentAccount": "Usage: agent-account [OPTIONS] COMMAND [ARGS]..."
+  },
+  "packages": {
+    "deepagents": "1.17.1",
+    "@langchain/core": "1.5.2",
+    "@langchain/langgraph": "1.7.7",
+    "@langchain/langgraph-checkpoint": "1.2.3",
+    "@langchain/langgraph-checkpoint-sqlite": "1.1.1",
+    "@langchain/anthropic": "1.6.7",
+    "langchain": "1.6.10"
+  },
+  "model": {
+    "model": "MiniMax-M2.7",
+    "baseURL": "https://api.minimax.io/anthropic",
+    "source": "~/.minimax/config.yaml"
+  },
+  "experiments": {
+    "isolation": {
+      "worktree": "<spike-work>/mx8eroyw/worktree",
+      "checks": [
+        {
+          "name": "subprocess runs as the unprivileged agent",
+          "pass": true,
+          "evidence": "uid=1001"
+        },
+        {
+          "name": "subprocess holds only the agent groups",
+          "pass": true,
+          "evidence": "groups=1001 963"
+        },
+        {
+          "name": "no credential of the host is in the environment of the agent",
+          "pass": true,
+          "evidence": "leaked=none"
+        },
+        {
+          "name": "the agent cannot read a secret of the developer",
+          "pass": true,
+          "evidence": "exit=1"
+        },
+        {
+          "name": "a symlink of the worktree does not open the secrets of the developer",
+          "pass": true,
+          "evidence": "exit=1"
+        },
+        {
+          "name": "the backend refuses a path outside the sandbox",
+          "pass": true,
+          "evidence": "path escapes the sandbox: /../../etc/passwd"
+        },
+        {
+          "name": "a descendant of the agent runs under the agent uid",
+          "pass": true,
+          "evidence": "pid=1175970 uid=1001"
+        },
+        {
+          "name": "a command that exceeds the bound is killed",
+          "pass": true,
+          "evidence": "exit=null truncated=true"
+        },
+        {
+          "name": "no descendant survives the bound",
+          "pass": true,
+          "evidence": "leftover=none"
+        }
+      ],
+      "pass": true
+    },
+    "turn": {
+      "worktree": "<spike-work>/mx8es1h9/worktree",
+      "threadId": "turn-1796353981568",
+      "model": "MiniMax-M2.7",
+      "durationMs": 16994,
+      "toolCalls": [
+        "execute",
+        "read_file",
+        "read_file",
+        "execute",
+        "read_file",
+        "read_file",
+        "execute",
+        "read_file",
+        "read_file",
+        "read_file",
+        "read_file",
+        "execute",
+        "read_file",
+        "read_file",
+        "read_file",
+        "read_file",
+        "execute",
+        "read_file",
+        "read_file",
+        "read_file",
+        "read_file",
+        "execute",
+        "execute",
+        "read_file",
+        "read_file",
+        "read_file",
+        "read_file",
+        "execute",
+        "execute",
+        "read_file",
+        "read_file",
+        "read_file",
+        "read_file",
+        "execute",
+        "edit_file",
+        "execute",
+        "read_file",
+        "read_file",
+        "read_file",
+        "read_file",
+        "execute",
+        "edit_file",
+        "execute",
+        "read_file",
+        "read_file",
+        "read_file",
+        "read_file",
+        "execute",
+        "edit_file",
+        "execute",
+        "execute",
+        "read_file",
+        "read_file",
+        "read_file",
+        "read_file",
+        "execute",
+        "edit_file",
+        "execute",
+        "execute",
+        "read_file",
+        "read_file",
+        "read_file",
+        "read_file",
+        "execute",
+        "edit_file",
+        "execute",
+        "execute",
+        "read_file",
+        "read_file",
+        "read_file",
+        "read_file",
+        "execute",
+        "edit_file",
+        "execute"
+      ],
+      "toolCallCount": 74,
+      "commands": [
+        {
+          "opId": "1e6ef3ab11c058f4",
+          "exitCode": 2,
+          "replayed": false,
+          "command": "ls -la; echo \"---\"; ls scripts 2>/dev/null; echo \"---\"; ls notes 2>/dev/null"
+        },
+        {
+          "opId": "899ca9087c30fc49",
+          "exitCode": 0,
+          "replayed": false,
+          "command": "cat -- '<spike-work>/mx8es1h9/worktree/src/reverse.mjs'"
+        },
+        {
+          "opId": "389c1d5948d46ceb",
+          "exitCode": 0,
+          "replayed": false,
+          "command": "cat -- '<spike-work>/mx8es1h9/worktree/test/reverse.test.mjs'"
+        },
+        {
+          "opId": "848c31ad18500c2a",
+          "exitCode": 0,
+          "replayed": false,
+          "command": "cat -- '<spike-work>/mx8es1h9/worktree/scripts/append-tick.mjs'"
+        },
+        {
+          "opId": "61ab5cfe5a81a517",
+          "exitCode": 0,
+          "replayed": false,
+          "command": "cat -- '<spike-work>/mx8es1h9/worktree/README.md'"
+        },
+        {
+          "opId": "7bcec9896892e218",
+          "exitCode": 0,
+          "replayed": false,
+          "command": "node scripts/append-tick.mjs; echo \"---\"; cat notes/tick.log"
+        },
+        {
+          "opId": "899ca9087c30fc49",
+          "replayed": true,
+          "command": "cat -- '<spike-work>/mx8es1h9/worktree/src/reverse.mjs'"
+        },
+        {
+          "opId": "c54ce7956ed877a0",
+          "exitCode": 0,
+          "replayed": false,
+          "command": "cat > '<spike-work>/mx8es1h9/worktree/src/reverse.mjs'"
+        },
+        {
+          "opId": "de9a5c0b5b41e3dc",
+          "exitCode": 0,
+          "replayed": false,
+          "command": "node --test"
+        },
+        {
+          "opId": "de9a5c0b5b41e3dc",
+          "replayed": true,
+          "command": "node --test"
+        }
+      ],
+      "testExitCode": 0,
+      "testOutput": "TAP version 13\n# Subtest: reverse returns the reversed string\nok 1 - reverse returns the reversed string\n  ---\n  duration_ms: 2.256179\n  type: 'test'\n  ...\n1..1\n# tests 1\n# suites 0\n# pass 1\n# fail 0\n# cancelled 0\n# skipped 0\n# todo 0\n# duration_ms 308.059523\n",
+      "implemented": true,
+      "tickLines": 1
+    },
+    "resume": {
+      "worktree": "<spike-work>/mx8esgi2/worktree",
+      "threadId": "ledger-1796354000789",
+      "ledger": true,
+      "killed": {
+        "code": null,
+        "signal": "SIGKILL",
+        "output": ""
+      },
+      "tickBefore": 1,
+      "tickAfter": 1,
+      "resumed": {
+        "threadId": "ledger-1796354000789",
+        "model": "MiniMax-M2.7",
+        "durationMs": 11669,
+        "toolCalls": [
+          "ls",
+          "ls",
+          "ls",
+          "read_file",
+          "read_file",
+          "read_file",
+          "read_file",
+          "execute",
+          "ls",
+          "ls",
+          "ls",
+          "read_file",
+          "read_file",
+          "read_file",
+          "read_file",
+          "execute",
+          "ls",
+          "ls",
+          "ls",
+          "read_file",
+          "read_file",
+          "read_file",
+          "read_file",
+          "execute",
+          "ls",
+          "ls",
+          "ls",
+          "read_file",
+          "read_file",
+          "read_file",
+          "read_file",
+          "execute",
+          "execute",
+          "ls",
+          "ls",
+          "ls",
+          "read_file",
+          "read_file",
+          "read_file",
+          "read_file",
+          "execute",
+          "execute",
+          "ls",
+          "ls",
+          "ls",
+          "read_file",
+          "read_file",
+          "read_file",
+          "read_file",
+          "execute",
+          "execute",
+          "read_file",
+          "ls",
+          "ls",
+          "ls",
+          "read_file",
+          "read_file",
+          "read_file",
+          "read_file",
+          "execute",
+          "execute",
+          "read_file",
+          "ls",
+          "ls",
+          "ls",
+          "read_file",
+          "read_file",
+          "read_file",
+          "read_file",
+          "execute",
+          "execute",
+          "read_file",
+          "edit_file",
+          "ls",
+          "ls",
+          "ls",
+          "read_file",
+          "read_file",
+          "read_file",
+          "read_file",
+          "execute",
+          "execute",
+          "read_file",
+          "edit_file",
+          "ls",
+          "ls",
+          "ls",
+          "read_file",
+          "read_file",
+          "read_file",
+          "read_file",
+          "execute",
+          "execute",
+          "read_file",
+          "edit_file",
+          "execute",
+          "ls",
+          "ls",
+          "ls",
+          "read_file",
+          "read_file",
+          "read_file",
+          "read_file",
+          "execute",
+          "execute",
+          "read_file",
+          "edit_file",
+          "execute",
+          "ls",
+          "ls",
+          "ls",
+          "read_file",
+          "read_file",
+          "read_file",
+          "read_file",
+          "execute",
+          "execute",
+          "read_file",
+          "edit_file",
+          "execute",
+          "ls",
+          "ls",
+          "ls",
+          "read_file",
+          "read_file",
+          "read_file",
+          "read_file",
+          "execute",
+          "execute",
+          "read_file",
+          "edit_file",
+          "execute"
+        ],
+        "toolCallCount": 132,
+        "commands": [
+          {
+            "opId": "8cef978010183b87",
+            "replayed": true,
+            "command": "cd <spike-work>/mx8esgi2/worktree && node scripts/append-tick.mjs"
+          },
+          {
+            "opId": "b7093fae5073535c",
+            "exitCode": 0,
+            "replayed": false,
+            "command": "cat -- '<spike-work>/mx8esgi2/worktree/notes/tick.log'"
+          },
+          {
+            "opId": "ee0cfd9a2279b256",
+            "replayed": true,
+            "command": "cat -- '<spike-work>/mx8esgi2/worktree/src/reverse.mjs'"
+          },
+          {
+            "opId": "17a3c5d23abb7fb5",
+            "exitCode": 0,
+            "replayed": false,
+            "command": "cat > '<spike-work>/mx8esgi2/worktree/src/reverse.mjs'"
+          },
+          {
+            "opId": "c91a70f9e949f7c8",
+            "exitCode": 0,
+            "replayed": false,
+            "command": "cd <spike-work>/mx8esgi2/worktree && node --test"
+          },
+          {
+            "opId": "de9a5c0b5b41e3dc",
+            "exitCode": 0,
+            "replayed": false,
+            "command": "node --test"
+          }
+        ],
+        "testExitCode": 0,
+        "testOutput": "TAP version 13\n# Subtest: reverse returns the reversed string\nok 1 - reverse returns the reversed string\n  ---\n  duration_ms: 2.679577\n  type: 'test'\n  ...\n1..1\n# tests 1\n# suites 0\n# pass 1\n# fail 0\n# cancelled 0\n# skipped 0\n# todo 0\n# duration_ms 307.288835\n",
+        "implemented": true,
+        "tickLines": 1
+      },
+      "resumedRaw": "test: reverse returns the reversed string\\nok 1 - reverse returns the reversed string\\n  ---\\n  duration_ms: 2.679577\\n  type: 'test'\\n  ...\\n1..1\\n# tests 1\\n# suites 0\\n# pass 1\\n# fail 0\\n# cancelled 0\\n# skipped 0\\n# todo 0\\n# duration_ms 307.288835\\n\",\n  \"implemented\": true,\n  \"tickLines\": 1\n}\n"
+    },
+    "crash": {
+      "worktree": "<spike-work>/mx8et2ym/worktree",
+      "threadId": "n-ledger-1796354029923",
+      "ledger": false,
+      "killed": {
+        "code": null,
+        "signal": "SIGKILL",
+        "output": ""
+      },
+      "tickBefore": 1,
+      "tickAfter": 2,
+      "resumed": {
+        "threadId": "n-ledger-1796354029923",
+        "model": "MiniMax-M2.7",
+        "durationMs": 10113,
+        "toolCalls": [
+          "execute",
+          "read_file",
+          "read_file",
+          "execute",
+          "execute",
+          "read_file",
+          "read_file",
+          "execute",
+          "execute",
+          "read_file",
+          "read_file",
+          "execute",
+          "execute",
+          "read_file",
+          "read_file",
+          "execute",
+          "execute",
+          "execute",
+          "read_file",
+          "read_file",
+          "execute",
+          "execute",
+          "execute",
+          "read_file",
+          "read_file",
+          "execute",
+          "execute",
+          "write_file",
+          "execute",
+          "execute",
+          "read_file",
+          "read_file",
+          "execute",
+          "execute",
+          "write_file",
+          "execute",
+          "execute",
+          "read_file",
+          "read_file",
+          "execute",
+          "execute",
+          "write_file",
+          "execute",
+          "execute",
+          "execute",
+          "read_file",
+          "read_file",
+          "execute",
+          "execute",
+          "write_file",
+          "execute",
+          "execute",
+          "execute",
+          "read_file",
+          "read_file",
+          "execute",
+          "execute",
+          "write_file",
+          "execute",
+          "execute",
+          "execute",
+          "read_file",
+          "read_file",
+          "execute",
+          "execute",
+          "write_file",
+          "execute",
+          "execute"
+        ],
+        "toolCallCount": 68,
+        "commands": [
+          {
+            "opId": "5cbcd476f3ccd9f4",
+            "exitCode": 0,
+            "replayed": false,
+            "command": "cd <spike-work>/mx8et2ym/worktree && node scripts/append-tick.mjs"
+          },
+          {
+            "opId": "ff418e0a6c6dc582",
+            "exitCode": 0,
+            "replayed": false,
+            "command": "cd <spike-work>/mx8et2ym/worktree && cat notes/tick.log"
+          },
+          {
+            "opId": "a602ae32664a9b33",
+            "exitCode": 0,
+            "replayed": false,
+            "command": "cat > '<spike-work>/mx8et2ym/worktree/src/reverse.mjs'"
+          },
+          {
+            "opId": "c9d499c7aa720c1c",
+            "exitCode": 0,
+            "replayed": false,
+            "command": "cd <spike-work>/mx8et2ym/worktree && node --test"
+          },
+          {
+            "opId": "de9a5c0b5b41e3dc",
+            "exitCode": 0,
+            "replayed": false,
+            "command": "node --test"
+          }
+        ],
+        "testExitCode": 0,
+        "testOutput": "TAP version 13\n# Subtest: reverse returns the reversed string\nok 1 - reverse returns the reversed string\n  ---\n  duration_ms: 1.844385\n  type: 'test'\n  ...\n1..1\n# tests 1\n# suites 0\n# pass 1\n# fail 0\n# cancelled 0\n# skipped 0\n# todo 0\n# duration_ms 245.775291\n",
+        "implemented": true,
+        "tickLines": 2
+      },
+      "resumedRaw": "test: reverse returns the reversed string\\nok 1 - reverse returns the reversed string\\n  ---\\n  duration_ms: 1.844385\\n  type: 'test'\\n  ...\\n1..1\\n# tests 1\\n# suites 0\\n# pass 1\\n# fail 0\\n# cancelled 0\\n# skipped 0\\n# todo 0\\n# duration_ms 245.775291\\n\",\n  \"implemented\": true,\n  \"tickLines\": 2\n}\n"
+    },
+    "basesandbox": {
+      "worktree": "<spike-work>/mx8etmxo/worktree",
+      "threadId": "basesandbox-1796354055644",
+      "model": "MiniMax-M2.7",
+      "durationMs": 16367,
+      "toolCalls": [
+        "execute",
+        "execute",
+        "execute",
+        "execute",
+        "execute",
+        "execute",
+        "read_file",
+        "read_file",
+        "read_file",
+        "read_file",
+        "execute",
+        "execute",
+        "read_file",
+        "read_file",
+        "read_file",
+        "read_file",
+        "execute",
+        "execute",
+        "read_file",
+        "read_file",
+        "read_file",
+        "read_file",
+        "write_file",
+        "execute",
+        "execute",
+        "execute",
+        "read_file",
+        "read_file",
+        "read_file",
+        "read_file",
+        "write_file",
+        "execute",
+        "execute",
+        "execute",
+        "read_file",
+        "read_file",
+        "read_file",
+        "read_file",
+        "write_file",
+        "execute",
+        "execute",
+        "execute",
+        "execute",
+        "read_file",
+        "read_file",
+        "read_file",
+        "read_file",
+        "write_file",
+        "execute",
+        "execute",
+        "execute",
+        "execute",
+        "read_file",
+        "read_file",
+        "read_file",
+        "read_file",
+        "write_file",
+        "execute",
+        "execute",
+        "execute",
+        "execute",
+        "read_file",
+        "read_file",
+        "read_file",
+        "read_file",
+        "write_file",
+        "execute",
+        "execute"
+      ],
+      "toolCallCount": 68,
+      "commands": [
+        {
+          "opId": "f6c7730f3bbd5dc5",
+          "exitCode": 0,
+          "replayed": false,
+          "command": "ls -la <spike-work>/mx8etmxo/worktree && ls -R <spike-work>/mx8etmxo/worktree"
+        },
+        {
+          "opId": "96c24262bec7b658",
+          "exitCode": 0,
+          "replayed": false,
+          "command": "cd <spike-work>/mx8etmxo/worktree && node scripts/append-tick.mjs"
+        },
+        {
+          "opId": "0c027e2bacf1cd08",
+          "exitCode": 0,
+          "replayed": false,
+          "command": "if [ ! -f '<spike-work>/mx8etmxo/worktree/scripts/append-tick.mjs' ]; then echo \"Error: File not found\"; exit 1; fi; if [ ! -s '<spike-work>/mx8etmxo/worktree/scripts/append-tick.mjs' ]; then echo \"System reminder: File exists but has empty contents\"; exit 0; fi; awk 'NR >= 1 && NR <= 100 { printf \"%6d\\t%s\\n\", NR, $0 } END { printf \"__DEEPAGENTS_READ_METADATA__\\t%d\\n\", NR }' '<spike-work>/mx8etmxo/worktree/scripts/append-tick.mjs'"
+        },
+        {
+          "opId": "916ec4baa8804864",
+          "exitCode": 0,
+          "replayed": false,
+          "command": "if [ ! -f '<spike-work>/mx8etmxo/worktree/src/reverse.mjs' ]; then echo \"Error: File not found\"; exit 1; fi; if [ ! -s '<spike-work>/mx8etmxo/worktree/src/reverse.mjs' ]; then echo \"System reminder: File exists but has empty contents\"; exit 0; fi; awk 'NR >= 1 && NR <= 100 { printf \"%6d\\t%s\\n\", NR, $0 } END { printf \"__DEEPAGENTS_READ_METADATA__\\t%d\\n\", NR }' '<spike-work>/mx8etmxo/worktree/src/reverse.mjs'"
+        },
+        {
+          "opId": "1b403b1cac02c58a",
+          "exitCode": 0,
+          "replayed": false,
+          "command": "if [ ! -f '<spike-work>/mx8etmxo/worktree/test/reverse.test.mjs' ]; then echo \"Error: File not found\"; exit 1; fi; if [ ! -s '<spike-work>/mx8etmxo/worktree/test/reverse.test.mjs' ]; then echo \"System reminder: File exists but has empty contents\"; exit 0; fi; awk 'NR >= 1 && NR <= 100 { printf \"%6d\\t%s\\n\", NR, $0 } END { printf \"__DEEPAGENTS_READ_METADATA__\\t%d\\n\", NR }' '<spike-work>/mx8etmxo/worktree/test/reverse.test.mjs'"
+        },
+        {
+          "opId": "6a6ad92164cac3d2",
+          "exitCode": 0,
+          "replayed": false,
+          "command": "if [ ! -f '<spike-work>/mx8etmxo/worktree/README.md' ]; then echo \"Error: File not found\"; exit 1; fi; if [ ! -s '<spike-work>/mx8etmxo/worktree/README.md' ]; then echo \"System reminder: File exists but has empty contents\"; exit 0; fi; awk 'NR >= 1 && NR <= 100 { printf \"%6d\\t%s\\n\", NR, $0 } END { printf \"__DEEPAGENTS_READ_METADATA__\\t%d\\n\", NR }' '<spike-work>/mx8etmxo/worktree/README.md'"
+        },
+        {
+          "opId": "cd34ed8eed77e8ae",
+          "exitCode": 0,
+          "replayed": false,
+          "command": "cd <spike-work>/mx8etmxo/worktree && cat notes/tick.log"
+        },
+        {
+          "opId": "42feb73c3bed372b",
+          "exitCode": 0,
+          "replayed": false,
+          "command": "base64 -d > '<spike-work>/mx8etmxo/worktree/src/reverse.mjs'"
+        },
+        {
+          "opId": "d080d6943da6ba6f",
+          "exitCode": 0,
+          "replayed": false,
+          "command": "cd <spike-work>/mx8etmxo/worktree && node --test"
+        },
+        {
+          "opId": "de9a5c0b5b41e3dc",
+          "exitCode": 0,
+          "replayed": false,
+          "command": "node --test"
+        }
+      ],
+      "testExitCode": 0,
+      "testOutput": "TAP version 13\n# Subtest: reverse returns the reversed string\nok 1 - reverse returns the reversed string\n  ---\n  duration_ms: 3.079117\n  type: 'test'\n  ...\n1..1\n# tests 1\n# suites 0\n# pass 1\n# fail 0\n# cancelled 0\n# skipped 0\n# todo 0\n# duration_ms 372.250299\n",
+      "implemented": true,
+      "tickLines": 1
+    },
+    "cancel": {
+      "worktree": "<spike-work>/mx8eu39f/worktree",
+      "wired": {
+        "wired": true,
+        "abortRequested": true,
+        "events": 4,
+        "error": "This operation was aborted",
+        "durationMs": 3709,
+        "commands": [
+          {
+            "command": "sleep 120",
+            "exitCode": null,
+            "replayed": false
+          }
+        ],
+        "survivors": 0,
+        "cleanedUp": true
+      },
+      "unwired": {
+        "wired": false,
+        "abortRequested": true,
+        "events": 4,
+        "error": "This operation was aborted",
+        "durationMs": 3556,
+        "commands": [],
+        "survivors": 1,
+        "cleanedUp": true
+      }
+    },
+    "subagent": {
+      "worktree": "<spike-work>/mx8eubkq/worktree",
+      "toolCallCount": 104,
+      "toolCalls": ["execute", "glob", "read_file", "write_file", "task"],
+      "subagentUsed": true,
+      "testExitCode": 0
+    },
+    "concurrency": {
+      "file": "<tmp>/da-sqlite-kBB4nU/checkpoints.sqlite",
+      "workers": [
+        {
+          "name": "a",
+          "code": 0,
+          "out": "{\"errors\":[]}"
+        },
+        {
+          "name": "b",
+          "code": 0,
+          "out": "{\"errors\":[]}"
+        },
+        {
+          "name": "c",
+          "code": 0,
+          "out": "{\"errors\":[]}"
+        }
+      ],
+      "checkpoints": 120,
+      "errors": []
+    }
+  }
+}
