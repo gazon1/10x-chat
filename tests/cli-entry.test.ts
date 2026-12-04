@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { deferredCommandOf } from '../src/cli/deferred.js';
+import { DEFERRED_COMMANDS, deferredCommandNamed, deferredCommandOf } from '../src/cli/deferred.js';
 import { runCli } from './e2e/helpers.js';
 
 describe('the entry point of the CLI', () => {
@@ -28,6 +28,25 @@ describe('the entry point of the CLI', () => {
     // The same help, however it was asked for.
     expect(throughHelp.output).toContain('review [options] [command]');
     expect(direct.output).toContain('review [options] [command]');
+  });
+
+  it('keeps one registry of the name, the summary and the loader of a command', () => {
+    // The three things a deferred command needs live in one entry. They were
+    // two tables, and a command added to one of them and not the other was a
+    // command the help never named or a name the entry point could not load.
+    const names = DEFERRED_COMMANDS.map((command) => command.name);
+    expect(new Set(names).size).toBe(names.length);
+    for (const command of DEFERRED_COMMANDS) {
+      expect(command.summary, command.name).not.toBe('');
+      expect(typeof command.load, command.name).toBe('function');
+      // The name a caller asks for is the one the registry holds, and the
+      // loader it gets is the entry of that name.
+      expect(deferredCommandOf([command.name])).toBe(command.name);
+      expect(deferredCommandOf(['help', command.name])).toBe(command.name);
+      expect(deferredCommandNamed(command.name)).toBe(command);
+    }
+    expect(deferredCommandNamed('toString')).toBeUndefined();
+    expect(DEFERRED_COMMANDS.length).toBeGreaterThan(0);
   });
 
   it('lists every command in the help of the CLI', async () => {

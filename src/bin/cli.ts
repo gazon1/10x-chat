@@ -4,20 +4,13 @@ import chalk from 'chalk';
 import { Command } from 'commander';
 import { createChatCommand } from '../cli/chat.js';
 import { createConfigCommand } from '../cli/config.js';
-import { DEFERRED_SUMMARIES, deferredCommandOf } from '../cli/deferred.js';
+import { DEFERRED_COMMANDS, deferredCommandNamed, deferredCommandOf } from '../cli/deferred.js';
 import { createDoctorCommand } from '../cli/doctor.js';
 import { createLoginCommand } from '../cli/login.js';
 import { createSecretsCommand } from '../cli/secrets.js';
 import { createSessionCommand, createStatusCommand } from '../cli/status.js';
 import { installInterruptHandlers } from '../core/interrupt.js';
 import { getPackageVersion } from '../version.js';
-
-const DEFERRED: Record<string, () => Promise<Command>> = {
-  review: async () => (await import('../cli/review.js')).createReviewCommand(),
-  workflow: async () => (await import('../cli/workflow.js')).createWorkflowCommand(),
-  knowledge: async () => (await import('../cli/knowledge.js')).createKnowledgeCommand(),
-  skill: async () => (await import('../cli/skill.js')).createSkillCommand(),
-};
 
 const cleanupAndExit = (code: number) => {
   process.exit(code);
@@ -57,15 +50,15 @@ program.addCommand(createSecretsCommand());
 // the one to load: a placeholder would print a usage line and nothing else,
 // and the options of a command are the command itself.
 const requested = deferredCommandOf(process.argv.slice(2));
-const deferred = requested === undefined ? undefined : DEFERRED[requested];
-if (deferred !== undefined) program.addCommand(await deferred());
+const deferred = requested === undefined ? undefined : deferredCommandNamed(requested);
+if (deferred !== undefined) program.addCommand(await deferred.load());
 
 // The help of the CLI names every subcommand it has, and names it without
 // loading the module of one: a deferred command that was not run is a name and
 // its summary, which is what the help prints.
 if (deferred === undefined) {
-  for (const [name, summary] of Object.entries(DEFERRED_SUMMARIES)) {
-    program.command(name).description(summary);
+  for (const command of DEFERRED_COMMANDS) {
+    program.command(command.name).description(command.summary);
   }
 }
 
