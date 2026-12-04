@@ -20,3 +20,7 @@ spike/acp/.workdir*/
 # Local run artifacts (diagnostics logs, throw-away probes)
 build/
 .tmp/
+
+# DeepAgents spike scratch (worktrees, ledgers, checkpoints)
+spike/deepagents/.work/
+spike/deepagents/node_modules/
