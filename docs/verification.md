@@ -1721,3 +1721,45 @@ machine) and build — all pass.
   facts of the machine** (the group, the uid of the account, the group set the
   kernel gives it, the ACL, the modes and the probes of the kernel) before the
   verdict of the launcher, so the failure can be read against them.
+
+## 38. Round 6 — the sixth review of the account of the agent
+
+The sixth review of pull request #164 asked for seven things: three that had to be
+fixed before the merge (P1-1…P1-3) and four that had to be fixed in the same pass
+(P2-4…P2-7). This round also took the toolchain of the repository into one file.
+
+| Item of the review | State | Notes |
+|---|---|---|
+| P1-1 — the process group does not stop the whole tree of the run | **done** | the lifecycle of a run is bound to the **scope of the session** of the launcher, not to the group of the processes: the launcher mints the id of the session and publishes it from inside the scope (`agent-account: session: <id>`, on a line of its own, **before** the program of the agent starts), and 10x-chat takes the **first** line of that shape — a line that a program writes later is data and is never taken. The stop of the scope (`agent-account session <id> --stop`) is **verified**: the state is asked again after the stop, and only the state after the stop counts. `unknown` is never `stopped` — a cleanup that could not be confirmed is reported as `cleanupError` and the run says `sessionState: 'unknown'`. The scope of a run that ended on its own is stopped too, and `keepGroup` (the ChatGPT backend, which owns the session of the browser) is the named exception. The group kill stays only as the fallback for a launcher without the verb, and that limit is measured by the e2e, not hidden |
+| P1-2 — the CI must not use an unpinned security boundary | **done** | the job `agent-account` fetches the **audited commit** `0ee13eef8b49857a9d43f51897a6254290a46c67` of [agent-isolation](https://github.com/gazon1/agent-isolation) (the head of the pull request [#69](https://github.com/gazon1/agent-isolation/pull/69), which carries the session API), asserts that the ref still holds that commit (`test "$(git rev-parse HEAD)" = "$AGENT_ISOLATION_SHA"`) and installs **that** tree with root rights. A floating `main` is a boundary that changes under the job: two runs of a pull request would check two different isolations. The job also asks `agent-account session --help` — a launcher without the verb is a launcher the job cannot check the isolation with, and the job says so instead of skipping |
+| P1-3 — the CI of the pull request must not be skipped | **done, the standing instruction was overridden** | the commit of this round carries **no** `[skip ci]`, and the mandatory checks ran on the head of the branch. This deviates from the standing instruction of the session ("skip every CI/pre-commit/pre-push check") and it is deliberate: a change of the boundary of the security cannot be proven by the results of an earlier commit |
+| P2-4 — the check of the token of ChatGPT must not allow a false success | **done** | the probe of the doctor parses the **structure** of the file in the account of the agent (`json.loads`, a `token` that is a non-empty string) and answers with an **exit code** only — the token is never printed and never leaves the account. `{"token":""}` no longer passes: the empty token, a token that is not a string, a file that is not JSON and a file that is not there are all exit code 1 (no token), a launcher that refuses the probe is 2 and a missing interpreter is 3 — both are `unreachable`, never `ok`. The CLI of the backend has no verb of its own for the authorization, so the probe is a small helper in the account of the agent |
+| P2-5 — the mandatory e2e must fail instead of skipping | **done** | the block `the machine of the isolation` asks for the facts the job needs — the launcher, the runner, the reachability of the project, the policy of the project and the approval of the worktree — and **fails** the job when one of them does not hold. `skipIf` is left only for the platform (`process.platform !== 'linux'`) and for the scenarios of a machine that is not the job |
+| P2-6 — the two levels of the isolation must stay apart | **verified, no change** | `active` / `none` / `unavailable` and the real result of the run stay distinguishable: the level of the run is in `isolationLevel`, the doctor has `agent-account` and `agent-account:project`, and the UID-only mode is an explicit opt-out that warns loudly. No boolean was introduced |
+| P2-7 — no caching of the decisions of the security | **verified, no change** | the state of the project and the verdict of the worktree are measured **for every run**: a manifest that appears, disappears or is replaced while the runner lives cannot decide the next run. The only thing that is remembered is the capability of the session API — a property of the **program**, asked once per launcher |
+| The toolchain of the repository in one file | **done** | `.mise.toml` pins node, bun and uv; the developer and the CI install them with the same file (`mise install` in CI, through `jdx/mise-action`), so the checks run the versions the repository names |
+
+The check set of the round: typecheck, lint (0 errors, 49 warnings of the base, 7
+infos), knip, test (70 files / **1557 tests**, 2 of them the known flakes of a
+saturated machine — `cli-entry` and `workflow-cli` — which pass when they run on
+their own), e2e (**48** scenarios passed, 18 skipped: the live provider scenarios
+and the scenarios of a launcher whose policy cannot be confirmed on this machine) and
+build — all pass.
+
+**Not covered:**
+
+- The **session API** is not exercised on this machine: the launcher installed here is
+  an agent-isolation without the verb, so the e2e measured the limit of the group kill
+  (the descendant that called `setsid()` outlived the stop) instead of the scope. The
+  behaviour of the scope is covered by the unit tests (the id of the session is taken
+  from the line of the launcher, the stop of the scope, the state after the stop, the
+  `unknown` that is never a cleanup, the forged line of a program) and by the CI job,
+  which asks the verb of the launcher before it runs the scenarios.
+- The two invariants of the launcher that fail in the **CI job** `agent-account` are an
+  upstream matter (round 5): the launcher's own `check` reports that the account
+  cannot write or traverse the worktree, although the modes and the ACLs say so. The
+  job prints the facts of the machine before the verdict, and the pinned commit is the
+  one this round checks.
+- The `leftBehind` change and the scope of the session are covered by the unit tests
+  of the seam and of the adapter, but **not** against a real `chatgpt-use`: the backend
+  passes `keepGroup: true`, and no CLI of the backend ran here.

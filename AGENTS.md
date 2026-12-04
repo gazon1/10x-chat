@@ -95,7 +95,15 @@ A provider is a **name** and a **backend**:
   `cleanupError` and a group that outlives the forced kill as `orphaned`; a program that ends
   on its own and leaves a live group behind is reported as `leftBehind` — the group is
   stopped on a normal exit too, and `keepGroup` is the named exception (the ChatGPT
-  backend keeps the group, because the CLI owns the session of the browser). **Nothing of
+  backend keeps the group, because the CLI owns the session of the browser). The **scope
+  of the session** of the launcher owns the whole tree of the invocation: the id of the
+  session is published by the launcher itself (`agent-account: session: <id>`, before the
+  program of the agent starts — the first line of that shape is taken, a line that a
+  program writes later is never taken), and the stop of the scope
+  (`agent-account session <id> --stop`) is verified by the state AFTER it: `unknown` is
+  never a confirmed cleanup. Whether the launcher answers the session API is **measured**
+  (`sessionApi`), never assumed; without it the group of the processes is the only handle
+  there is, and the limit is measured by the e2e instead of being hidden. **Nothing of
   the stop is taken from the output of a program under the account** — a controlled program
   cannot forge the stop, and it does not depend on the directory of the invocation. The
   capabilities of the launcher are **measured** (`probeAgentAccount()`), never declared: the

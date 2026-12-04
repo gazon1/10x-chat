@@ -256,10 +256,31 @@ function lastLine(text: string): string {
  * `chatgpt-use init` writes when it runs as the agent. The probe asks the
  * account whether that file holds a token, and the answer is an exit code —
  * the token itself never leaves the account, and the doctor never reads it.
+ *
+ * The answer is about the STRUCTURE of the file, not about a word in it: a
+ * file that holds `{"token": ""}` holds no token, and a probe that looks
+ * for the name of the field would call it a login. The helper parses the
+ * JSON and asks for a non-empty string, and it prints nothing at all —
+ * not the token, not a part of it.
+ *
+ * The exit codes are the answer:
+ *
+ * - 0 — the file holds a token;
+ * - 1 — the file is there and holds no usable token;
+ * - 2 — the launcher refused the run;
+ * - 3 — the account has no interpreter to parse the file with, so the
+ *   check could not be carried out.
  */
 const AGENT_TOKEN_PROBE =
-  'f="$HOME/.chatgpt-use/auth.json"; test -s "$f" || exit 1; ' +
-  'case "$(/usr/bin/cat "$f")" in *\'"token"\'*) exit 0;; *) exit 1;; esac';
+  'f="$HOME/.chatgpt-use/auth.json"; ' +
+  'test -s "$f" || exit 1; ' +
+  'p=/usr/bin/python3; ' +
+  '[ -x "$p" ] || p="$(command -v python3)" || exit 3; ' +
+  '"$p" -c \'' +
+  'import json,sys; d=json.loads(open(sys.argv[1]).read()); ' +
+  't=d.get("token") if isinstance(d,dict) else None; ' +
+  'sys.exit(0 if isinstance(t,str) and t.strip() else 1)' +
+  '\' "$f" 2>/dev/null';
 
 /**
  * The check that the CLI of the backend may not be replaced.
@@ -342,11 +363,39 @@ async function checkChatgptToken(runner: ProcessRunner): Promise<DoctorCheck> {
       detail: 'The token of chatgpt-use is there — in the home of the account of the agent.',
     };
   }
+  if (result.code === 1) {
+    return {
+      id: 'chatgpt-use:auth',
+      title,
+      status: 'unauthenticated',
+      detail: 'The account of the agent holds no token of chatgpt-use.',
+      hint: 'Run `10x-chat login` to set the token of chatgpt-use up.',
+    };
+  }
+  if (result.code === 3) {
+    return {
+      id: 'chatgpt-use:auth',
+      title,
+      status: 'unreachable',
+      detail:
+        'The token of chatgpt-use could not be read: the account of the agent has no interpreter to parse the file with.',
+      hint: 'Run `10x-chat login` to set the token of chatgpt-use up.',
+    };
+  }
+  if (result.code === 2) {
+    return {
+      id: 'chatgpt-use:auth',
+      title,
+      status: 'unreachable',
+      detail: 'The launcher of the agent account refused the probe of the token.',
+      hint: 'Run `10x-chat login` to set the token of chatgpt-use up.',
+    };
+  }
   return {
     id: 'chatgpt-use:auth',
     title,
-    status: 'unauthenticated',
-    detail: 'The account of the agent holds no token of chatgpt-use.',
+    status: 'malformed',
+    detail: `The probe of the token of chatgpt-use answered with the exit code ${result.code}.`,
     hint: 'Run `10x-chat login` to set the token of chatgpt-use up.',
   };
 }
@@ -710,8 +759,10 @@ export async function runDoctor(options: DoctorOptions = {}): Promise<DoctorRepo
  *
  * A launcher that is there but broken is named with the reason: a check
  * that says `ok` for a guarantee it did not verify is worse than no check.
- * The lifecycle is the group of the invocation, stopped through the account:
- * no version of the launcher exposes a lifecycle of its own.
+ * The lifecycle is the scope of the session of the launcher when it has
+ * the session API, and the group of the invocation otherwise — and the
+ * doctor says which one it is, because a group does not hold a
+ * descendant that left it.
  */
 async function agentAccountChecks(
   options: DoctorOptions,
@@ -760,7 +811,10 @@ async function agentAccountChecks(
     (account?.uid ?? '?') +
     ', gid ' +
     (account?.gid ?? '?') +
-    '); the cleanup of a run is the process group of the invocation, stopped through the account.';
+    '); the cleanup of a run is the ' +
+    (probe.sessionApi
+      ? 'scope of the session of the launcher, stopped through the account.'
+      : 'process group of the invocation, stopped through the account — the launcher has no session API, so a descendant that left the group outlives the stop.');
   if (!probe.trusted) {
     return [
       {

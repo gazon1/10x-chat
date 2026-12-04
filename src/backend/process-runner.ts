@@ -11,6 +11,16 @@ import { StringDecoder } from 'node:string_decoder';
  */
 export type IsolationLevel = 'uid-only' | 'project';
 
+/**
+ * The state of the session that owns an invocation.
+ *
+ * The session is the unit that holds the whole tree of a run — a scope
+ * of the manager of the account of the agent. `stopped` is a confirmed
+ * cleanup; `unknown` is NOT one: the manager could not be asked, and a
+ * cleanup that could not be confirmed is not a cleanup.
+ */
+export type SessionState = 'running' | 'stopped' | 'unknown';
+
 /** The result of a process of the runner. */
 export interface ProcessResult {
   /** The exit code of the process — `null` when it was killed. */
@@ -50,6 +60,21 @@ export interface ProcessResult {
    * claim to be.
    */
   leftBehind?: boolean;
+  /**
+   * The session of the launcher that owns the invocation.
+   *
+   * The session is the handle the stop of the invocation uses: it holds
+   * the whole tree of the run, and a group of processes does not hold a
+   * descendant that left it.
+   */
+  sessionId?: string;
+  /**
+   * The state of that session after the run.
+   *
+   * `stopped` is a confirmed cleanup. `unknown` is not one, and a run
+   * that reports it says that the cleanup is not confirmed.
+   */
+  sessionState?: SessionState;
   /**
    * The isolation the run really had.
    *
@@ -155,6 +180,15 @@ export interface ProcessRunner {
        * left to the CLI.
        */
       keepGroup?: boolean;
+      /**
+       * A caller that watches the stderr of the run while it is alive.
+       *
+       * The chunks arrive as they are written. A runner that has to stop
+       * a run needs to know something the run itself publishes — the id
+       * of the session that owns it — and the answer of a finished run
+       * comes too late for a stop.
+       */
+      stderrObserver?: (chunk: string) => void;
     },
   ): Promise<ProcessResult>;
 }
@@ -445,7 +479,11 @@ export const nodeProcessRunner: ProcessRunner = {
       child.stderr?.on('data', (chunk: Buffer) => {
         stderrBytes += chunk.length;
         if (stderrBytes > MAX_CAPTURE_BYTES) stderrTruncated = true;
-        stderr = append(stderr, stderrDecoder.write(chunk));
+        const written = stderrDecoder.write(chunk);
+        stderr = append(stderr, written);
+        // The caller that watches the run sees the text as it is written:
+        // a stop may need a fact the run publishes while it is alive.
+        options.stderrObserver?.(written);
       });
       /**
        * The result of the run, with the state of the cleanup in it.

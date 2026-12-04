@@ -22,6 +22,10 @@ truth.
 The ranges live in `TESTED_VERSIONS` in `src/core/doctor.ts` — the doctor
 reads the same table, so the document and the code cannot drift apart.
 
+The **toolchain of the repository** — node, bun and uv — is pinned in `.mise.toml`
+and installed with one command (`mise install`). The CI installs it from the same
+file, so the developer and the checks run the same versions.
+
 The upper bound is the **next minor line**: a new minor line may change the
 contract of the CLI, so it is checked by hand before it is supported. A patch
 release inside the range is expected to be compatible; the doctor only looks
@@ -95,6 +99,32 @@ from the `PATH` of the project: a shim of a repository would otherwise replace
 the boundary itself. The path must pass a trust check (root or the developer
 owns it, neither it nor a directory of its path is writable by the group or by
 others).
+
+The launcher of the account is a **security boundary**, and the version it is
+checked against is **pinned** in the CI: the job fetches the audited commit
+`0ee13eef8b49857a9d43f51897a6254290a46c67` of
+[agent-isolation](https://github.com/gazon1/agent-isolation) — the head of the pull
+request [#69](https://github.com/gazon1/agent-isolation/pull/69), which carries the
+session API below — asserts that the ref still holds that commit, and installs
+**that** tree with root rights. A floating `main` would be a boundary that changes
+under the job: two runs of a pull request would check two different isolations, and
+nobody could say what was checked.
+
+The **session API** of the launcher is the handle of the lifecycle of a run:
+
+```
+agent-account run --project DIR -- PROGRAM [ARGS...]
+agent-account: session: <id>        ← published on stderr, before the program starts
+agent-account session <id>           → running | stopped | unknown
+agent-account session <id> --stop    → the state AFTER the stop
+```
+
+The scope of the session holds the whole tree of the invocation, so the stop of a
+run reaches a descendant that left the group of the processes — the group does not
+reach it. The state after the stop is verified, and `unknown` is never a confirmed
+cleanup. Whether the launcher answers the API is **measured** (`sessionApi` in the
+probe and in the doctor), never assumed: without it the group of the processes is the
+only handle there is, and the limit is named and measured by the e2e.
 
 The contract of the boundary is in
 [docs/agent-account-runner.md](agent-account-runner.md).

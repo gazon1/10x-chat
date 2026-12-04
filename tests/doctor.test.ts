@@ -125,6 +125,8 @@ interface FakeOptions {
   auth?: string;
   /** The exit code of the probe of the token of chatgpt-use. */
   tokenExit?: number;
+  /** The stdout of the probe of the token of chatgpt-use. */
+  tokenOut?: string;
   /** The probe of the token of chatgpt-use could not be run. */
   tokenUnreachable?: boolean;
 }
@@ -151,7 +153,7 @@ function fakeRunner(options: FakeOptions = {}): { runner: ProcessRunner; calls: 
         if (options.tokenUnreachable) {
           throw new Error('the account of the agent refused the probe');
         }
-        return ok('', '', options.tokenExit ?? 0);
+        return ok(options.tokenOut ?? '', '', options.tokenExit ?? 0);
       }
       if (args[0] === '--version') {
         return ok(
@@ -613,6 +615,46 @@ describe('the doctor of 10x-chat', () => {
 
     expect(checkOf(report, 'chatgpt-use:auth').status).toBe('unreachable');
     expect(report.ok).toBe(false);
+  });
+
+  it('reports a token of chatgpt-use that could not be parsed', async () => {
+    // The account of the agent has no interpreter to parse the file with:
+    // the state of the token is unknown, and an unknown state is not a
+    // login.
+    const { runner } = fakeRunner({ tokenExit: 3 });
+
+    const report = await runDoctor({ runner, toolchainDirs: [toolchainDir] });
+
+    const check = checkOf(report, 'chatgpt-use:auth');
+    expect(check.status).toBe('unreachable');
+    expect(check.detail).toContain('interpreter');
+  });
+
+  it('reports a probe of the token that the launcher refused', async () => {
+    // The launcher refused the run of the probe: nothing is known about the
+    // token, and nothing is claimed about it.
+    const { runner } = fakeRunner({ tokenExit: 2 });
+
+    const report = await runDoctor({ runner, toolchainDirs: [toolchainDir] });
+
+    expect(checkOf(report, 'chatgpt-use:auth').status).toBe('unreachable');
+  });
+
+  it('reports a probe of the token that answered with an unknown code', async () => {
+    const { runner } = fakeRunner({ tokenExit: 5 });
+
+    const report = await runDoctor({ runner, toolchainDirs: [toolchainDir] });
+
+    expect(checkOf(report, 'chatgpt-use:auth').status).toBe('malformed');
+  });
+
+  it('never puts the token of chatgpt-use into the report', async () => {
+    // The probe answers with an exit code, never with the token itself.
+    const { runner } = fakeRunner({ tokenOut: 'the-secret-token' });
+
+    const report = await runDoctor({ runner, toolchainDirs: [toolchainDir] });
+
+    expect(JSON.stringify(report)).not.toContain('the-secret-token');
   });
 
   it('asks the account of the agent about the token, not the developer', async () => {

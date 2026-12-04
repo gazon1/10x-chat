@@ -6,6 +6,7 @@ import {
   type ProcessLifecycle,
   type ProcessResult,
   type ProcessRunner,
+  type SessionState,
 } from './process-runner.js';
 
 /**
@@ -283,6 +284,25 @@ function groupAlive(pgid: number): boolean {
 }
 
 /**
+ * The line the launcher publishes the session of a run with.
+ *
+ * The id of the session is minted by the launcher and published from
+ * inside the scope it created, on a line of its own:
+ * `agent-account: session: <id>`. The launcher writes it BEFORE the
+ * program of the agent starts, so the first line of that shape in the
+ * stderr of the run is the launcher's own — a program that an agent
+ * controls may write anything later, and a line that comes later is
+ * never taken.
+ */
+const SESSION_LINE = /^agent-account: session: ([0-9a-f]{32})$/;
+
+/** The id of a session in a line of text — the one of the launcher. */
+function sessionIdIn(line: string): string | undefined {
+  const match = SESSION_LINE.exec(line.trim());
+  return match?.[1];
+}
+
+/**
  * Did a check of the launcher end the way a check ends?
  *
  * The exit code alone does not prove it: a launcher that hangs, that is
@@ -360,6 +380,16 @@ export interface AgentAccountProbe {
   trusted: boolean;
   /** The launcher answers `run --help` with the exit code 0. */
   runnable: boolean;
+  /**
+   * The launcher answers the session API.
+   *
+   * The session API is the lifecycle of the scope that owns a run: the
+   * scope holds the whole tree of the invocation, so the stop of a run
+   * reaches a descendant that left the group of the processes. A
+   * launcher without it has no scope to stop, and the group is the
+   * only handle there is.
+   */
+  sessionApi: boolean;
   /**
    * The identity of the account of a run: the uid and the gid it had.
    */
@@ -467,6 +497,7 @@ export async function probeAgentAccount(
     installed: trust.present,
     trusted: trust.trusted,
     runnable: false,
+    sessionApi: false,
     accountEnforced: false,
     problems: [],
   };
@@ -489,6 +520,15 @@ export async function probeAgentAccount(
     }
   } catch (error) {
     probe.problems.push(`the launcher did not answer its help: ${message(error)}`);
+  }
+  // The session API: the lifecycle of the scope that owns a run.
+  try {
+    const session = await runner.run(trust.path, ['session', '--help'], {
+      timeoutMs: PROBE_TIMEOUT_MS,
+    });
+    probe.sessionApi = checkEnded(session) && session.code === 0;
+  } catch {
+    probe.sessionApi = false;
   }
   // The verdict of the launcher on the invariants of the isolation, and the
   // identity of the account it names.
@@ -849,6 +889,64 @@ export function createAgentAccountRunner(options: AgentAccountRunnerOptions = {}
   };
 
   /**
+   * Whether the launcher answers the session API.
+   *
+   * The session API is the lifecycle of the scope that owns a run: the
+   * scope holds the whole tree of the invocation, and the group of the
+   * processes does not hold a descendant that left it. A launcher
+   * without the verb has no scope to stop, and the group is the only
+   * handle there is — the limit is measured, never hidden.
+   *
+   * The answer is a property of the PROGRAM, so it is asked once per
+   * launcher and not once per run.
+   */
+  let sessions: Promise<boolean> | undefined;
+  const sessionApiOf = (program: string): Promise<boolean> => {
+    sessions ??= (async (): Promise<boolean> => {
+      try {
+        const help = await host.run(program, ['session', '--help'], {
+          timeoutMs: PROBE_TIMEOUT_MS,
+        });
+        return checkEnded(help) && help.code === 0;
+      } catch {
+        return false;
+      }
+    })();
+    return sessions;
+  };
+
+  /**
+   * The state of a session of the launcher: running, stopped or unknown.
+   *
+   * The launcher answers with one word, and `unknown` is never
+   * `stopped`: a manager that could not be asked has confirmed nothing.
+   */
+  const stateOfSession = async (program: string, id: string): Promise<SessionState> => {
+    const state = await host.run(program, ['session', id], {
+      timeoutMs: STOP_TIMEOUT_MS,
+      cwd: path.dirname(program),
+    });
+    const word = state.stdout.trim();
+    return word === 'running' || word === 'stopped' ? word : 'unknown';
+  };
+
+  /**
+   * Stop a session of the launcher and report the state AFTER the stop.
+   *
+   * The launcher stops the scope and answers with the state after the
+   * stop — but the exit code of the stop is not the evidence, and the
+   * state before it is not either: the state is asked again, and only
+   * the state after the stop counts. `unknown` is never `stopped`.
+   */
+  const stopSession = async (program: string, id: string): Promise<SessionState> => {
+    await host.run(program, ['session', id, '--stop'], {
+      timeoutMs: STOP_TIMEOUT_MS,
+      cwd: path.dirname(program),
+    });
+    return stateOfSession(program, id);
+  };
+
+  /**
    * The state of the project isolation of a run — measured for every run.
    *
    * The state is not cached: a manifest that appears, disappears or is
@@ -884,6 +982,32 @@ export function createAgentAccountRunner(options: AgentAccountRunnerOptions = {}
       return (async () => {
         const program = await resolveLauncherPath();
         const project = await projectOf(program, runOptions.cwd);
+        // The session of the run: the launcher mints it and publishes it
+        // from inside the scope it created. The stop of the invocation
+        // uses it when the launcher has the API — the scope holds the
+        // whole tree of the run, the group of the processes does not.
+        const sessionApi = await sessionApiOf(program);
+        let sessionId: string | undefined;
+        let sessionState: SessionState | undefined;
+        const sessionIdOf = (): string | undefined => sessionId;
+        const sessionStateOf = (): SessionState | undefined => sessionState;
+        // The lines of the stderr that are not a whole line yet: the id
+        // of the session is published on a line of its own, and a chunk
+        // of a stream may cut it in half.
+        let pending = '';
+        const observer = (chunk: string): void => {
+          if (sessionId !== undefined) return;
+          pending += chunk;
+          const lines = pending.split('\n');
+          pending = lines.pop() ?? '';
+          for (const line of lines) {
+            const id = sessionIdIn(line);
+            if (id !== undefined) {
+              sessionId = id;
+              return;
+            }
+          }
+        };
         if (isolation === 'project') {
           // The fail-closed mode: the run needs the policy of its project,
           // and every part of it is checked before the program is started.
@@ -940,6 +1064,20 @@ export function createAgentAccountRunner(options: AgentAccountRunnerOptions = {}
             }
             if (sent.has(name)) return;
             sent.add(name);
+            // The scope of the session owns the whole tree of the
+            // invocation: the stop goes through it when the launcher
+            // offers the session API, and the state AFTER the stop is the
+            // evidence — `unknown` is never a cleanup.
+            if (sessionApi && sessionIdOf() !== undefined) {
+              const state = await stopSession(program, sessionIdOf() as string);
+              sessionState = state;
+              if (state !== 'stopped') {
+                throw new Error(
+                  `the session ${sessionIdOf()} is ${state} — the cleanup of the invocation is not confirmed`,
+                );
+              }
+              return;
+            }
             // The stop of the invocation goes through the account: the
             // developer may not signal the processes of the account. The
             // argv is built here — the program under the account never names
@@ -971,13 +1109,48 @@ export function createAgentAccountRunner(options: AgentAccountRunnerOptions = {}
           ...(runOptions.signal ? { signal: runOptions.signal } : {}),
           ...(runOptions.cwd ? { cwd: runOptions.cwd } : {}),
           ...(runOptions.keepGroup ? { keepGroup: true } : {}),
+          ...(sessionApi ? { stderrObserver: observer } : {}),
           lifecycle,
         });
+        // The scope of the session owns the whole tree of the run, and the
+        // group of the processes of the launcher does not: a run that
+        // ended on its own leaves its scope behind — a descendant that
+        // left the group of the processes is still in it — so the scope
+        // is stopped here, and the state after the stop is the evidence.
+        // A run that asked to keep its group keeps its scope: the CLI of
+        // the backend owns the session of the browser.
+        let cleanup: string | undefined;
+        const id = sessionIdOf();
+        if (sessionApi && id !== undefined && !runOptions.keepGroup) {
+          const state = await stateOfSession(program, id);
+          if (state === 'running') {
+            const stopped = await stopSession(program, id);
+            sessionState = stopped;
+            if (stopped !== 'stopped') {
+              cleanup = `the session ${id} is ${stopped} — the cleanup of the invocation is not confirmed`;
+            }
+          } else {
+            sessionState = state;
+            if (state !== 'stopped') {
+              // `unknown` is never a confirmed cleanup: the manager could
+              // not be asked, and a cleanup that could not be confirmed is
+              // not a cleanup.
+              cleanup = `the session ${id} is ${state} — the cleanup of the invocation is not confirmed`;
+            }
+          }
+        }
+        const state = sessionStateOf();
         return {
           ...result,
           // The level of the isolation the run really had — never a promise
           // that the policy of the project is in force when it is not.
           isolationLevel: project.state === 'active' ? ('project' as const) : ('uid-only' as const),
+          // The session that owned the run and the state it was left in:
+          // the cleanup of a run is confirmed by the scope, not by the
+          // group of the processes.
+          ...(id !== undefined ? { sessionId: id } : {}),
+          ...(state !== undefined ? { sessionState: state } : {}),
+          ...(cleanup !== undefined ? { cleanupError: result.cleanupError ?? cleanup } : {}),
         };
       })();
     },

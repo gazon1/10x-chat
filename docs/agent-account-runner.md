@@ -114,6 +114,35 @@ check that passed — it is a check that could not be made, and the doctor says
   with `agent-account apply` — and 10x-chat never grants it and never
   enforces it. An unknown verdict is never `ok`.
 
+### The session of the launcher, and the lifecycle of a run
+
+The **session API** of the launcher is the handle of the lifecycle of a run:
+
+```
+agent-account run --project DIR -- PROGRAM [ARGS...]
+agent-account: session: <id>        ← published on stderr, before the program starts
+agent-account session <id>           → running | stopped | unknown
+agent-account session <id> --stop    → the state AFTER the stop
+```
+
+- The launcher mints the id of the session and publishes it **from inside
+  the scope it created**, on a line of its own, **before** the program of
+  the agent starts. 10x-chat takes the **first** line of that shape — the
+  one of the launcher. A program that an agent controls may write anything
+  later, and a line that comes later is never taken.
+- The **scope** holds the whole tree of the invocation, so the stop of a run
+  reaches a descendant that left the group of the processes.
+- The stop is **verified**: after `--stop` the state is asked again, and
+  only the state after the stop counts. `unknown` is never `stopped` — a
+  cleanup that could not be confirmed is reported as `cleanupError`, never
+  swallowed.
+- The **argv of the stop is built by 10x-chat**; nothing of the stop is
+  taken from the output of a program under the account.
+- A launcher **without** the API is measured, not assumed:
+  `probeAgentAccount()` asks `agent-account session --help` and reports
+  `sessionApi`. Without it the group of the processes is the only handle
+  there is — the limit is stated below and measured by the e2e.
+
 ## What is guaranteed, and what is not
 
 **Guaranteed** by the handover:
@@ -132,6 +161,8 @@ check that passed — it is a check that could not be made, and the doctor says
   is reported as `cleanupError`, never swallowed. The stop does not depend on
   the directory of the invocation: the tree may be gone by the time the
   cleanup runs, and a cleanup that needs it fails exactly when it is needed;
+- the **scope that owns the run** is stopped with it, and the state after the
+  stop is verified: `stopped` is a confirmed cleanup, `unknown` is not one;
 - the program runs in the directory the caller names (`cwd`);
 - the **level of the isolation** the run really had is in its result.
 
@@ -143,21 +174,21 @@ check that passed — it is a check that could not be made, and the doctor says
   manifest of the project, the root-owned host policy) is a property of the
   launcher of the machine — 10x-chat neither writes a manifest nor resolves
   one.
-- **The cleanup is confirmed for the group of the invocation.** The group is
-  stopped when the program ends **on its own** as well — a run does not leave
-  a live group behind; `keepGroup` is the named exception (the ChatGPT
-  backend keeps the group, because the CLI owns the session of the browser)
-  and it is reported as `leftBehind` — the run is over, and the processes that
-  outlive it are named, not hidden. A **descendant that leaves the group** is
-  out of reach: a program that calls `setsid()` sits in a session of its own,
-  and the stop of the invocation does not reach it. The **session API** of the
-  launcher owns the cgroup that closes the gap —
-  [agent-isolation#66](https://github.com/gazon1/agent-isolation/issues/66) and
-  its pull request
-  [#69](https://github.com/gazon1/agent-isolation/pull/69), both open. Until
-  that is released, the limit is a limit and not a promise: the e2e measures
-  it instead of hiding it. A group that outlives the forced kill is reported
-  as `orphaned` — the cleanup is not confirmed.
+- **The cleanup is confirmed for the scope of the session — when the
+  launcher has the session API.** The group of the processes is stopped when
+  the program ends **on its own** as well — a run does not leave a live group
+  behind; `keepGroup` is the named exception (the ChatGPT backend keeps the
+  group, because the CLI owns the session of the browser) and it is reported
+  as `leftBehind` — the run is over, and the processes that outlive it are
+  named, not hidden. A **descendant that leaves the group** is out of reach of
+  the group: a program that calls `setsid()` sits in a session of its own, and
+  the stop of the invocation does not reach it. The **scope of the session**
+  does reach it — that is what the scope is for — and the scope is stopped and
+  its state verified (see the section above). A launcher **without** the
+  session API has no such handle: there the group of the processes is the
+  only handle there is, the limit is a limit and not a promise, and the e2e
+  measures it instead of hiding it. A group that outlives the forced kill is
+  reported as `orphaned` — the cleanup is not confirmed.
 - **The hash around a run is a detection, not a pinning.** The guarantee of the
   file is the one of the shared toolchain (see below).
 - **The launcher is not trusted blindly** — the trust check is detection, and

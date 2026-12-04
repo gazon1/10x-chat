@@ -10,6 +10,7 @@ import {
 } from '../../src/backend/agent-account-runner.js';
 import {
   MAX_CAPTURE_BYTES,
+  nodeProcessRunner,
   type ProcessResult,
   type ProcessRunner,
 } from '../../src/backend/process-runner.js';
@@ -22,6 +23,27 @@ import {
  */
 const probe = process.platform === 'linux' ? await probeAgentAccount() : undefined;
 const launcher = probe?.installed === true ? probe.path : undefined;
+
+/**
+ * Whether the launcher of the account has the session API.
+ *
+ * The session API is the lifecycle of the scope that owns a run: the
+ * scope holds the whole tree of the invocation, and the group of the
+ * processes does not hold a descendant that left it. A launcher without
+ * the verb has no scope to stop, and the limit is measured by the
+ * scenarios below rather than promised.
+ */
+const sessionApi = await (async (): Promise<boolean> => {
+  if (launcher === undefined) return false;
+  try {
+    const result = await nodeProcessRunner.run(launcher, ['session', '--help'], {
+      timeoutMs: 15_000,
+    });
+    return result.code === 0;
+  } catch {
+    return false;
+  }
+})();
 
 /**
  * Whether the scenario is required.
@@ -138,6 +160,22 @@ async function processesOf(marker: string): Promise<Process[]> {
 }
 
 /**
+ * The processes of a marker, after a wait for them to be gone.
+ *
+ * The scope of a session is gone when the stop of it is over, but the
+ * kernel needs a moment to remove the processes of it — so the scenario
+ * waits instead of racing.
+ */
+async function waitForProcesses(marker: string, ms: number): Promise<Process[]> {
+  const deadline = Date.now() + ms;
+  for (;;) {
+    const alive = await processesOf(marker);
+    if (alive.length === 0 || Date.now() >= deadline) return alive;
+    await new Promise((resolve) => setTimeout(resolve, 100));
+  }
+}
+
+/**
  * A run of an agent-controlled program — in the project of the suite.
  *
  * The project is the `cwd` of every run: the fail-closed isolation refuses a
@@ -232,9 +270,58 @@ describe('the account of the agent is installed', () => {
   );
 });
 
-describe.skipIf(process.platform !== 'linux' || runner === undefined)(
+/**
+ * The machine of the isolation — the facts the scenarios need.
+ *
+ * The job that asks for them wants a FAILURE, not a skip: a security job
+ * that goes green because it skipped what it had to check is not a security
+ * job. The facts are asked before the scenarios, and the job fails when one
+ * of them does not hold.
+ */
+describe('the machine of the isolation', () => {
+  it.skipIf(!required || process.platform !== 'linux')('has the launcher of the account', () => {
+    expect(launcher, 'the launcher of the agent account is not installed').toBeDefined();
+  });
+
+  it.skipIf(!required || process.platform !== 'linux')('has the runner of the account', () => {
+    expect(runner, 'the runner of the account of the agent is not there').toBeDefined();
+  });
+
+  it.skipIf(!required || process.platform !== 'linux')(
+    'lets the account reach the project of the run',
+    () => {
+      // The grant of the worktree is a fact of the machine, and a machine
+      // whose grant the kernel refuses is a machine the isolation does not
+      // hold on.
+      expect(projectReachable, 'the account of the agent cannot read the project').toBe(true);
+    },
+  );
+
+  it.skipIf(!required || process.platform !== 'linux')(
+    'has the policy of the project in force',
+    () => {
+      // The manifest of the project is applied by the launcher: without it
+      // the runs of the machine are UID-only, and the fail-closed mode
+      // refuses them.
+      expect(projectPolicy, 'the launcher does not apply the manifest of the project').toBe(true);
+    },
+  );
+
+  it.skipIf(!required || process.platform !== 'linux')('has an approved worktree', async () => {
+    const verdict = await diagnoseWorktree(project, { command: launcher });
+
+    expect(verdict.approved, verdict.failures.join('; ')).toBe(true);
+  });
+});
+describe.skipIf(process.platform !== 'linux' || (runner === undefined && !required))(
   'the account of the agent (Linux)',
   () => {
+    it('has the runner of the account', () => {
+      // The job that asks for the scenario wants a failure, not a skip:
+      // the scenarios below are the account of the agent, and without a
+      // runner there is nothing to run them with.
+      expect(runner, 'the runner of the account of the agent is not there').toBeDefined();
+    });
     it('runs the program as the agent, not as the developer', async () => {
       const uid = await run('/usr/bin/id', ['-u']);
       const gid = await run('/usr/bin/id', ['-g']);
@@ -333,36 +420,45 @@ describe.skipIf(process.platform !== 'linux' || runner === undefined)(
       expect(await processesOf(marker)).toEqual([]);
     }, 90_000);
 
-    it.skipIf(!projectReachable)('reads the file that the account may reach', async () => {
-      // The positive case: the account reads what the operator granted it.
-      // Without it the negative cases below would hold for any reason.
-      const result = await run('/bin/cat', [probeFile]);
+    it.skipIf(!projectReachable && !required)(
+      'reads the file that the account may reach',
+      async () => {
+        // The positive case: the account reads what the operator granted it.
+        // Without it the negative cases below would hold for any reason.
+        expect(projectReachable, 'the account of the agent cannot read the project').toBe(true);
+        const result = await run('/bin/cat', [probeFile]);
 
-      expect(result.code).toBe(0);
-      expect(result.stdout).toContain('the probe of the project');
-    });
+        expect(result.code).toBe(0);
+        expect(result.stdout).toContain('the probe of the project');
+      },
+    );
 
-    it.skipIf(!projectReachable)('does not read the file of another developer', async () => {
-      // A file of the developer in a tree the account may traverse: the
-      // failure is the mode of the file, not the path of it.
-      const file = path.join(fixtures, 'secret.txt');
-      await writeFile(file, 'the secret of the developer\n', { mode: 0o600 });
-      try {
-        const result = await run('/bin/cat', [file]);
+    it.skipIf(!projectReachable && !required)(
+      'does not read the file of another developer',
+      async () => {
+        // A file of the developer in a tree the account may traverse: the
+        // failure is the mode of the file, not the path of it.
+        expect(projectReachable, 'the account of the agent cannot read the project').toBe(true);
+        const file = path.join(fixtures, 'secret.txt');
+        await writeFile(file, 'the secret of the developer\n', { mode: 0o600 });
+        try {
+          const result = await run('/bin/cat', [file]);
 
-        // The account may not read what belongs to the developer.
-        expect(result.stdout).not.toContain('the secret of the developer');
-        expect(result.code).not.toBe(0);
-      } finally {
-        await rm(file, { force: true });
-      }
-    });
+          // The account may not read what belongs to the developer.
+          expect(result.stdout).not.toContain('the secret of the developer');
+          expect(result.code).not.toBe(0);
+        } finally {
+          await rm(file, { force: true });
+        }
+      },
+    );
 
     it.skipIf(!required && !projectPolicy)(
       'does not follow a symlink out of the tree of the project',
       async () => {
         // The target is outside the project and readable by anybody: the
         // block can only come from the policy of the project.
+        expect(projectPolicy, 'the launcher does not apply the manifest of the project').toBe(true);
         const outside = await mkdtemp(path.join(os.tmpdir(), 'ten-x-chat-outside-'));
         const target = path.join(outside, 'secret.txt');
         await writeFile(target, 'the secret of the developer\n', { mode: 0o644 });
@@ -386,6 +482,7 @@ describe.skipIf(process.platform !== 'linux' || runner === undefined)(
       async () => {
         // The manifest of the project and the root-owned host policy decide
         // what the agent may run — that is the configuration of the operator.
+        expect(projectPolicy, 'the launcher does not apply the manifest of the project').toBe(true);
         const result = await runInProject('/usr/bin/id', ['-u']);
 
         expect(result.code).toBe(0);
@@ -398,12 +495,13 @@ describe.skipIf(process.platform !== 'linux' || runner === undefined)(
       30_000,
     );
 
-    it('does not reach a descendant that left the group', async () => {
-      // The limit of the model, measured: the stop of the invocation reaches
-      // the group of the invocation, and a descendant that called setsid()
-      // left the group. The session API of the launcher (agent-isolation
-      // issue #66, pull request #69) owns the cgroup and reaches it; until
-      // that is released, the limit is a limit and not a promise.
+    it('stops the whole tree of the run', async () => {
+      // The lifecycle of a run belongs to the scope of the session of the
+      // launcher: the scope holds the whole tree of the run, and the group
+      // of the processes does not hold a descendant that called setsid().
+      // With the session API the descendant is gone with the scope; without
+      // it the stop reaches the group only, and the limit is a limit and
+      // not a promise.
       const marker = '10x-chat-setsid-marker';
       // The output of the descendant goes to /dev/null: a descendant that
       // holds the pipe of the run keeps the run waiting for an answer
@@ -418,15 +516,23 @@ describe.skipIf(process.platform !== 'linux' || runner === undefined)(
       // The group of the invocation is gone: the stop reached it.
       expect(result.orphaned).toBeUndefined();
 
-      const alive = await processesOf(marker);
-      // The descendant left the group: the stop of the invocation does
-      // not reach it. The limit is measured here, not promised.
-      expect(alive.length).toBeGreaterThan(0);
+      const alive = await waitForProcesses(marker, sessionApi ? 5_000 : 0);
+      if (sessionApi) {
+        // The scope owns the whole tree: the descendant that left the group
+        // is gone with the scope, and the state after the stop is the
+        // evidence — `unknown` is never a cleanup.
+        expect(result.sessionState).toBe('stopped');
+        expect(alive).toEqual([]);
+      } else {
+        // The descendant left the group: the stop of the invocation does
+        // not reach it. The limit is measured here, not promised.
+        expect(alive.length).toBeGreaterThan(0);
 
-      // The descendant is stopped through the account: the developer may
-      // not signal a process of the account of the agent.
-      for (const process of alive) {
-        await run('/bin/kill', ['-KILL', String(process.pid)]);
+        // The descendant is stopped through the account: the developer may
+        // not signal a process of the account of the agent.
+        for (const process of alive) {
+          await run('/bin/kill', ['-KILL', String(process.pid)]);
+        }
       }
     }, 60_000);
 
@@ -449,30 +555,3 @@ describe.skipIf(process.platform !== 'linux' || runner === undefined)(
     }, 60_000);
   },
 );
-
-describe.skipIf(!required)('the machine of the isolation', () => {
-  it.skipIf(process.platform !== 'linux' || launcher !== undefined)(
-    'has the launcher of the account',
-    () => {
-      expect(launcher, 'the launcher of the agent account is not installed').toBeDefined();
-    },
-  );
-
-  it.skipIf(runner === undefined)('lets the account reach the project of the run', () => {
-    // The grant of the worktree is a fact of the machine, and a machine whose
-    // grant the kernel refuses is a machine the isolation does not hold on.
-    expect(projectReachable, 'the account of the agent cannot read the project').toBe(true);
-  });
-
-  it.skipIf(runner === undefined)('has the policy of the project in force', () => {
-    // The manifest of the project is applied by the launcher: without it the
-    // runs of the machine are UID-only, and the fail-closed mode refuses them.
-    expect(projectPolicy, 'the launcher does not apply the manifest of the project').toBe(true);
-  });
-
-  it.skipIf(runner === undefined)('has an approved worktree', async () => {
-    const verdict = await diagnoseWorktree(project, { command: launcher });
-
-    expect(verdict.approved, verdict.failures.join('; ')).toBe(true);
-  });
-});

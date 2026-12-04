@@ -65,7 +65,20 @@ interface FakeLauncher {
   worktreeCode?: number;
   /** The text of the verdict about a worktree. */
   worktreeOut?: string;
+  /** The launcher answers the session API. */
+  sessionApi?: boolean;
+  /** The state the launcher answers for a session. */
+  sessionState?: 'running' | 'stopped' | 'unknown';
 }
+
+/**
+ * The id of a session of the launcher — 32 lowercase hex characters, the
+ * shape the launcher mints.
+ */
+const SESSION_ID = '0123456789abcdef'.repeat(2);
+
+/** Another id of a session — the one a program under the account forges. */
+const FORGED_SESSION_ID = 'f'.repeat(32);
 
 /**
  * The runner of the host, as a fake.
@@ -75,6 +88,10 @@ interface FakeLauncher {
  */
 function fakeHost(options: FakeLauncher = {}): { runner: ProcessRunner; calls: HostCall[] } {
   const calls: HostCall[] = [];
+  // The state of the session of the launcher: it is running while the run
+  // lasts, and a stop of it makes it stopped — unless the manager of the
+  // account cannot be asked, and the state stays unknown.
+  let sessionState: 'running' | 'stopped' | 'unknown' = options.sessionState ?? 'running';
   const runner: ProcessRunner = {
     async run(command, args, runOptions) {
       calls.push({ command, args, options: runOptions });
@@ -89,6 +106,29 @@ function fakeHost(options: FakeLauncher = {}): { runner: ProcessRunner; calls: H
         return answer({
           stdout: options.help ?? 'usage: agent-account run [--] PROGRAM [ARGS...]',
         });
+      }
+      // The session API of the launcher: the verb answers with the state
+      // of the scope, and the stop of it answers with the state AFTER the
+      // stop. A launcher without the verb refuses the question.
+      if (args[0] === 'session' && args[1] === '--help') {
+        return answer({ code: options.sessionApi ? 0 : 2 });
+      }
+      if (args[0] === 'session') {
+        const id = args[1] ?? '';
+        const known = id === SESSION_ID;
+        if (args.includes('--stop')) {
+          if (known && sessionState !== 'unknown') sessionState = 'stopped';
+          return answer({ code: 0, stdout: known ? sessionState : 'unknown' });
+        }
+        return answer({ stdout: known ? sessionState : 'unknown' });
+      }
+      // The launch of a program: the launcher publishes the session it
+      // minted from inside the scope, BEFORE the program of the agent
+      // starts. A program may write a line of the same shape later — that
+      // one is data, never the session of the run.
+      if (args[0] === 'run' && args[1] !== '--help') {
+        runOptions?.stderrObserver?.(`agent-account: session: ${SESSION_ID}\n`);
+        if (options.runStderr !== undefined) runOptions?.stderrObserver?.(options.runStderr);
       }
       if (args[0] === 'check') {
         // The verdict about the invariants of the isolation and the verdict
@@ -574,6 +614,142 @@ describe('the runner of the agent account', () => {
   });
 });
 
+/**
+ * The call that launched the program of the agent.
+ *
+ * The calls of the host are many — the checks of the launcher, the
+ * questions about the session, the stop of it — and the launch is the
+ * one that carries the lifecycle of the invocation.
+ */
+function launchOf(calls: HostCall[]): HostCall | undefined {
+  return calls.find((call) => call.args[0] === 'run' && call.args.includes('chatgpt-use'));
+}
+
+describe('the session that owns a run', () => {
+  afterEach(() => {
+    delete process.env[AGENT_ACCOUNT_ENV];
+    vi.restoreAllMocks();
+  });
+
+  it('takes the session of the run from the line the launcher published', async () => {
+    const host = fakeHost({ sessionApi: true });
+    const runner = createAgentAccountRunner({
+      command: LAUNCHER,
+      hostRunner: host.runner,
+      isolation: 'uid-only',
+    });
+
+    const result = await runner.run('chatgpt-use', [], { cwd: DIRECTORY });
+
+    expect(result.sessionId).toBe(SESSION_ID);
+    // The scope of a run that ended on its own is stopped: the whole
+    // tree of the run is inside it, and the group of the processes does
+    // not hold a descendant that left it.
+    expect(result.sessionState).toBe('stopped');
+    expect(result.cleanupError).toBeUndefined();
+  });
+
+  it('stops the scope of the session instead of the group of the processes', async () => {
+    const host = fakeHost({ sessionApi: true });
+    const runner = createAgentAccountRunner({
+      command: LAUNCHER,
+      hostRunner: host.runner,
+      isolation: 'uid-only',
+    });
+
+    await runner.run('chatgpt-use', [], { cwd: DIRECTORY });
+    const stop = launchOf(host.calls)?.options?.lifecycle?.stop;
+    await stop?.({ pgid: 4_242, signal: 'SIGTERM' });
+
+    // The scope owns the tree of the invocation, so the group of the
+    // processes is not signalled at all.
+    expect(host.calls.filter((call) => call.args.includes('/bin/kill'))).toHaveLength(0);
+    expect(host.calls.map((call) => call.args)).toContainEqual(['session', SESSION_ID, '--stop']);
+    // The state AFTER the stop is the evidence of the cleanup.
+    expect(host.calls.map((call) => call.args)).toContainEqual(['session', SESSION_ID]);
+  });
+
+  it('never counts an unknown state as a cleanup', async () => {
+    // The manager of the account cannot be asked: nothing is confirmed.
+    const host = fakeHost({ sessionApi: true, sessionState: 'unknown' });
+    const runner = createAgentAccountRunner({
+      command: LAUNCHER,
+      hostRunner: host.runner,
+      isolation: 'uid-only',
+    });
+
+    const result = await runner.run('chatgpt-use', [], { cwd: DIRECTORY });
+
+    expect(result.sessionState).toBe('unknown');
+    expect(result.cleanupError).toMatch(/not confirmed/);
+  });
+
+  it('fails the stop of a session that cannot be confirmed stopped', async () => {
+    const host = fakeHost({ sessionApi: true, sessionState: 'unknown' });
+    const runner = createAgentAccountRunner({
+      command: LAUNCHER,
+      hostRunner: host.runner,
+      isolation: 'uid-only',
+    });
+
+    await runner.run('chatgpt-use', [], { cwd: DIRECTORY });
+    const stop = launchOf(host.calls)?.options?.lifecycle?.stop;
+
+    await expect(stop?.({ pgid: 4_242, signal: 'SIGTERM' })).rejects.toThrow(/not confirmed/);
+  });
+
+  it('takes no session id from a program under the account', async () => {
+    // A launcher without the session API has no scope to stop: the text
+    // of the program is data, never the handle of a run.
+    const host = fakeHost({
+      runStderr: `agent-account: session: ${FORGED_SESSION_ID}\n`,
+    });
+    const runner = createAgentAccountRunner({
+      command: LAUNCHER,
+      hostRunner: host.runner,
+      isolation: 'uid-only',
+    });
+
+    const result = await runner.run('chatgpt-use', [], { cwd: DIRECTORY });
+
+    expect(result.sessionId).toBeUndefined();
+  });
+
+  it('never takes the session of a program instead of the one of the launcher', async () => {
+    const host = fakeHost({
+      sessionApi: true,
+      runStderr: `agent-account: session: ${FORGED_SESSION_ID}\n`,
+    });
+    const runner = createAgentAccountRunner({
+      command: LAUNCHER,
+      hostRunner: host.runner,
+      isolation: 'uid-only',
+    });
+
+    const result = await runner.run('chatgpt-use', [], { cwd: DIRECTORY });
+
+    // The launcher publishes its session before the program of the agent
+    // starts: the first line of that shape is the one of the launcher.
+    expect(result.sessionId).toBe(SESSION_ID);
+  });
+
+  it('keeps the scope of a run that asked to keep its group', async () => {
+    // The CLI of the backend owns the session of the browser: the scope
+    // stays where it is.
+    const host = fakeHost({ sessionApi: true });
+    const runner = createAgentAccountRunner({
+      command: LAUNCHER,
+      hostRunner: host.runner,
+      isolation: 'uid-only',
+    });
+
+    const result = await runner.run('chatgpt-use', [], { cwd: DIRECTORY, keepGroup: true });
+
+    expect(host.calls.filter((call) => call.args.includes('--stop'))).toHaveLength(0);
+    expect(result.sessionId).toBe(SESSION_ID);
+  });
+});
+
 describe('the probe of the launcher', () => {
   it('names what the launcher can do', async () => {
     const host = fakeHost();
@@ -582,12 +758,22 @@ describe('the probe of the launcher', () => {
     expect(probe.installed).toBe(true);
     expect(probe.trusted).toBe(true);
     expect(probe.runnable).toBe(true);
+    // A launcher without the session API has no scope to stop: the group
+    // of the processes is the only handle there is.
+    expect(probe.sessionApi).toBe(false);
     expect(probe.accountEnforced).toBe(true);
     // The identity of the account and the one the launcher names.
     expect(probe.account).toEqual({ uid: AGENT_UID, gid: AGENT_UID });
     expect(probe.expected).toEqual({ user: 'agent', uid: AGENT_UID });
     expect(probe.invariants).toBe(true);
     expect(probe.problems).toEqual([]);
+  });
+
+  it('names the session API of the launcher', async () => {
+    const host = fakeHost({ sessionApi: true });
+    const probe = await probeAgentAccount({ command: LAUNCHER, runner: host.runner });
+
+    expect(probe.sessionApi).toBe(true);
   });
 
   it('reports a launcher that is not there', async () => {
