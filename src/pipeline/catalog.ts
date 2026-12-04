@@ -805,7 +805,7 @@ function checkPromptFormatVersion(version: number, file: string): void {
 function checkProfileFormatVersion(version: number, file: string): void {
   if (version === PROFILE_FORMAT_VERSION) return;
   throw new ReviewCatalogError(
-    `carries the format version ${version}, which this version of the application does not read — the format version is ${PROFILE_FORMAT_VERSION}`,
+    `carries the format version ${version}, which this version of the application does not read — the profile format is ${PROFILE_FORMAT_VERSION}.`,
     file,
   );
 }

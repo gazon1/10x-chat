@@ -415,6 +415,19 @@ export interface ReviewProfileCoverage {
  * contract the assessment of the model is held to, so the type says what that
  * contract says; a consumer that only reads a run it did not build is not
  * affected.
+ *
+ * **This is the model of the application, not the answer of the model.** The
+ * answer is `PlanItemSchema` in `contracts/assessment.ts`, and the two are not
+ * the same document: the schema is what a request asks for and what its parser
+ * validates, and this interface is what the rest of the pipeline reads. They
+ * agree today, and that is why they are not merged — the transport contract
+ * may tighten (a new field of the request, a stricter rule) without a
+ * consumer of a run seeing it, and this model may carry what the answer never
+ * does (the identifiers `findingId` and `decisionId` derive, `reportedBy`, the
+ * verification state). The seam between them is `toPlanItem()` in
+ * `findings.ts`: a field this model carries and the schema does not is added
+ * there, and a field the schema carries and this model does not is dropped
+ * there, in one place that a reader can find.
  */
 export interface ReviewImprovement {
   /**
