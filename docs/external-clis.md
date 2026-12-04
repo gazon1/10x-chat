@@ -51,6 +51,14 @@ Two consequences for the installation:
 - the login of the CLI lives under the HOME of the account (`/home/agent`),
   not under the one of the developer: `chatgpt-use init` has to be run there.
 
+The launcher of the account publishes **no version**: there is nothing to
+compare a number against, so its contract is **what it does**. `10x-chat
+doctor` **measures** it — the scope of a launch, the manifest of a project and
+the filesystem isolation — and names the level of the isolation the machine
+has. The **minimum** that 10x-chat needs is that the launcher is there at
+all: the handover `agent-account run -- <program> <args...>` must run the
+program as the account.
+
 The contract of the boundary is in
 [docs/agent-account-runner.md](agent-account-runner.md).
 

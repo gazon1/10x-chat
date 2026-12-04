@@ -1,8 +1,9 @@
 export {
   AGENT_ACCOUNT_COMMAND,
   AGENT_ACCOUNT_ENV,
+  type AgentAccountCapabilities,
+  type AgentAccountProbeOptions,
   type AgentAccountRunnerOptions,
-  type AgentAccountSandboxOptions,
   type AiBackend,
   agentAccountDisabled,
   type BackendCapabilities,
@@ -17,7 +18,6 @@ export {
   backendFailureKind,
   type ChatgptUseBackendOptions,
   createAgentAccountRunner,
-  createAgentAccountSandbox,
   createChatgptUseBackend,
   createFakeBackend,
   defaultProcessRunner,
@@ -26,15 +26,9 @@ export {
   hostProcessRunner,
   listBackends,
   type ProcessRunner,
+  probeAgentAccount,
   registerBackend,
   resetBackends,
-  resolveInWorktree,
-  type SandboxBackendProtocolV2,
-  type SandboxDownloadResponse,
-  type SandboxExecuteResult,
-  type SandboxFileError,
-  type SandboxUploadFile,
-  type SandboxUploadResponse,
 } from './backend/index.js';
 export { loadConfig, saveConfig } from './config.js';
 export {

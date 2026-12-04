@@ -73,34 +73,22 @@ A provider is a **name** and a **backend**:
   process — no shell, a bounded capture (8 MiB per stream, `truncated?`) and a redacted stderr
 - **The account of the agent** (`src/backend/agent-account-runner.ts`): a program that an
   agent controls runs under the **account of the agent**, never as the developer — the
-  CLIs of the providers (`chatgpt-use`, `notebooklm`) and the sandbox of the agent
-  (`src/backend/sandbox.ts`) go through `defaultProcessRunner()`, and the launcher
-  `agent-account run -- <argv>` starts them. The rule is **fail closed**: a launcher
-  that is not there fails the run, it is never a silent fallback to the host runner;
-  `TEN_X_CHAT_AGENT_ACCOUNT=off` is the explicit opt-out of a developer. The trusted
-  host-side programs — the git and the `gh` of the developer, the probes of the doctor,
-  the login, the orchestration of the worktrees — run through `hostProcessRunner` as the
-  developer. The cleanup of a run goes through the account too (the developer may not
-  signal the group of the account): `killGroup` hands the signal over, and a group that
-  outlives the forced kill is reported as `orphaned`. The descriptor of the program does
-  **not** survive the handover, so the program runs by its path under the account and the
-  guarantee of the file is the one of the shared toolchain — the hash of the file around
-  the run stays. Linux only. See `docs/agent-account-runner.md`
-- **The account of the agent** (`src/backend/agent-account-runner.ts`): a program that an
-  agent controls runs under the **account of the agent**, never as the developer — the
-  CLIs of the providers (`chatgpt-use`, `notebooklm`) and the sandbox of the agent
-  (`src/backend/sandbox.ts`) go through `defaultProcessRunner()`, and the launcher
-  `agent-account run -- <argv>` starts them. The rule is **fail closed**: a launcher
-  that is not there fails the run, it is never a silent fallback to the host runner;
-  `TEN_X_CHAT_AGENT_ACCOUNT=off` is the explicit opt-out of a developer. The trusted
-  host-side programs — the git and the `gh` of the developer, the probes of the doctor,
-  the login, the orchestration of the worktrees — run through `hostProcessRunner` as the
-  developer. The cleanup of a run goes through the account too (the developer may not
-  signal the group of the account): `killGroup` hands the signal over, and a group that
-  outlives the forced kill is reported as `orphaned`. The descriptor of the program does
-  **not** survive the handover, so the program runs by its path under the account and the
-  guarantee of the file is the one of the shared toolchain — the hash of the file around
-  the run stays. Linux only. See `docs/agent-account-runner.md`
+  CLIs of the providers (`chatgpt-use`, `notebooklm`) go through `defaultProcessRunner()`,
+  and the launcher `agent-account run -- <argv>` starts them. The rule is **fail closed**:
+  a launcher that is not there fails the run, it is never a silent fallback to the host
+  runner; `TEN_X_CHAT_AGENT_ACCOUNT=off` is the explicit opt-out of a developer. The
+  trusted host-side programs — the git and the `gh` of the developer, the probes of the
+  doctor, the login, the orchestration of the worktrees — run through `hostProcessRunner`
+  as the developer. The **lifecycle of a run belongs to the launcher**: the **scope** it
+  names is the unit that is stopped, in **one awaited operation**, through the account
+  (the scope lives in the user manager of the agent, so the runner uses the stop command
+  the launcher names for it); a launcher without a scope falls back to the group of the
+  invocation, and the signal goes through the account too (the developer may not signal
+  the group of the account). The runner **awaits** the stop and reports its failure as
+  `cleanupError`; a group that outlives the forced kill is reported as `orphaned`. The
+  descriptor of the program does **not** survive the handover, so the program runs by its
+  path under the account and the guarantee of the file is the one of the shared toolchain
+  — the hash of the file around the run stays. Linux only. See `docs/agent-account-runner.md`
 - **Secrets**: credentials live in the secrets store — the system keyring (the Secret Service of the
   desktop session) or, as a fallback, `~/.10x-chat/secrets.json` (`0600` on Unix), a map of names
   to values. The names are free (`proxy.username` of a previous version is still decoded, so an old

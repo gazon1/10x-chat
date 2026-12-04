@@ -30,6 +30,14 @@ export interface ProcessResult {
    * still be running, even though the SIGKILL was sent to the group.
    */
   orphaned?: boolean;
+  /**
+   * The stop of the invocation did not go through.
+   *
+   * The message of the failure of the operation that was supposed to stop
+   * the run — the one that owns the processes. The run is over either way;
+   * this says that the cleanup of it is not confirmed.
+   */
+  cleanupError?: string;
 }
 
 /** How the adapter starts a process — the seam the unit tests replace. */
@@ -58,14 +66,32 @@ export interface ProcessRunner {
        */
       cwd?: string;
       /**
-       * How the group of the invocation is signalled.
+       * How the invocation is stopped.
        *
        * The default signals the group of the child directly. A runner whose
-       * processes belong to another account replaces the signal with the path
-       * of that account: the account that owns the group is the one that may
-       * signal it.
+       * processes belong to another account hands the stop over to that
+       * account: the account that owns the group is the one that may stop it.
+       *
+       * The runner AWAITS the operation: the report of the run may not say
+       * that the cleanup is confirmed while the stop is still on its way.
        */
-      killGroup?: (pgid: number, signal: NodeJS.Signals) => void;
+      stopInvocation?: (invocation: {
+        /** The group of the invocation — the leader of it. */
+        pgid: number;
+        /** The signal that was asked for. */
+        signal: NodeJS.Signals;
+        /** The directory the invocation runs in. */
+        cwd?: string;
+      }) => void | Promise<void>;
+      /**
+       * The live diagnostics of the process — a chunk of its stderr.
+       *
+       * The captured stderr is the answer of the run, and it is delivered
+       * when the run is over. A runner that hands the process over needs the
+       * words of the launcher WHILE the run is on: the launcher names the
+       * unit of the lifecycle in them.
+       */
+      onStderr?: (chunk: string) => void;
       /**
        * A descriptor of the program to start.
        *
@@ -223,6 +249,21 @@ export const nodeProcessRunner: ProcessRunner = {
       /** The run failed: nothing waits for the group any more. */
       let failed = false;
       /**
+       * The failure of the stop of the invocation, when it failed.
+       *
+       * It is kept, not swallowed: the report of the run says that the
+       * cleanup is not confirmed, and why.
+       */
+      let cleanupError: string | undefined;
+      /**
+       * The stops of the invocation that are on their way.
+       *
+       * The report of the run is written only after every one of them is
+       * over: a report that claims a confirmed cleanup while the stop is
+       * still on its way is a wrong report.
+       */
+      const pendingStops: Promise<void>[] = [];
+      /**
        * Whether the invocation is still alive.
        *
        * The group outlives its leader: a descendant that ignores the first
@@ -242,19 +283,38 @@ export const nodeProcessRunner: ProcessRunner = {
         }
       };
       /**
-       * Signal the whole tree of the invocation.
+       * Stop the whole tree of the invocation.
        *
-       * The child leads a group of its own, so signalling the group takes down
+       * The child leads a group of its own, so stopping the group takes down
        * every subprocess the CLI spawned (the browser of a session) with it —
        * and no one else.
+       *
+       * The runner AWAITS the operation: a report that claims the cleanup is
+       * confirmed while the stop is still on its way is a wrong report.
        */
-      const kill = (signal: NodeJS.Signals): void => {
+      const kill = async (signal: NodeJS.Signals): Promise<void> => {
         const pid = child.pid;
         if (pid === undefined) return;
-        // The account that owns the group is the one that may signal it: a
-        // runner that hands its processes over hands the signal over too.
-        if (options.killGroup) {
-          options.killGroup(pid, signal);
+        // The account that owns the group is the one that may stop it: a
+        // runner that hands its processes over hands the stop over too.
+        const stopInvocation = options.stopInvocation;
+        if (stopInvocation) {
+          // The operation of the stop is kept, so the report of the run is
+          // not written before the stop is over: a report that claims a
+          // confirmed cleanup while the stop is on its way is a wrong report.
+          const stop = (async (): Promise<void> => {
+            try {
+              await stopInvocation({
+                pgid: pid,
+                signal,
+                ...(options.cwd ? { cwd: options.cwd } : {}),
+              });
+            } catch (error) {
+              cleanupError ??= error instanceof Error ? error.message : String(error);
+            }
+          })();
+          pendingStops.push(stop);
+          await stop;
           return;
         }
         if (detached) {
@@ -279,12 +339,12 @@ export const nodeProcessRunner: ProcessRunner = {
        * It is sent once — a group that is still there after it is a group the
        * kernel has not cleaned up yet.
        */
-      const escalate = (): void => {
+      const escalate = async (): Promise<void> => {
         if (escalated) return;
         escalated = true;
         cleanupDeadline = Date.now() + CLEANUP_WAIT_MS;
         if (!invocationAlive()) return;
-        kill('SIGKILL');
+        await kill('SIGKILL');
       };
       /**
        * Signal the whole tree of the invocation, then escalate to SIGKILL.
@@ -292,18 +352,18 @@ export const nodeProcessRunner: ProcessRunner = {
        * The grace period between the two signals is kept: a process that
        * ignores the first one must not keep the run pending.
        */
-      const killTree = (signal: NodeJS.Signals): void => {
-        kill(signal);
+      const killTree = async (signal: NodeJS.Signals): Promise<void> => {
+        await kill(signal);
         // The escalation follows the group, not the leader: the leader may
         // exit while a descendant of the group is still running, and the
         // descendant must not outlive the invocation.
         killTimer ??= setTimeout(() => {
-          escalate();
+          void escalate();
         }, KILL_GRACE_MS);
       };
       const onAbort = (): void => {
         cancelled = true;
-        killTree('SIGTERM');
+        void killTree('SIGTERM');
       };
       if (options.signal) {
         options.signal.addEventListener('abort', onAbort, { once: true });
@@ -319,7 +379,7 @@ export const nodeProcessRunner: ProcessRunner = {
       const timer = options.timeoutMs
         ? setTimeout(() => {
             timedOut = true;
-            killTree('SIGTERM');
+            void killTree('SIGTERM');
           }, options.timeoutMs)
         : undefined;
       child.stdout?.on('data', (chunk: Buffer) => {
@@ -334,8 +394,52 @@ export const nodeProcessRunner: ProcessRunner = {
       child.stderr?.on('data', (chunk: Buffer) => {
         stderrBytes += chunk.length;
         if (stderrBytes > MAX_CAPTURE_BYTES) stderrTruncated = true;
-        stderr = append(stderr, stderrDecoder.write(chunk));
+        const text = stderrDecoder.write(chunk);
+        stderr = append(stderr, text);
+        // The live diagnostics of the process: the captured stderr arrives
+        // when the run is over, and a runner that hands the process over
+        // needs the words of the launcher while the run is on.
+        options.onStderr?.(text);
       });
+      /**
+       * The result of the run, with the state of the cleanup in it.
+       *
+       * The failure of the stop is part of the answer: a run whose cleanup
+       * did not go through says so, and does not look clean.
+       */
+      const finish = (
+        result: ProcessResult,
+        extra: Partial<ProcessResult> = {},
+      ): ProcessResult => ({
+        ...result,
+        ...extra,
+        ...(cleanupError ? { cleanupError } : {}),
+      });
+      /**
+       * Settle the run — after every stop of it is over.
+       *
+       * The stops that are still on their way are awaited first: the report
+       * of the run says whether the cleanup of the invocation is confirmed,
+       * and the failure of a stop belongs in that report.
+       */
+      const settle = async (
+        result: ProcessResult,
+        extra: Partial<ProcessResult> = {},
+      ): Promise<void> => {
+        // The escalation that is still pending is dropped: the report is
+        // written now, and a stop that starts after it cannot be waited for.
+        if (killTimer) {
+          clearTimeout(killTimer);
+          killTimer = undefined;
+        }
+        let settled = 0;
+        while (settled < pendingStops.length) {
+          const rest = pendingStops.slice(settled);
+          settled = pendingStops.length;
+          await Promise.all(rest);
+        }
+        resolve(finish(result, extra));
+      };
       child.on('error', (error) => {
         if (timer) clearTimeout(timer);
         if (options.signal) options.signal.removeEventListener('abort', onAbort);
@@ -369,13 +473,13 @@ export const nodeProcessRunner: ProcessRunner = {
             clearTimeout(killTimer);
             killTimer = undefined;
           }
-          resolve(result);
+          void settle(result);
           return;
         }
         // A process that ended on its own leaves its group behind on purpose
         // (the browser of a session, for instance): the invocation is over.
         if (!timedOut && !cancelled) {
-          resolve(result);
+          void settle(result);
           return;
         }
         waitForGroupGone(result);
@@ -393,7 +497,7 @@ export const nodeProcessRunner: ProcessRunner = {
         const poll = (): void => {
           if (failed) return;
           if (!invocationAlive()) {
-            resolve(result);
+            void settle(result);
             return;
           }
           if (!escalated) {
@@ -403,10 +507,10 @@ export const nodeProcessRunner: ProcessRunner = {
               return;
             }
             // The group was never signalled: it is signalled now.
-            escalate();
+            void escalate();
           }
           if (Date.now() > cleanupDeadline) {
-            resolve({ ...result, orphaned: true });
+            void settle(result, { orphaned: true });
             return;
           }
           setTimeout(poll, GROUP_POLL_MS);

@@ -350,6 +350,86 @@ describe('the runner of the processes', () => {
   });
 });
 
+describe('the stop of the invocation', () => {
+  it('awaits the stop of the invocation before it reports the run', async () => {
+    // The account that owns the processes is the one that may stop them: the
+    // runner hands the stop over and waits for the answer of the account.
+    let stopped = false;
+    const result = await nodeProcessRunner.run(
+      process.execPath,
+      ['-e', 'setInterval(() => {}, 1000)'],
+      {
+        timeoutMs: 100,
+        stopInvocation: async (invocation) => {
+          await new Promise((resolve) => setTimeout(resolve, 200));
+          // The account owns the group: it is the one that stops it.
+          try {
+            process.kill(-invocation.pgid, 'SIGKILL');
+          } catch {
+            // The group may be gone already.
+          }
+          stopped = true;
+        },
+      },
+    );
+
+    // The report is written only after the stop is over: a report that
+    // claims a confirmed cleanup while the stop is on its way is wrong.
+    expect(stopped).toBe(true);
+    expect(result.timedOut).toBe(true);
+  });
+
+  it('reports the failure of the stop instead of losing it', async () => {
+    const result = await nodeProcessRunner.run(
+      process.execPath,
+      ['-e', 'setInterval(() => {}, 1000)'],
+      {
+        timeoutMs: 100,
+        stopInvocation: async (invocation) => {
+          // The account stops the group and reports the failure of it.
+          try {
+            process.kill(-invocation.pgid, 'SIGKILL');
+          } catch {
+            // The group may be gone already.
+          }
+          throw new Error('the scope did not stop');
+        },
+      },
+    );
+
+    expect(result.cleanupError).toContain('the scope did not stop');
+  });
+
+  it('hands the directory of the invocation to the stop', async () => {
+    const seen: (string | undefined)[] = [];
+    await nodeProcessRunner.run(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], {
+      timeoutMs: 100,
+      cwd: os.tmpdir(),
+      stopInvocation: async (invocation) => {
+        seen.push(invocation.cwd);
+        try {
+          process.kill(-invocation.pgid, 'SIGKILL');
+        } catch {
+          // The group may be gone already.
+        }
+      },
+    });
+
+    expect(seen[0]).toBe(os.tmpdir());
+  });
+
+  it('hands the live diagnostics of a process over while it runs', async () => {
+    const chunks: string[] = [];
+    await nodeProcessRunner.run(
+      '/bin/sh',
+      ['-c', 'echo "the launcher: systemd scope: agent-session-42.scope" >&2'],
+      { onStderr: (chunk) => chunks.push(chunk) },
+    );
+
+    expect(chunks.join('')).toContain('systemd scope: agent-session-42.scope');
+  });
+});
+
 describe('the program of a descriptor', () => {
   it('starts the file the descriptor holds, not the file at the path', async () => {
     // The program of the CLI is bound to the file that was inspected: the

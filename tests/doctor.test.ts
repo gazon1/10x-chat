@@ -54,6 +54,13 @@ const NOTEBOOKLM_HELP = `
       --passive
 `;
 
+/** The help of the launcher of the account of the agent. */
+const AGENT_ACCOUNT_HELP = `
+      --project <PROJECT>
+      --agent-user <USER>
+      --toolchain <DIR>
+`;
+
 /** The answer of the browser listing of chrome-use. */
 const BROWSERS = JSON.stringify({
   data: { browsers: [{ name: 'Work', connected: true, default: true }] },
@@ -80,6 +87,8 @@ interface FakeOptions {
   helpExit?: Record<string, number>;
   /** The exit code of a `--version` call that failed — the command is the key. */
   versionExit?: Record<string, number>;
+  /** What the launcher of the account of the agent answers. */
+  agentAccount?: { help?: string; diagnostics?: string };
   /** The help calls that did not answer in time — `command subcommand` is the key. */
   helpTimeout?: string[];
   /** The answer of `chrome-use browsers --json`. */
@@ -106,6 +115,17 @@ function fakeRunner(options: FakeOptions = {}): { runner: ProcessRunner; calls: 
           '',
           options.versionExit?.[command] ?? 0,
         );
+      }
+      if (command === 'agent-account') {
+        // The launcher of the account of the agent: its help and the
+        // diagnostics of a trivial launch.
+        if (args[0] === 'run' && args[1] === '--help') {
+          return ok(options.agentAccount?.help ?? AGENT_ACCOUNT_HELP);
+        }
+        if (args[0] === 'run') {
+          return ok('', options.agentAccount?.diagnostics ?? '');
+        }
+        throw new Error(`unexpected call: ${command} ${args.join(' ')}`);
       }
       if (args.at(-1) === '--help') {
         const key = `${command} ${args[0]}`;
@@ -178,6 +198,34 @@ describe('the doctor of 10x-chat', () => {
     expect(report.ok).toBe(true);
     expect(report.checks.length).toBeGreaterThan(0);
     expect(report.checks.every((check) => check.status === 'ok')).toBe(true);
+  });
+
+  it('names the level of the isolation of the launcher of the account', async () => {
+    const { runner } = fakeRunner({
+      agentAccount: {
+        diagnostics:
+          'agent-account: systemd scope: agent-session-42.scope\nagent-account: filesystem isolation: bwrap',
+      },
+    });
+
+    const report = await runDoctor({ runner, chatgptTokenPath: tokenPath, cwd: workDir });
+
+    const check = checkOf(report, 'agent-account');
+    expect(check.status).toBe('ok');
+    expect(check.detail).toContain('systemd scope');
+    expect(check.detail).toContain('bwrap');
+    expect(check.detail).toContain('the manifest of the project decides');
+  });
+
+  it('reports a launcher of the account that is not there', async () => {
+    const { runner } = fakeRunner({ missing: ['agent-account'] });
+
+    const report = await runDoctor({ runner, chatgptTokenPath: tokenPath, cwd: workDir });
+
+    const check = checkOf(report, 'agent-account');
+    expect(check.status).toBe('missing');
+    expect(check.hint).toContain('agent-account');
+    expect(report.ok).toBe(false);
   });
 
   it('reports a broken definition of the review catalog', async () => {

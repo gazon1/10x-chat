@@ -192,13 +192,19 @@ This is the answer to the question of the sandbox backend: the production adapte
 implement the filesystem tools — the package does, and it does it over three primitives.
 
 **The isolation of the production adapter is the account of the agent**
-([#153](https://github.com/gazon1/10x-chat/issues/153)). The adapter over that
-boundary is `src/backend/sandbox.ts` (`createAgentAccountSandbox()`): the same
-three primitives — `execute`, `uploadFiles`, `downloadFiles` — over the runner of
-the account, so a command of the model runs as the agent and never as the
-developer, and a file of the sandbox stays inside the worktree of the run. The
-official `BaseSandbox` of #161 is a subclass of that adapter, not a rewrite of
-it. See [docs/agent-account-runner.md](agent-account-runner.md).
+([#153](https://github.com/gazon1/10x-chat/issues/153)). The adapter of #161
+speaks to the runner of the account (`src/backend/agent-account-runner.ts`): the
+same three primitives — `execute`, `uploadFiles`, `downloadFiles` — over the
+handover, so a command of the model runs as the agent and never as the
+developer, and a file of the sandbox stays inside the worktree of the run.
+
+There is **no adapter of its own** between the two: the official `BaseSandbox`
+of #161 is a subclass of the **official** base class of `deepagents` with a
+pinned version, and it overrides only `execute`, `uploadFiles` and
+`downloadFiles` — the file operations, the deadlines and the cancellation of
+the base class are used as they are. A protocol of 10x-chat in between would
+only be a layer that #161 replaces. See
+[docs/agent-account-runner.md](agent-account-runner.md).
 
 ### Resume and crash — the same thread after a `SIGKILL`
 

@@ -1,6 +1,12 @@
 import { readFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
+import {
+  AGENT_ACCOUNT_COMMAND,
+  AGENT_ACCOUNT_ENV,
+  agentAccountDisabled,
+  probeAgentAccount,
+} from '../backend/agent-account-runner.js';
 import { hostProcessRunner, type ProcessRunner } from '../backend/process-runner.js';
 import { inspectProjectSkills } from '../skills.js';
 
@@ -548,6 +554,10 @@ export async function runDoctor(options: DoctorOptions = {}): Promise<DoctorRepo
     }
   }
 
+  // The launcher of the account of the agent: the boundary of every
+  // agent-controlled program of this machine.
+  checks.push(await agentAccountCheck(options));
+
   // The catalog of the review definitions and the skills of the repository:
   // the configuration a review of this machine runs on. Both are read, and
   // neither asks a model anything.
@@ -555,6 +565,68 @@ export async function runDoctor(options: DoctorOptions = {}): Promise<DoctorRepo
   checks.push(projectSkillsCheck(options));
 
   return { checks, ok: checks.every((check) => check.status === 'ok') };
+}
+
+/**
+ * The check of the launcher of the account of the agent.
+ *
+ * The agent-controlled programs run through the launcher, so the machine has
+ * to have one. The launcher publishes no version, so its contract is pinned
+ * by what it does — the check measures it and names the level of the
+ * isolation the machine has:
+ *
+ * - the **user isolation** — the launcher runs the program as the account of
+ *   the agent, with its own home, its own groups and its own environment;
+ * - the **project isolation** — the manifest of the project and the
+ *   root-owned host policy decide what the agent may run and what it may
+ *   see; it needs a launcher that reads a manifest;
+ * - the **lifecycle** — the scope of the launcher is the unit that holds the
+ *   tree of a launch, and it is what a cancellation stops.
+ *
+ * A launcher without the last two is not broken: the account is still
+ * enforced, and the cleanup of a run falls back to the process group. The
+ * check says so instead of hiding it.
+ */
+async function agentAccountCheck(options: DoctorOptions): Promise<DoctorCheck> {
+  const title = 'The launcher of the account of the agent is the supported one';
+  if (agentAccountDisabled()) {
+    return {
+      id: 'agent-account',
+      title,
+      status: 'ok',
+      detail: `The account is turned off (${AGENT_ACCOUNT_ENV}=off) — the agent-controlled programs run as the developer.`,
+    };
+  }
+  const capabilities = await probeAgentAccount({ runner: options.runner });
+  if (!capabilities.present) {
+    return {
+      id: 'agent-account',
+      title,
+      status: 'missing',
+      detail: 'The launcher of the account of the agent is not on the PATH.',
+      hint: `Install the launcher of the agent isolation (${AGENT_ACCOUNT_COMMAND} on the PATH), or set ${AGENT_ACCOUNT_ENV}=off to run the agent-controlled programs as the developer.`,
+    };
+  }
+  const level = capabilities.scope
+    ? 'the tree of a launch is one systemd scope, and a cancellation stops that scope'
+    : 'the cleanup of a run falls back to the process group of the invocation';
+  const project = capabilities.project
+    ? 'the manifest of the project decides what the agent may run'
+    : 'the launcher reads no manifest of a project';
+  const isolation = capabilities.isolation
+    ? `the filesystem isolation is ${capabilities.isolation}`
+    : 'the launcher does not isolate the filesystem';
+  return {
+    id: 'agent-account',
+    title,
+    status: 'ok',
+    detail: `The launcher of the account of the agent is there — the account is enforced; ${level}; ${project}; ${isolation}.`,
+    ...(capabilities.scope && capabilities.project
+      ? {}
+      : {
+          hint: 'A launcher with the scope of a launch and the manifest of a project gives the project isolation — a newer launcher of the agent isolation has both.',
+        }),
+  };
 }
 
 /**

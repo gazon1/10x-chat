@@ -1,10 +1,13 @@
 export {
   AGENT_ACCOUNT_COMMAND,
   AGENT_ACCOUNT_ENV,
+  type AgentAccountCapabilities,
+  type AgentAccountProbeOptions,
   type AgentAccountRunnerOptions,
   agentAccountDisabled,
   createAgentAccountRunner,
   defaultProcessRunner,
+  probeAgentAccount,
 } from './agent-account-runner.js';
 export {
   CHATGPT_USE_BACKEND_NAME,
@@ -45,14 +48,3 @@ export {
   registerBackend,
   resetBackends,
 } from './registry.js';
-export {
-  type AgentAccountSandboxOptions,
-  createAgentAccountSandbox,
-  resolveInWorktree,
-  type SandboxBackendProtocolV2,
-  type SandboxDownloadResponse,
-  type SandboxExecuteResult,
-  type SandboxFileError,
-  type SandboxUploadFile,
-  type SandboxUploadResponse,
-} from './sandbox.js';
