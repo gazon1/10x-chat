@@ -324,9 +324,9 @@ release wrote **and** the file is named after the id those bytes declare. A file
 that carries the content of one definition under the name of another is not a
 copy — it is a file you moved, and it is read as yours.
 
-The commands say which copies are left: `review prompts list` and
-`review profiles validate` name them, and `review init` reports the ones it
-brought up to date:
+The commands say which copies are left: `review prompts list`,
+`review prompts validate` and `review profiles validate` name them, and
+`review init` reports the ones it brought up to date:
 
 ```bash
 10x-chat review prompts list    # names every copy that is not the one that runs
@@ -676,6 +676,7 @@ an approval of it.
 10x-chat review profiles list
 10x-chat review profiles show security-review
 10x-chat review profiles validate
+10x-chat review prompts validate
 10x-chat review prompts list
 10x-chat review prompts show security
 ```
@@ -689,6 +690,11 @@ an approval of it.
   **every** problem is reported: the file, the line of the YAML, the schema
   error and the reference that does not resolve. It asks no model, starts no
   browser and needs no repository.
+- `prompts validate` — the same check as `profiles validate`, for a reader who
+  is migrating a prompt: every problem of **every prompt** is reported in one
+  run, never the first one, and the copies of an older built-in definition that
+  are still in the home are named separately from the files you have to
+  rewrite.
 - `prompts list` / `prompts show <id>` — the prompts of the catalog and the
   exact instructions of one of them, with their path and their format version.
 

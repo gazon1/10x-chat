@@ -231,7 +231,14 @@ describe('the upgrade of the built-in definitions', () => {
     const refusal = errors.find((error) => error.source === own);
     expect(refusal, 'the refusal of the file of the user').toBeDefined();
     expect(refusal?.message).toContain('format version 1');
+    expect(refusal?.message).toContain('the prompt format is 2');
+    // The message says what to write, and where the rest of the migration is:
+    // a reader has to be able to act on it without another command.
     expect(refusal?.message).toContain('rewrite the file as version 2');
+    expect(refusal?.message).toContain('role, the workflow and the boundaries');
+    expect(refusal?.message).toContain(
+      'docs/review-custom-pipelines.md, "Migrating a prompt of the version 1 format"',
+    );
   });
 
   it('keeps a file whose content is a copy but whose name is not', async () => {

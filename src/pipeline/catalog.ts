@@ -779,12 +779,18 @@ function validate<T extends ZodType>(
  */
 function checkPromptFormatVersion(version: number, file: string): void {
   if (version === PROMPT_FORMAT_VERSION) return;
+  // The refusal names the version, the one this version reads, and — for the
+  // format that was replaced — what the file has to become. A reader has to
+  // know three things to migrate a file: that it is not read, what to write
+  // instead, and whether the file is theirs to write. The last one is not a
+  // property of the message: it is a property of the bytes, and the command
+  // that lists the catalog says it (`review prompts validate`).
   const migration =
     version === 1
-      ? ' — the version 1 format is not read: rewrite the file as version 2, with the role, the workflow and the boundaries of the stage, and copy the old instructions into them (see docs/review-custom-pipelines.md, "The schema of a prompt")'
+      ? ' The version 1 format is not read: rewrite the file as version 2 with the role, the workflow and the boundaries of the stage, and copy the old instructions into them — the steps are rendered in the order you write them (see docs/review-custom-pipelines.md, "Migrating a prompt of the version 1 format").'
       : '';
   throw new ReviewCatalogError(
-    `carries the format version ${version}, which this version of the application does not read — the format version is ${PROMPT_FORMAT_VERSION}${migration}`,
+    `carries the format version ${version}, which this version of the application does not read — the prompt format is ${PROMPT_FORMAT_VERSION}.${migration}`,
     file,
   );
 }

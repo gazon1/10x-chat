@@ -129,7 +129,7 @@ function describeSuperseded(catalog: ReviewCatalog): string[] {
   const copies = catalog.superseded ?? [];
   if (copies.length === 0) return [];
   const lines = [
-    `${copies.length === 1 ? '1 copy' : `${copies.length} copies`} of a built-in prompt definition ${copies.length === 1 ? 'carries' : 'carry'} a format this version does not read, and the packaged definition runs in their place:`,
+    `${copies.length === 1 ? '1 copy' : `${copies.length} copies`} of a built-in prompt definition ${copies.length === 1 ? 'carries' : 'carry'} a format this version does not read — the packaged ${copies.length === 1 ? 'definition runs' : 'definitions run'} in ${copies.length === 1 ? 'its' : 'their'} place:`,
   ];
   for (const copy of copies) {
     lines.push(
@@ -361,6 +361,32 @@ export function createReviewPromptsCommand(): Command {
       console.log(`Format version: ${prompt.version}`);
       console.log('Instructions:');
       console.log(prompt.instructions);
+    });
+
+  prompts
+    .command('validate')
+    .description('Check every prompt and report every problem of the catalog')
+    .option(...PROJECT_CONFIG_OPTION)
+    .action((options: { projectConfig?: boolean }) => {
+      // The command of the migration: the profiles command checks the whole
+      // catalog, and a reader who is migrating a prompt asks about the
+      // prompts. The problems are collected and never thrown, so every file
+      // that has to be rewritten is named in one run — a reader who fixes one
+      // file at a time would run the command once per file.
+      const { catalog, errors } = inspectionOrExit(options.projectConfig === true);
+      const prompts = Object.values(catalog.prompts).filter(
+        (prompt): prompt is NonNullable<typeof prompt> => Boolean(prompt),
+      );
+      console.log(
+        `The catalog holds ${prompts.length} prompt(s) — ${prompts.filter((prompt) => prompt.builtin).length} of them are built-in.`,
+      );
+      for (const line of describeSuperseded(catalog)) console.log(line);
+      if (errors.length > 0) {
+        console.error(chalk.red(`${errors.length} problem(s) found:`));
+        for (const error of errors) console.error(chalk.red(`  - ${error.message}`));
+        process.exit(1);
+      }
+      console.log('No problem found.');
     });
 
   prompts
