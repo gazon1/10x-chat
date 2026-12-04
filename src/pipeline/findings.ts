@@ -3,31 +3,24 @@ import { z } from 'zod';
 import {
   AssessmentOutputSchema,
   DECISION_KINDS,
-  DecisionSchema,
-  decisionKindOf,
-  FindingSchema,
   notesOf,
   type PlanItemOutput,
   PlanItemSchema,
   RejectedIdeaSchema,
+  ReviewerOutputSchema,
   SEVERITIES,
   StrictDecisionSchema,
   StrictFindingSchema,
-  StrictReviewerShellSchema,
   StrictVerdictSchema,
-  StrictVerificationShellSchema,
+  TolerantDecisionSchema,
+  TolerantFindingSchema,
+  TolerantVerdictSchema,
   VERIFICATIONS,
-  VerdictSchema,
+  VerificationOutputSchema,
 } from './contracts/index.js';
 import { type JsonCandidate, jsonCandidates, MAX_JSON_CANDIDATES } from './parsing/json.js';
 import { planGraph } from './parsing/plan.js';
-import {
-  decisionId,
-  findingId,
-  normalizeDecision,
-  normalizeTitle,
-  tokensOf,
-} from './parsing/text.js';
+import { decisionId, findingId, tokensOf } from './parsing/text.js';
 import type {
   Decision,
   Finding,
@@ -237,10 +230,8 @@ function brokenDecisionsOf(value: unknown): string | undefined {
  * a finding that does not parse is a finding that is named and left out.
  */
 export function parseReviewerFindingsFromValue(value: unknown, role: ReviewRole): ParsedFindings {
-  const shell = StrictReviewerShellSchema.safeParse(value);
-  if (!shell.success) {
-    return { findings: [], invalid: withWrittenKinds(notesOf(shell.error), value) };
-  }
+  const shell = ReviewerOutputSchema.safeParse(value);
+  if (!shell.success) return { findings: [], invalid: notesOf(shell.error) };
   return parseFindingEntries(shell.data.findings, role, StrictFindingSchema);
 }
 
@@ -332,7 +323,7 @@ export function parseReviewerFindings(text: string, role: ReviewRole): ParsedFin
 function parseFindingEntries(
   entries: unknown[],
   role: ReviewRole,
-  schema: typeof FindingSchema | typeof StrictFindingSchema = FindingSchema,
+  schema: typeof StrictFindingSchema | typeof TolerantFindingSchema = TolerantFindingSchema,
 ): ParsedFindings {
   const findings: Finding[] = [];
   const invalid: string[] = [];
@@ -446,51 +437,9 @@ function shapeOfTheAnswer(text: string): string {
  * entries are read.
  */
 export function parseReviewerDecisionsFromValue(value: unknown, role: ReviewRole): ParsedDecisions {
-  const shell = StrictReviewerShellSchema.safeParse(value);
-  if (!shell.success) {
-    return { decisions: [], invalid: withWrittenKinds(notesOf(shell.error), value) };
-  }
+  const shell = ReviewerOutputSchema.safeParse(value);
+  if (!shell.success) return { decisions: [], invalid: notesOf(shell.error) };
   return parseDecisionEntries(shell.data.decisions, role, StrictDecisionSchema);
-}
-
-/**
- * The notes of a refused answer, with the word the model wrote for a kind.
- *
- * The schema refuses a kind outside the four, and Zod reports the options but
- * not the value it saw. The raw answer is still here, and the kind is the one
- * field a model answers in prose: a report that says only "invalid option"
- * hides the answer it judged — "Confirmed behavioral change" is recognisable,
- * "invalid option" is not.
- */
-function withWrittenKinds(notes: string[], value: unknown): string[] {
-  const decisions =
-    value && typeof value === 'object' && !Array.isArray(value)
-      ? (value as Record<string, unknown>).decisions
-      : undefined;
-  if (!Array.isArray(decisions)) return notes;
-  return decisions.reduce<string[]>(
-    (all, entry, index) => {
-      if (!entry || typeof entry !== 'object' || Array.isArray(entry)) return all;
-      const kind = (entry as Record<string, unknown>).kind;
-      // The kind that passed the schema is not reported: the strict contract
-      // reads one of the four words, and a phrase is not one of them — even
-      // when the normaliser of the text parsers would have known it.
-      if (typeof kind === 'string' && (DECISION_KINDS as readonly string[]).includes(kind)) {
-        return all;
-      }
-      const note = `decisions[${index}]: kind is not one of ${DECISION_KINDS.join('|')}${kindNoteOf(kind)}`;
-      // The note of the envelope already names the field, as `decisions.0.kind`:
-      // the word is appended to it, so the reader keeps the position and gets
-      // the value that did not belong there.
-      const named = all.findIndex(
-        (one) => one.includes(`decisions.${index}.kind`) || one.includes(`decisions[${index}]`),
-      );
-      if (named >= 0) all[named] = `${all[named]} — the answer wrote${kindNoteOf(kind)}`;
-      else all.push(note);
-      return all;
-    },
-    [...notes],
-  );
 }
 
 /** The decisions of an answer that a person or another tool wrote. */
@@ -545,7 +494,7 @@ export function parseReviewerDecisions(text: string, role: ReviewRole): ParsedDe
 function parseDecisionEntries(
   entries: unknown[],
   role: ReviewRole,
-  schema: typeof DecisionSchema | typeof StrictDecisionSchema = DecisionSchema,
+  schema: typeof StrictDecisionSchema | typeof TolerantDecisionSchema = TolerantDecisionSchema,
 ): ParsedDecisions {
   const decisions: Decision[] = [];
   const invalid: string[] = [];
@@ -631,10 +580,8 @@ export function dedupeDecisions(decisions: Decision[]): Decision[] {
  * the object or nothing.
  */
 export function parseVerdictsFromValue(value: unknown): ParsedVerdicts {
-  const shell = StrictVerificationShellSchema.safeParse(value);
-  if (!shell.success) {
-    return { verdicts: [], invalid: notesOf(shell.error) };
-  }
+  const shell = VerificationOutputSchema.safeParse(value);
+  if (!shell.success) return { verdicts: [], invalid: notesOf(shell.error) };
   return parseVerdictEntries(shell.data.verdicts, StrictVerdictSchema);
 }
 
@@ -693,7 +640,7 @@ export function parseVerdicts(text: string): ParsedVerdicts {
  */
 function parseVerdictEntries(
   entries: unknown[],
-  schema: typeof VerdictSchema | typeof StrictVerdictSchema = VerdictSchema,
+  schema: typeof StrictVerdictSchema | typeof TolerantVerdictSchema = TolerantVerdictSchema,
 ): ParsedVerdicts {
   const verdicts: VerificationVerdict[] = [];
   const invalid: string[] = [];
@@ -702,7 +649,7 @@ function parseVerdictEntries(
       invalid.push(`verdicts[${index}]: the entry is not an object`);
       return;
     }
-    const parsedVerdict = VerdictSchema.safeParse(entry);
+    const parsedVerdict = schema.safeParse(entry);
     if (!parsedVerdict.success) {
       // The state of a finding is the word the verifier answers in prose: a
       // state nobody knows is named as such, and the rest of the entry with it.

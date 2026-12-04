@@ -1,9 +1,18 @@
 /**
  * The contract of a reviewer answer — the findings and the decisions.
  *
- * Two readers, one document: the strict schema is what the request asked for,
- * and it is what the pipeline reads; the tolerant one normalises an answer
- * that a person wrote, and only the text parsers use it.
+ * Two readers, one document. The **request** schema is the shell the backend
+ * validates an answer against: a closed object of two lists whose entries are
+ * open, because the answer is read entry by entry and a reviewer that lost one
+ * finding still produced the others. The **strict** entry schemas are what the
+ * pipeline judges every entry with — the value the CLI admitted is exactly what
+ * the request asked for, and a parser that accepts what that schema refuses is
+ * a second contract, the drift this file exists to prevent.
+ *
+ * The **tolerant** schemas read an answer a person or another tool wrote: a
+ * severity in any case, a category nobody knows, the evidence as one string, a
+ * line as a number in a string. Normalising such an answer is the point of the
+ * text parsers, and it is never the point of the pipeline.
  */
 
 import { z } from 'zod';
@@ -16,6 +25,88 @@ import {
   SEVERITIES,
   text,
 } from './common.js';
+
+/* ── the strict contract of a structured answer ──────────────────────
+ *
+ * A stage that asked for a schema gets back the value the CLI validated
+ * against that schema. The entry is what the request promised, and the parser
+ * of that value reads it strictly.
+ */
+
+/** A severity as the report writes it: in capitals, one of the four. */
+const STRICT_SEVERITY = z.enum(SEVERITIES);
+
+/** A category of the report: one of the known ones, nothing else. */
+const STRICT_CATEGORY = z.enum(CATEGORIES);
+
+/** A line number: an integer of at least one, and not a text. */
+const STRICT_LINE = z.number().int().positive();
+
+/**
+ * One finding of a reviewer, read strictly.
+ *
+ * The fields are the ones the request asks for — the protocol of the request
+ * and the contract of the parser are the same document, so an entry the
+ * backend admitted is read here and nothing else is.
+ */
+export const StrictFindingSchema = closed({
+  title: text(),
+  severity: STRICT_SEVERITY,
+  category: STRICT_CATEGORY,
+  file: z.string().optional(),
+  line: STRICT_LINE.optional(),
+  endLine: STRICT_LINE.optional(),
+  problem: text(),
+  impact: text(),
+  evidence: z.array(text()),
+  fix: z.string().optional(),
+});
+
+/**
+ * One implicit decision, read strictly: the kind is one of the four.
+ *
+ * A kind outside the four is no kind: it is not read as `implicit`, because a
+ * value nobody could classify is a broken answer, and calling it implicit
+ * would hide the mistake behind the one kind that says "somebody should look
+ * at this".
+ */
+export const StrictDecisionSchema = closed({
+  decision: text(),
+  kind: z.enum(DECISION_KINDS),
+  previous: text(),
+  rationale: text(),
+  consequence: text(),
+  risk: text(),
+  needsHuman: z.boolean(),
+});
+
+/**
+ * The answer of a reviewer — the shape the request asks for.
+ *
+ * The shell is all-or-nothing and the entries are not. A closed object of two
+ * lists is what the model is told to answer, and an answer of another shape —
+ * a bare list, a missing key — is refused before any entry is looked at. The
+ * entries are open here because the parser judges them one by one: a request
+ * that constrained every entry to a whole `StrictFindingSchema` would let the
+ * upstream validator reject the entire answer for one malformed finding, and
+ * the partial reading the parser implements would be unreachable — the model
+ * would return nothing at all instead of the findings it did produce.
+ *
+ * What the entries are is stated by the prompt of the stage (`prompts.ts`),
+ * beside the rule that asks the model for every field; this schema states what
+ * the application will accept and judge, not what a good answer looks like.
+ */
+export const ReviewerOutputSchema = closed({
+  findings: z.array(z.unknown()),
+  decisions: z.array(z.unknown()),
+});
+
+/* ── the tolerant contract of a hand-written answer ────────────────────
+ *
+ * Only the text parsers read these. The names say so: a caller of the
+ * pipeline that reaches for one of them is doing something the pipeline never
+ * does, and the mistake is visible at the import.
+ */
 
 /** A severity in any case — the report writes it in capitals. */
 const severitySchema = z.preprocess(
@@ -53,81 +144,13 @@ const lineSchema = z.preprocess((value) => {
   return trimmed === '' ? undefined : /^\d+$/.test(trimmed) ? Number(trimmed) : trimmed;
 }, z.number().int().positive().optional());
 
-/* ── the strict contract of a structured answer ──────────────────────
- *
- * A stage that asked for a schema gets back the value the CLI validated
- * against that schema. The parser of that value reads it strictly: the value
- * is what the request promised, and a parser that accepts what the schema
- * refuses is a second contract — the drift this file exists to prevent.
- *
- * The tolerant schemas below them read an answer that was written by hand or
- * by another tool: a severity in any case, a category nobody knows, the
- * evidence as one string, a line as a number in a string. Normalising such an
- * answer is the point of the text parsers, and it is not the point of the
- * pipeline.
- */
-
-/** A severity as the report writes it: in capitals, one of the four. */
-const strictSeverity = z.enum(SEVERITIES);
-
-/** A category of the report: one of the known ones, nothing else. */
-const strictCategory = z.enum(CATEGORIES);
-
-/** A line number: an integer of at least one, and not a text. */
-const strictLine = z.number().int().positive();
-
-/** One finding of a reviewer, read strictly. */
-export const StrictFindingSchema = closed({
-  title: text(),
-  severity: strictSeverity,
-  category: strictCategory,
-  file: z.string().optional(),
-  line: strictLine.optional(),
-  endLine: strictLine.optional(),
-  problem: text(),
-  impact: text(),
-  evidence: z.array(text()),
-  fix: z.string().optional(),
-});
-
-/** One implicit decision, read strictly: the kind is one of the four. */
-export const StrictDecisionSchema = closed({
-  decision: text(),
-  kind: z.enum(DECISION_KINDS),
-  previous: text(),
-  rationale: text(),
-  consequence: text(),
-  risk: text(),
-  needsHuman: z.boolean(),
-});
-
-/** The answer of a reviewer, read strictly: its two lists, and nothing else. */
-export const StrictReviewerOutputSchema = closed({
-  findings: z.array(StrictFindingSchema),
-  decisions: z.array(StrictDecisionSchema),
-});
-
 /**
- * The shell of a reviewer answer — the shape the parser judges as a whole.
- *
- * The envelope is all-or-nothing and the entries are not: a reviewer that
- * lost one finding produced the others, and the step fails while the findings
- * it did produce stay. The entries are therefore open here and validated one
- * by one with the strict schemas above — the request still asks for the
- * closed object of both lists, and a bare list is an answer of another shape.
- */
-export const StrictReviewerShellSchema = closed({
-  findings: z.array(z.unknown()),
-  decisions: z.array(z.unknown()),
-});
-
-/**
- * One finding of a reviewer.
+ * One finding of an answer that was written by hand.
  *
  * The kind of the work is the words of the report: a severity in any case, a
  * category nobody knows is `other`, and the evidence as one string or a list.
  */
-export const FindingSchema = closed({
+export const TolerantFindingSchema = closed({
   title: text(),
   severity: severitySchema,
   category: categorySchema,
@@ -164,13 +187,18 @@ const DECISION_KIND_FAMILIES: ReadonlyArray<readonly [string, DecisionKind]> = [
 ];
 
 /**
- * The kind of a decision — an unknown kind is no kind.
+ * The kind of a decision, read from the words of a hand-written answer.
  *
  * A reviewer that answers in prose writes the kind as a phrase ("an explicit
  * behavioral change"), and the phrase is still the kind the schema names. A
  * phrase that carries two families is the kind of its head: "an implicit
  * assumption" is an assumption. The union of the kinds is the example of the
  * schema and never a kind — it carries all of them.
+ *
+ * This is the reader of the **text** parsers. The structured answer is read by
+ * `StrictDecisionSchema`, which knows the four words and nothing else: a model
+ * that was given the schema and answered a phrase instead broke the contract,
+ * and the report names the phrase instead of guessing what it meant.
  */
 export function decisionKindOf(value: unknown): DecisionKind | undefined {
   if (typeof value !== 'string') return undefined;
@@ -191,11 +219,11 @@ export function decisionKindOf(value: unknown): DecisionKind | undefined {
   return undefined;
 }
 
-/** A kind of a decision, read in the words of the report. */
+/** A kind of a decision, read in the words of a hand-written answer. */
 const decisionKindSchema = z.preprocess(decisionKindOf, z.enum(DECISION_KINDS));
 
-/** One implicit decision of the change. */
-export const DecisionSchema = closed({
+/** One implicit decision of an answer that was written by hand. */
+export const TolerantDecisionSchema = closed({
   decision: text(),
   kind: decisionKindSchema,
   previous: text(),
@@ -203,10 +231,4 @@ export const DecisionSchema = closed({
   consequence: text(),
   risk: text(),
   needsHuman: z.boolean(),
-});
-
-/** The answer of a reviewer. */
-export const ReviewerOutputSchema = closed({
-  findings: z.array(FindingSchema),
-  decisions: z.array(DecisionSchema),
 });

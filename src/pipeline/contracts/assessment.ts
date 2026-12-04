@@ -87,8 +87,9 @@ export const PlanItemSchema = z.discriminatedUnion('kind', [
  * validates the answer of the model against, before 10x-chat sees it. The
  * answer is a closed object of two lists and nothing else.
  *
- * The entries are left open on purpose (`z.any()` — no constraint in the
- * emitted JSON Schema). The plan is advice, and a plan item that misses a
+ * The entries are left open on purpose (`z.unknown()` — no constraint in the
+ * emitted JSON Schema, and a value the inferred type makes the caller check
+ * before it uses it). The plan is advice, and a plan item that misses a
  * field is a defect of that item, not of the advice next to it: the parser
  * judges each entry with `PlanItemSchema` / `RejectedIdeaSchema` and keeps
  * the entries it can read. A request schema that required a whole
@@ -105,8 +106,6 @@ export const PlanItemSchema = z.discriminatedUnion('kind', [
  * another shape, and nothing of it is read.
  */
 export const AssessmentOutputSchema = closed({
-  recommendations: z.array(z.any()),
-  rejected: z.array(z.any()),
+  recommendations: z.array(z.unknown()),
+  rejected: z.array(z.unknown()),
 });
-
-/** An issue of a value that did not pass a contract. */

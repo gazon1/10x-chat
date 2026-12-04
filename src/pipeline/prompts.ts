@@ -31,6 +31,12 @@
 
 import { fenceFor } from '../core/bundle.js';
 import {
+  StrictDecisionSchema,
+  StrictFindingSchema,
+  StrictVerdictSchema,
+  toJsonSchema,
+} from './contracts/index.js';
+import {
   ASSESSMENT_OUTPUT_SCHEMA,
   REVIEWER_OUTPUT_SCHEMA,
   VERIFICATION_OUTPUT_SCHEMA,
@@ -107,20 +113,25 @@ export function isConfigurableStage(stage: string): stage is ConfigurableReviewS
 /**
  * The answer of a reviewer — the findings and the decisions.
  *
- * The shape of the answer is the one schema of the application, the
- * `REVIEWER_OUTPUT_SCHEMA` of `schemas.ts`: the answer the backend validates
- * against is the schema the contract was written from, and the contract holds
- * no second copy of it that could drift from the one that is asked for.
+ * Two schemas and one contract: the shell is the schema of the request, the
+ * `REVIEWER_OUTPUT_SCHEMA` of `schemas.ts`, and the shape of an entry is the
+ * strict schema of that entry, emitted from the same definition the parser
+ * judges it with.
+ *
+ * The request schema leaves the entries open on purpose — a malformed finding
+ * must cost that finding and not the whole answer — so the shape of an entry
+ * is stated beside it instead of being copied by hand: the model reads the
+ * contract of the entry, and the parser reads the same definition.
  */
-const REVIEWER_ANSWER = `Answer with JSON only, without prose around it:\n${JSON.stringify(REVIEWER_OUTPUT_SCHEMA)}`;
+const REVIEWER_ANSWER = `Answer with JSON only, without prose around it:\n${JSON.stringify(REVIEWER_OUTPUT_SCHEMA)}\n\nEvery entry of "findings" is an item of this shape, and every entry of "decisions" is an item of the shape that follows it:\n${JSON.stringify(toJsonSchema(StrictFindingSchema))}\n${JSON.stringify(toJsonSchema(StrictDecisionSchema))}`;
 
 /**
  * The answer of the verification pass — the verdict of every finding.
  *
- * It is the schema of the application, the `VERIFICATION_OUTPUT_SCHEMA` of
- * `schemas.ts`, that the backend validates the verdicts against.
+ * The shell is the `VERIFICATION_OUTPUT_SCHEMA` of `schemas.ts`, and the
+ * shape of a verdict is the strict schema the parser judges every entry with.
  */
-const VERDICT_ANSWER = `Answer with JSON only, without prose around it:\n${JSON.stringify(VERIFICATION_OUTPUT_SCHEMA)}`;
+const VERDICT_ANSWER = `Answer with JSON only, without prose around it:\n${JSON.stringify(VERIFICATION_OUTPUT_SCHEMA)}\n\nEvery entry of "verdicts" is an item of this shape:\n${JSON.stringify(toJsonSchema(StrictVerdictSchema))}`;
 
 /**
  * The answer of the advisory assessment — the remediation plan.

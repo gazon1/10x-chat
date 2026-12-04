@@ -6,9 +6,13 @@ import {
   AssessmentOutputSchema,
   PlanItemSchema,
   ReviewerOutputSchema,
+  StrictDecisionSchema,
+  StrictFindingSchema,
+  StrictVerdictSchema,
   toJsonSchema,
   VerificationOutputSchema,
 } from '../src/pipeline/contracts/index.js';
+import { composeStagePrompt } from '../src/pipeline/prompts.js';
 import {
   ASSESSMENT_OUTPUT_SCHEMA,
   isStructuredStage,
@@ -253,32 +257,63 @@ describe('the texts of the stage schemas', () => {
     // `minLength: 1` accepts a single space, and the parser of the pipeline
     // refuses it: the schema asked the model for a value that its own parser
     // then rejected. The pattern closes that gap before the answer is sent.
-    const reviewer = REVIEWER_OUTPUT_SCHEMA.properties.findings as {
-      items: { properties: Record<string, { pattern?: string }> };
+    //
+    // The shape of an entry lives in the strict schema of the entry, not in
+    // the shell of the request: the request leaves its entries open so that a
+    // malformed entry costs that entry and not the whole answer, and the
+    // parser judges each one with the strict schema below.
+    const finding = toJsonSchema(StrictFindingSchema) as {
+      properties: Record<string, { pattern?: string }>;
     };
-    expect(reviewer.items.properties.title?.pattern).toBe('\\S');
-    expect(reviewer.items.properties.problem?.pattern).toBe('\\S');
-    expect(reviewer.items.properties.impact?.pattern).toBe('\\S');
+    expect(finding.properties.title?.pattern).toBe('\\S');
+    expect(finding.properties.problem?.pattern).toBe('\\S');
+    expect(finding.properties.impact?.pattern).toBe('\\S');
 
-    const decisions = REVIEWER_OUTPUT_SCHEMA.properties.decisions as {
-      items: { properties: Record<string, { pattern?: string }> };
+    const decision = toJsonSchema(StrictDecisionSchema) as {
+      properties: Record<string, { pattern?: string }>;
     };
     for (const field of ['decision', 'previous', 'rationale', 'consequence', 'risk']) {
-      expect(decisions.items.properties[field]?.pattern, field).toBe('\\S');
+      expect(decision.properties[field]?.pattern, field).toBe('\\S');
     }
 
-    const verdicts = VERIFICATION_OUTPUT_SCHEMA.properties.verdicts as {
-      items: { properties: Record<string, { pattern?: string }> };
+    const verdict = toJsonSchema(StrictVerdictSchema) as {
+      properties: Record<string, { pattern?: string }>;
     };
-    expect(verdicts.items.properties.id?.pattern).toBe('\\S');
+    expect(verdict.properties.id?.pattern).toBe('\\S');
     // The evidence of a verdict is a text the parser reads: it is required,
     // and a text of spaces is no evidence at all.
-    expect(verdicts.items.properties.evidence?.pattern).toBe('\\S');
+    expect(verdict.properties.evidence?.pattern).toBe('\\S');
+  });
 
-    // The entries of the plan are not a part of the schema of the request:
-    // they are open there, and the parser judges them one by one. Their
-    // shape is asserted against the contract itself, in
-    // `the agreement of the contract with the schema`.
+  it('leaves the entries of every answer open in the request', () => {
+    // The entries are judged one by one by the parser, and that is only
+    // reachable if the request lets a partly readable answer through: a
+    // request that bound its entries to the whole strict schema would let the
+    // upstream validator reject the answer for one malformed entry, and the
+    // remaining entries would be lost before the parser saw them.
+    for (const [stage, schema, key] of [
+      ['reviewer', REVIEWER_OUTPUT_SCHEMA, 'findings'],
+      ['reviewer', REVIEWER_OUTPUT_SCHEMA, 'decisions'],
+      ['verification', VERIFICATION_OUTPUT_SCHEMA, 'verdicts'],
+    ] as const) {
+      const request = schema.properties[key] as { items: Record<string, unknown> };
+      expect(request.items, `${stage}.${key}`).toEqual({});
+      expect(schema.additionalProperties, stage).toBe(false);
+    }
+  });
+
+  it('keeps one entry the parser reads and the prompt asks for', () => {
+    // The shape of an entry is stated to the model by the prompt and judged by
+    // the parser — one definition of it, emitted from the strict schema. The
+    // prompt of a reviewer states it, because the request cannot.
+    const prompt = composeStagePrompt('correctness', {
+      instructions: 'The configured instructions.',
+      context: [],
+    });
+    expect(prompt).toContain(JSON.stringify(toJsonSchema(StrictFindingSchema)));
+    expect(prompt).toContain(JSON.stringify(toJsonSchema(StrictDecisionSchema)));
+    const verification = composeStagePrompt('verification', { context: [] });
+    expect(verification).toContain(JSON.stringify(toJsonSchema(StrictVerdictSchema)));
   });
 
   it('writes the schema of every stage to its file', async () => {

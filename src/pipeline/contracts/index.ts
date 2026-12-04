@@ -5,8 +5,8 @@
  * answer is read at the trust boundary of the application. Both of those are
  * the same contract, so it is written once, in Zod:
  *
- * - the schema of the request comes from it (`z.toJSONSchema`), so the value
- *   the CLI validates and the value the parser accepts cannot drift apart;
+ * - the schema of the request comes from it (`z.toJSONSchema`), so the shell
+ *   the CLI validates and the shell the parser accepts cannot drift apart;
  * - the parser validates with it (`safeParse`), so what the parser reads is
  *   what the schema promised — there is no second reading of the shape;
  * - the TypeScript types of the parsed value are inferred from it
@@ -15,10 +15,22 @@
  *
  * The modules are the reader of every stage: `common` holds the primitives and
  * the words of the report, `reviewer`, `verification` and `assessment` the
- * answers, and `errors` the notes of a refusal. Each stage carries two
- * readers — the strict one is what the request asked for and what the pipeline
- * reads, the tolerant one normalises an answer a person wrote, and only the
- * text parsers use it.
+ * answers, and `errors` the notes of a refusal.
+ *
+ * Every stage carries two readers, and the names say which is which:
+ *
+ * - the **strict** entry schema is what the pipeline judges an entry with —
+ *   the value a schema-driven request admits, with no normalisation;
+ * - the **tolerant** entry schema (`Tolerant*Schema`) normalises an answer a
+ *   person wrote, and only the text parsers use it.
+ *
+ * The shell of a stage (`ReviewerOutputSchema`, `VerificationOutputSchema`,
+ * `AssessmentOutputSchema`) is the schema of the request: closed, both lists
+ * required, and the entries open. That is the one shape the request can
+ * honestly ask for while the application keeps a partly readable answer: a
+ * shell that bound its entries to the whole strict schema would let the
+ * upstream validator reject the entire answer for one malformed entry, and the
+ * entry-by-entry reading would never run.
  */
 
 export * from './assessment.js';
@@ -29,15 +41,29 @@ export * from './verification.js';
 
 import type { z } from 'zod';
 import type { AssessmentOutputSchema, PlanItemSchema, RejectedIdeaSchema } from './assessment.js';
-import type { DecisionSchema, FindingSchema, ReviewerOutputSchema } from './reviewer.js';
-import type { VerdictSchema, VerificationOutputSchema } from './verification.js';
+import type {
+  StrictDecisionSchema,
+  StrictFindingSchema,
+  TolerantDecisionSchema,
+  TolerantFindingSchema,
+} from './reviewer.js';
+import type { StrictVerdictSchema, TolerantVerdictSchema } from './verification.js';
 
-/** The parsed values of the contracts — the types of the pipeline. */
-export type FindingOutput = z.infer<typeof FindingSchema>;
-export type DecisionOutput = z.infer<typeof DecisionSchema>;
-export type ReviewerOutput = z.infer<typeof ReviewerOutputSchema>;
-export type VerdictOutput = z.infer<typeof VerdictSchema>;
-export type VerificationOutput = z.infer<typeof VerificationOutputSchema>;
+/** A finding as the structured contract reads it. */
+export type FindingOutput = z.infer<typeof StrictFindingSchema>;
+/** A finding as the text parser normalises it. */
+export type TolerantFindingOutput = z.infer<typeof TolerantFindingSchema>;
+/** A decision as the structured contract reads it. */
+export type DecisionOutput = z.infer<typeof StrictDecisionSchema>;
+/** A decision as the text parser normalises it. */
+export type TolerantDecisionOutput = z.infer<typeof TolerantDecisionSchema>;
+/** A verdict as the structured contract reads it. */
+export type VerdictOutput = z.infer<typeof StrictVerdictSchema>;
+/** A verdict as the text parser normalises it. */
+export type TolerantVerdictOutput = z.infer<typeof TolerantVerdictSchema>;
+/** One item of the remediation plan. */
 export type PlanItemOutput = z.infer<typeof PlanItemSchema>;
+/** An idea that was considered and left out of the plan. */
 export type RejectedIdeaOutput = z.infer<typeof RejectedIdeaSchema>;
+/** The shell of the advisory assessment — the shape of the request. */
 export type AssessmentOutput = z.infer<typeof AssessmentOutputSchema>;
