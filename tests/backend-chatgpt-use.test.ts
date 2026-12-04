@@ -28,6 +28,7 @@ interface Call {
   args: string[];
   timeoutMs?: number;
   input?: string;
+  cwd?: string;
 }
 
 /** Whether the call is a compatibility probe of the backend. */
@@ -66,7 +67,13 @@ function fakeRunner(
   const runner: ProcessRunner = {
     run: async (command, args, options) => {
       if (settings.probes !== 'manual' && isProbe(args)) return probeAnswer(args);
-      calls.push({ command, args, timeoutMs: options?.timeoutMs, input: options?.input });
+      calls.push({
+        command,
+        args,
+        timeoutMs: options?.timeoutMs,
+        input: options?.input,
+        cwd: options?.cwd,
+      });
       const answer = answers.shift();
       if (answer instanceof Error) throw answer;
       return answer ?? { code: 0, stdout: '', stderr: '', timedOut: false };
@@ -5658,5 +5665,36 @@ describe('the round 47 fixes of the ChatGPT backend', () => {
 
     expect(outcome.ok).toBe(true);
     expect(calls.filter((call) => call.args[0] === 'ask')).toHaveLength(1);
+  });
+});
+
+describe('the project context of a request of the ChatGPT backend', () => {
+  afterEach(() => {
+    resetSharedRequestQueues();
+  });
+
+  it('runs the CLI in the directory of the request', async () => {
+    const { runner, calls } = fakeRunner([
+      { code: 0, stdout: completed('the answer'), stderr: '', timedOut: false },
+    ]);
+    const backend = createChatgptUseBackend({ runner, command: await programFile() });
+
+    const outcome = await backend.ask({ ...request, cwd: '/work/tree' });
+
+    expect(outcome.ok).toBe(true);
+    // The worktree of the Issue of the run is the project context of the
+    // request: the CLI runs there, not in the directory of the shell.
+    expect(calls[0]?.cwd).toBe('/work/tree');
+  });
+
+  it('names no directory when the request names none', async () => {
+    const { runner, calls } = fakeRunner([
+      { code: 0, stdout: completed('the answer'), stderr: '', timedOut: false },
+    ]);
+    const backend = createChatgptUseBackend({ runner, command: await programFile() });
+
+    await backend.ask(request);
+
+    expect(calls[0]?.cwd).toBeUndefined();
   });
 });

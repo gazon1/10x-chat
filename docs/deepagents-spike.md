@@ -191,6 +191,15 @@ exit 0, `notes/tick.log` has exactly 1 line. The whole adapter is
 This is the answer to the question of the sandbox backend: the production adapter does not
 implement the filesystem tools — the package does, and it does it over three primitives.
 
+**The isolation of the production adapter is the account of the agent**
+([#153](https://github.com/gazon1/10x-chat/issues/153)). The adapter over that
+boundary is `src/backend/sandbox.ts` (`createAgentAccountSandbox()`): the same
+three primitives — `execute`, `uploadFiles`, `downloadFiles` — over the runner of
+the account, so a command of the model runs as the agent and never as the
+developer, and a file of the sandbox stays inside the worktree of the run. The
+official `BaseSandbox` of #161 is a subclass of that adapter, not a rewrite of
+it. See [docs/agent-account-runner.md](agent-account-runner.md).
+
 ### Resume and crash — the same thread after a `SIGKILL`
 
 Both experiments kill the host inside the tool call that appends the line, then start a new

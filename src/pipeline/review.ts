@@ -710,6 +710,8 @@ export async function callersOf(
   file: string,
   revision: string,
 ): Promise<{ callers: string[]; failure?: string; truncated?: boolean }> {
+  // Trusted host-side: the git of the developer. The search is a part of the
+  // evidence of the verification, not a program that a model controls.
   const { execFile } = await import('node:child_process');
   return new Promise((resolve) => {
     execFile(
@@ -891,6 +893,8 @@ async function verifyCandidates(options: {
   chatgptProject?: string;
   /** The session of the run — the verification happens in the session of the Issue. */
   chatgptSession?: string;
+  /** The directory the verification runs in — the project context of the run. */
+  cwd?: string;
   /** Abort the verification: queued work must not start after abort. */
   signal?: AbortSignal;
   /** The clock of the run — the bounds and the duration of the stage. */
@@ -1071,6 +1075,7 @@ async function verifyCandidates(options: {
     ...(options.timeoutMs !== undefined ? { timeoutMs: options.timeoutMs } : {}),
     ...(options.chatgptProject ? { chatgptProject: options.chatgptProject } : {}),
     ...(options.chatgptSession ? { chatgptSession: options.chatgptSession } : {}),
+    ...(options.cwd ? { cwd: options.cwd } : {}),
     outputSchemaPath,
     ...(options.signal ? { signal: options.signal } : {}),
   };
@@ -1351,6 +1356,9 @@ async function runReviewerStage(
     ...(options.timeoutMs !== undefined ? { timeoutMs: options.timeoutMs } : {}),
     ...(options.chatgptProject ? { chatgptProject: options.chatgptProject } : {}),
     ...(run.chatgptSession ? { chatgptSession: run.chatgptSession } : {}),
+    // The project context of the run: the worktree of the change, not the
+    // directory the shell of the developer happens to be in.
+    cwd: run.options.target.cwd,
     outputSchemaPath,
     ...(options.signal ? { signal: options.signal } : {}),
   };
@@ -1525,6 +1533,7 @@ async function runVerificationStage(
     ...(run.options.timeoutMs !== undefined ? { timeoutMs: run.options.timeoutMs } : {}),
     ...(run.options.chatgptProject ? { chatgptProject: run.options.chatgptProject } : {}),
     ...(run.chatgptSession ? { chatgptSession: run.chatgptSession } : {}),
+    cwd: run.options.target.cwd,
     ...(run.options.signal ? { signal: run.options.signal } : {}),
     now: run.now,
   });
@@ -1589,6 +1598,7 @@ async function runAssessmentStage(stage: ResolvedAssessmentStage, run: StageRun)
     ...(options.timeoutMs !== undefined ? { timeoutMs: options.timeoutMs } : {}),
     ...(options.chatgptProject ? { chatgptProject: options.chatgptProject } : {}),
     ...(run.chatgptSession ? { chatgptSession: run.chatgptSession } : {}),
+    cwd: run.options.target.cwd,
     ...(options.signal ? { signal: options.signal } : {}),
     now: run.now,
   });
@@ -2121,6 +2131,8 @@ async function assessImprovements(options: {
   chatgptProject?: string;
   /** The session of the run — the assessment happens in the session of the Issue. */
   chatgptSession?: string;
+  /** The directory the assessment runs in — the project context of the run. */
+  cwd?: string;
   signal?: AbortSignal;
   /** The clock of the run — the duration of the assessment. */
   now: Clock;
@@ -2191,6 +2203,7 @@ async function assessImprovements(options: {
         ...(options.timeoutMs !== undefined ? { timeoutMs: options.timeoutMs } : {}),
         ...(options.chatgptProject ? { chatgptProject: options.chatgptProject } : {}),
         ...(options.chatgptSession ? { chatgptSession: options.chatgptSession } : {}),
+        ...(options.cwd ? { cwd: options.cwd } : {}),
         outputSchemaPath,
         ...(options.signal ? { signal: options.signal } : {}),
       });

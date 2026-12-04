@@ -1,4 +1,12 @@
 export {
+  AGENT_ACCOUNT_COMMAND,
+  AGENT_ACCOUNT_ENV,
+  type AgentAccountRunnerOptions,
+  agentAccountDisabled,
+  createAgentAccountRunner,
+  defaultProcessRunner,
+} from './agent-account-runner.js';
+export {
   CHATGPT_USE_BACKEND_NAME,
   CHATGPT_USE_CAPABILITIES,
   type ChatgptUseBackendOptions,
@@ -23,7 +31,12 @@ export {
   type FakeBackendOutcome,
   type FakeBackendRule,
 } from './fake.js';
-export { nodeProcessRunner, type ProcessResult, type ProcessRunner } from './process-runner.js';
+export {
+  hostProcessRunner,
+  nodeProcessRunner,
+  type ProcessResult,
+  type ProcessRunner,
+} from './process-runner.js';
 export {
   getBackend,
   listBackends,
@@ -32,3 +45,14 @@ export {
   registerBackend,
   resetBackends,
 } from './registry.js';
+export {
+  type AgentAccountSandboxOptions,
+  createAgentAccountSandbox,
+  resolveInWorktree,
+  type SandboxBackendProtocolV2,
+  type SandboxDownloadResponse,
+  type SandboxExecuteResult,
+  type SandboxFileError,
+  type SandboxUploadFile,
+  type SandboxUploadResponse,
+} from './sandbox.js';

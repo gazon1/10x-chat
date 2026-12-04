@@ -62,7 +62,12 @@ export interface WorkflowGit {
   mainWorktree(cwd: string): Promise<string>;
 }
 
-/** Run git and return what it says. */
+/**
+ * Run git and return what it says.
+ *
+ * Trusted host-side: the git of the developer, with its credentials and its
+ * configuration.
+ */
 function git(args: string[], cwd: string): Promise<string> {
   return new Promise((resolve, reject) => {
     execFile(

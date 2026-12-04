@@ -3,6 +3,7 @@ import { constants, existsSync } from 'node:fs';
 import { access, type FileHandle, open, readFile, stat } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
+import { defaultProcessRunner } from './agent-account-runner.js';
 import type {
   AiBackend,
   BackendCapabilities,
@@ -416,12 +417,17 @@ const supportsFdExec = process.platform === 'linux' && existsSync('/proc/self/fd
  */
 export function createChatgptUseBackend(options: ChatgptUseBackendOptions = {}): AiBackend {
   const command = options.command ?? CHATGPT_USE_BACKEND_NAME;
-  const runner = options.runner ?? nodeProcessRunner;
+  // The CLI is an agent-controlled program: it runs under the account of the
+  // agent, never as the developer.
+  const runner = options.runner ?? defaultProcessRunner();
   // The check of the contents of the program that runs. The real one reads the
   // file again; a test injects its own to make the check fail.
   const checkProgram =
     options.checkProgram ?? ((program: OpenedProgram): Promise<boolean> => program.unchanged());
-  const descriptorExecution = options.descriptorExecution ?? supportsFdExec;
+  // A runner that hands the program over to another account cannot start
+  // it through its descriptor: the descriptor does not survive the handover.
+  const descriptorExecution =
+    options.descriptorExecution ?? runner.descriptorExecution ?? supportsFdExec;
   const projectsPath = options.projectsPath ?? chatgptUseProjectsPath();
   const capacity = CHATGPT_USE_CAPABILITIES.maxConcurrentRequests ?? 1;
   // Session boundary: the ChatGPT account, not the command. The account runs
@@ -480,7 +486,10 @@ export function createChatgptUseBackend(options: ChatgptUseBackendOptions = {}):
               'wait',
               ...(session ? ['--session', session] : []),
             ],
-            { timeoutMs: CHATGPT_CANCEL_TIMEOUT_MS },
+            {
+              timeoutMs: CHATGPT_CANCEL_TIMEOUT_MS,
+              ...(request.cwd ? { cwd: request.cwd } : {}),
+            },
           ).catch(() => undefined);
           // The cancellation is best-effort, but it is not silent: a cancel
           // that did not run, or whose program was changed while it answered,
@@ -521,6 +530,8 @@ export function createChatgptUseBackend(options: ChatgptUseBackendOptions = {}):
       timeoutMs?: number;
       input?: string;
       signal?: AbortSignal;
+      /** The directory the CLI runs in — the project context of the request. */
+      cwd?: string;
     } = {},
   ): Promise<{
     stdout: string;
@@ -577,6 +588,7 @@ export function createChatgptUseBackend(options: ChatgptUseBackendOptions = {}):
         ...(options.timeoutMs ? { timeoutMs: options.timeoutMs } : {}),
         ...(options.input !== undefined ? { input: options.input } : {}),
         ...(options.signal ? { signal: options.signal } : {}),
+        ...(options.cwd ? { cwd: options.cwd } : {}),
         ...(program.fd !== undefined ? { execFd: program.fd } : {}),
       });
     } catch (error) {
@@ -1519,6 +1531,7 @@ export function createChatgptUseBackend(options: ChatgptUseBackendOptions = {}):
       timeoutMs: turnTimeout(request.timeoutMs),
       ...(throughStdin ? { input: request.prompt } : {}),
       ...(request.signal ? { signal: request.signal } : {}),
+      ...(request.cwd ? { cwd: request.cwd } : {}),
     });
     if (result.mutated) return mutatedFailure(result.started);
     if (!result.started) {
@@ -1654,6 +1667,7 @@ export function createChatgptUseBackend(options: ChatgptUseBackendOptions = {}):
       {
         timeoutMs: turnTimeout(request.timeoutMs),
         ...(request.signal ? { signal: request.signal } : {}),
+        ...(request.cwd ? { cwd: request.cwd } : {}),
       },
     );
     // A resume is a read of a reply the model already produced: a program that

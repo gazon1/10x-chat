@@ -1585,3 +1585,48 @@ e2e (34 CLI scenarios, 10 live scenarios skipped) and build — all pass.
 **Not covered:** the compatibility of the emitted JSON Schema with the installed
 `chatgpt-use` is not checked here — it needs the CLI itself, and the live
 scenarios of the e2e suite are the opt-in place for it.
+
+## 36. The account of the agent (#153)
+
+Issue [#153](https://github.com/gazon1/10x-chat/issues/153) puts every program that an
+**agent** controls behind the account of the agent: a program whose arguments come from a
+model runs as the account, never as the developer. The contract of the boundary is in
+[docs/agent-account-runner.md](agent-account-runner.md).
+
+| Item of the issue | State | Notes |
+|---|---|---|
+| A runner of the account over the existing seam | **done** | `src/backend/agent-account-runner.ts` implements `ProcessRunner` — the seam (`src/backend/process-runner.ts`) stays the only place that starts a process; there is no second supervisor |
+| The project context of a run | **done** | `cwd` on the options of the runner and on the request of the backend; the three stages of a review carry the worktree of their Issue |
+| The CLIs of the providers run under the account | **done** | `chatgpt-use` and `notebooklm` go through `defaultProcessRunner()` |
+| The sandbox of #161 | **done (the shape of the protocol)** | `src/backend/sandbox.ts` — `execute`, `uploadFiles`, `downloadFiles` over the same runner; #161 replaces it with the official `BaseSandbox`, a subclass of it |
+| The properties of the process survive | **done** | the argv, the stdin, the stdout, the stderr, the exit status, the bound of the output (8 MiB), the timeout and the cancellation — verified against the real launcher |
+| Failing closed | **done** | a launcher that is not there **fails the run**, never a fallback to the host runner; `TEN_X_CHAT_AGENT_ACCOUNT=off` is the explicit opt-out of a developer |
+| fd 3 and the integrity of the executable | **done (degraded, documented)** | the handover drops the descriptor, so the program runs **by its path** under the account; the hash of the file around the run stays (a program that was written in place is refused, an answer of a program that changed is not trusted) and the guarantee of the file is the one of the shared toolchain |
+| The cleanup and the report of an orphan | **done** | every invocation leads a group of its own; the signal goes **through the account** (the developer may not signal the group of the account) and a group that outlives the forced kill is reported as `orphaned` — the cleanup is not confirmed |
+| The trusted host-side programs are classified apart | **done** | `hostProcessRunner` names them: the git and the `gh` of the developer, the probes of the doctor, the login, the orchestration of the worktrees |
+| Linux only | **done** | the launcher, the lock of the profiles and the `/proc/self/fd/3` of the host are Linux |
+
+The check set of the change: typecheck, lint (0 errors), knip, test (71 files /
+**1495 tests**), e2e (**40** scenarios passed, 10 live scenarios skipped) and build — all pass.
+
+**The limits, named as they are:**
+
+- The accounting of the installed launcher is **cooperative and host-wide**: it is not a
+  cgroup and not a systemd scope (the launcher has no support for either), so the
+  `heavy` marking of a program can be bypassed by a program that the account starts.
+- The **descriptor does not survive the handover** — the launcher sanitizes the
+  environment and the `sudo` of the account passes no extra descriptor on, so
+  `/proc/self/fd/3` is not there and a program started through it fails with 127. The
+  hash of the file is a **detection**, not a pinning: the window between the hash and the
+  `execve` stays open.
+- The **state of the account is its own**: the profile of Chrome, the token of
+  `chatgpt-use`, the login of `notebooklm` and the config of 10x-chat live under the
+  HOME of the account (`/home/agent`). A deployment has to provision them there, and the
+  CLIs have to live in a toolchain the account can read (a private directory of the
+  developer, `~/.local` with the mode `0700`, is invisible to it).
+- The **CLI scenarios of the suites run with the account off** (`TEN_X_CHAT_AGENT_ACCOUNT=off`):
+  they drive the stub CLIs of the developer, which the account cannot reach. The
+  isolation has a scenario of its own (`tests/e2e/agent-account.e2e.ts`), and it runs
+  the real launcher of the machine — the program runs as the agent, the argv, the stdin,
+  the stderr and the exit status survive, the directory of the run is the one that was
+  named, the group of a timed-out run is gone and the descriptor is not there.

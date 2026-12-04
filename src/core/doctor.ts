@@ -1,7 +1,7 @@
 import { readFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
-import { nodeProcessRunner, type ProcessRunner } from '../backend/process-runner.js';
+import { hostProcessRunner, type ProcessRunner } from '../backend/process-runner.js';
 import { inspectProjectSkills } from '../skills.js';
 
 /**
@@ -286,7 +286,9 @@ async function checkChatgptToken(tokenPath: string): Promise<DoctorCheck> {
  * application does — without a shell.
  */
 export async function runDoctor(options: DoctorOptions = {}): Promise<DoctorReport> {
-  const runner = options.runner ?? nodeProcessRunner;
+  // The probes are diagnostics of the developer: they read the version
+  // and the help of the CLIs, they never ask anything of a model.
+  const runner = options.runner ?? hostProcessRunner;
   const timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
   const checks: DoctorCheck[] = [];
 

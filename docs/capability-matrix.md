@@ -41,6 +41,10 @@ browser path that could be selected with a flag:
 - **The session is the only isolation.** A named group of tabs of
   `chrome-use` keeps two Issues apart — nothing more. The concurrency of the ChatGPT
   account stays 1.
+- **The isolation of the process is the account of the agent.** The CLI is
+  agent-controlled, so it runs under the account of the agent and never as the
+  developer — a launcher that is not there fails the run instead of falling
+  back. See [docs/agent-account-runner.md](agent-account-runner.md).
 
 ## The matrix
 

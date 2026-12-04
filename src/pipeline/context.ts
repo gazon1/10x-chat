@@ -17,6 +17,9 @@ interface CommandResult {
 /**
  * Run a command and capture what it says.
  *
+ * Trusted host-side: the git of the developer. The command is not controlled
+ * by an agent, so it does not run under the account of the agent.
+ *
  * A command that is not there fails like a command that failed — the caller
  * decides what that means.
  */

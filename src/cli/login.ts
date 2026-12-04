@@ -1,6 +1,6 @@
 import chalk from 'chalk';
 import { Command } from 'commander';
-import { nodeProcessRunner, type ProcessRunner } from '../backend/process-runner.js';
+import { hostProcessRunner, type ProcessRunner } from '../backend/process-runner.js';
 import { isValidProvider, listProviders } from '../provider-name.js';
 
 /**
@@ -80,7 +80,9 @@ export function createLoginCommand(options: { runner?: ProcessRunner } = {}): Co
         process.exit(1);
       }
 
-      const runner = options.runner ?? nodeProcessRunner;
+      // The login is a program of the developer: it opens the browser of
+      // the developer, not the account of the agent.
+      const runner = options.runner ?? hostProcessRunner;
 
       if (opts?.status) {
         await checkLoginStatus(runner);

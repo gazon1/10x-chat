@@ -34,6 +34,14 @@ export interface ProcessResult {
 
 /** How the adapter starts a process — the seam the unit tests replace. */
 export interface ProcessRunner {
+  /**
+   * Whether a program can be started through the descriptor of its open file.
+   *
+   * A runner that hands the program over to another account cannot: the
+   * descriptor does not survive the handover, so the program is started by
+   * its path there — the weaker guarantee, and the caller has to know it.
+   */
+  readonly descriptorExecution?: boolean;
   run(
     command: string,
     args: string[],
@@ -41,6 +49,23 @@ export interface ProcessRunner {
       timeoutMs?: number;
       input?: string;
       signal?: AbortSignal;
+      /**
+       * The directory the process runs in.
+       *
+       * It is the project context of the invocation: the working directory
+       * of a run is the worktree of its Issue, not the directory the shell
+       * of the developer happens to be in.
+       */
+      cwd?: string;
+      /**
+       * How the group of the invocation is signalled.
+       *
+       * The default signals the group of the child directly. A runner whose
+       * processes belong to another account replaces the signal with the path
+       * of that account: the account that owns the group is the one that may
+       * signal it.
+       */
+      killGroup?: (pgid: number, signal: NodeJS.Signals) => void;
       /**
        * A descriptor of the program to start.
        *
@@ -171,6 +196,9 @@ export const nodeProcessRunner: ProcessRunner = {
       const child = spawn(throughDescriptor ? '/proc/self/fd/3' : command, args, {
         stdio,
         detached,
+        // The working directory of the invocation is the project context of
+        // the run: the caller names it, the runner does not guess it.
+        ...(options.cwd ? { cwd: options.cwd } : {}),
       });
       let stdout: Capture = { text: '', bytes: 0 };
       let stderr: Capture = { text: '', bytes: 0 };
@@ -223,6 +251,12 @@ export const nodeProcessRunner: ProcessRunner = {
       const kill = (signal: NodeJS.Signals): void => {
         const pid = child.pid;
         if (pid === undefined) return;
+        // The account that owns the group is the one that may signal it: a
+        // runner that hands its processes over hands the signal over too.
+        if (options.killGroup) {
+          options.killGroup(pid, signal);
+          return;
+        }
         if (detached) {
           // The group of the child is the invocation: it holds every descendant
           // the CLI spawned and no one else, so it is the unit of the cleanup.
@@ -382,3 +416,14 @@ export const nodeProcessRunner: ProcessRunner = {
     });
   },
 };
+
+/**
+ * The runner of the trusted host-side programs.
+ *
+ * A program that the developer starts on purpose — the login of the CLI, the
+ * probes of the doctor, the orchestration of the worktrees — is not controlled
+ * by an agent: it runs as the developer, with the account and the state of the
+ * developer. The programs that an agent controls run through the account of
+ * the agent (`defaultProcessRunner()`): the model reaches nothing else.
+ */
+export const hostProcessRunner: ProcessRunner = nodeProcessRunner;

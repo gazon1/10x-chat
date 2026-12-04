@@ -35,6 +35,25 @@ no model, changes no notebook and touches no page.
 10x-chat doctor
 ```
 
+## Where the CLIs run
+
+`chatgpt-use` and `notebooklm` are **agent-controlled** programs: their
+arguments come from a model. They run under the **account of the agent**, never
+as the developer — the launcher of the account starts them and hands back their
+exit status. A launcher that is not there is a failure of the run, not a silent
+run as the developer; `TEN_X_CHAT_AGENT_ACCOUNT=off` is the explicit opt-out of
+a developer who runs the CLI outside of the isolation.
+
+Two consequences for the installation:
+
+- the CLIs must live in a **toolchain the account can read** — a private
+  directory of the developer (`~/.local`, mode `0700`) is invisible to it;
+- the login of the CLI lives under the HOME of the account (`/home/agent`),
+  not under the one of the developer: `chatgpt-use init` has to be run there.
+
+The contract of the boundary is in
+[docs/agent-account-runner.md](agent-account-runner.md).
+
 ## What each CLI can actually do
 
 The inventory was taken from the CLIs themselves, not from their documentation.

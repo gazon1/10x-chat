@@ -160,6 +160,15 @@ export interface BackendRequest {
   /** The deadline of the request in milliseconds. */
   timeoutMs?: number;
   /**
+   * The directory the work of the request runs in.
+   *
+   * It is the project context of the run: the worktree of its Issue, not the
+   * directory the shell of the developer happens to be in. A backend that
+   * runs a program runs it in this directory; a backend that answers in a
+   * conversation of its own ignores it.
+   */
+  cwd?: string;
+  /**
    * Called with every piece of the answer, when the backend streams.
    *
    * The final answer of the response stays the whole text — the chunks are

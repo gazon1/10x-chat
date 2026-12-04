@@ -51,6 +51,9 @@ async function stubEnv(): Promise<Record<string, string>> {
   const dir = await stubCli();
   return {
     TEN_X_CHAT_HOME: await tempHome(),
+    // The stub is a program of the developer: the test covers the adapter, not
+    // the isolation, so the account of the agent is turned off explicitly.
+    TEN_X_CHAT_AGENT_ACCOUNT: 'off',
     PATH: `${dir}:${process.env.PATH ?? ''}`,
   };
 }
@@ -81,6 +84,9 @@ async function garbageEnv(): Promise<Record<string, string>> {
   await chmod(stub, 0o755);
   return {
     TEN_X_CHAT_HOME: await tempHome(),
+    // The stub is a program of the developer: the test covers the adapter, not
+    // the isolation, so the account of the agent is turned off explicitly.
+    TEN_X_CHAT_AGENT_ACCOUNT: 'off',
     PATH: `${dir}:${process.env.PATH ?? ''}`,
   };
 }

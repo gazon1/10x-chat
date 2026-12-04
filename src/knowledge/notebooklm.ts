@@ -1,8 +1,5 @@
-import {
-  nodeProcessRunner,
-  type ProcessResult,
-  type ProcessRunner,
-} from '../backend/process-runner.js';
+import { defaultProcessRunner } from '../backend/agent-account-runner.js';
+import type { ProcessResult, ProcessRunner } from '../backend/process-runner.js';
 import type {
   KnowledgeAnswer,
   KnowledgeFailure,
@@ -34,6 +31,13 @@ export interface NotebookLmOptions {
   profile?: string;
   /** The deadline of an operation in milliseconds. */
   timeoutMs?: number;
+  /**
+   * The directory the CLI runs in — the project context of the operation.
+   *
+   * It is the working directory of the run, not the directory the shell of
+   * the developer happens to be in.
+   */
+  cwd?: string;
 }
 
 /**
@@ -136,8 +140,11 @@ function isSpawnFailure(error: unknown): boolean {
  */
 export function createNotebookLmProvider(options: NotebookLmOptions = {}): KnowledgeProvider {
   const command = options.command ?? NOTEBOOKLM_PROVIDER_NAME;
-  const runner = options.runner ?? nodeProcessRunner;
+  // The CLI is an agent-controlled program: it runs under the account of
+  // the agent, never as the developer.
+  const runner = options.runner ?? defaultProcessRunner();
   const profile = options.profile;
+  const cwd = options.cwd;
   const timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
   // The deadline goes straight into a timer of Node.js: a value it cannot
   // wait for would fire at once, and no value at all would never fire.
@@ -161,6 +168,7 @@ export function createNotebookLmProvider(options: NotebookLmOptions = {}): Knowl
     try {
       result = await runner.run(command, [...(profile ? ['--profile', profile] : []), ...args], {
         timeoutMs,
+        ...(cwd ? { cwd } : {}),
       });
     } catch (error) {
       // A process that never started did nothing: the operation is safe to

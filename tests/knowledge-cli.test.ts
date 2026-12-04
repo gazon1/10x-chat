@@ -20,7 +20,13 @@ async function stubEnv(stdout: string, exitCode = 0): Promise<Record<string, str
   );
   await chmod(stub, 0o755);
   const home = await mkdtemp(path.join(os.tmpdir(), '10x-chat-knowledge-home-'));
-  return { TEN_X_CHAT_HOME: home, PATH: `${dir}:${process.env.PATH ?? ''}` };
+  // The stub is a program of the developer: the test covers the envelope of the
+  // command, not the isolation, so the account of the agent is off explicitly.
+  return {
+    TEN_X_CHAT_HOME: home,
+    TEN_X_CHAT_AGENT_ACCOUNT: 'off',
+    PATH: `${dir}:${process.env.PATH ?? ''}`,
+  };
 }
 
 describe('the knowledge command (CLI)', () => {
@@ -70,6 +76,7 @@ describe('the knowledge command (CLI)', () => {
     const home = await mkdtemp(path.join(os.tmpdir(), '10x-chat-knowledge-home-'));
     const res = await runCli(['knowledge', 'status', '--json'], {
       TEN_X_CHAT_HOME: home,
+      TEN_X_CHAT_AGENT_ACCOUNT: 'off',
       PATH: dir,
     });
 

@@ -99,6 +99,21 @@ chatgpt-use ask --json --request-id <id> --busy fail [--session <name>] \
 
 - The process is started **without a shell**, so a prompt or a path is never
   interpolated into a command line.
+- The CLI is an **agent-controlled** program: it runs under the **account of
+  the agent**, never as the developer — the launcher of the account starts it
+  and hands back its exit status. A launcher that is not there is a failure of
+  the run, not a silent run as the developer. See
+  [docs/agent-account-runner.md](agent-account-runner.md).
+- The **descriptor of the program does not survive the handover** to the
+  account: the launcher sanitizes the environment and the `sudo` of the
+  account passes no extra descriptor on, so `/proc/self/fd/3` does not exist
+  there. The CLI is therefore started **by its path** under the account
+  (`descriptorExecution: false`), and the guarantee of the file is the one of
+  the shared toolchain — a directory the account can read and cannot write. The
+  hash of the file around the run stays: a program that was written in place is
+  not run (`rejected`, nothing was submitted) and the answer of a program
+  that changed while it answered is not trusted (`invalid_output`, the
+  submission is `unknown`).
 - **The cleanup of a run takes the process tree**: the process is started as the
   leader of a process group of its own, so a timeout or a cancellation signals
   the group and takes down the subprocesses the CLI spawned — the browser of a
