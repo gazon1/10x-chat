@@ -184,6 +184,36 @@ describe('the upgrade of the built-in definitions', () => {
     expect(refused[0]?.message).toContain('rewrite the file as version 2');
   });
 
+  it('keeps an edit that lands between the classification and the write', async () => {
+    // The check and the replacement are two steps. An editor that saves over
+    // the file in between must not lose its edit: the file is classified as a
+    // copy of a release, the user writes their own definition, and the
+    // upgrade has to see that the bytes it decided on are gone.
+    await homeOfRelease(home, 'v1-editable');
+    const edited = path.join(promptsDir(home), 'correctness.yaml');
+    const mine = '# My own reviewer.';
+    const result = materializeBuiltinDefinitions(home, {
+      beforeReplace: (target) => {
+        // The edit lands on the file the command is about to replace, after it
+        // was classified and before it is written.
+        if (target === edited) writeFileSync(edited, mine, 'utf-8');
+      },
+    });
+
+    // The edit is there, whole, and the file is not named as upgraded.
+    expect(readFileSync(edited, 'utf8')).toBe(mine);
+    expect(result.upgraded.map((file) => path.basename(file))).not.toContain('correctness.yaml');
+    expect(result.kept.map((file) => path.basename(file))).toContain('correctness.yaml');
+
+    // The copies nobody touched are still upgraded: the loss of one file is
+    // not the loss of the command.
+    expect(result.upgraded.map((file) => path.basename(file)).sort()).toEqual([
+      'architecture.yaml',
+      'assessment.yaml',
+      'tests.yaml',
+    ]);
+  });
+
   it('leaves the copy of a release nobody edited as the packaged definition', async () => {
     // The whole home was untouched: `init` brings every copy up to date, and
     // the second run has nothing to do — the command stays idempotent.

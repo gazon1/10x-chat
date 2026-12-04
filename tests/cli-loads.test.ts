@@ -93,6 +93,9 @@ describe('the modules the CLI loads', () => {
     // The cheapest command of the CLI: a run that asks for the version must
     // not read the catalog, the YAML parser or the schema library.
     const { output, loaded } = await loadsOf(['--version']);
+    // The exit code first: a process that failed before importing anything
+    // would satisfy every assertion about what it did not load.
+    expect(output.startsWith('0\n'), output.slice(0, 200)).toBe(true);
     expect(output).toContain('0.');
     expect(loadedReviewPipeline(loaded), whatLoaded(loaded)).toBe(false);
     expect(loaded.some((file) => file.includes('node_modules/zod'))).toBe(false);
@@ -103,7 +106,8 @@ describe('the modules the CLI loads', () => {
   });
 
   it('loads no review pipeline for the help of the CLI', async () => {
-    const { loaded } = await loadsOf(['--help']);
+    const { loaded, output } = await loadsOf(['--help']);
+    expect(output.startsWith('0\n'), output.slice(0, 200)).toBe(true);
     expect(loadedReviewPipeline(loaded), whatLoaded(loaded)).toBe(false);
     expect(loaded.some((file) => file.includes('node_modules/zod'))).toBe(false);
   });
@@ -112,16 +116,23 @@ describe('the modules the CLI loads', () => {
     // The other direction of the same check: the review command does load the
     // pipeline, so the test above is about the command and not about the
     // hook failing to observe anything.
-    const { loaded } = await loadsOf(['review', '--help']);
+    const { loaded, output } = await loadsOf(['review', '--help']);
     expect(loadedReviewPipeline(loaded), whatLoaded(loaded)).toBe(true);
     expect(loaded.some((file) => file.includes('node_modules/zod'))).toBe(true);
+    expect(output.startsWith('0\n'), output.slice(0, 200)).toBe(true);
   });
 
   it('loads the review command for its help through the built-in help', async () => {
     // `help review` asks for the help of the command, and the help of a
     // command is the command: a placeholder would print a usage line without
     // its options.
-    const { loaded } = await loadsOf(['help', 'review']);
-    expect(loadedReviewPipeline(loaded)).toBe(true);
+    const { loaded, output } = await loadsOf(['help', 'review']);
+    expect(loadedReviewPipeline(loaded), whatLoaded(loaded)).toBe(true);
+    // The same two facts as the run of the command: the pipeline and the
+    // schema library, because the help of a command is the command.
+    expect(loaded.some((file) => file.includes('node_modules/zod'))).toBe(true);
+    // The process has to have succeeded: a run that died before it loaded
+    // anything would be a weaker test dressed as a passing one.
+    expect(output.startsWith('0\n'), output.slice(0, 200)).toBe(true);
   });
 });

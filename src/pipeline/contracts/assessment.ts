@@ -5,6 +5,16 @@
  * plan is advice, and one item that misses a field must cost that item and
  * not the advice next to it. The parser judges every entry with
  * `PlanItemSchema` / `RejectedIdeaSchema`.
+ *
+ * These two entry schemas carry no `Strict`/`Tolerant` prefix, and that is
+ * deliberate rather than an omission: they are the one reader of a plan item,
+ * used by the structured path and by the text one alike. The difference the
+ * naming marks elsewhere is the normalisation of an answer a person wrote —
+ * a severity in any case, the evidence as one string — and a plan item has
+ * none: its fields are the ones the answer asked for, and the `priority` of
+ * an item is normalised by `PlanItemSchema` itself because the report writes
+ * it in capitals. Two copies of it, one strict and one tolerant, would be two
+ * descriptions of one entry for the sake of a prefix.
  */
 
 import { z } from 'zod';

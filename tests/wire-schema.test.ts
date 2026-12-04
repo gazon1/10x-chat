@@ -14,15 +14,23 @@ import {
 } from '../src/pipeline/findings.js';
 
 /**
- * The schema the backend really validates an answer against.
+ * The schema of the request, as the document that is written to
+ * `--output-schema`.
  *
  * The pipeline keeps the entries of an answer it can read and drops the ones it
  * cannot — and that is only reachable through the real backend if the request
  * schema lets a partly readable answer through. A parser-level test proves the
- * parser; it proves nothing about the answer ever reaching it. These tests
- * validate the document with the JSON Schema that is written to
- * `--output-schema`, the way `chatgpt-use` does, and then hand it to the
- * parser.
+ * parser; it proves nothing about the answer ever reaching it.
+ *
+ * These tests read the emitted JSON Schema and judge a document with it, and
+ * then hand the same document to the parser. The reader below is a validator of
+ * the keywords these schemas use — `type`, `properties`, `required`,
+ * `additionalProperties`, `items`, `enum`, `minLength`, `pattern` and the two
+ * bounds — and not the validator of the backend: they establish that the
+ * contract this application emits admits a partly readable answer, not that
+ * every JSON Schema implementation would read it the same way. A keyword the
+ * reader does not know is an error, so it can never pass a schema it did not
+ * understand.
  */
 
 /**
@@ -166,6 +174,26 @@ describe('the schema the backend validates', () => {
     expect(refused.join(' ')).toContain('findings[1]');
     // The schema of the request itself admits the same answer.
     expect(validate(toJsonSchema(ReviewerOutputSchema), answer)).toEqual([]);
+  });
+
+  it('emits the same schema for an open entry whatever the type of it', () => {
+    // The shell says "the entries are open", and open is a JSON Schema with no
+    // constraint on the entry. `z.unknown()` is what the contract uses now
+    // because it keeps the inferred type honest; the document the backend
+    // validates is the same one `z.any()` emitted, and this is the check of
+    // that claim rather than a statement of it.
+    const withAny = z.strictObject({
+      recommendations: z.array(z.any()),
+      rejected: z.array(z.any()),
+    });
+    expect(JSON.stringify(toJsonSchema(withAny))).toBe(
+      JSON.stringify(toJsonSchema(AssessmentOutputSchema)),
+    );
+    const recommendations = toJsonSchema(AssessmentOutputSchema).properties as Record<
+      string,
+      { items: unknown }
+    >;
+    expect(recommendations.recommendations?.items).toEqual({});
   });
 
   it('still refuses an answer of another shape', () => {

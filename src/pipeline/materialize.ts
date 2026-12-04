@@ -179,7 +179,28 @@ export function publishDefinition(file: string, content: string, replace: boolea
  * an edit is never overwritten by an initialization. The packaged definitions
  * stay the defaults — a home that holds no copy of them resolves to them.
  */
-export function materializeBuiltinDefinitions(home: string = getAppDir()): MaterializeResult {
+/**
+ * The seam of the test of the race: called after a copy was classified and
+ * before it is replaced.
+ *
+ * It is the moment another writer of the home can reach the file — an editor
+ * saving, a second `init`, a user restoring a backup — and it is the moment the
+ * replacement has to survive. It is a parameter of the function and not a
+ * global, so nothing of the production path can call it.
+ */
+export interface MaterializeOptions {
+  /**
+   * Called after a copy of a built-in definition was classified as replaceable
+   * and before the replacement is written, with the file it is about.
+   */
+  readonly beforeReplace?: (target: string) => void;
+}
+
+export function materializeBuiltinDefinitions(
+  home: string = getAppDir(),
+  options: MaterializeOptions = {},
+): MaterializeResult {
+  const beforeReplace = options.beforeReplace;
   const written: string[] = [];
   const kept: string[] = [];
   const upgraded: string[] = [];
@@ -199,10 +220,18 @@ export function materializeBuiltinDefinitions(home: string = getAppDir()): Mater
       // edit of the user: it is what an older `init` wrote, and the packaged
       // bytes replace it. A file the user changed is still theirs, and it is
       // kept as it is.
-      if (kind === 'prompts' && awaitsUpgrade(target, definition.content)) {
-        publishDefinition(target, definition.content, true);
-        upgraded.push(target);
-        continue;
+      const copy = kind === 'prompts' ? supersededCopyOf(target, definition.content) : undefined;
+      if (copy !== undefined) {
+        beforeReplace?.(target);
+        // The replacement is conditional: the file is re-read here and the
+        // bytes must still be the ones that were classified. An edit that
+        // landed between the classification and the write is not a copy of a
+        // built-in definition any more, and it is kept.
+        if (stillTheSameCopy(target, copy)) {
+          publishDefinition(target, definition.content, true);
+          upgraded.push(target);
+          continue;
+        }
       }
       kept.push(target);
     }
@@ -211,24 +240,46 @@ export function materializeBuiltinDefinitions(home: string = getAppDir()): Mater
 }
 
 /**
- * Whether a file that is already there is an untouched copy to replace.
+ * The shipped copy a file is — or nothing, when it is not one.
  *
- * Two things make the answer yes: the bytes are the ones a previous release
+ * Two things make a file a copy: the bytes are the ones a previous release
  * wrote (the table of `superseded.ts`), and the file is named after the
- * definition it is a copy of. A file that cannot be read is not a copy of a
- * built-in definition — it is a file nobody can vouch for, and it is kept.
+ * definition those bytes declared. A file that cannot be read is not a copy
+ * of a built-in definition — it is a file nobody can vouch for, and it is
+ * kept. The bytes that were read are returned with the answer: they are what
+ * the replacement is conditional on.
  */
-function awaitsUpgrade(target: string, packaged: string): boolean {
+function supersededCopyOf(target: string, packaged: string): { content: string } | undefined {
   let content: string;
   try {
     content = readFileSync(target, 'utf-8');
   } catch {
+    return undefined;
+  }
+  // A file that is already the packaged bytes is up to date: there is nothing
+  // to replace, and it is kept as it is.
+  if (content === packaged) return undefined;
+  return supersededPromptOf(target, content) === undefined ? undefined : { content };
+}
+
+/**
+ * Whether the file still holds the bytes the upgrade was decided on.
+ *
+ * The check and the replacement are two steps, and a file can be edited
+ * between them: an editor saves over it, another process runs `init`. The
+ * replacement is therefore conditional on the bytes that were classified
+ * still being there — an edit that landed in between makes the file the
+ * definition of the user, and it is kept. The window between this read and
+ * the `rename` that follows stays open, and it is the limit of the check on
+ * a file without an atomic compare-and-swap: it closes the window of a
+ * command, not the one of a nanosecond.
+ */
+function stillTheSameCopy(target: string, copy: { content: string }): boolean {
+  try {
+    return readFileSync(target, 'utf-8') === copy.content;
+  } catch {
     return false;
   }
-  // A copy of the bytes that are packaged already is up to date: there is
-  // nothing to replace, and the file is kept as it is.
-  if (content === packaged) return false;
-  return supersededPromptOf(target, content) !== undefined;
 }
 
 /**

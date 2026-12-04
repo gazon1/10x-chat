@@ -67,9 +67,13 @@ describe('the structured side of the review', () => {
   it('keeps the pipeline off the text parsers', () => {
     // The pipeline reads a validated value: a `parse*(text, role)` call in a
     // module of the pipeline is an answer that was scraped, and it is exactly
-    // the mistake this boundary exists to prevent.
-    const scraping =
+    // the mistake this boundary exists to prevent. Both the call and the
+    // import are checked: an alias would hide the call from a bare name, and
+    // the import is what makes the call possible at all.
+    const scrapingCall =
       /\bparse(ReviewerFindings|ReviewerDecisions|Verdicts|ImprovementRecommendations)\s*\(/;
+    const textParsers =
+      /\b(parseReviewerFindings|parseReviewerDecisions|parseVerdicts|parseImprovementRecommendations)\b/;
     for (const { file, source } of pipelineSources()) {
       // `findings.ts` is where the text parsers are defined and where the
       // other suites call them; the rule is about the stages.
@@ -78,7 +82,13 @@ describe('the structured side of the review', () => {
       lines.forEach((line, index) => {
         // A comment may name the parser it explains.
         if (line.trimStart().startsWith('//') || line.trimStart().startsWith('*')) return;
-        expect(scraping.test(line), `${file}:${index + 1}: ${line.trim()}`).toBe(false);
+        const at = `${file}:${index + 1}: ${line.trim()}`;
+        expect(scrapingCall.test(line), at).toBe(false);
+        // A text parser may be named only where nothing calls it: an import
+        // that is not used is dead code, and a lint rule already says so. The
+        // name appearing in a string is not an import and not a call.
+        const importing = /^\s*import\b/.test(line) || /\bfrom\s+['"]/.test(line);
+        if (importing) expect(textParsers.test(line), at).toBe(false);
       });
     }
   });

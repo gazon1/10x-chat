@@ -24,6 +24,12 @@
  * - the **tolerant** entry schema (`Tolerant*Schema`) normalises an answer a
  *   person wrote, and only the text parsers use it.
  *
+ * The plan of the assessment has one reader and not two — `PlanItemSchema` and
+ * `RejectedIdeaSchema` — because there is nothing in a plan item to normalise:
+ * a schema of a plan that accepted one shape from a model and another from a
+ * person would be two descriptions of one entry. The names carry no prefix and
+ * the header of `assessment.ts` says why.
+ *
  * The shell of a stage (`ReviewerOutputSchema`, `VerificationOutputSchema`,
  * `AssessmentOutputSchema`) is the schema of the request: closed, both lists
  * required, and the entries open. That is the one shape the request can

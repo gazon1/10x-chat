@@ -29,8 +29,11 @@
  *   refuses a prompt for that stage, and the runtime refuses it too.
  */
 
+import type { z } from 'zod';
 import { fenceFor } from '../core/bundle.js';
 import {
+  PlanItemSchema,
+  RejectedIdeaSchema,
   StrictDecisionSchema,
   StrictFindingSchema,
   StrictVerdictSchema,
@@ -134,17 +137,31 @@ const REVIEWER_ANSWER = `Answer with JSON only, without prose around it:\n${JSON
 const VERDICT_ANSWER = `Answer with JSON only, without prose around it:\n${JSON.stringify(VERIFICATION_OUTPUT_SCHEMA)}\n\nEvery entry of "verdicts" is an item of this shape:\n${JSON.stringify(toJsonSchema(StrictVerdictSchema))}`;
 
 /**
+ * A schema of an entry, as the prompt states it: without the marker of a
+ * document.
+ *
+ * `$schema` identifies a document, and an entry is not one — it is a value
+ * inside the answer. The marker is dropped here and nowhere else: what the
+ * model reads is the same definition the parser judges the entry with, one
+ * document in and one value out.
+ */
+function entrySchema(schema: z.ZodType<unknown>): string {
+  const { $schema, ...rest } = toJsonSchema(schema);
+  return JSON.stringify(rest);
+}
+
+/**
  * The answer of the advisory assessment — the remediation plan.
  *
  * The shell is the schema of the application, the `ASSESSMENT_OUTPUT_SCHEMA`
  * of `schemas.ts`. Its lists are open in the schema — a plan item that misses
  * a field must cost that item, not the advice next to it — so the shape of an
- * item is written here, beside the rule that asks for it: the model reads
- * both, and the parser judges every item it writes.
+ * entry is stated beside the rule that asks for it, emitted from the very
+ * schema the parser judges the entry with: a plan item from `PlanItemSchema`
+ * and an idea that was left out from `RejectedIdeaSchema`. There is no
+ * hand-written example of either to fall out of step with the parser.
  */
-const ASSESSMENT_ITEM = `{ "id": "guard-the-empty-input", "title": "A short title", "rationale": "Why the work is worth considering.", "evidence": ["path, symbol or finding id"], "benefit": "The expected benefit.", "scope": "The suggested scope of the work.", "priority": "REQUIRED", "kind": "fix", "findingIds": ["f-00000000"], "separateWork": true, "dependsOn": ["an-id-of-another-item"], "acceptanceCriteria": ["What says that the item is done."], "nonGoals": ["What the item deliberately does not do."] }`;
-
-const ASSESSMENT_ANSWER = `Answer with JSON only, without prose around it:\n${JSON.stringify(ASSESSMENT_OUTPUT_SCHEMA)}\n\nEvery entry of "recommendations" is an item of this shape, and every entry of "rejected" is {"title": "The idea that was left out", "reason": "Why it was not taken"}:\n${ASSESSMENT_ITEM}`;
+const ASSESSMENT_ANSWER = `Answer with JSON only, without prose around it:\n${JSON.stringify(ASSESSMENT_OUTPUT_SCHEMA)}\n\nEvery entry of "recommendations" is an item of this shape ("kind" chooses the branch of the oneOf):\n${entrySchema(PlanItemSchema)}\n\nEvery entry of "rejected" is an item of this shape:\n${entrySchema(RejectedIdeaSchema)}`;
 
 /**
  * The closing rule of every role.
