@@ -51,6 +51,23 @@ Two consequences for the installation:
 - the login of the CLI lives under the HOME of the account (`/home/agent`),
   not under the one of the developer: `chatgpt-use init` has to be run there.
 
+The CLI of the backend is resolved in the **shared toolchain** of the host —
+`/usr/local/bin`, `/usr/bin`, `/bin`, in that order — and never in the `PATH` of
+the developer: the account runs it, and the `PATH` of the developer is a `PATH`
+the developer may write. The doctor checks the ownership of that file with the
+same rule as the launcher (`chatgpt-use:toolchain`): a regular file, owned by
+root or by the developer, and no directory of its path writable by the group or
+by others. A CLI that anybody may replace is a CLI of the developer, not of the
+account. The directories of the toolchain may be named by the environment
+(`TEN_X_CHAT_TOOLCHAIN_DIRS`, colon-separated); the named directories replace
+the default toolchain.
+
+The doctor and the login are **split** by the account: the version, the flags and
+the token of `chatgpt-use` and the login of `notebooklm` are asked **under the
+account**, because that state lives in the home of the account — while
+`chrome-use` and the connection to Chrome stay with the developer: the browser
+is the one of the developer.
+
 The launcher of the account publishes **no version**: there is nothing to
 compare a number against, so its contract is **what it does** — and it is
 **measured**, not declared. `10x-chat doctor` asks the launcher alone (no

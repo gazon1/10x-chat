@@ -53,13 +53,20 @@ setInterval(() => {}, 1000);
  */
 const LEFT_BEHIND_TREE_SCRIPT = `
 const { spawn } = require('child_process');
+const { existsSync } = require('fs');
 const child = spawn(process.execPath, [
   '-e',
   "const { writeFileSync } = require('fs'); writeFileSync(process.argv[1], String(process.pid)); setInterval(() => {}, 1000);",
   process.argv[1],
 ], { stdio: 'ignore' });
-// The leader ends on its own: it does not wait for the descendant.
-child.unref();
+// The leader waits for the descendant to exist: the group outlives the
+// leader only once the descendant is there.
+const timer = setInterval(() => {
+  if (!existsSync(process.argv[1])) return;
+  clearInterval(timer);
+  // The leader ends on its own: it does not wait for the descendant.
+  child.unref();
+}, 10);
 `;
 
 /** Wait until the predicate is true — the child processes work on their own. */
@@ -452,17 +459,39 @@ describe('the stop of the invocation', () => {
     expect(result.orphaned).toBeUndefined();
   }, 20_000);
 
-  it('reports a group that outlives the leader that ended on its own', async () => {
-    // The invocation ends on its own and leaves a descendant behind: the
-    // run says so, instead of looking like a run whose cleanup is
-    // confirmed. A run that hid the processes it left claimed a cleanup it
-    // did not do.
+  it('stops the group that outlives the leader that ended on its own', async () => {
+    // The invocation ends on its own and leaves a descendant behind: a
+    // descendant of an agent-controlled program that keeps running after the
+    // program is gone is a process nobody asked for, so the run stops it.
     const dir = await mkdtemp(path.join(os.tmpdir(), 'ten-x-chat-process-'));
     const pidFile = path.join(dir, 'child.pid');
     const result = await nodeProcessRunner.run(
       process.execPath,
       ['-e', LEFT_BEHIND_TREE_SCRIPT, pidFile],
       { timeoutMs: 30_000 },
+    );
+
+    // The run ended on its own: it is not a run that was killed.
+    expect(result.timedOut).toBe(false);
+    expect(result.cancelled).toBeUndefined();
+    // The group came down: nothing was left behind and nothing was orphaned.
+    expect(result.orphaned).toBeUndefined();
+    expect(result.leftBehind).toBeUndefined();
+    const childPid = await waitForPidFile(pidFile);
+    await waitFor(() => isGone(childPid));
+    await rm(dir, { recursive: true, force: true });
+  }, 20_000);
+
+  it('reports the group it was told to keep', async () => {
+    // The exception is named: a run of a CLI that owns a session of its own
+    // says so, and the group of that run is left to the CLI - but the run
+    // says that it left it, instead of claiming a cleanup it did not do.
+    const dir = await mkdtemp(path.join(os.tmpdir(), 'ten-x-chat-process-'));
+    const pidFile = path.join(dir, 'child.pid');
+    const result = await nodeProcessRunner.run(
+      process.execPath,
+      ['-e', LEFT_BEHIND_TREE_SCRIPT, pidFile],
+      { timeoutMs: 30_000, keepGroup: true },
     );
 
     expect(result.leftBehind).toBe(true);

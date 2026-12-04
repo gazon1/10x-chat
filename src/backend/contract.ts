@@ -162,10 +162,11 @@ export interface BackendRequest {
   /**
    * The directory the work of the request runs in.
    *
-   * It is the project context of the run: the worktree of its Issue, not the
-   * directory the shell of the developer happens to be in. A backend that
-   * runs a program runs it in this directory; a backend that answers in a
-   * conversation of its own ignores it.
+   * It is the project context of the run: the worktree of its Issue, or the
+   * directory of the developer for a plain chat. A backend that runs a
+   * program runs it in this directory — the policy of that project is what
+   * bounds the program; a backend that answers in a conversation of its own
+   * ignores it.
    */
   cwd?: string;
   /**

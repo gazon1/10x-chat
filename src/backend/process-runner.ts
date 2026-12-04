@@ -41,12 +41,13 @@ export interface ProcessResult {
    */
   orphaned?: boolean;
   /**
-   * The leader of the invocation ended, but its group is still alive.
+   * The group of the invocation outlived it.
    *
-   * The processes that were left behind are reported, not hidden: the
-   * invocation ended on its own and the descendants of it outlive it — the
-   * browser of a session, for instance. The cleanup of the invocation is
-   * not confirmed by this run, and it does not claim to be.
+   * The processes that were left behind are reported, not hidden. Either
+   * the run asked for it (a CLI that owns a session of its own says
+   * `keepGroup`), or the stop of the group did not bring it down. The
+   * cleanup of the invocation is not confirmed by this run, and it does not
+   * claim to be.
    */
   leftBehind?: boolean;
   /**
@@ -143,6 +144,17 @@ export interface ProcessRunner {
        * The runner starts the program by its path when no descriptor is given.
        */
       execFd?: number;
+      /**
+       * The group of the invocation may outlive it.
+       *
+       * A program that ends on its own leaves its group behind by default -
+       * the runner stops it, because a descendant of an agent-controlled
+       * program that keeps running is a process nobody asked for. The
+       * exception is named: a run of a CLI that owns a session of its own
+       * (the browser of chatgpt-use) says so, and the group of that run is
+       * left to the CLI.
+       */
+      keepGroup?: boolean;
     },
   ): Promise<ProcessResult>;
 }
@@ -510,12 +522,20 @@ export const nodeProcessRunner: ProcessRunner = {
           void settle(result);
           return;
         }
-        // A process that ended on its own leaves its group behind on purpose
-        // (the browser of a session, for instance): the invocation is over,
-        // and the processes that outlive it are reported — a run that hid
-        // them claimed a cleanup it did not do.
+
+        // The invocation ended on its own. Its group does NOT outlive it:
+        // a descendant of an agent-controlled program that keeps running
+        // after the program is gone is a process of the agent that nobody
+        // asked for, and the run stops it. The exception is named - a run
+        // of a CLI that owns a session of its own says keepGroup - and it
+        // is never the default.
         if (!timedOut && !cancelled) {
-          void settle(result, { leftBehind: true });
+          if (options.keepGroup) {
+            void settle(result, { leftBehind: true });
+            return;
+          }
+          void killTree('SIGTERM');
+          waitForGroupGone(result, { leftBehind: true });
           return;
         }
         waitForGroupGone(result);
@@ -529,7 +549,10 @@ export const nodeProcessRunner: ProcessRunner = {
        * is reported as such — the run is over, but its cleanup is not
        * confirmed.
        */
-      const waitForGroupGone = (result: ProcessResult): void => {
+      const waitForGroupGone = (
+        result: ProcessResult,
+        extra: Partial<ProcessResult> = {},
+      ): void => {
         const poll = (): void => {
           if (failed) return;
           if (!invocationAlive()) {
@@ -546,7 +569,7 @@ export const nodeProcessRunner: ProcessRunner = {
             void escalate();
           }
           if (Date.now() > cleanupDeadline) {
-            void settle(result, { orphaned: true });
+            void settle(result, { orphaned: true, ...extra });
             return;
           }
           setTimeout(poll, GROUP_POLL_MS);

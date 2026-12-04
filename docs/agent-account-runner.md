@@ -29,9 +29,18 @@ some of them carry the credentials of the developer:
 | Program | Where | Why |
 | ------- | ----- | --- |
 | `git`, `gh` | `src/pipeline/context.ts`, `src/pipeline/requirements.ts`, `src/workflow/git.ts`, `src/pipeline/review.ts` | the context of a review, the Issue of a run and the worktrees are the work of the developer; `gh` carries its credentials |
-| the probes of the doctor | `src/core/doctor.ts` | the version and the help of the CLIs — no model is asked anything |
-| the login of the CLI | `src/cli/login.ts` | the login opens the browser of the developer |
+| `chrome-use` and the connection to Chrome | `src/core/doctor.ts` | the browser is the one of the developer |
+| the status of the login | `src/cli/login.ts` | the status is asked in the home of the developer |
 | the orchestration of the worktrees | `src/orca/client.ts` | the worktrees are the workspace of the developer |
+
+The doctor and the login are **split**: the part that touches the state of
+the account runs under the account, and the part that belongs to the machine
+of the developer runs as the developer.
+
+| Program | Where | Why |
+| ------- | ----- | --- |
+| `chatgpt-use` — the version, the flags, the token | `src/core/doctor.ts`, `src/cli/login.ts` | the token of the account lives in the home of the account; a token in the home of the developer is not the token of the account |
+| `notebooklm` — the version, the flags, the login | `src/core/doctor.ts` | the login of the account lives in the home of the account |
 
 Everything else that starts a program goes through the account.
 
@@ -81,8 +90,13 @@ guarantees, and they are told apart everywhere — in the probe, in the doctor
 - The policy of the project is **required by default**: a run whose project
   policy is not in force is **refused** — a program of an agent that runs
   without the policy of its project runs everywhere the account may reach.
-  `requireProjectIsolation: false` is the explicit UID-only mode: it warns
-  loudly, and the result of the run says `uid-only`.
+  The explicit UID-only mode is `TEN_X_CHAT_AGENT_ACCOUNT_ISOLATION=uid-only`
+  (`isolation: 'uid-only'` in the runner): it warns loudly, and the result of
+  the run says `uid-only`. There is no third mode and no fallback — a machine
+  that cannot apply the policy refuses the run.
+- The **chat path carries the project**: the request of the backend names the
+  directory of the run (`cwd`), because the fail-closed default refuses a run
+  without a project.
 
 ### What a check of the launcher must be
 
@@ -129,12 +143,21 @@ check that passed — it is a check that could not be made, and the doctor says
   manifest of the project, the root-owned host policy) is a property of the
   launcher of the machine — 10x-chat neither writes a manifest nor resolves
   one.
-- **The cleanup is confirmed for the group of the invocation.** A descendant
-  that leaves the group is out of reach; a group that outlives the forced kill
-  is reported as `orphaned` — the cleanup is not confirmed. A program that
-  ends **on its own** and leaves a live group behind is reported as
-  `leftBehind` — the run is over, and the processes that outlive it are
-  named, not hidden.
+- **The cleanup is confirmed for the group of the invocation.** The group is
+  stopped when the program ends **on its own** as well — a run does not leave
+  a live group behind; `keepGroup` is the named exception (the ChatGPT
+  backend keeps the group, because the CLI owns the session of the browser)
+  and it is reported as `leftBehind` — the run is over, and the processes that
+  outlive it are named, not hidden. A **descendant that leaves the group** is
+  out of reach: a program that calls `setsid()` sits in a session of its own,
+  and the stop of the invocation does not reach it. The **session API** of the
+  launcher owns the cgroup that closes the gap —
+  [agent-isolation#66](https://github.com/gazon1/agent-isolation/issues/66) and
+  its pull request
+  [#69](https://github.com/gazon1/agent-isolation/pull/69), both open. Until
+  that is released, the limit is a limit and not a promise: the e2e measures
+  it instead of hiding it. A group that outlives the forced kill is reported
+  as `orphaned` — the cleanup is not confirmed.
 - **The hash around a run is a detection, not a pinning.** The guarantee of the
   file is the one of the shared toolchain (see below).
 - **The launcher is not trusted blindly** — the trust check is detection, and
@@ -168,6 +191,28 @@ operator provisions that side of the boundary:
   the doctor reports that verdict as a **diagnostic** and the runner warns
   about it — the isolation still holds, the agent simply cannot reach the tree.
 
+### The CLI of the backend is resolved in the shared toolchain
+
+The CLI of the backend (`chatgpt-use`) is **not** looked up in the `PATH` of
+the developer: the account runs it, and the `PATH` of the developer is a
+`PATH` the developer may write. It is resolved in the **shared toolchain** —
+`/usr/local/bin`, `/usr/bin`, `/bin`, in that order — and the file that
+answers is the file that was checked.
+
+The ownership of that file is a **trust check of its own**
+(`inspectTrustedProgram()` — the same rule as the launcher): a regular file,
+owned by root or by the developer, and no directory of its path writable by
+the group or by others. The doctor reports it as `chatgpt-use:toolchain` —
+`ok` when nobody may replace the program, `unsupported` when somebody may. A
+CLI that anybody may replace is a CLI of the developer, not of the account.
+
+The directories of the toolchain are the seam of the tests: the doctor, the
+backend and the login take them as the option `toolchainDirs`. The
+environment may name them too (`TEN_X_CHAT_TOOLCHAIN_DIRS`, colon-separated) —
+the named directories **replace** the default toolchain, they do not extend it,
+so a stub of the CLI is the program that runs and the program the doctor
+checks.
+
 ## The tests
 
 - `tests/agent-account-runner.test.ts` — the handover with an injected fake:
@@ -188,13 +233,29 @@ operator provisions that side of the boundary:
   the agent and the policy of the project are told apart, the path that is
   used and the verdict of the trust check are named, and a launcher that does
   not work — or a worktree the launcher could not judge — is never reported as
-  working.
+  working. The third check is the **ownership of the CLI of the backend**:
+  a toolchain that anybody may replace is reported as `unsupported`.
+- `tests/backend-chatgpt-use.test.ts` — the **shared toolchain**: the CLI of
+  the backend is resolved in the toolchain and not in the `PATH` of the
+  developer, the first directory of the toolchain wins, and the program that
+  is run is the file that was resolved — not the name of it.
+- `tests/login-cli.test.ts` — the split of the login: the setup of the token
+  runs under the account of the agent, the status of the login as the
+  developer.
 - `tests/e2e/agent-account.e2e.ts` — the **real launcher** of the machine:
   the program runs as the account and not as the developer, the argv, the
   stdin, the stderr and the exit status survive, the directory of the run is
   the one that was named, a timed-out run leaves no process behind, the
   escalation kills a process that ignores the SIGTERM, and the verdict of the
   worktree is measured.
+  The suite measures the **two guarantees apart**: the scenarios of the
+  account run through the explicit UID-only runner — the account guarantee
+  needs no policy of a project, and a launcher that cannot apply one cannot
+  show the other — and the scenarios of the project run through the
+  fail-closed runner, where they are **skipped** unless a real run of the
+  launcher confirmed the policy of the project. The descendant that left the
+  group is measured too: the scenario sees it survive the stop of the
+  invocation and stops it through the account.
 
 The integration tests need the launcher of the machine, so they **skip**
 themselves where there is none. A CI job that is meant to check the isolation
@@ -219,3 +280,9 @@ The CI job of the isolation is `agent-account` in
 [agent-isolation](https://github.com/gazon1/agent-isolation), provisions the
 account, asks the launcher for its verdict and runs the scenarios with
 `TEN_X_CHAT_AGENT_ACCOUNT_E2E=1`.
+
+The job prints **the facts of the machine** before the verdict of the
+launcher — the group of the agent, its members, the ACLs of the worktree,
+the mode of the directories and the probes of the bits under the account.
+A refusal of the launcher is then read from the machine itself and not
+from the message of the launcher alone.

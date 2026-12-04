@@ -165,6 +165,10 @@ export async function runBackendChat(
     ...(attachments.length > 0 ? { attachments } : {}),
     ...(chatgptProject ? { chatgptProject } : {}),
     saveDir,
+    // The project context of the run: the directory of the developer is
+    // the project of a plain chat. A backend that runs a program runs it
+    // there — and the policy of the project of the run is what bounds it.
+    cwd: process.cwd(),
     // The timeout of a chat: the flag of the command, then the config file.
     ...(timeoutMs !== undefined ? { timeoutMs } : {}),
     // A streaming backend writes its answer while it is generated — the

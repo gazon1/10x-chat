@@ -1,5 +1,7 @@
 import chalk from 'chalk';
 import { Command } from 'commander';
+import { defaultProcessRunner } from '../backend/agent-account-runner.js';
+import { resolveToolchainProgram } from '../backend/chatgpt-use.js';
 import { hostProcessRunner, type ProcessRunner } from '../backend/process-runner.js';
 import { isValidProvider, listProviders } from '../provider-name.js';
 
@@ -68,7 +70,14 @@ interface LoginStatus {
   profile?: string;
 }
 
-export function createLoginCommand(options: { runner?: ProcessRunner } = {}): Command {
+export function createLoginCommand(
+  options: {
+    runner?: ProcessRunner;
+    agentRunner?: ProcessRunner;
+    /** The directories of the shared toolchain the CLI is looked for in. */
+    toolchainDirs?: readonly string[];
+  } = {},
+): Command {
   const cmd = new Command('login')
     .description('Set up the login of a provider (the browser belongs to chatgpt-use)')
     .argument('[provider]', 'Provider to log in to (chatgpt)')
@@ -80,16 +89,18 @@ export function createLoginCommand(options: { runner?: ProcessRunner } = {}): Co
         process.exit(1);
       }
 
-      // The login is a program of the developer: it opens the browser of
-      // the developer, not the account of the agent.
-      const runner = options.runner ?? hostProcessRunner;
+      // Two sides, told apart: the browser of the developer belongs to the
+      // host, and the token of the CLI belongs to the account of the agent —
+      // the CLI runs as the agent, and it reads the token of its own home.
+      const host = options.runner ?? hostProcessRunner;
+      const agent = options.agentRunner ?? options.runner ?? defaultProcessRunner();
 
       if (opts?.status) {
-        await checkLoginStatus(runner);
+        await checkLoginStatus(host);
         return;
       }
 
-      await setupToken(runner);
+      await setupToken(agent, options.toolchainDirs);
     });
 
   return cmd;
@@ -98,17 +109,32 @@ export function createLoginCommand(options: { runner?: ProcessRunner } = {}): Co
 /**
  * The one-time setup of the token of `chatgpt-use`.
  *
+ * The CLI runs as the account of the agent: the token it writes belongs to
+ * the home of that account, and the token of the developer is a token the
+ * backend never reads.
+ *
  * The CLI prints the next steps itself — its output is passed through, because
  * the token it prints belongs to the user.
  */
-async function setupToken(runner: ProcessRunner): Promise<void> {
+async function setupToken(runner: ProcessRunner, toolchainDirs?: readonly string[]): Promise<void> {
   console.log(chalk.bold('ChatGPT login\n'));
-  const result = await callCli(runner, 'chatgpt-use', ['init'], DEFAULT_TIMEOUT_MS);
+  // The executable is the one of the shared toolchain: the account of the
+  // agent cannot reach the PATH of the developer.
+  const program = await resolveToolchainProgram('chatgpt-use', toolchainDirs);
+  if (program === undefined) {
+    console.error(
+      chalk.red(
+        "'chatgpt-use' is not in the shared toolchain of the host — install it there and try again (see docs/external-clis.md).",
+      ),
+    );
+    process.exit(1);
+  }
+  const result = await callCli(runner, program, ['init'], DEFAULT_TIMEOUT_MS);
 
   if (result.missing) {
     console.error(
       chalk.red(
-        "'chatgpt-use' is not on the PATH — install it and try again (see docs/external-clis.md).",
+        "'chatgpt-use' could not be started — install it into the shared toolchain of the host and try again (see docs/external-clis.md).",
       ),
     );
     process.exit(1);

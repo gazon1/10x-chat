@@ -83,13 +83,19 @@ A provider is a **name** and a **backend**:
   → `/usr/bin/agent-account`), never from the `PATH` of the project, and it must pass a
   trust check (root or the developer owns it, no group/other write, the whole chain of its
   directories). The trusted host-side programs — the git and the `gh` of the developer,
-  the probes of the doctor, the login, the orchestration of the worktrees — run through
-  `hostProcessRunner` as the developer. The **lifecycle of a run has one owner**: the seam
+  the probes of the doctor that touch the machine of the developer (`chrome-use` and the
+  connection to Chrome), the status of the login, the orchestration of the worktrees —
+  run through `hostProcessRunner` as the developer. The doctor and the login are
+  **split**: the version, the flags and the token of `chatgpt-use` and the login of
+  `notebooklm` are asked **under the account**, because that state lives in the home
+  of the account. The **lifecycle of a run has one owner**: the seam
   (`src/backend/process-runner.ts`) signals the group of the invocation **through the
   account** (`agent-account run -- /bin/kill -<SIG> -<pgid>`), escalates from SIGTERM to
   SIGKILL (each signal once), and **awaits** the stop; a failed stop is reported as
   `cleanupError` and a group that outlives the forced kill as `orphaned`; a program that ends
-  on its own and leaves a live group behind is reported as `leftBehind`. **Nothing of
+  on its own and leaves a live group behind is reported as `leftBehind` — the group is
+  stopped on a normal exit too, and `keepGroup` is the named exception (the ChatGPT
+  backend keeps the group, because the CLI owns the session of the browser). **Nothing of
   the stop is taken from the output of a program under the account** — a controlled program
   cannot forge the stop, and it does not depend on the directory of the invocation. The
   capabilities of the launcher are **measured** (`probeAgentAccount()`), never declared: the
@@ -101,12 +107,18 @@ A provider is a **name** and a **backend**:
   capability of `--project` is confirmed by a **real run** of the launcher, never by its
   help text; a manifest that is there and cannot be applied is `unavailable`, not "no
   project". The policy of the project is **required by default** — a run whose project policy
-  is not in force is refused — and `requireProjectIsolation: false` is the explicit UID-only
-  mode: it warns loudly and the result of the run says `isolationLevel: 'uid-only'`. A
+  is not in force is refused — and `TEN_X_CHAT_AGENT_ACCOUNT_ISOLATION=uid-only` is the
+  explicit UID-only mode: it warns loudly and the result of the run says
+  `isolationLevel: 'uid-only'`. The chat path carries the project: the request of the
+  backend names the directory of the run. A
   separate UID is **not** a project boundary — the project isolation is the launcher’s.
   The descriptor of the program does **not** survive the handover, so the program runs by
   its path under the account and the guarantee of the file is the one of the shared
-  toolchain — the hash of the file around the run stays a diagnostic. Linux only. See
+  toolchain — the hash of the file around the run stays a diagnostic. The CLI of the
+  backend is resolved in the **shared toolchain** (`/usr/local/bin`, `/usr/bin`,
+  `/bin`), never in the `PATH` of the developer, and the doctor checks that
+  **nobody may replace it** (`chatgpt-use:toolchain`) with the same rule as the
+  launcher. Linux only. See
   `docs/agent-account-runner.md`
 - **Secrets**: credentials live in the secrets store — the system keyring (the Secret Service of the
   desktop session) or, as a fallback, `~/.10x-chat/secrets.json` (`0600` on Unix), a map of names

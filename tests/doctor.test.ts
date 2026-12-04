@@ -123,6 +123,10 @@ interface FakeOptions {
   browsers?: string;
   /** The answer of the auth probe of notebooklm. */
   auth?: string;
+  /** The exit code of the probe of the token of chatgpt-use. */
+  tokenExit?: number;
+  /** The probe of the token of chatgpt-use could not be run. */
+  tokenUnreachable?: boolean;
 }
 
 /** A runner that answers like the CLIs of a healthy machine. */
@@ -131,17 +135,29 @@ function fakeRunner(options: FakeOptions = {}): { runner: ProcessRunner; calls: 
   const runner: ProcessRunner = {
     run: async (command, args) => {
       calls.push({ command, args });
-      if (options.missing?.includes(command)) {
+      // The CLIs of the account are checked by the path of the shared
+      // toolchain: the fake answers by the name of the program, not by the
+      // path it was found at.
+      const name = path.basename(command);
+      if (options.missing?.includes(name)) {
         const error = new Error(`spawn ${command} ENOENT`) as NodeJS.ErrnoException;
         error.code = 'ENOENT';
         error.syscall = `spawn ${command}`;
         throw error;
       }
+      // The probe of the token of chatgpt-use runs in the account of the
+      // agent: the answer is an exit code, never the token.
+      if (name === 'sh' && args[0] === '-c') {
+        if (options.tokenUnreachable) {
+          throw new Error('the account of the agent refused the probe');
+        }
+        return ok('', '', options.tokenExit ?? 0);
+      }
       if (args[0] === '--version') {
         return ok(
-          options.versions?.[command] ?? VERSIONS[command] ?? '',
+          options.versions?.[name] ?? VERSIONS[name] ?? '',
           '',
-          options.versionExit?.[command] ?? 0,
+          options.versionExit?.[name] ?? 0,
         );
       }
       if (path.basename(command) === 'agent-account') {
@@ -187,18 +203,18 @@ function fakeRunner(options: FakeOptions = {}): { runner: ProcessRunner; calls: 
         throw new Error(`unexpected call: ${command} ${args.join(' ')}`);
       }
       if (args.at(-1) === '--help') {
-        const key = `${command} ${args[0]}`;
+        const key = `${name} ${args[0]}`;
         const help =
-          options.help?.[key] ?? (command === 'chatgpt-use' ? CHATGPT_USE_HELP : NOTEBOOKLM_HELP);
+          options.help?.[key] ?? (name === 'chatgpt-use' ? CHATGPT_USE_HELP : NOTEBOOKLM_HELP);
         if (options.helpTimeout?.includes(key)) {
           return { code: null, stdout: help, stderr: '', timedOut: true };
         }
         return ok(help, '', options.helpExit?.[key] ?? 0);
       }
-      if (command === 'chrome-use' && args[0] === 'browsers') {
+      if (name === 'chrome-use' && args[0] === 'browsers') {
         return ok(options.browsers ?? BROWSERS);
       }
-      if (command === 'notebooklm' && args[0] === 'auth') {
+      if (name === 'notebooklm' && args[0] === 'auth') {
         return ok(options.auth ?? AUTH_OK);
       }
       throw new Error(`unexpected call: ${command} ${args.join(' ')}`);
@@ -215,13 +231,12 @@ function checkOf(report: { checks: DoctorCheck[] }, id: string): DoctorCheck {
 }
 
 /**
- * The token file of `chatgpt-use`.
+ * The shared toolchain of the host — a directory of the test.
  *
- * The check of the token reads a file — a test points it at a file of its own,
- * so the check does not depend on the machine it runs on.
+ * The CLI of the backend is looked for there: the doctor checks the file of
+ * the shared toolchain, the same one the backend runs.
  */
-let tokenPath = '';
-let tokenDir = '';
+let toolchainDir = '';
 
 /**
  * The home of the application and the working directory of the doctor.
@@ -247,12 +262,14 @@ const previousHome = process.env.TEN_X_CHAT_HOME;
 const previousLauncher = process.env[AGENT_ACCOUNT_BIN_ENV];
 
 beforeAll(async () => {
-  tokenDir = await mkdtemp(path.join(os.tmpdir(), 'ten-x-chat-doctor-'));
-  tokenPath = path.join(tokenDir, 'auth.json');
-  await writeFile(tokenPath, JSON.stringify({ token: 'a-token', v: 1 }), { mode: 0o600 });
+  await mkdir(path.join(process.cwd(), 'build'), { recursive: true });
+  // The toolchain lives in the repository for the same reason as the
+  // launcher: a directory of `/tmp` is writable by everybody, and a program
+  // anybody may replace is not a program the account of the agent may run.
+  toolchainDir = await mkdtemp(path.join(process.cwd(), 'build', 'doctor-toolchain-'));
+  await writeFile(path.join(toolchainDir, 'chatgpt-use'), '#!/bin/sh\nexit 0\n', { mode: 0o755 });
   homeDir = await mkdtemp(path.join(os.tmpdir(), 'ten-x-chat-doctor-home-'));
   workDir = await mkdtemp(path.join(os.tmpdir(), 'ten-x-chat-doctor-work-'));
-  await mkdir(path.join(process.cwd(), 'build'), { recursive: true });
   launcherDir = await mkdtemp(path.join(process.cwd(), 'build', 'doctor-launcher-'));
   launcherPath = path.join(launcherDir, 'agent-account');
   await writeFile(launcherPath, '#!/bin/sh\nexit 0\n');
@@ -267,23 +284,34 @@ afterAll(async () => {
   if (previousLauncher === undefined) delete process.env[AGENT_ACCOUNT_BIN_ENV];
   else process.env[AGENT_ACCOUNT_BIN_ENV] = previousLauncher;
   await rm(launcherDir, { recursive: true, force: true });
+  await rm(toolchainDir, { recursive: true, force: true });
 });
 
 describe('the doctor of 10x-chat', () => {
   it('passes on a healthy machine', async () => {
     const { runner } = fakeRunner();
 
-    const report = await runDoctor({ runner, chatgptTokenPath: tokenPath, cwd: workDir });
+    const report = await runDoctor({ runner, toolchainDirs: [toolchainDir], cwd: workDir });
 
     expect(report.ok).toBe(true);
     expect(report.checks.length).toBeGreaterThan(0);
     expect(report.checks.every((check) => check.status === 'ok')).toBe(true);
   });
 
+  it('names the CLI of the backend that nobody may replace', async () => {
+    const { runner } = fakeRunner();
+
+    const report = await runDoctor({ runner, toolchainDirs: [toolchainDir], cwd: workDir });
+
+    const check = checkOf(report, 'chatgpt-use:toolchain');
+    expect(check.status).toBe('ok');
+    expect(check.detail).toContain(toolchainDir);
+  });
+
   it('names what the launcher of the account does', async () => {
     const { runner } = fakeRunner();
 
-    const report = await runDoctor({ runner, chatgptTokenPath: tokenPath, cwd: workDir });
+    const report = await runDoctor({ runner, toolchainDirs: [toolchainDir], cwd: workDir });
 
     const check = checkOf(report, 'agent-account');
     expect(check.status).toBe('ok');
@@ -298,7 +326,7 @@ describe('the doctor of 10x-chat', () => {
   it('tells the account of the agent and the policy of the project apart', async () => {
     const { runner } = fakeRunner();
 
-    const report = await runDoctor({ runner, chatgptTokenPath: tokenPath, cwd: workDir });
+    const report = await runDoctor({ runner, toolchainDirs: [toolchainDir], cwd: workDir });
 
     // The account of the agent is verified; the policy of the project is a
     // second guarantee, and it has a check of its own.
@@ -313,7 +341,7 @@ describe('the doctor of 10x-chat', () => {
     // not end is not a check that passed.
     const { runner } = fakeRunner({ agentAccount: { worktreeExit: 2 } });
 
-    const report = await runDoctor({ runner, chatgptTokenPath: tokenPath, cwd: workDir });
+    const report = await runDoctor({ runner, toolchainDirs: [toolchainDir], cwd: workDir });
 
     const project = checkOf(report, 'agent-account:project');
     expect(project.status).toBe('unreachable');
@@ -328,7 +356,7 @@ describe('the doctor of 10x-chat', () => {
       },
     });
 
-    const report = await runDoctor({ runner, chatgptTokenPath: tokenPath, cwd: workDir });
+    const report = await runDoctor({ runner, toolchainDirs: [toolchainDir], cwd: workDir });
 
     const project = checkOf(report, 'agent-account:project');
     expect(project.status).toBe('unsupported');
@@ -342,7 +370,7 @@ describe('the doctor of 10x-chat', () => {
     const { runner } = fakeRunner({ agentAccount: { projectExit: 127 } });
 
     try {
-      const report = await runDoctor({ runner, chatgptTokenPath: tokenPath, cwd: project });
+      const report = await runDoctor({ runner, toolchainDirs: [toolchainDir], cwd: project });
 
       const check = checkOf(report, 'agent-account:project');
       expect(check.status).toBe('unsupported');
@@ -356,11 +384,37 @@ describe('the doctor of 10x-chat', () => {
   it('does not report an account that ran as the developer as enforced', async () => {
     const { runner } = fakeRunner({ agentAccount: { uid: String(process.getuid?.() ?? 0) } });
 
-    const report = await runDoctor({ runner, chatgptTokenPath: tokenPath, cwd: workDir });
+    const report = await runDoctor({ runner, toolchainDirs: [toolchainDir], cwd: workDir });
 
     const check = checkOf(report, 'agent-account');
     expect(check.status).toBe('unsupported');
     expect(report.ok).toBe(false);
+  });
+
+  it('reports a CLI of the backend that anybody may replace', async () => {
+    // The program of the backend runs under the account of the agent, and
+    // the account of the agent is a third party: a program in a directory
+    // that anybody may write is not the program the doctor checked.
+    const directory = await mkdtemp(path.join(os.tmpdir(), 'ten-x-chat-doctor-open-toolchain-'));
+    const program = path.join(directory, 'chatgpt-use');
+    await writeFile(program, '#!/bin/sh\nexit 0\n', { mode: 0o755 });
+    // The file itself is writable by others: the umask of the machine may
+    // keep the mode of a file that was written, and the rule of the trust
+    // check is about the file that answers, not about the directory that
+    // holds it.
+    await chmod(program, 0o666);
+    const { runner } = fakeRunner();
+
+    try {
+      const report = await runDoctor({ runner, toolchainDirs: [directory], cwd: workDir });
+
+      const check = checkOf(report, 'chatgpt-use:toolchain');
+      expect(check.status).toBe('unsupported');
+      expect(check.detail).toContain('writable by group or by others');
+      expect(report.ok).toBe(false);
+    } finally {
+      await rm(directory, { recursive: true, force: true });
+    }
   });
 
   it('reports a launcher of the account that is not there', async () => {
@@ -368,7 +422,7 @@ describe('the doctor of 10x-chat', () => {
     process.env[AGENT_ACCOUNT_BIN_ENV] = path.join(launcherDir, 'agent-account-that-is-not-there');
 
     try {
-      const report = await runDoctor({ runner, chatgptTokenPath: tokenPath, cwd: workDir });
+      const report = await runDoctor({ runner, toolchainDirs: [toolchainDir], cwd: workDir });
 
       const check = checkOf(report, 'agent-account');
       expect(check.status).toBe('missing');
@@ -382,7 +436,7 @@ describe('the doctor of 10x-chat', () => {
   it('reports a launcher of the account that does not work', async () => {
     const { runner } = fakeRunner({ agentAccount: { checkExit: 2 } });
 
-    const report = await runDoctor({ runner, chatgptTokenPath: tokenPath, cwd: workDir });
+    const report = await runDoctor({ runner, toolchainDirs: [toolchainDir], cwd: workDir });
 
     const check = checkOf(report, 'agent-account');
     expect(check.status).toBe('unsupported');
@@ -394,7 +448,7 @@ describe('the doctor of 10x-chat', () => {
     process.env.TEN_X_CHAT_AGENT_ACCOUNT = 'off';
 
     try {
-      const report = await runDoctor({ runner, chatgptTokenPath: tokenPath, cwd: workDir });
+      const report = await runDoctor({ runner, toolchainDirs: [toolchainDir], cwd: workDir });
 
       const check = checkOf(report, 'agent-account');
       expect(check.status).toBe('unsupported');
@@ -411,7 +465,7 @@ describe('the doctor of 10x-chat', () => {
     await mkdir(directory, { recursive: true });
     await writeFile(path.join(directory, 'broken.yaml'), 'id: [unclosed\n');
 
-    const report = await runDoctor({ runner, chatgptTokenPath: tokenPath, cwd: workDir });
+    const report = await runDoctor({ runner, toolchainDirs: [toolchainDir], cwd: workDir });
 
     const check = checkOf(report, 'review-catalog');
     expect(check.status).toBe('malformed');
@@ -457,7 +511,7 @@ describe('the doctor of 10x-chat', () => {
       ].join('\n'),
     );
 
-    const report = await runDoctor({ runner, chatgptTokenPath: tokenPath, cwd: workDir, home });
+    const report = await runDoctor({ runner, toolchainDirs: [toolchainDir], cwd: workDir, home });
 
     const check = checkOf(report, 'review-catalog');
     expect(check.status).toBe('malformed');
@@ -479,7 +533,7 @@ describe('the doctor of 10x-chat', () => {
       '# no frontmatter\n',
     );
 
-    const report = await runDoctor({ runner, chatgptTokenPath: tokenPath, cwd: worktree });
+    const report = await runDoctor({ runner, toolchainDirs: [toolchainDir], cwd: worktree });
 
     const check = checkOf(report, 'project-skills');
     expect(check.status).toBe('malformed');
@@ -490,7 +544,7 @@ describe('the doctor of 10x-chat', () => {
   it('never sends a prompt and never touches a notebook', async () => {
     const { runner, calls } = fakeRunner();
 
-    await runDoctor({ runner, chatgptTokenPath: tokenPath });
+    await runDoctor({ runner, toolchainDirs: [toolchainDir] });
 
     // No turn of a model, no mutation of a notebook: the doctor only reads.
     expect(
@@ -514,15 +568,35 @@ describe('the doctor of 10x-chat', () => {
     expect(auth?.args).toContain('--passive');
   });
 
-  it('reports a token of chatgpt-use that is not there', async () => {
-    // The CLI is installed and Chrome is connected, but `chatgpt-use init`
-    // never ran: every request of the backend fails with a login error.
-    const { runner } = fakeRunner();
+  it('checks the CLIs of the backend in the account of the agent', async () => {
+    // The CLIs of the backend run as the agent: a check of them in the
+    // environment of the developer answers a question about a program that
+    // never answers. The browser of the developer stays on the host.
+    const host = fakeRunner();
+    const agent = fakeRunner();
 
-    const report = await runDoctor({
-      runner,
-      chatgptTokenPath: path.join(tokenDir, 'nothing-here.json'),
+    await runDoctor({
+      runner: host.runner,
+      agentRunner: agent.runner,
+      toolchainDirs: [toolchainDir],
     });
+
+    const names = (calls: Call[]): string[] => calls.map((call) => path.basename(call.command));
+    expect(names(agent.calls)).toContain('chatgpt-use');
+    expect(names(agent.calls)).toContain('notebooklm');
+    expect(names(host.calls)).not.toContain('chatgpt-use');
+    expect(names(host.calls)).not.toContain('notebooklm');
+    expect(names(host.calls)).toContain('chrome-use');
+    expect(names(agent.calls)).not.toContain('chrome-use');
+  });
+
+  it('reports a token of chatgpt-use that the account of the agent does not hold', async () => {
+    // The CLI is installed and Chrome is connected, but `chatgpt-use init`
+    // never ran as the agent: every request of the backend fails with a
+    // login error.
+    const { runner } = fakeRunner({ tokenExit: 1 });
+
+    const report = await runDoctor({ runner, toolchainDirs: [toolchainDir] });
 
     const check = checkOf(report, 'chatgpt-use:auth');
     expect(check.status).toBe('unauthenticated');
@@ -530,30 +604,33 @@ describe('the doctor of 10x-chat', () => {
     expect(report.ok).toBe(false);
   });
 
-  it('reports a token file of chatgpt-use that cannot be read', async () => {
-    const broken = path.join(tokenDir, 'broken.json');
-    await writeFile(broken, 'not json at all');
-    const { runner } = fakeRunner();
+  it('reports a token of chatgpt-use that could not be asked for', async () => {
+    // The account refused the probe: the state of the token is unknown, and
+    // an unknown state is not a login.
+    const { runner } = fakeRunner({ tokenUnreachable: true });
 
-    const report = await runDoctor({ runner, chatgptTokenPath: broken });
+    const report = await runDoctor({ runner, toolchainDirs: [toolchainDir] });
 
-    expect(checkOf(report, 'chatgpt-use:auth').status).toBe('malformed');
+    expect(checkOf(report, 'chatgpt-use:auth').status).toBe('unreachable');
+    expect(report.ok).toBe(false);
   });
 
-  it('reports a token file of chatgpt-use that holds no token', async () => {
-    const empty = path.join(tokenDir, 'empty.json');
-    await writeFile(empty, JSON.stringify({ v: 1 }));
-    const { runner } = fakeRunner();
+  it('asks the account of the agent about the token, not the developer', async () => {
+    // The token of the developer is a token the backend never reads: the
+    // probe has to run where the backend runs.
+    const { runner, calls } = fakeRunner();
 
-    const report = await runDoctor({ runner, chatgptTokenPath: empty });
+    await runDoctor({ runner, toolchainDirs: [toolchainDir] });
 
-    expect(checkOf(report, 'chatgpt-use:auth').status).toBe('unauthenticated');
+    const probe = calls.find((call) => call.command === '/bin/sh');
+    expect(probe?.args[0]).toBe('-c');
+    expect(probe?.args[1]).toContain('$HOME/.chatgpt-use/auth.json');
   });
 
   it('reports a missing executable', async () => {
     const { runner } = fakeRunner({ missing: ['chatgpt-use'] });
 
-    const report = await runDoctor({ runner, chatgptTokenPath: tokenPath });
+    const report = await runDoctor({ runner, toolchainDirs: [toolchainDir] });
 
     expect(report.ok).toBe(false);
     const check = checkOf(report, 'chatgpt-use');
@@ -564,7 +641,7 @@ describe('the doctor of 10x-chat', () => {
   it('reports a version outside the supported range', async () => {
     const { runner } = fakeRunner({ versions: { 'chatgpt-use': 'chatgpt-use 9.9.9' } });
 
-    const report = await runDoctor({ runner, chatgptTokenPath: tokenPath });
+    const report = await runDoctor({ runner, toolchainDirs: [toolchainDir] });
 
     const check = checkOf(report, 'chatgpt-use');
     expect(check.status).toBe('unsupported');
@@ -574,7 +651,7 @@ describe('the doctor of 10x-chat', () => {
   it('reports a version that cannot be read', async () => {
     const { runner } = fakeRunner({ versions: { 'chatgpt-use': 'chatgpt-use (no version here)' } });
 
-    const report = await runDoctor({ runner, chatgptTokenPath: tokenPath });
+    const report = await runDoctor({ runner, toolchainDirs: [toolchainDir] });
 
     expect(checkOf(report, 'chatgpt-use').status).toBe('malformed');
   });
@@ -583,7 +660,7 @@ describe('the doctor of 10x-chat', () => {
     // A banner is not the health of an executable: the exit code is.
     const { runner } = fakeRunner({ versionExit: { 'chatgpt-use': 1 } });
 
-    const report = await runDoctor({ runner, chatgptTokenPath: tokenPath });
+    const report = await runDoctor({ runner, toolchainDirs: [toolchainDir] });
 
     const check = checkOf(report, 'chatgpt-use');
     expect(check.status).toBe('malformed');
@@ -595,7 +672,7 @@ describe('the doctor of 10x-chat', () => {
       help: { 'chatgpt-use ask': '--json\n--request-id <ID>\n--busy <BUSY>' },
     });
 
-    const report = await runDoctor({ runner, chatgptTokenPath: tokenPath });
+    const report = await runDoctor({ runner, toolchainDirs: [toolchainDir] });
 
     const check = checkOf(report, 'chatgpt-use:ask');
     expect(check.status).toBe('unsupported');
@@ -610,7 +687,7 @@ describe('the doctor of 10x-chat', () => {
       help: { 'chatgpt-use ask': '--json\n--no-stdin\n--busy-timeout <MS>\n' },
     });
 
-    const report = await runDoctor({ runner, chatgptTokenPath: tokenPath });
+    const report = await runDoctor({ runner, toolchainDirs: [toolchainDir] });
 
     const check = checkOf(report, 'chatgpt-use:ask');
     expect(check.status).toBe('unsupported');
@@ -627,7 +704,7 @@ describe('the doctor of 10x-chat', () => {
       help: { 'chatgpt-use resume': '--session <SESSION>\n--output-schema <FILE>\n--busy <BUSY>' },
     });
 
-    const report = await runDoctor({ runner, chatgptTokenPath: tokenPath });
+    const report = await runDoctor({ runner, toolchainDirs: [toolchainDir] });
 
     const check = checkOf(report, 'chatgpt-use:resume');
     expect(check.status).toBe('unsupported');
@@ -640,7 +717,7 @@ describe('the doctor of 10x-chat', () => {
     // contract the CLI keeps.
     const { runner } = fakeRunner({ helpExit: { 'chatgpt-use ask': 2 } });
 
-    const report = await runDoctor({ runner, chatgptTokenPath: tokenPath });
+    const report = await runDoctor({ runner, toolchainDirs: [toolchainDir] });
 
     const check = checkOf(report, 'chatgpt-use:ask');
     expect(check.status).toBe('unsupported');
@@ -650,7 +727,7 @@ describe('the doctor of 10x-chat', () => {
   it('reports a command whose help did not answer', async () => {
     const { runner } = fakeRunner({ helpTimeout: ['chatgpt-use ask'] });
 
-    const report = await runDoctor({ runner, chatgptTokenPath: tokenPath });
+    const report = await runDoctor({ runner, toolchainDirs: [toolchainDir] });
 
     const check = checkOf(report, 'chatgpt-use:ask');
     expect(check.status).toBe('unreachable');
@@ -659,7 +736,7 @@ describe('the doctor of 10x-chat', () => {
   it('reports a notebooklm that is not logged in', async () => {
     const { runner } = fakeRunner({ auth: AUTH_ERROR });
 
-    const report = await runDoctor({ runner, chatgptTokenPath: tokenPath });
+    const report = await runDoctor({ runner, toolchainDirs: [toolchainDir] });
 
     const check = checkOf(report, 'notebooklm:auth');
     expect(check.status).toBe('unauthenticated');
@@ -671,7 +748,7 @@ describe('the doctor of 10x-chat', () => {
       browsers: JSON.stringify({ data: { browsers: [{ name: 'Work', connected: false }] } }),
     });
 
-    const report = await runDoctor({ runner, chatgptTokenPath: tokenPath });
+    const report = await runDoctor({ runner, toolchainDirs: [toolchainDir] });
 
     expect(checkOf(report, 'chrome').status).toBe('unreachable');
   });
@@ -679,7 +756,7 @@ describe('the doctor of 10x-chat', () => {
   it('reports an answer of the CLI that cannot be read', async () => {
     const { runner } = fakeRunner({ browsers: 'not json at all' });
 
-    const report = await runDoctor({ runner, chatgptTokenPath: tokenPath });
+    const report = await runDoctor({ runner, toolchainDirs: [toolchainDir] });
 
     expect(checkOf(report, 'chrome').status).toBe('malformed');
   });
@@ -687,7 +764,7 @@ describe('the doctor of 10x-chat', () => {
   it('skips the Chrome check when it is asked to', async () => {
     const { runner, calls } = fakeRunner();
 
-    const report = await runDoctor({ runner, skipChrome: true, chatgptTokenPath: tokenPath });
+    const report = await runDoctor({ runner, skipChrome: true, toolchainDirs: [toolchainDir] });
 
     expect(report.checks.some((check) => check.id === 'chrome')).toBe(false);
     expect(calls.some((call) => call.args[0] === 'browsers')).toBe(false);

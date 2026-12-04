@@ -1,5 +1,5 @@
 import type { Stats } from 'node:fs';
-import { realpath, stat } from 'node:fs/promises';
+import { lstat, realpath, stat } from 'node:fs/promises';
 import path from 'node:path';
 import {
   nodeProcessRunner,
@@ -50,6 +50,20 @@ export const AGENT_ACCOUNT_BIN_ENV = 'TEN_X_CHAT_AGENT_ACCOUNT_BIN';
  * may hold a program of the same name, and the boundary may not be a file
  * of the workspace.
  */
+/**
+ * The environment variable that names the isolation a run must have.
+ *
+ * `project` (the default) is the fail-closed mode: the run needs the
+ * manifest of its project, the policy of that manifest in force and a
+ * worktree the launcher approves. `uid-only` is the explicit mode
+ * without the policy of a project: the account holds, the agent is not
+ * limited to the tree of a project, and every run says so out loud.
+ */
+export const AGENT_ACCOUNT_ISOLATION_ENV = 'TEN_X_CHAT_AGENT_ACCOUNT_ISOLATION';
+
+/** The isolation a run must have. */
+export type AgentAccountIsolation = 'project' | 'uid-only';
+
 export const DEFAULT_LAUNCHER_PATHS: readonly string[] = [
   '/usr/local/bin/agent-account',
   '/usr/bin/agent-account',
@@ -98,7 +112,7 @@ function developerUid(): number {
  * A launcher is only as trusted as the directory that holds it: a directory
  * that anybody may write is a directory that may hold another launcher.
  */
-function directoryChain(start: string): string[] {
+export function directoryChain(start: string): string[] {
   const directories: string[] = [];
   let current = path.resolve(start);
   for (;;) {
@@ -110,27 +124,28 @@ function directoryChain(start: string): string[] {
 }
 
 /**
- * The verdict of the trust check of the launcher.
+ * The verdict of the trust check of a program of the host.
  *
- * The launcher is the boundary of every agent-controlled program of the
- * machine, so it is checked before it is run: it must be a file that
- * neither the account of the agent nor anybody else may replace.
+ * The launcher of the account and the CLI of the shared toolchain are the
+ * programs of the host that the account of the agent runs, so both are
+ * checked before they are run: each must be a file that neither the account
+ * of the agent nor anybody else may replace.
  */
-export interface LauncherTrust {
+export interface TrustedProgram {
   /** The path that is used — absolute. */
   path: string;
   /** The file the path points at. */
   realPath: string;
   /** A file is there at that path. */
   present: boolean;
-  /** The launcher may be run. */
+  /** The program may be run. */
   trusted: boolean;
   /** Why it may not — every problem is named. */
   problems: string[];
 }
 
 /**
- * Check the launcher of the account.
+ * Check a program of the host that the account of the agent runs.
  *
  * The file must be a regular file that is owned by root or by the developer,
  * and neither it nor any directory of its path may be writable by group or
@@ -140,7 +155,7 @@ export interface LauncherTrust {
  * The check is a **detection**, not a guarantee: the window between the
  * check and the start of the program stays open.
  */
-export async function inspectLauncher(command: string): Promise<LauncherTrust> {
+export async function inspectTrustedProgram(command: string): Promise<TrustedProgram> {
   if (!path.isAbsolute(command)) {
     return {
       path: command,
@@ -232,12 +247,12 @@ function launcherCandidates(command: string | undefined): string[] {
  * is the only candidate — a named launcher that is not trusted is a failure,
  * never a search for another one.
  */
-async function resolveLauncher(command: string | undefined): Promise<LauncherTrust> {
+async function resolveLauncher(command: string | undefined): Promise<TrustedProgram> {
   const candidates = launcherCandidates(command);
   const problems: string[] = [];
-  let present: LauncherTrust | undefined;
+  let present: TrustedProgram | undefined;
   for (const candidate of candidates) {
-    const trust = await inspectLauncher(candidate);
+    const trust = await inspectTrustedProgram(candidate);
     if (!trust.present) {
       problems.push(`${candidate}: there is no file at that path`);
       continue;
@@ -636,18 +651,40 @@ async function projectManifestOf(
   }
   for (;;) {
     const manifest = path.join(current, PROJECT_MANIFEST);
+    // The manifest is looked at with lstat: a broken link is not an absent
+    // manifest, it is a manifest that points at nothing — and a project
+    // whose manifest cannot be read is a project whose policy cannot be
+    // applied. The difference is a refusal, never a pass.
+    let link: Stats | undefined;
     try {
-      const info = await stat(manifest);
-      if (!info.isFile()) {
-        const problem = `${manifest} is not a regular file`;
-        return { root: current, problem, reason: problem };
-      }
-      return { root: current, reason: `the project holds a manifest (${PROJECT_MANIFEST})` };
+      link = await lstat(manifest);
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== 'ENOENT') {
         const problem = `the manifest of the project could not be read: ${message(error)}`;
         return { root: current, problem, reason: problem };
       }
+      // There is no manifest here: the search walks up.
+    }
+    if (link !== undefined) {
+      if (link.isSymbolicLink()) {
+        let target: Stats;
+        try {
+          target = await stat(manifest);
+        } catch (error) {
+          const problem = `${manifest} is a broken link — the manifest of the project cannot be read: ${message(error)}`;
+          return { root: current, problem, reason: problem };
+        }
+        if (!target.isFile()) {
+          const problem = `${manifest} does not point at a regular file`;
+          return { root: current, problem, reason: problem };
+        }
+        return { root: current, reason: `the project holds a manifest (${PROJECT_MANIFEST})` };
+      }
+      if (!link.isFile()) {
+        const problem = `${manifest} is not a regular file`;
+        return { root: current, problem, reason: problem };
+      }
+      return { root: current, reason: `the project holds a manifest (${PROJECT_MANIFEST})` };
     }
     const parent = path.dirname(current);
     if (parent === current) break;
@@ -743,15 +780,19 @@ export interface AgentAccountRunnerOptions {
    */
   hostRunner?: ProcessRunner;
   /**
-   * Whether the policy of the project is required.
+   * The isolation the run must have.
    *
-   * It is by default: a project that holds a manifest is run under that
-   * manifest, and a run that cannot have it is refused — a program of an
-   * agent that runs without the policy of its project is a program that
-   * runs everywhere the account may reach. A project without a manifest is
-   * run under the account alone, and the result of the run says so.
+   * `project` (the default) is fail-closed: the run needs a directory,
+   * the manifest of that project, the policy of the manifest in force and a
+   * worktree the launcher approves. A run that cannot have one of them is
+   * refused — a program of an agent that runs without the policy of its
+   * project runs everywhere the account may reach.
+   *
+   * `uid-only` is the explicit mode without the policy of a project: the
+   * account holds, the agent is not limited to the tree of a project, and
+   * every run says so out loud.
    */
-  requireProjectIsolation?: boolean;
+  isolation?: AgentAccountIsolation;
 }
 
 /**
@@ -782,10 +823,8 @@ export function createAgentAccountRunner(options: AgentAccountRunnerOptions = {}
   const host = options.hostRunner ?? nodeProcessRunner;
   /** The launcher that was resolved and checked — the program that opens the account. */
   let launcher: string | undefined;
-  /** The state of the project isolation, per directory of a run. */
-  const projects = new Map<string, ProjectIsolation>();
-  /** The worktrees whose verdict the runner already knows. */
-  const verdicts = new Map<string, WorktreeVerdict>();
+  /** The isolation every run of this runner must have. */
+  const isolation = options.isolation ?? 'project';
   /** The projects whose warning was already printed. */
   const warned = new Set<string>();
 
@@ -809,14 +848,16 @@ export function createAgentAccountRunner(options: AgentAccountRunnerOptions = {}
     return launcher;
   };
 
-  /** The state of the project isolation of a run — asked once per directory. */
+  /**
+   * The state of the project isolation of a run — measured for every run.
+   *
+   * The state is not cached: a manifest that appears, disappears or is
+   * replaced while the runner lives must not decide the next run, and a
+   * security decision of an earlier run is not a decision about this one.
+   */
   const projectOf = async (program: string, cwd: string | undefined): Promise<ProjectIsolation> => {
     if (cwd === undefined) return { state: 'none', reason: 'the run has no directory' };
-    const known = projects.get(cwd);
-    if (known) return known;
-    const isolation = await projectIsolationOf(program, cwd, host);
-    projects.set(cwd, isolation);
-    return isolation;
+    return projectIsolationOf(program, cwd, host);
   };
 
   /**
@@ -835,28 +876,6 @@ export function createAgentAccountRunner(options: AgentAccountRunnerOptions = {}
     );
   };
 
-  /**
-   * Say it out loud: the worktree of the run is not approved.
-   *
-   * The verdict is a diagnostic of the launcher, not a check of 10x-chat:
-   * the approval is the state of the launcher — the operator grants it with
-   * `agent-account apply`. The run itself is not refused: the account
-   * still holds, the agent simply cannot reach the tree.
-   */
-  const warnAboutWorktree = (worktree: string, verdict: WorktreeVerdict): void => {
-    if (verdict.approved) return;
-    if (verdict.unknown) {
-      console.error(
-        `WARNING: the launcher could not judge the worktree ${worktree} — ${verdict.failures.join('; ')}.`,
-      );
-      return;
-    }
-    console.error(
-      `WARNING: the worktree ${worktree} is not approved — the agent cannot reach it: ` +
-        `${verdict.failures.join('; ')}. The operator approves it with 'agent-account apply ${worktree}'.`,
-    );
-  };
-
   return {
     // The descriptor of the program does not survive the handover: the
     // program is started by its path under the account.
@@ -865,13 +884,38 @@ export function createAgentAccountRunner(options: AgentAccountRunnerOptions = {}
       return (async () => {
         const program = await resolveLauncherPath();
         const project = await projectOf(program, runOptions.cwd);
-        if (project.state === 'unavailable') {
-          if (options.requireProjectIsolation !== false) {
+        if (isolation === 'project') {
+          // The fail-closed mode: the run needs the policy of its project,
+          // and every part of it is checked before the program is started.
+          if (runOptions.cwd === undefined) {
+            throw new Error(
+              'The run has no directory — the policy of a project cannot be in force. ' +
+                'The run is refused: a program of an agent runs under the policy of its project.',
+            );
+          }
+          if (project.state !== 'active') {
             throw new Error(
               `The policy of the project is not in force — ${project.reason}. ` +
                 `The run is refused: a program of an agent does not run without the policy of its project.`,
             );
           }
+          // The worktree of the run has to be one the launcher approves: an
+          // agent that cannot reach the tree of the project cannot work in
+          // it, and a tree the launcher does not approve is a tree nobody
+          // prepared for the account.
+          const verdict = await diagnoseWorktree(runOptions.cwd, {
+            ...(options.command ? { command: options.command } : {}),
+            runner: host,
+          });
+          if (!verdict.approved) {
+            throw new Error(
+              `The worktree ${runOptions.cwd} is not approved — ${verdict.failures.join('; ')}. ` +
+                `The run is refused: the operator approves the worktree with 'agent-account apply ${runOptions.cwd}'.`,
+            );
+          }
+        } else if (project.state !== 'active') {
+          // The explicit mode without the policy of a project: the account
+          // holds, and the run says out loud that nothing else does.
           warnAboutProject(project);
         }
         const launchArgs = ['run'];
@@ -882,17 +926,7 @@ export function createAgentAccountRunner(options: AgentAccountRunnerOptions = {}
         // launcher runs it without a shell, so a prompt or a path is never
         // interpolated into a command line.
         launchArgs.push('--', command, ...args);
-        // The verdict of the worktree of the run, asked once: it is the
-        // diagnostic of the launcher about the tree, never a check of
-        // 10x-chat that could refuse the run.
-        if (runOptions.cwd !== undefined && !verdicts.has(runOptions.cwd)) {
-          const verdict = await diagnoseWorktree(runOptions.cwd, {
-            ...(options.command ? { command: options.command } : {}),
-            runner: host,
-          });
-          verdicts.set(runOptions.cwd, verdict);
-          warnAboutWorktree(runOptions.cwd, verdict);
-        }
+
         // The signals that were sent to the invocation: a signal is sent
         // once, and a different signal is a different transition of the
         // lifecycle — the SIGKILL that follows the SIGTERM is a stop of its
@@ -936,6 +970,7 @@ export function createAgentAccountRunner(options: AgentAccountRunnerOptions = {}
           ...(runOptions.input !== undefined ? { input: runOptions.input } : {}),
           ...(runOptions.signal ? { signal: runOptions.signal } : {}),
           ...(runOptions.cwd ? { cwd: runOptions.cwd } : {}),
+          ...(runOptions.keepGroup ? { keepGroup: true } : {}),
           lifecycle,
         });
         return {
@@ -985,5 +1020,18 @@ export function defaultProcessRunner(): ProcessRunner {
     warnAboutDisabledAccount();
     return nodeProcessRunner;
   }
-  return createAgentAccountRunner();
+  return createAgentAccountRunner({ isolation: isolationFromEnv() });
+}
+
+/**
+ * The isolation a run must have — the environment names it.
+ *
+ * The default is the fail-closed mode: a program of an agent runs under
+ * the policy of its project, and a run that cannot have it is refused.
+ * `uid-only` is the explicit opt-out of that policy, and it is loud: the
+ * runner warns about every run that has no project policy.
+ */
+export function isolationFromEnv(): AgentAccountIsolation {
+  const named = (process.env[AGENT_ACCOUNT_ISOLATION_ENV] ?? '').trim().toLowerCase();
+  return named === 'uid-only' ? 'uid-only' : 'project';
 }

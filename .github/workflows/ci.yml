@@ -113,6 +113,20 @@ jobs:
           sudo loginctl enable-linger agent
           sudo systemctl start "user@$(id -u agent).service"
 
+      - name: The facts of the machine
+        # The kernel is asked about the grants of the launcher: an ACL that
+        # is there and a mode that says so are not a permission the kernel
+        # grants. The facts are printed before the verdict, so a failure of
+        # the verdict can be read against them.
+        run: |
+          getent group agent-dev || true
+          id agent || true
+          sudo -n -u agent id || true
+          sudo getfacl -p /workspace/10x-chat || true
+          stat -c '%n %U %G %a' /workspace/10x-chat /workspace || true
+          sudo -n -u agent test -w /workspace/10x-chat; echo "probe -w rc=$?"
+          sudo -n -u agent test -x /workspace/10x-chat; echo "probe -x rc=$?"
+
       - name: The verdict of the launcher
         # The invariants of the isolation, answered by the launcher itself.
         # A verdict that could not be made is a failure of the job: the

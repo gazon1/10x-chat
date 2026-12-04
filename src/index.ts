@@ -29,8 +29,7 @@ export {
   getBackend,
   hostProcessRunner,
   type IsolationLevel,
-  inspectLauncher,
-  type LauncherTrust,
+  inspectTrustedProgram,
   listBackends,
   type ProcessLifecycle,
   type ProcessResult,
@@ -41,6 +40,7 @@ export {
   registerBackend,
   resetBackends,
   resolveProjectIsolation,
+  type TrustedProgram,
   type WorktreeVerdict,
   warnAboutDisabledAccount,
 } from './backend/index.js';

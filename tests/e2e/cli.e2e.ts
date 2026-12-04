@@ -564,6 +564,7 @@ it('cancels the request of the backend when the review is interrupted', async ()
         TEN_X_CHAT_HOME: home,
         TEN_X_CHAT_CREDENTIAL_STORAGE: 'file',
         PATH: `${bin}:${process.env.PATH ?? ''}`,
+        TEN_X_CHAT_TOOLCHAIN_DIRS: bin,
         FAKE_CHATGPT_USE_ARGS_LOG: argsLog,
         FAKE_CHATGPT_USE_ASKED: asked,
         FAKE_CHATGPT_USE_CANCELLED: cancelled,
@@ -614,6 +615,7 @@ it('passes the session of the command line to the backend and to the record', as
         TEN_X_CHAT_HOME: home,
         TEN_X_CHAT_CREDENTIAL_STORAGE: 'file',
         PATH: `${bin}:${process.env.PATH ?? ''}`,
+        TEN_X_CHAT_TOOLCHAIN_DIRS: bin,
         FAKE_CHATGPT_USE_ARGS_LOG: argsLog,
       };
 
@@ -660,6 +662,7 @@ it('keeps the session of the command line and the profile of the review together
         TEN_X_CHAT_HOME: home,
         TEN_X_CHAT_CREDENTIAL_STORAGE: 'file',
         PATH: `${bin}:${process.env.PATH ?? ''}`,
+        TEN_X_CHAT_TOOLCHAIN_DIRS: bin,
         FAKE_CHATGPT_USE_ARGS_LOG: argsLog,
       };
 
@@ -716,6 +719,7 @@ it('gives a run its own session when the command line names none', async () => {
         TEN_X_CHAT_HOME: home,
         TEN_X_CHAT_CREDENTIAL_STORAGE: 'file',
         PATH: `${bin}:${process.env.PATH ?? ''}`,
+        TEN_X_CHAT_TOOLCHAIN_DIRS: bin,
         FAKE_CHATGPT_USE_ARGS_LOG: argsLog,
       };
 
@@ -761,6 +765,7 @@ it('reviews a pull request against the requirements of its issue', async () => {
         TEN_X_CHAT_HOME: home,
         TEN_X_CHAT_CREDENTIAL_STORAGE: 'file',
         PATH: `${bin}:${process.env.PATH ?? ''}`,
+        TEN_X_CHAT_TOOLCHAIN_DIRS: bin,
       };
 
       const approve = await runCli(
@@ -798,6 +803,7 @@ it('tells the caller of a review what the verdict is', async () => {
         TEN_X_CHAT_HOME: home,
         TEN_X_CHAT_CREDENTIAL_STORAGE: 'file',
         PATH: `${bin}:${process.env.PATH ?? ''}`,
+        TEN_X_CHAT_TOOLCHAIN_DIRS: bin,
       };
 
       // A confirmed MAJOR finding asks for changes: the exit code says so.
@@ -888,6 +894,7 @@ it('runs a quick review as an explicitly incomplete review', async () => {
         TEN_X_CHAT_HOME: home,
         TEN_X_CHAT_CREDENTIAL_STORAGE: 'file',
         PATH: `${bin}:${process.env.PATH ?? ''}`,
+        TEN_X_CHAT_TOOLCHAIN_DIRS: bin,
       };
 
       // The only reviewer pass finds nothing, and the run still is not an
@@ -943,6 +950,7 @@ it('runs a review with a profile of the user', async () => {
         TEN_X_CHAT_HOME: home,
         TEN_X_CHAT_CREDENTIAL_STORAGE: 'file',
         PATH: `${bin}:${process.env.PATH ?? ''}`,
+        TEN_X_CHAT_TOOLCHAIN_DIRS: bin,
       };
 
       const run = await runCli(
@@ -1020,6 +1028,7 @@ it('asks the backend with the prompt of the user and keeps its snapshot', async 
         TEN_X_CHAT_HOME: home,
         TEN_X_CHAT_CREDENTIAL_STORAGE: 'file',
         PATH: `${bin}:${process.env.PATH ?? ''}`,
+        TEN_X_CHAT_TOOLCHAIN_DIRS: bin,
         FAKE_CHATGPT_USE_LOG: log,
       };
 
@@ -1075,6 +1084,7 @@ it('runs the full review through the CLI when no profile is named', async () => 
         TEN_X_CHAT_HOME: home,
         TEN_X_CHAT_CREDENTIAL_STORAGE: 'file',
         PATH: `${bin}:${process.env.PATH ?? ''}`,
+        TEN_X_CHAT_TOOLCHAIN_DIRS: bin,
       };
 
       // Omitting --profile is the common invocation: it has to reach the
@@ -1151,6 +1161,7 @@ it('runs a deep review through the CLI and applies its stricter gate', async () 
         TEN_X_CHAT_HOME: home,
         TEN_X_CHAT_CREDENTIAL_STORAGE: 'file',
         PATH: `${bin}:${process.env.PATH ?? ''}`,
+        TEN_X_CHAT_TOOLCHAIN_DIRS: bin,
       };
 
       // deep is standard plus the gate: the stages are the same, so a run
@@ -1192,6 +1203,7 @@ it('runs a critical review through the CLI with its Issue', async () => {
         TEN_X_CHAT_HOME: home,
         TEN_X_CHAT_CREDENTIAL_STORAGE: 'file',
         PATH: `${bin}:${process.env.PATH ?? ''}`,
+        TEN_X_CHAT_TOOLCHAIN_DIRS: bin,
       };
 
       // The refusal of `critical` without an Issue is tested next door. What

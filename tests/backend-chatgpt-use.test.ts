@@ -1,5 +1,15 @@
 import { createHash } from 'node:crypto';
-import { chmod, mkdtemp, readFile, rename, rm, stat, utimes, writeFile } from 'node:fs/promises';
+import {
+  chmod,
+  mkdir,
+  mkdtemp,
+  readFile,
+  rename,
+  rm,
+  stat,
+  utimes,
+  writeFile,
+} from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
@@ -14,6 +24,7 @@ import {
   type ProcessRunner,
   readChatgptUseProjects,
   resolveChatgptProject,
+  resolveToolchainProgram,
 } from '../src/backend/chatgpt-use.js';
 import type { BackendFailureKind, BackendSubmission } from '../src/backend/contract.js';
 import {
@@ -3890,20 +3901,28 @@ describe('the round 19 fixes of the ChatGPT backend', () => {
     expect(outcome.failure.kind).toBe('invalid_output');
   });
 
-  it('runs the program it resolved from PATH and not the name of it', async () => {
+  it('runs the program it resolved from the shared toolchain and not the name of it', async () => {
     // The program that answers and the program whose version was checked are
-    // one program: the backend resolves the name in `PATH` once and hands the
-    // file itself to the runner.
-    const dir = await mkdtemp(path.join(os.tmpdir(), 'ten-x-chat-path-'));
-    const file = path.join(dir, 'chatgpt-use');
+    // one program: the backend resolves the name in the shared toolchain once
+    // and hands the file itself to the runner. The PATH of the developer is
+    // not consulted: the program runs under the account of the agent, and
+    // that account has no PATH of the developer.
+    const toolchain = await mkdtemp(path.join(os.tmpdir(), 'ten-x-chat-toolchain-'));
+    const file = path.join(toolchain, 'chatgpt-use');
     await writeFile(file, '#!/bin/sh\nexit 0\n');
+    const ofThePath = await mkdtemp(path.join(os.tmpdir(), 'ten-x-chat-path-'));
+    await writeFile(path.join(ofThePath, 'chatgpt-use'), '#!/bin/sh\nexit 0\n');
     const previousPath = process.env.PATH;
-    process.env.PATH = dir;
+    process.env.PATH = ofThePath;
     try {
       const { runner, calls } = fakeRunner([
         { code: 0, stdout: completed('the answer'), stderr: '', timedOut: false },
       ]);
-      const backend = createChatgptUseBackend({ runner, command: 'chatgpt-use' });
+      const backend = createChatgptUseBackend({
+        runner,
+        command: 'chatgpt-use',
+        toolchainDirs: [toolchain],
+      });
 
       const outcome = await backend.ask(request);
 
@@ -3912,7 +3931,8 @@ describe('the round 19 fixes of the ChatGPT backend', () => {
     } finally {
       if (previousPath === undefined) delete process.env.PATH;
       else process.env.PATH = previousPath;
-      await rm(dir, { recursive: true, force: true });
+      await rm(toolchain, { recursive: true, force: true });
+      await rm(ofThePath, { recursive: true, force: true });
     }
   });
 
@@ -3920,11 +3940,12 @@ describe('the round 19 fixes of the ChatGPT backend', () => {
     // The probe of the version and the request go to the same file: the
     // compatibility that was established is the compatibility of the program
     // that answers.
-    const dir = await mkdtemp(path.join(os.tmpdir(), 'ten-x-chat-path-'));
-    const file = path.join(dir, 'chatgpt-use');
+    const toolchain = await mkdtemp(path.join(os.tmpdir(), 'ten-x-chat-toolchain-'));
+    const file = path.join(toolchain, 'chatgpt-use');
     await writeFile(file, '#!/bin/sh\nexit 0\n');
+    const ofThePath = await mkdtemp(path.join(os.tmpdir(), 'ten-x-chat-path-'));
     const previousPath = process.env.PATH;
-    process.env.PATH = dir;
+    process.env.PATH = ofThePath;
     try {
       const commands: string[] = [];
       const runner: ProcessRunner = {
@@ -3944,7 +3965,11 @@ describe('the round 19 fixes of the ChatGPT backend', () => {
           return { code: 0, stdout: completed('the answer'), stderr: '', timedOut: false };
         },
       };
-      const backend = createChatgptUseBackend({ runner, command: 'chatgpt-use' });
+      const backend = createChatgptUseBackend({
+        runner,
+        command: 'chatgpt-use',
+        toolchainDirs: [toolchain],
+      });
 
       const outcome = await backend.ask(request);
 
@@ -3954,7 +3979,8 @@ describe('the round 19 fixes of the ChatGPT backend', () => {
     } finally {
       if (previousPath === undefined) delete process.env.PATH;
       else process.env.PATH = previousPath;
-      await rm(dir, { recursive: true, force: true });
+      await rm(toolchain, { recursive: true, force: true });
+      await rm(ofThePath, { recursive: true, force: true });
     }
   });
 
@@ -5696,5 +5722,36 @@ describe('the project context of a request of the ChatGPT backend', () => {
     await backend.ask(request);
 
     expect(calls[0]?.cwd).toBeUndefined();
+  });
+});
+describe('the program of the shared toolchain', () => {
+  it('is looked for in the toolchain and not in the PATH of the developer', async () => {
+    const empty = await mkdtemp(path.join(os.tmpdir(), 'ten-x-chat-toolchain-empty-'));
+    const full = await mkdtemp(path.join(os.tmpdir(), 'ten-x-chat-toolchain-full-'));
+    await writeFile(path.join(full, 'chatgpt-use'), '#!/bin/sh\nexit 0\n');
+
+    try {
+      // The first directory of the toolchain that holds the program is the
+      // one that answers: a program installed twice is the one of the
+      // toolchain of the host, and the doctor checks that same file.
+      expect(await resolveToolchainProgram('chatgpt-use', [empty, full])).toBe(
+        path.join(full, 'chatgpt-use'),
+      );
+      expect(await resolveToolchainProgram('chatgpt-use', [empty])).toBeUndefined();
+    } finally {
+      await rm(empty, { recursive: true, force: true });
+      await rm(full, { recursive: true, force: true });
+    }
+  });
+
+  it('is not a directory that carries that name', async () => {
+    const directory = await mkdtemp(path.join(os.tmpdir(), 'ten-x-chat-toolchain-dir-'));
+    await mkdir(path.join(directory, 'chatgpt-use'), { recursive: true });
+
+    try {
+      expect(await resolveToolchainProgram('chatgpt-use', [directory])).toBeUndefined();
+    } finally {
+      await rm(directory, { recursive: true, force: true });
+    }
   });
 });

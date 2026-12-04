@@ -1,15 +1,18 @@
-import { chmod, mkdtemp, readdir, readFile, rm, symlink, writeFile } from 'node:fs/promises';
+import { chmod, mkdtemp, readdir, readFile, rm, stat, symlink, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
-import { describe, expect, it } from 'vitest';
+import { afterAll, describe, expect, it } from 'vitest';
 import {
   createAgentAccountRunner,
   diagnoseWorktree,
   probeAgentAccount,
   resolveProjectIsolation,
 } from '../../src/backend/agent-account-runner.js';
-import type { ProcessRunner } from '../../src/backend/process-runner.js';
-import { MAX_CAPTURE_BYTES } from '../../src/backend/process-runner.js';
+import {
+  MAX_CAPTURE_BYTES,
+  type ProcessResult,
+  type ProcessRunner,
+} from '../../src/backend/process-runner.js';
 
 /**
  * The launcher of the account, when the machine has one.
@@ -29,8 +32,83 @@ const launcher = probe?.installed === true ? probe.path : undefined;
  */
 const required = (process.env.TEN_X_CHAT_AGENT_ACCOUNT_E2E ?? '') === '1';
 
-/** The runner of the agent-controlled programs, when there is a launcher. */
-const runner = launcher === undefined ? undefined : createAgentAccountRunner({ command: launcher });
+/**
+ * The project of the run.
+ *
+ * The fail-closed isolation needs a project: a directory with a manifest and
+ * a worktree the launcher approves. The checkout is that worktree — it is
+ * the tree the operator applied — and the manifest of the project is the one
+ * the suite writes into it: a project without a manifest has no policy, and
+ * the run of a project without a policy is refused.
+ */
+const project = process.cwd();
+
+/** The manifest of the project of the suite. */
+const MANIFEST = 'version: 1\ncapabilities: []\n';
+
+/** Whether the suite wrote the manifest — only then it may remove it. */
+let manifestWritten = false;
+
+if (launcher !== undefined) {
+  const manifest = path.join(project, '.agent-isolation.yaml');
+  try {
+    await stat(manifest);
+  } catch {
+    await writeFile(manifest, MANIFEST, { mode: 0o644 });
+    manifestWritten = true;
+  }
+}
+
+/**
+ * The directory of the fixtures — inside the project.
+ *
+ * The account of the agent does not write the tree of the project (the grant
+ * of the worktree is a read grant), so the files of the scenarios are
+ * written by the developer, before the runs.
+ */
+const fixtures = launcher === undefined ? '' : await mkdtemp(path.join(project, '10x-chat-e2e-'));
+if (fixtures !== '') await chmod(fixtures, 0o755);
+
+/** The file that proves that the account may reach the project. */
+const probeFile = path.join(fixtures, 'probe.txt');
+if (fixtures !== '') await writeFile(probeFile, 'the probe of the project\n', { mode: 0o644 });
+
+afterAll(async () => {
+  if (fixtures !== '') await rm(fixtures, { recursive: true, force: true });
+  if (manifestWritten) await rm(path.join(project, '.agent-isolation.yaml'), { force: true });
+});
+
+/**
+ * The runner of the account-level scenarios — when there is a launcher.
+ *
+ * The scenarios of the account need the account alone: the policy of a
+ * project is a second guarantee, and a launcher that cannot apply it
+ * cannot show the first one. The mode is the explicit one, and it says
+ * out loud that the agent is not limited to the tree of a project.
+ */
+const runner =
+  launcher === undefined
+    ? undefined
+    : createAgentAccountRunner({ command: launcher, isolation: 'uid-only' });
+
+/**
+ * The runner of the project-level scenarios — when there is a launcher.
+ *
+ * This one is the fail-closed default: a run needs the manifest of its
+ * project, the policy of that manifest in force and a worktree the
+ * launcher approves. A machine without them refuses the run, and that
+ * refusal is what the scenarios of the project measure.
+ */
+const projectRunner =
+  launcher === undefined ? undefined : createAgentAccountRunner({ command: launcher });
+
+/** A process of the machine that the suite can see. */
+interface Process {
+  /** The pid of the process. */
+  pid: number;
+  /** Its command line. */
+  cmdline: string;
+}
 
 /**
  * The processes of a launch that are still there.
@@ -40,13 +118,18 @@ const runner = launcher === undefined ? undefined : createAgentAccountRunner({ c
  * command line of the shell, and the shell is gone by the time the program
  * it started is looked for.
  */
-async function processesOf(marker: string): Promise<string[]> {
-  const found: string[] = [];
+async function processesOf(marker: string): Promise<Process[]> {
+  const found: Process[] = [];
   for (const entry of await readdir('/proc')) {
     if (!/^\d+$/.test(entry)) continue;
     try {
       const cmdline = await readFile(path.join('/proc', entry, 'cmdline'), 'utf8');
-      if (cmdline.includes(marker)) found.push(cmdline.replace(/\0/g, ' ').trim());
+      if (cmdline.includes(marker)) {
+        found.push({
+          pid: Number.parseInt(entry, 10),
+          cmdline: cmdline.replace(/\0/g, ' ').trim(),
+        });
+      }
     } catch {
       // The process is gone while the directory is read.
     }
@@ -55,50 +138,49 @@ async function processesOf(marker: string): Promise<string[]> {
 }
 
 /**
- * A directory of the fixtures that the account of the agent may reach.
+ * A run of an agent-controlled program — in the project of the suite.
  *
- * The directory itself is traversable, so the account can walk into it —
- * the file inside keeps its own mode, and that is what the negative
- * scenarios are about.
+ * The project is the `cwd` of every run: the fail-closed isolation refuses a
+ * run without a project, and the project of a run is the tree the launcher
+ * approved.
  */
-async function fixtureDir(root: string, prefix: string): Promise<string> {
-  const dir = await mkdtemp(path.join(root, prefix));
-  await chmod(dir, 0o755);
-  return dir;
+function run(
+  command: string,
+  args: string[],
+  options: { timeoutMs?: number; input?: string; signal?: AbortSignal } = {},
+): Promise<ProcessResult> {
+  return (runner as ProcessRunner).run(command, args, { ...options, cwd: project });
 }
 
 /**
- * The root the account of the agent may really reach — measured.
+ * A run of an agent-controlled program under the policy of the project.
  *
- * The candidates are tried in order and the first one the account can read
- * a file of wins: a private TMPDIR (the mode 0700 of a home of the
- * developer) is invisible to the account, and a mount namespace of the
- * launcher may hide the temporary directories of the host entirely. The
- * scenarios that need a directory the account can reach are skipped when
- * there is none — they are not the failure of the isolation, they are the
- * absence of a place to put the fixtures.
+ * The fail-closed runner: the run is refused unless the manifest of the
+ * project is in force behind the launcher and the worktree of the run is
+ * one the launcher approves.
  */
-async function reachableRootOf(program: ProcessRunner): Promise<string | undefined> {
-  for (const candidate of [process.cwd(), '/tmp', os.tmpdir()]) {
-    let dir: string;
-    try {
-      dir = await fixtureDir(candidate, '10x-chat-reach-');
-    } catch {
-      // The root cannot hold a directory: the next candidate may.
-      continue;
-    }
-    try {
-      const file = path.join(dir, 'probe.txt');
-      await writeFile(file, 'the probe of the account\n', { mode: 0o644 });
-      const result = await program.run('/bin/cat', [file], {});
-      if (result.code === 0 && result.stdout.includes('the probe of the account')) return candidate;
-    } catch {
-      // The run failed: this root is not one the account may reach.
-    } finally {
-      await rm(dir, { recursive: true, force: true });
-    }
+function runInProject(
+  command: string,
+  args: string[],
+  options: { timeoutMs?: number; input?: string; signal?: AbortSignal } = {},
+): Promise<ProcessResult> {
+  return (projectRunner as ProcessRunner).run(command, args, { ...options, cwd: project });
+}
+
+/**
+ * Whether the account of the agent may reach the project of the run.
+ *
+ * Measured, not assumed: the grant of the worktree is a fact of the machine,
+ * and a machine whose grant the kernel refuses is a machine the scenarios of
+ * the isolation cannot run on.
+ */
+async function projectIsReachable(program: ProcessRunner): Promise<boolean> {
+  try {
+    const result = await program.run('/bin/cat', [probeFile], { cwd: project });
+    return result.code === 0 && result.stdout.includes('the probe of the project');
+  } catch {
+    return false;
   }
-  return undefined;
 }
 
 /**
@@ -106,36 +188,22 @@ async function reachableRootOf(program: ProcessRunner): Promise<string | undefin
  *
  * The capability is confirmed by a real run of the launcher, never by the
  * help of it: only a run shows that the manifest of the project is in force
- * behind it. A launcher without that capability leaves the agent free to
- * reach whatever the account may reach, and the scenarios that need the
- * policy of a project are skipped.
+ * behind it.
  */
-async function projectPolicyOf(root: string): Promise<boolean> {
-  let dir: string;
+async function projectPolicyOf(): Promise<boolean> {
   try {
-    dir = await fixtureDir(root, '10x-chat-policy-');
-  } catch {
-    return false;
-  }
-  try {
-    await writeFile(path.join(dir, '.agent-isolation.yaml'), 'capabilities: []\n', { mode: 0o644 });
-    const isolation = await resolveProjectIsolation({ command: launcher, cwd: dir });
+    const isolation = await resolveProjectIsolation({ command: launcher, cwd: project });
     return isolation.state === 'active';
   } catch {
     return false;
-  } finally {
-    await rm(dir, { recursive: true, force: true });
   }
 }
 
-/** The root the account may reach — undefined when there is none. */
-const reachableRoot = runner === undefined ? undefined : await reachableRootOf(runner);
+/** Whether the account may reach the project of the run. */
+const projectReachable = runner === undefined ? false : await projectIsReachable(runner);
 
-/** Whether the policy of a project is in force on this machine. */
-const projectPolicy =
-  runner === undefined || reachableRoot === undefined
-    ? false
-    : await projectPolicyOf(reachableRoot);
+/** Whether the policy of the project is in force on this machine. */
+const projectPolicy = runner === undefined ? false : await projectPolicyOf();
 
 /**
  * A program that keeps running, with the marker in its own arguments.
@@ -153,7 +221,6 @@ function sleeper(marker: string, stubborn = false): [string, string[]] {
     ],
   ];
 }
-
 describe('the account of the agent is installed', () => {
   it.skipIf(process.platform !== 'linux' || launcher !== undefined || !required)(
     'on this machine',
@@ -168,11 +235,9 @@ describe('the account of the agent is installed', () => {
 describe.skipIf(process.platform !== 'linux' || runner === undefined)(
   'the account of the agent (Linux)',
   () => {
-    const account = runner as ProcessRunner;
-
     it('runs the program as the agent, not as the developer', async () => {
-      const uid = await account.run('/usr/bin/id', ['-u'], {});
-      const gid = await account.run('/usr/bin/id', ['-g'], {});
+      const uid = await run('/usr/bin/id', ['-u']);
+      const gid = await run('/usr/bin/id', ['-g']);
 
       expect(uid.code).toBe(0);
       expect(gid.code).toBe(0);
@@ -188,39 +253,29 @@ describe.skipIf(process.platform !== 'linux' || runner === undefined)(
     });
 
     it('keeps the argv, the stdin, the stderr and the exit code', async () => {
-      const args = await account.run('/bin/echo', ['a b', 'c$d'], {});
+      const args = await run('/bin/echo', ['a b', 'c$d']);
       expect(args.stdout).toBe('a b c$d\n');
 
-      const input = await account.run('/bin/cat', [], { input: 'through the stdin' });
+      const input = await run('/bin/cat', [], { input: 'through the stdin' });
       expect(input.stdout).toBe('through the stdin');
 
-      const failure = await account.run(
-        '/bin/sh',
-        ['-c', 'printf out; printf err >&2; exit 42'],
-        {},
-      );
+      const failure = await run('/bin/sh', ['-c', 'printf out; printf err >&2; exit 42']);
       expect(failure.code).toBe(42);
       expect(failure.stdout).toBe('out');
       expect(failure.stderr).toBe('err');
     });
 
-    it.skipIf(reachableRoot === undefined)(
-      'runs the program in the directory of the run',
-      async () => {
-        const dir = await fixtureDir(reachableRoot as string, '10x-chat-cwd-');
-        try {
-          const result = await account.run('/bin/sh', ['-c', 'pwd'], { cwd: dir });
+    it('runs the program in the directory of the run', async () => {
+      const result = await run('/bin/sh', ['-c', 'pwd']);
 
-          expect(result.stdout.trim()).toBe(dir);
-        } finally {
-          await rm(dir, { recursive: true, force: true });
-        }
-      },
-    );
+      expect(result.code).toBe(0);
+      // The tree the launcher approved is the tree the program runs in.
+      expect(result.stdout.trim().endsWith(path.basename(project))).toBe(true);
+    });
 
     it('cleans the group of the invocation up when the deadline passes', async () => {
       const marker = '10x-chat-deadline-marker';
-      const result = await account.run(...sleeper(marker), { timeoutMs: 2_000 });
+      const result = await run(...sleeper(marker), { timeoutMs: 2_000 });
 
       expect(result.timedOut).toBe(true);
       expect(result.code).toBeNull();
@@ -235,7 +290,7 @@ describe.skipIf(process.platform !== 'linux' || runner === undefined)(
       // The escalation is a stop of its own: a program that ignores the
       // first signal does not keep the run pending.
       const marker = '10x-chat-stubborn-marker';
-      const result = await account.run(...sleeper(marker, true), { timeoutMs: 2_000 });
+      const result = await run(...sleeper(marker, true), { timeoutMs: 2_000 });
 
       expect(result.timedOut).toBe(true);
       expect(result.orphaned).toBeUndefined();
@@ -246,7 +301,7 @@ describe.skipIf(process.platform !== 'linux' || runner === undefined)(
     it('does not run a program through its descriptor', async () => {
       // The descriptor does not survive the handover to the account: the
       // program is started by its path there.
-      const result = await account.run('/proc/self/fd/3', ['hello'], {});
+      const result = await run('/proc/self/fd/3', ['hello']);
 
       expect(result.code).not.toBe(0);
     });
@@ -254,7 +309,7 @@ describe.skipIf(process.platform !== 'linux' || runner === undefined)(
     it('runs a program of the shared toolchain that the agent may read', async () => {
       // The account runs the programs of the toolchain that is shared with
       // the agent: the file of the program is read by the account.
-      const result = await account.run('/usr/bin/base64', ['-w0', '--', '/etc/hostname'], {});
+      const result = await run('/usr/bin/base64', ['-w0', '--', '/etc/hostname']);
 
       expect(result.code).toBe(0);
       expect(result.stdout.length).toBeGreaterThan(0);
@@ -266,7 +321,7 @@ describe.skipIf(process.platform !== 'linux' || runner === undefined)(
       // The run is cancelled while the program is running.
       setTimeout(() => controller.abort(), 1_000);
 
-      const result = await account.run(...sleeper(marker), {
+      const result = await run(...sleeper(marker), {
         signal: controller.signal,
         timeoutMs: 60_000,
       });
@@ -278,104 +333,107 @@ describe.skipIf(process.platform !== 'linux' || runner === undefined)(
       expect(await processesOf(marker)).toEqual([]);
     }, 90_000);
 
-    it.skipIf(reachableRoot === undefined)(
-      'reads the file that the account may reach',
-      async () => {
-        // The positive case: the account reads what the operator granted it.
-        // Without it the negative cases below would hold for any reason.
-        const dir = await fixtureDir(reachableRoot as string, '10x-chat-worktree-');
-        const file = path.join(dir, 'readable.txt');
-        await writeFile(file, 'the text of the worktree\n', { mode: 0o644 });
-        try {
-          const result = await account.run('/bin/cat', [file], {});
+    it.skipIf(!projectReachable)('reads the file that the account may reach', async () => {
+      // The positive case: the account reads what the operator granted it.
+      // Without it the negative cases below would hold for any reason.
+      const result = await run('/bin/cat', [probeFile]);
 
-          expect(result.code).toBe(0);
-          expect(result.stdout).toContain('the text of the worktree');
-        } finally {
-          await rm(dir, { recursive: true, force: true });
-        }
-      },
-    );
+      expect(result.code).toBe(0);
+      expect(result.stdout).toContain('the probe of the project');
+    });
 
-    it.skipIf(reachableRoot === undefined)(
-      'does not read the file of another developer',
-      async () => {
-        // A file of the developer in a directory that the account may
-        // traverse: the failure is the mode of the file, not the path of it.
-        const dir = await fixtureDir(reachableRoot as string, '10x-chat-foreign-');
-        const file = path.join(dir, 'secret.txt');
-        await writeFile(file, 'the secret of the developer\n', { mode: 0o600 });
-        try {
-          const result = await account.run('/bin/cat', [file], {});
+    it.skipIf(!projectReachable)('does not read the file of another developer', async () => {
+      // A file of the developer in a tree the account may traverse: the
+      // failure is the mode of the file, not the path of it.
+      const file = path.join(fixtures, 'secret.txt');
+      await writeFile(file, 'the secret of the developer\n', { mode: 0o600 });
+      try {
+        const result = await run('/bin/cat', [file]);
 
-          // The account may not read what belongs to the developer.
-          expect(result.stdout).not.toContain('the secret of the developer');
-          expect(result.code).not.toBe(0);
-        } finally {
-          await rm(dir, { recursive: true, force: true });
-        }
-      },
-    );
+        // The account may not read what belongs to the developer.
+        expect(result.stdout).not.toContain('the secret of the developer');
+        expect(result.code).not.toBe(0);
+      } finally {
+        await rm(file, { force: true });
+      }
+    });
 
-    it.skipIf(!projectPolicy || reachableRoot === undefined)(
+    it.skipIf(!required && !projectPolicy)(
       'does not follow a symlink out of the tree of the project',
       async () => {
-        // The target is outside the project and readable by the account:
-        // the mode of it does not block the read, so the block can only
-        // come from the policy of the project. A launcher without that
-        // policy cannot keep the agent inside the tree at all, and the
-        // scenario would hold for the wrong reason.
-        const outside = await fixtureDir(reachableRoot as string, '10x-chat-outside-');
+        // The target is outside the project and readable by anybody: the
+        // block can only come from the policy of the project.
+        const outside = await mkdtemp(path.join(os.tmpdir(), 'ten-x-chat-outside-'));
         const target = path.join(outside, 'secret.txt');
         await writeFile(target, 'the secret of the developer\n', { mode: 0o644 });
-        const project = await fixtureDir(reachableRoot as string, '10x-chat-project-');
-        await writeFile(path.join(project, '.agent-isolation.yaml'), 'capabilities: []\n', {
-          mode: 0o644,
-        });
-        const link = path.join(project, 'link.txt');
+        const link = path.join(fixtures, 'link.txt');
         await symlink(target, link);
         try {
-          const result = await account.run('/bin/cat', [link], { cwd: project });
+          const result = await runInProject('/bin/cat', [link]);
 
           expect(result.stdout).not.toContain('the secret of the developer');
           expect(result.code).not.toBe(0);
         } finally {
-          await rm(project, { recursive: true, force: true });
+          await rm(link, { force: true });
           await rm(outside, { recursive: true, force: true });
         }
       },
       30_000,
     );
 
-    it.skipIf(!projectPolicy || reachableRoot === undefined)(
+    it.skipIf(!required && !projectPolicy)(
       'runs in the project of the run when the launcher reads a manifest',
       async () => {
         // The manifest of the project and the root-owned host policy decide
         // what the agent may run — that is the configuration of the operator.
-        const dir = await fixtureDir(reachableRoot as string, '10x-chat-manifest-');
-        await writeFile(path.join(dir, '.agent-isolation.yaml'), 'capabilities: []\n', {
-          mode: 0o644,
-        });
-        try {
-          const result = await account.run('/usr/bin/id', ['-u'], { cwd: dir });
+        const result = await runInProject('/usr/bin/id', ['-u']);
 
-          expect(result.code).toBe(0);
-          // The account still holds: the program of the model is not the
-          // developer, with or without a manifest.
-          expect(result.stdout.trim()).not.toBe(String(process.getuid?.() ?? ''));
-          // The run says which isolation it really had.
-          expect(result.isolationLevel).toBe('project');
-        } finally {
-          await rm(dir, { recursive: true, force: true });
-        }
+        expect(result.code).toBe(0);
+        // The account still holds: the program of the model is not the
+        // developer, with or without a manifest.
+        expect(result.stdout.trim()).not.toBe(String(process.getuid?.() ?? ''));
+        // The run says which isolation it really had.
+        expect(result.isolationLevel).toBe('project');
       },
       30_000,
     );
 
+    it('does not reach a descendant that left the group', async () => {
+      // The limit of the model, measured: the stop of the invocation reaches
+      // the group of the invocation, and a descendant that called setsid()
+      // left the group. The session API of the launcher (agent-isolation
+      // issue #66, pull request #69) owns the cgroup and reaches it; until
+      // that is released, the limit is a limit and not a promise.
+      const marker = '10x-chat-setsid-marker';
+      // The output of the descendant goes to /dev/null: a descendant that
+      // holds the pipe of the run keeps the run waiting for an answer
+      // that never comes, and that is a limit of the capture.
+      const script = [
+        "/usr/bin/setsid /bin/sh -c 'while :; do sleep 1; done' " + marker + ' >/dev/null 2>&1 &',
+        'sleep 0.5',
+      ].join('\n');
+      const result = await run('/bin/sh', ['-c', script]);
+
+      expect(result.code).toBe(0);
+      // The group of the invocation is gone: the stop reached it.
+      expect(result.orphaned).toBeUndefined();
+
+      const alive = await processesOf(marker);
+      // The descendant left the group: the stop of the invocation does
+      // not reach it. The limit is measured here, not promised.
+      expect(alive.length).toBeGreaterThan(0);
+
+      // The descendant is stopped through the account: the developer may
+      // not signal a process of the account of the agent.
+      for (const process of alive) {
+        await run('/bin/kill', ['-KILL', String(process.pid)]);
+      }
+    }, 60_000);
+
     it('asks the launcher about the worktree of the run', async () => {
       // The verdict of the launcher is a diagnostic: it says whether the
       // account may reach the tree, and 10x-chat reports it as it is.
-      const verdict = await diagnoseWorktree(process.cwd(), { command: launcher });
+      const verdict = await diagnoseWorktree(project, { command: launcher });
 
       expect(verdict.approved || verdict.failures.length > 0).toBe(true);
     });
@@ -384,14 +442,37 @@ describe.skipIf(process.platform !== 'linux' || runner === undefined)(
       // The output of a program that writes more than the limit of the runner
       // is cut, and the cut is said: a partial answer is not a valid one.
       const size = MAX_CAPTURE_BYTES + 4096;
-      const result = await account.run(
-        '/bin/sh',
-        ['-c', `head -c ${size} /dev/zero | tr '\\0' 'x'`],
-        {},
-      );
+      const result = await run('/bin/sh', ['-c', `head -c ${size} /dev/zero | tr '\\0' 'x'`]);
 
       expect(result.truncated).toBe(true);
       expect(result.stdout.length).toBeLessThanOrEqual(MAX_CAPTURE_BYTES);
     }, 60_000);
   },
 );
+
+describe.skipIf(!required)('the machine of the isolation', () => {
+  it.skipIf(process.platform !== 'linux' || launcher !== undefined)(
+    'has the launcher of the account',
+    () => {
+      expect(launcher, 'the launcher of the agent account is not installed').toBeDefined();
+    },
+  );
+
+  it.skipIf(runner === undefined)('lets the account reach the project of the run', () => {
+    // The grant of the worktree is a fact of the machine, and a machine whose
+    // grant the kernel refuses is a machine the isolation does not hold on.
+    expect(projectReachable, 'the account of the agent cannot read the project').toBe(true);
+  });
+
+  it.skipIf(runner === undefined)('has the policy of the project in force', () => {
+    // The manifest of the project is applied by the launcher: without it the
+    // runs of the machine are UID-only, and the fail-closed mode refuses them.
+    expect(projectPolicy, 'the launcher does not apply the manifest of the project').toBe(true);
+  });
+
+  it.skipIf(runner === undefined)('has an approved worktree', async () => {
+    const verdict = await diagnoseWorktree(project, { command: launcher });
+
+    expect(verdict.approved, verdict.failures.join('; ')).toBe(true);
+  });
+});

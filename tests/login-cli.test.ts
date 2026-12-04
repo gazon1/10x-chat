@@ -1,3 +1,6 @@
+import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
 import { describe, expect, it, vi } from 'vitest';
 import type { ProcessRunner } from '../src/backend/process-runner.js';
 import { createLoginCommand } from '../src/cli/login.js';
@@ -281,5 +284,38 @@ describe('the status of the login', () => {
 
     expect(output).toContain('no Chrome profile is signed in');
     expect(output).not.toContain('could not be established');
+  });
+});
+describe('the setup of the token', () => {
+  it('runs the CLI of the toolchain under the account of the agent', async () => {
+    // The token belongs to the home of the account of the agent: the CLI
+    // that writes it runs as the agent, and the browser of the developer
+    // stays on the host.
+    const toolchain = await mkdtemp(path.join(os.tmpdir(), 'ten-x-chat-login-toolchain-'));
+    const program = path.join(toolchain, 'chatgpt-use');
+    await writeFile(program, '#!/bin/sh\nexit 0\n');
+    const host: string[] = [];
+    const agent: string[] = [];
+    const runner = (calls: string[]): ProcessRunner => ({
+      run: async (command, args) => {
+        calls.push(`${command} ${args.join(' ')}`);
+        return { code: 0, stdout: '', stderr: '', timedOut: false };
+      },
+    });
+    const log = vi.spyOn(console, 'log').mockImplementation(() => undefined);
+
+    try {
+      await createLoginCommand({
+        runner: runner(host),
+        agentRunner: runner(agent),
+        toolchainDirs: [toolchain],
+      }).parseAsync(['node', '10x-chat']);
+    } finally {
+      log.mockRestore();
+      await rm(toolchain, { recursive: true, force: true });
+    }
+
+    expect(agent).toEqual([`${program} init`]);
+    expect(host).toEqual([]);
   });
 });

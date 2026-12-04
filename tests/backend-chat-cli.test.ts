@@ -54,6 +54,9 @@ async function stubEnv(): Promise<Record<string, string>> {
     // The stub is a program of the developer: the test covers the adapter, not
     // the isolation, so the account of the agent is turned off explicitly.
     TEN_X_CHAT_AGENT_ACCOUNT: 'off',
+    // The CLI of the backend is looked for in the shared toolchain, never
+    // in the PATH of the developer: the stub is the toolchain of the test.
+    TEN_X_CHAT_TOOLCHAIN_DIRS: dir,
     PATH: `${dir}:${process.env.PATH ?? ''}`,
   };
 }
@@ -87,6 +90,9 @@ async function garbageEnv(): Promise<Record<string, string>> {
     // The stub is a program of the developer: the test covers the adapter, not
     // the isolation, so the account of the agent is turned off explicitly.
     TEN_X_CHAT_AGENT_ACCOUNT: 'off',
+    // The CLI of the backend is looked for in the shared toolchain, never
+    // in the PATH of the developer: the stub is the toolchain of the test.
+    TEN_X_CHAT_TOOLCHAIN_DIRS: dir,
     PATH: `${dir}:${process.env.PATH ?? ''}`,
   };
 }

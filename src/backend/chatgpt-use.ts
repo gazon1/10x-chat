@@ -164,10 +164,78 @@ export interface ResolvedChatgptProject {
   id: string;
 }
 
+/**
+ * The directories of the shared toolchain of the host.
+ *
+ * The program runs under the account of the agent, in the environment of
+ * that account: the PATH of the developer is not the PATH of that run, and
+ * the home of the developer is not even reachable by it. The executable is
+ * therefore looked for where the account may run it — the shared
+ * toolchain of the host — and never in the PATH of the developer.
+ */
+export const SHARED_TOOLCHAIN_DIRS: readonly string[] = ['/usr/local/bin', '/usr/bin', '/bin'];
+
+/**
+ * The environment variable that names the directories of the shared toolchain.
+ *
+ * The installation of the host names them — the default is the toolchain of
+ * the host. The variable is a seam of the tests and of an installation that
+ * keeps its CLIs elsewhere; the doctor names the directories it used, and
+ * the trust of the program that is found there is a check of its own.
+ */
+export const TOOLCHAIN_DIRS_ENV = 'TEN_X_CHAT_TOOLCHAIN_DIRS';
+
+/**
+ * The directories of the shared toolchain — the ones of the environment.
+ *
+ * The directories of the environment **are** the toolchain: a named
+ * toolchain replaces the default one, and the PATH of the developer is
+ * never searched.
+ */
+export function toolchainDirsFromEnv(): readonly string[] {
+  const named = (process.env[TOOLCHAIN_DIRS_ENV] ?? '')
+    .split(':')
+    .map((dir) => dir.trim())
+    .filter((dir) => dir !== '');
+  return named.length > 0 ? named : SHARED_TOOLCHAIN_DIRS;
+}
+
+/**
+ * The absolute path of a program of the shared toolchain.
+ *
+ * The first directory of the toolchain that holds the program is the one
+ * that answers: a program that is installed twice is the one of the
+ * toolchain of the host, and the doctor checks the same file that the
+ * backend runs.
+ */
+export async function resolveToolchainProgram(
+  name: string,
+  dirs: readonly string[] = toolchainDirsFromEnv(),
+): Promise<string | undefined> {
+  for (const dir of dirs) {
+    const candidate = path.join(dir, name);
+    try {
+      const info = await stat(candidate);
+      if (info.isFile()) return candidate;
+    } catch {
+      // The next directory of the toolchain may hold the program.
+    }
+  }
+  return undefined;
+}
+
 /** The options of the backend. */
 export interface ChatgptUseBackendOptions {
-  /** The command of the CLI — the one on the PATH by default. */
+  /** The command of the CLI — the one of the shared toolchain by default. */
   command?: string;
+  /**
+   * The directories of the shared toolchain the CLI is looked for in.
+   *
+   * The PATH of the developer is not the PATH of the account of the agent,
+   * so the program is looked for where that account may run it. A test
+   * points the directories at a directory of its own.
+   */
+  toolchainDirs?: readonly string[];
   /** The runner of the processes — the real one by default. */
   runner?: ProcessRunner;
   /** The `projects.json` of `chatgpt-use` — the name → id map. */
@@ -417,6 +485,7 @@ const supportsFdExec = process.platform === 'linux' && existsSync('/proc/self/fd
  */
 export function createChatgptUseBackend(options: ChatgptUseBackendOptions = {}): AiBackend {
   const command = options.command ?? CHATGPT_USE_BACKEND_NAME;
+  const toolchainDirs = options.toolchainDirs ?? toolchainDirsFromEnv();
   // The CLI is an agent-controlled program: it runs under the account of the
   // agent, never as the developer.
   const runner = options.runner ?? defaultProcessRunner();
@@ -590,6 +659,11 @@ export function createChatgptUseBackend(options: ChatgptUseBackendOptions = {}):
         ...(options.signal ? { signal: options.signal } : {}),
         ...(options.cwd ? { cwd: options.cwd } : {}),
         ...(program.fd !== undefined ? { execFd: program.fd } : {}),
+        // The CLI owns the browser of its session: the processes it leaves
+        // behind are the session it drives, and the run does not stop them.
+        // This is the named exception - every other agent-controlled
+        // program leaves nothing behind.
+        keepGroup: true,
       });
     } catch (error) {
       return {
@@ -674,18 +748,14 @@ export function createChatgptUseBackend(options: ChatgptUseBackendOptions = {}):
       resolvedProgram = path.resolve(command);
       return resolvedProgram;
     }
-    for (const dir of (process.env.PATH ?? '').split(path.delimiter)) {
-      if (dir === '') continue;
-      const candidate = path.join(dir, command);
-      try {
-        const info = await stat(candidate);
-        if (info.isFile()) {
-          resolvedProgram = candidate;
-          return candidate;
-        }
-      } catch {
-        // The next directory of `PATH` may hold the program.
-      }
+    // The program is looked for in the shared toolchain: the PATH of the
+    // developer is the PATH of a program that runs as the developer, and
+    // the program that runs under the account of the agent is the one of
+    // the toolchain of the host.
+    const inToolchain = await resolveToolchainProgram(command, toolchainDirs);
+    if (inToolchain !== undefined) {
+      resolvedProgram = inToolchain;
+      return inToolchain;
     }
     return command;
   };
