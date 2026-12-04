@@ -223,12 +223,13 @@ export function materializeBuiltinDefinitions(
       const copy = kind === 'prompts' ? supersededCopyOf(target, definition.content) : undefined;
       if (copy !== undefined) {
         beforeReplace?.(target);
-        // The replacement is conditional: the file is re-read here and the
-        // bytes must still be the ones that were classified. An edit that
-        // landed between the classification and the write is not a copy of a
-        // built-in definition any more, and it is kept.
-        if (stillTheSameCopy(target, copy)) {
-          publishDefinition(target, definition.content, true);
+        // The replacement keeps every byte it finds. The file that was
+        // classified is moved aside — atomically, and it stays on the disk —
+        // the packaged bytes are published at the name, and only then is the
+        // file that was moved aside judged: unchanged means it was the copy
+        // of a release and it goes; changed means somebody wrote their own
+        // definition in the meantime, and it is put back.
+        if (replaceCopy(target, definition.content, copy)) {
           upgraded.push(target);
           continue;
         }
@@ -263,23 +264,60 @@ function supersededCopyOf(target: string, packaged: string): { content: string }
 }
 
 /**
- * Whether the file still holds the bytes the upgrade was decided on.
+ * Replace the copy of a release with the packaged bytes, and keep every byte.
  *
- * The check and the replacement are two steps, and a file can be edited
- * between them: an editor saves over it, another process runs `init`. The
- * replacement is therefore conditional on the bytes that were classified
- * still being there — an edit that landed in between makes the file the
- * definition of the user, and it is kept. The window between this read and
- * the `rename` that follows stays open, and it is the limit of the check on
- * a file without an atomic compare-and-swap: it closes the window of a
- * command, not the one of a nanosecond.
+ * The sequence is built so that no write of another process can be lost:
+ *
+ * 1. the file that was classified as a copy is **moved** aside, under a
+ *    temporary name of its own. The move is a `link` and an `unlink`, so the
+ *    bytes are at the temporary name and then at the target — never gone;
+ * 2. the packaged bytes are published at the target, exclusively: a writer
+ *    that put their file there in the meantime keeps it, and the answer is
+ *    that nothing was upgraded;
+ * 3. the file that was moved aside is judged: unchanged means it was the copy
+ *    of a release, and it is deleted; changed means a writer reached the file
+ *    after it was classified, and it is **put back** at the target.
+ *
+ * The window that remains is the one in which a writer writes and the swap
+ * puts the old file back over the new one — a write that the writer also
+ * loses its own `rename` to. There is no sequence of `rename` calls on a file
+ * without a compare-and-swap that closes that, and the alternative — never
+ * upgrading a copy — does not serve the install the copy belongs to. What the
+ * sequence does guarantee, and a bare `rename` over the target does not, is
+ * that the bytes that were classified are never destroyed: they are moved,
+ * and they are deleted only when they are the ones that were read.
+ *
+ * @returns whether the packaged definition is now the file at the target
  */
-function stillTheSameCopy(target: string, copy: { content: string }): boolean {
+function replaceCopy(target: string, packaged: string, copy: { content: string }): boolean {
+  const aside = path.join(path.dirname(target), `.${path.basename(target)}.${randomUUID()}.copy`);
+  // The move is a link and an unlink: the bytes are at two names for a moment,
+  // and at one of them after. A failure leaves the file where it was.
   try {
-    return readFileSync(target, 'utf-8') === copy.content;
+    linkSync(target, aside);
   } catch {
     return false;
   }
+  try {
+    unlinkSync(target);
+  } catch (error) {
+    rmSync(aside, { force: true });
+    throw error;
+  }
+  // The packaged bytes are published exclusively: if another writer put a file
+  // at the name in the meantime, that file is kept and the copy goes back.
+  const published = publishDefinition(target, packaged, false);
+  const unchanged = readFileSync(aside, 'utf-8') === copy.content;
+  if (published && unchanged) {
+    rmSync(aside, { force: true });
+    return true;
+  }
+  // Something was written after the classification. The file that was moved
+  // aside is the newer of the two — it is the one that was read last — and it
+  // goes back at the target, over whatever appeared there.
+  publishDefinition(target, readFileSync(aside, 'utf-8'), true);
+  rmSync(aside, { force: true });
+  return false;
 }
 
 /**

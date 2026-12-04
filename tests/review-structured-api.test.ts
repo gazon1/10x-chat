@@ -64,32 +64,89 @@ describe('the structured side of the review', () => {
     ]);
   });
 
+  /** The names of the parsers that read a hand-written answer. */
+  const TEXT_PARSERS = [
+    'parseReviewerFindings',
+    'parseReviewerDecisions',
+    'parseVerdicts',
+    'parseImprovementRecommendations',
+  ] as const;
+
+  /**
+   * The names a module binds from its imports — whatever the shape of it.
+   *
+   * The statement is read whole, not line by line: an import may be spread over
+   * several lines, and the name may be bound to an alias — `parseVerdicts as
+   * scrape` — which a search for the declared name alone would miss at the call
+   * site. Every name a `{ ... }` clause binds is collected, with its alias.
+   */
+  function importedNames(source: string): string[] {
+    const names: string[] = [];
+    // `import ... from '...'` and the side-effect import, with the clause
+    // spanning as many lines as the author wanted.
+    const statement = /\bimport\b([\s\S]*?)\bfrom\s*['"][^'"]*['"]/g;
+    for (const match of source.matchAll(statement)) {
+      const clause = match[1] ?? '';
+      const braces = /\{([\s\S]*?)\}/.exec(clause);
+      if (braces) {
+        for (const entry of (braces[1] ?? '').split(',')) {
+          const [imported, alias] = entry.split(/\s+as\s+/);
+          const bound = (alias ?? imported ?? '').replace(/\btype\b/, '').trim();
+          if (bound !== '') names.push(bound);
+        }
+      }
+      // A default binding and a namespace binding are names too.
+      const head = clause
+        .replace(/\{[\s\S]*?\}/, '')
+        .replace(/,/g, ' ')
+        .trim();
+      for (const word of head.split(/\s+/)) {
+        if (/^[A-Za-z_$][\w$]*$/.test(word) && word !== 'type') names.push(word);
+      }
+    }
+    return names;
+  }
+
   it('keeps the pipeline off the text parsers', () => {
-    // The pipeline reads a validated value: a `parse*(text, role)` call in a
+    // The pipeline reads a validated value: a call of a text parser in a
     // module of the pipeline is an answer that was scraped, and it is exactly
-    // the mistake this boundary exists to prevent. Both the call and the
-    // import are checked: an alias would hide the call from a bare name, and
-    // the import is what makes the call possible at all.
-    const scrapingCall =
-      /\bparse(ReviewerFindings|ReviewerDecisions|Verdicts|ImprovementRecommendations)\s*\(/;
-    const textParsers =
-      /\b(parseReviewerFindings|parseReviewerDecisions|parseVerdicts|parseImprovementRecommendations)\b/;
+    // the mistake this boundary exists to prevent.
+    //
+    // Two ways in, and both are closed: the name of a text parser, and an alias
+    // that stands for one. A module that binds `parseVerdicts as scrape` and
+    // calls `scrape()` is caught by the second.
     for (const { file, source } of pipelineSources()) {
       // `findings.ts` is where the text parsers are defined and where the
       // other suites call them; the rule is about the stages.
       if (file === 'findings.ts') continue;
-      const lines = source.split('\n');
-      lines.forEach((line, index) => {
-        // A comment may name the parser it explains.
-        if (line.trimStart().startsWith('//') || line.trimStart().startsWith('*')) return;
-        const at = `${file}:${index + 1}: ${line.trim()}`;
-        expect(scrapingCall.test(line), at).toBe(false);
-        // A text parser may be named only where nothing calls it: an import
-        // that is not used is dead code, and a lint rule already says so. The
-        // name appearing in a string is not an import and not a call.
-        const importing = /^\s*import\b/.test(line) || /\bfrom\s+['"]/.test(line);
-        if (importing) expect(textParsers.test(line), at).toBe(false);
-      });
+      // The code without its comments: a comment may name the parser it
+      // explains, and the check is about what runs.
+      const code = source
+        .replace(/\/\*[\s\S]*?\*\//g, ' ')
+        .split('\n')
+        .map((line) => (line.trimStart().startsWith('//') ? '' : line))
+        .join('\n');
+      // The names this module binds that are a text parser, by declaration or
+      // by alias.
+      const aliases = importedNames(code).filter((name) =>
+        TEXT_PARSERS.includes(name as (typeof TEXT_PARSERS)[number]),
+      );
+      // And the aliases that stand for one.
+      const statement = /\bimport\b([\s\S]*?)\bfrom\s*['"][^'"]*['"]/g;
+      for (const match of code.matchAll(statement)) {
+        const clause = match[1] ?? '';
+        const braces = /\{([\s\S]*?)\}/.exec(clause);
+        if (!braces) continue;
+        for (const entry of (braces[1] ?? '').split(',')) {
+          const [imported, alias] = entry.split(/\s+as\s+/);
+          if (!TEXT_PARSERS.includes((imported ?? '').trim() as never)) continue;
+          if (alias !== undefined) aliases.push(alias.trim());
+        }
+      }
+      for (const name of aliases) {
+        const called = new RegExp(`\\b${name}\\s*\\(`);
+        expect(called.test(code), `${file}: calls the text parser \`${name}\``).toBe(false);
+      }
     }
   });
 

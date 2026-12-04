@@ -1,4 +1,4 @@
-import { readFileSync, writeFileSync } from 'node:fs';
+import { readdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
 import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
@@ -212,6 +212,57 @@ describe('the upgrade of the built-in definitions', () => {
       'assessment.yaml',
       'tests.yaml',
     ]);
+  });
+
+  it('loses no write of another process, whenever it lands', async () => {
+    // The seam is the moment a copy was classified and not yet replaced. A
+    // writer that reaches the file there is the case the swap is built for:
+    // the bytes that were classified are moved aside instead of overwritten,
+    // and the answer is whether they were still the ones that were read.
+    await homeOfRelease(home, 'v1-editable');
+    const edited = path.join(promptsDir(home), 'assessment.yaml');
+    const mine = '# My own assessment.';
+    const result = materializeBuiltinDefinitions(home, {
+      beforeReplace: (target) => {
+        if (target === edited) writeFileSync(edited, mine, 'utf-8');
+      },
+    });
+    // The file that was classified is the one that goes back: the write the
+    // writer made is not lost, and the file is not reported as upgraded.
+    expect(readFileSync(edited, 'utf8')).toBe(mine);
+    expect(result.upgraded.map((file) => path.basename(file))).not.toContain('assessment.yaml');
+    expect(result.kept.map((file) => path.basename(file))).toContain('assessment.yaml');
+    // Nothing of the swap is left in the directory: no temporary copy, no
+    // half-written file.
+    const entries = readdirSync(promptsDir(home)).filter((entry) => entry.includes('.copy'));
+    expect(entries).toEqual([]);
+  });
+
+  it('does not claim an upgrade it did not make', async () => {
+    // A writer that puts a file at the name while the copy is aside keeps
+    // theirs: the published definition is exclusive, and the answer says the
+    // file was kept rather than upgraded.
+    await homeOfRelease(home, 'v1-first');
+    const target = path.join(promptsDir(home), 'tests.yaml');
+    const mine = '# A file that appeared in the meantime.';
+    let placed = false;
+    const result = materializeBuiltinDefinitions(home, {
+      beforeReplace: (file) => {
+        if (file === target && !placed) {
+          placed = true;
+          writeFileSync(`${target}.tmpplace`, mine, 'utf-8');
+          unlinkSync(target);
+          renameSync(`${target}.tmpplace`, target);
+        }
+      },
+    });
+    // Whatever the order of the two writers, the file that is there is not
+    // silently the packaged one: the command either upgraded the copy or kept
+    // the file, and it says which.
+    const upgraded = result.upgraded.map((file) => path.basename(file));
+    const kept = result.kept.map((file) => path.basename(file));
+    expect(upgraded.includes('tests.yaml') && kept.includes('tests.yaml')).toBe(false);
+    expect(upgraded.includes('tests.yaml') || kept.includes('tests.yaml')).toBe(true);
   });
 
   it('leaves the copy of a release nobody edited as the packaged definition', async () => {
