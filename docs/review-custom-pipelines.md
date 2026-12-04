@@ -300,6 +300,39 @@ A prompt of the version 1 format — a document whose whole is one `instructions
 string — is not read: the application has one format of a prompt, and a file of
 another version is refused by the name of the version it carries.
 
+#### The copies `review init` left behind
+
+`review init` writes an editable copy of every built-in definition into
+`~/.10x-chat/review/`, and it never overwrites a file that is already there.
+That rule is right for a file you edited and wrong for one you never touched:
+after an upgrade, an untouched copy of a version 1 prompt is exactly the file
+this version refuses, and a home full of them used to come up with an **empty
+catalog** — every built-in profile referring to a prompt that could not be read.
+
+The copy of an older built-in definition is therefore recognised by **the bytes
+a release shipped** (`src/pipeline/superseded.ts` holds their SHA-256), and it
+is not an edit:
+
+| What the file is | What happens |
+|---|---|
+| An untouched copy of a built-in definition of an older format | The packaged definition runs in its place, and `review init` replaces the file with the current bytes |
+| A copy of a built-in definition that you edited | Left exactly as it is — the format is refused with the migration, and the file is yours |
+| A prompt you wrote yourself in an older format | Left exactly as it is — the refusal names the version and the shape to write instead |
+
+Nothing is guessed: a copy is recognised only when its bytes are the ones a
+release wrote **and** the file is named after the id those bytes declare. A file
+that carries the content of one definition under the name of another is not a
+copy — it is a file you moved, and it is read as yours.
+
+The commands say which copies are left: `review prompts list` and
+`review profiles validate` name them, and `review init` reports the ones it
+brought up to date:
+
+```bash
+10x-chat review prompts list    # names every copy that is not the one that runs
+10x-chat review init            # replaces the copies nobody edited
+```
+
 The format versions of prompts and profiles are versioned independently: the
 prompt format is `2`, and the profile format is `1`.
 

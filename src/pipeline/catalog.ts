@@ -54,6 +54,7 @@ import {
   renderPrompt,
   type StructuredPrompt,
 } from './prompts.js';
+import { supersededPromptOf } from './superseded.js';
 import {
   BUILTIN_REVIEW_PROFILE_IDS,
   REVIEW_ROLES,
@@ -188,12 +189,43 @@ export interface ReviewProfileDefinition {
  */
 export type ReviewCatalogRecord<T> = Readonly<Record<string, T | undefined>>;
 
+/**
+ * A copy of a built-in definition that a format this version no longer reads
+ * left in the home of the application.
+ *
+ * It is not a definition of the user and it is not an error: it is the file an
+ * older `review init` wrote, and the packaged definition is what the copy
+ * meant. The copy stays in the catalog for the reader to see and for `review
+ * init` to replace — the loader reads the packaged definition in its place, so
+ * a review never runs a format nobody reads.
+ */
+export interface SupersededPromptCopy {
+  /** The id of the definition. */
+  readonly id: string;
+  /** The file the copy lives in. */
+  readonly source: string;
+  /** The format version the copy carries. */
+  readonly version: number;
+  /** The format version this application reads. */
+  readonly format: number;
+  /** The name of the packaged file that replaces the copy. */
+  readonly replacement: string;
+}
+
 /** The definitions of the application and of the user. */
 export interface ReviewCatalog {
   /** The profiles of the catalog, by id. */
   readonly profiles: ReviewCatalogRecord<ReviewProfileDefinition>;
   /** The prompts of the catalog, by id. */
   readonly prompts: ReviewCatalogRecord<ReviewPromptDefinition>;
+  /**
+   * The copies of a built-in definition of a format nobody reads.
+   *
+   * Empty when the home holds none, which is the normal case: they exist only
+   * between the upgrade of the application and the `review init` that brings
+   * the copies up to date.
+   */
+  readonly superseded?: readonly SupersededPromptCopy[];
   /**
    * The layer of the repository — absent when it was not read.
    *
@@ -1277,6 +1309,10 @@ export function loadReviewCatalog(options: LoadReviewCatalogOptions = {}): Revie
   const claimedPrompts = new Map<string, ReviewCatalogLayer>();
   // The layer of the repository — it is absent when it was not read.
   let project: ReviewProjectProvenance | undefined;
+  // The editable copies of a built-in definition that were left behind by a
+  // format this version no longer reads: they are not part of the catalog, and
+  // they are named so that the upgrade can replace them.
+  const supersededPrompts: SupersededPromptCopy[] = [];
   const readChunk = options.readChunk ?? readFileChunk;
 
   // The packaged definitions are the ones every review uses: a broken one is a
@@ -1333,8 +1369,37 @@ export function loadReviewCatalog(options: LoadReviewCatalogOptions = {}): Revie
       claimed: claimedProfiles,
       problems,
     });
+    // An untouched copy of a built-in definition of a format this version no
+    // longer reads is not a definition of the user: it is the file an older
+    // `review init` wrote, and the packaged definition is what it meant. The
+    // file is left out of the layer — the packaged definition stays in its
+    // place — and it is named, so `review init` brings it up to date and the
+    // reader knows why the file they see is not the one that runs. A copy the
+    // user edited is not in the table, and it stays theirs: the refusal names
+    // the migration.
+    const superseded = promptFiles.filter((file) => {
+      let content: string;
+      try {
+        content = readDefinition(file, readChunk);
+      } catch {
+        // A file that cannot be read is no copy of a built-in definition: the
+        // layer reads it and reports what is wrong with it.
+        return false;
+      }
+      const copy = supersededPromptOf(file.path, content);
+      if (!copy) return false;
+      supersededPrompts.push({
+        id: copy.id,
+        source: file.path,
+        version: copy.version,
+        format: PROMPT_FORMAT_VERSION,
+        replacement: path.basename(file.path),
+      });
+      return true;
+    });
+    const currentPromptFiles = promptFiles.filter((file) => !superseded.includes(file));
     loadLayer({
-      files: promptFiles,
+      files: currentPromptFiles,
       read: (file, claim) => readPrompt(file, 'home', readChunk, claim),
       map: prompts,
       kind: 'prompts',
@@ -1421,6 +1486,7 @@ export function loadReviewCatalog(options: LoadReviewCatalogOptions = {}): Revie
   return {
     profiles: recordOf(orderProfiles(profiles)),
     prompts: recordOf(prompts),
+    ...(supersededPrompts.length > 0 ? { superseded: deepFreeze(supersededPrompts) } : {}),
     ...(project ? { project } : {}),
   };
 }

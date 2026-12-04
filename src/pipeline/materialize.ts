@@ -24,6 +24,7 @@ import {
   lstatSync,
   mkdirSync,
   readdirSync,
+  readFileSync,
   realpathSync,
   renameSync,
   rmSync,
@@ -34,6 +35,7 @@ import path from 'node:path';
 import { isMissing } from '../core/trusted-files.js';
 import { getAppDir, getReviewProfilesDir, getReviewPromptsDir } from '../paths.js';
 import { packagedDefinitions, type ReviewDefinitionKind } from './catalog.js';
+import { supersededPromptOf } from './superseded.js';
 
 /** What a materialization did. */
 export interface MaterializeResult {
@@ -41,6 +43,16 @@ export interface MaterializeResult {
   readonly written: readonly string[];
   /** The files that were already there and were left alone. */
   readonly kept: readonly string[];
+  /**
+   * The copies of a built-in definition that a previous version wrote and that
+   * were replaced by the packaged bytes.
+   *
+   * They are apart from the written files: a file that was there was kept —
+   * which is the rule of the command — and it was kept because nobody edited
+   * it, not because the user had a say in it. The reader is told which ones
+   * they were, because those are the files the format change moved.
+   */
+  readonly upgraded: readonly string[];
 }
 
 /** The directory of the definitions of a kind in the home of the application. */
@@ -170,6 +182,7 @@ export function publishDefinition(file: string, content: string, replace: boolea
 export function materializeBuiltinDefinitions(home: string = getAppDir()): MaterializeResult {
   const written: string[] = [];
   const kept: string[] = [];
+  const upgraded: string[] = [];
   for (const kind of ['prompts', 'profiles'] as const) {
     const directory = definitionDir(kind, home);
     ensureDefinitionDir(home, directory);
@@ -177,14 +190,45 @@ export function materializeBuiltinDefinitions(home: string = getAppDir()): Mater
       const target = path.join(directory, path.basename(definition.file));
       // The file is published with a link: a file that appears between the
       // check and the write is kept, not overwritten.
-      if (!publishDefinition(target, definition.content, false)) {
-        kept.push(target);
+      if (publishDefinition(target, definition.content, false)) {
+        written.push(target);
         continue;
       }
-      written.push(target);
+      // A file that is already there is kept — and an untouched copy of a
+      // built-in definition of a format this version no longer reads is not an
+      // edit of the user: it is what an older `init` wrote, and the packaged
+      // bytes replace it. A file the user changed is still theirs, and it is
+      // kept as it is.
+      if (kind === 'prompts' && awaitsUpgrade(target, definition.content)) {
+        publishDefinition(target, definition.content, true);
+        upgraded.push(target);
+        continue;
+      }
+      kept.push(target);
     }
   }
-  return { written, kept };
+  return { written, kept, upgraded };
+}
+
+/**
+ * Whether a file that is already there is an untouched copy to replace.
+ *
+ * Two things make the answer yes: the bytes are the ones a previous release
+ * wrote (the table of `superseded.ts`), and the file is named after the
+ * definition it is a copy of. A file that cannot be read is not a copy of a
+ * built-in definition — it is a file nobody can vouch for, and it is kept.
+ */
+function awaitsUpgrade(target: string, packaged: string): boolean {
+  let content: string;
+  try {
+    content = readFileSync(target, 'utf-8');
+  } catch {
+    return false;
+  }
+  // A copy of the bytes that are packaged already is up to date: there is
+  // nothing to replace, and the file is kept as it is.
+  if (content === packaged) return false;
+  return supersededPromptOf(target, content) !== undefined;
 }
 
 /**

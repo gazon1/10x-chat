@@ -118,6 +118,31 @@ function inspectionOrExit(projectConfig?: boolean): ReviewCatalogInspection {
 }
 
 /**
+ * Say which copies of a built-in definition an older format left behind.
+ *
+ * They are not a problem of the catalog — the packaged definition runs in
+ * their place — but the reader sees those files in the directory, and a file
+ * that is not the one that runs has to be named. `review init` replaces the
+ * ones nobody edited, and a copy the user edited is theirs to migrate.
+ */
+function describeSuperseded(catalog: ReviewCatalog): string[] {
+  const copies = catalog.superseded ?? [];
+  if (copies.length === 0) return [];
+  const lines = [
+    `${copies.length === 1 ? '1 copy' : `${copies.length} copies`} of a built-in prompt definition ${copies.length === 1 ? 'carries' : 'carry'} a format this version does not read, and the packaged definition runs in their place:`,
+  ];
+  for (const copy of copies) {
+    lines.push(
+      `  ${copy.id} — ${copy.source} (format version ${copy.version}, this version reads ${copy.format})`,
+    );
+  }
+  lines.push(
+    'Run `10x-chat review init` to bring the copies nobody edited up to date. A copy you edited is kept: rewrite it as the current format (see docs/review-custom-pipelines.md).',
+  );
+  return lines;
+}
+
+/**
  * Say that the list above is not the whole catalog.
  *
  * A broken file of the user does not break a review of a profile that does not
@@ -257,6 +282,11 @@ export function createReviewProfilesCommand(): Command {
       console.log(
         `The catalog holds ${profiles.length} profile(s) and ${prompts.length} prompt(s) — ${profiles.filter((profile) => profile.builtin).length} and ${prompts.filter((prompt) => prompt.builtin).length} of them are built-in.`,
       );
+      // A copy of a built-in definition of an older format is not a problem:
+      // the packaged definition runs in its place, and `review init` brings the
+      // copy up to date when nobody edited it. It is still named — a reader who
+      // sees the file has to know which one runs.
+      for (const line of describeSuperseded(catalog)) console.log(line);
       if (errors.length === 0) {
         console.log('No problem found.');
         return;
@@ -305,6 +335,7 @@ export function createReviewPromptsCommand(): Command {
         ]);
       }
       console.log(table(rows).join('\n'));
+      for (const line of describeSuperseded(catalog)) console.log(line);
       for (const line of describeProjectLayer(catalog)) console.log(line);
       warnAbout(errors);
     });
@@ -390,8 +421,12 @@ export function createReviewInitCommand(): Command {
       try {
         const result = materializeBuiltinDefinitions();
         for (const file of result.written) console.log(`Wrote ${file}`);
+        for (const file of result.upgraded) console.log(`Upgraded ${file}`);
         console.log(
-          `Materialized ${result.written.length} definition(s); ${result.kept.length} were already there and were left alone.`,
+          `Materialized ${result.written.length} definition(s); ${result.kept.length} were already there and were left alone` +
+            (result.upgraded.length > 0
+              ? `; ${result.upgraded.length} were an untouched copy of an older built-in definition and were brought up to date.`
+              : '.'),
         );
       } catch (error) {
         console.error(
