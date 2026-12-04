@@ -1,7 +1,8 @@
-import { mkdir, mkdtemp, writeFile } from 'node:fs/promises';
+import { chmod, mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { AGENT_ACCOUNT_BIN_ENV } from '../src/backend/agent-account-runner.js';
 import type { ProcessRunner } from '../src/backend/process-runner.js';
 import { type DoctorCheck, isVersionSupported, runDoctor } from '../src/core/doctor.js';
 
@@ -88,7 +89,16 @@ interface FakeOptions {
   /** The exit code of a `--version` call that failed — the command is the key. */
   versionExit?: Record<string, number>;
   /** What the launcher of the account of the agent answers. */
-  agentAccount?: { help?: string; diagnostics?: string };
+  agentAccount?: {
+    help?: string;
+    diagnostics?: string;
+    /** The verdict of the launcher on the invariants of the isolation. */
+    check?: string;
+    /** The exit code of that verdict. */
+    checkExit?: number;
+    /** The uid that a trivial run of the account answers with. */
+    uid?: string;
+  };
   /** The help calls that did not answer in time — `command subcommand` is the key. */
   helpTimeout?: string[];
   /** The answer of `chrome-use browsers --json`. */
@@ -116,11 +126,21 @@ function fakeRunner(options: FakeOptions = {}): { runner: ProcessRunner; calls: 
           options.versionExit?.[command] ?? 0,
         );
       }
-      if (command === 'agent-account') {
-        // The launcher of the account of the agent: its help and the
-        // diagnostics of a trivial launch.
+      if (path.basename(command) === 'agent-account') {
+        // The launcher of the account of the agent: its help, its verdict on
+        // the invariants of the isolation and the launch of a program.
         if (args[0] === 'run' && args[1] === '--help') {
           return ok(options.agentAccount?.help ?? AGENT_ACCOUNT_HELP);
+        }
+        if (args[0] === 'check') {
+          return ok(
+            options.agentAccount?.check ?? 'PASS agent is a distinct unprivileged uid (1001)',
+            '',
+            options.agentAccount?.checkExit ?? 0,
+          );
+        }
+        if (args[0] === 'run' && args.includes('/usr/bin/id')) {
+          return ok(options.agentAccount?.uid ?? '1001');
         }
         if (args[0] === 'run') {
           return ok('', options.agentAccount?.diagnostics ?? '');
@@ -173,7 +193,19 @@ let tokenDir = '';
  */
 let homeDir = '';
 let workDir = '';
+
+/**
+ * The launcher of the account — a file of the test.
+ *
+ * The doctor checks the launcher on the disk: it must be a file of root or
+ * of the developer in a directory that nobody else may write. The file of
+ * the test lives in the repository for that reason — a directory of `/tmp`
+ * is writable by everybody.
+ */
+let launcherDir = '';
+let launcherPath = '';
 const previousHome = process.env.TEN_X_CHAT_HOME;
+const previousLauncher = process.env[AGENT_ACCOUNT_BIN_ENV];
 
 beforeAll(async () => {
   tokenDir = await mkdtemp(path.join(os.tmpdir(), 'ten-x-chat-doctor-'));
@@ -181,12 +213,21 @@ beforeAll(async () => {
   await writeFile(tokenPath, JSON.stringify({ token: 'a-token', v: 1 }), { mode: 0o600 });
   homeDir = await mkdtemp(path.join(os.tmpdir(), 'ten-x-chat-doctor-home-'));
   workDir = await mkdtemp(path.join(os.tmpdir(), 'ten-x-chat-doctor-work-'));
+  await mkdir(path.join(process.cwd(), 'build'), { recursive: true });
+  launcherDir = await mkdtemp(path.join(process.cwd(), 'build', 'doctor-launcher-'));
+  launcherPath = path.join(launcherDir, 'agent-account');
+  await writeFile(launcherPath, '#!/bin/sh\nexit 0\n');
+  await chmod(launcherPath, 0o755);
   process.env.TEN_X_CHAT_HOME = homeDir;
+  process.env[AGENT_ACCOUNT_BIN_ENV] = launcherPath;
 });
 
-afterAll(() => {
+afterAll(async () => {
   if (previousHome === undefined) delete process.env.TEN_X_CHAT_HOME;
   else process.env.TEN_X_CHAT_HOME = previousHome;
+  if (previousLauncher === undefined) delete process.env[AGENT_ACCOUNT_BIN_ENV];
+  else process.env[AGENT_ACCOUNT_BIN_ENV] = previousLauncher;
+  await rm(launcherDir, { recursive: true, force: true });
 });
 
 describe('the doctor of 10x-chat', () => {
@@ -200,32 +241,63 @@ describe('the doctor of 10x-chat', () => {
     expect(report.checks.every((check) => check.status === 'ok')).toBe(true);
   });
 
-  it('names the level of the isolation of the launcher of the account', async () => {
-    const { runner } = fakeRunner({
-      agentAccount: {
-        diagnostics:
-          'agent-account: systemd scope: agent-session-42.scope\nagent-account: filesystem isolation: bwrap',
-      },
-    });
+  it('names what the launcher of the account does', async () => {
+    const { runner } = fakeRunner();
 
     const report = await runDoctor({ runner, chatgptTokenPath: tokenPath, cwd: workDir });
 
     const check = checkOf(report, 'agent-account');
     expect(check.status).toBe('ok');
-    expect(check.detail).toContain('systemd scope');
-    expect(check.detail).toContain('bwrap');
+    // The path of the launcher and the account it enforces are named.
+    expect(check.detail).toContain(launcherPath);
+    expect(check.detail).toContain('uid 1001');
     expect(check.detail).toContain('the manifest of the project decides');
+    // No launcher exposes a lifecycle of its own: the unit of a cleanup is
+    // the group of the invocation.
+    expect(check.detail).toContain('the process group of the invocation');
+    expect(check.detail).toContain('worktree of this project is approved');
   });
 
   it('reports a launcher of the account that is not there', async () => {
-    const { runner } = fakeRunner({ missing: ['agent-account'] });
+    const { runner } = fakeRunner();
+    process.env[AGENT_ACCOUNT_BIN_ENV] = path.join(launcherDir, 'agent-account-that-is-not-there');
+
+    try {
+      const report = await runDoctor({ runner, chatgptTokenPath: tokenPath, cwd: workDir });
+
+      const check = checkOf(report, 'agent-account');
+      expect(check.status).toBe('missing');
+      expect(check.hint).toContain(AGENT_ACCOUNT_BIN_ENV);
+      expect(report.ok).toBe(false);
+    } finally {
+      process.env[AGENT_ACCOUNT_BIN_ENV] = launcherPath;
+    }
+  });
+
+  it('reports a launcher of the account that does not work', async () => {
+    const { runner } = fakeRunner({ agentAccount: { checkExit: 2 } });
 
     const report = await runDoctor({ runner, chatgptTokenPath: tokenPath, cwd: workDir });
 
     const check = checkOf(report, 'agent-account');
-    expect(check.status).toBe('missing');
-    expect(check.hint).toContain('agent-account');
-    expect(report.ok).toBe(false);
+    expect(check.status).toBe('unsupported');
+    expect(check.detail).toContain('exit code 2');
+  });
+
+  it('reports an account that is turned off', async () => {
+    const { runner } = fakeRunner();
+    process.env.TEN_X_CHAT_AGENT_ACCOUNT = 'off';
+
+    try {
+      const report = await runDoctor({ runner, chatgptTokenPath: tokenPath, cwd: workDir });
+
+      const check = checkOf(report, 'agent-account');
+      expect(check.status).toBe('unsupported');
+      expect(check.detail).toContain('run as the developer');
+      expect(report.ok).toBe(false);
+    } finally {
+      delete process.env.TEN_X_CHAT_AGENT_ACCOUNT;
+    }
   });
 
   it('reports a broken definition of the review catalog', async () => {

@@ -2,9 +2,10 @@ import { readFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import {
-  AGENT_ACCOUNT_COMMAND,
+  AGENT_ACCOUNT_BIN_ENV,
   AGENT_ACCOUNT_ENV,
   agentAccountDisabled,
+  checkWorktree,
   probeAgentAccount,
 } from '../backend/agent-account-runner.js';
 import { hostProcessRunner, type ProcessRunner } from '../backend/process-runner.js';
@@ -572,20 +573,21 @@ export async function runDoctor(options: DoctorOptions = {}): Promise<DoctorRepo
  *
  * The agent-controlled programs run through the launcher, so the machine has
  * to have one. The launcher publishes no version, so its contract is pinned
- * by what it does — the check measures it and names the level of the
- * isolation the machine has:
+ * by what it does — the check MEASURES it and never takes a guarantee for
+ * granted:
  *
- * - the **user isolation** — the launcher runs the program as the account of
- *   the agent, with its own home, its own groups and its own environment;
- * - the **project isolation** — the manifest of the project and the
- *   root-owned host policy decide what the agent may run and what it may
- *   see; it needs a launcher that reads a manifest;
- * - the **lifecycle** — the scope of the launcher is the unit that holds the
- *   tree of a launch, and it is what a cancellation stops.
+ * - the launcher is there, at an absolute path, and it may be run (the
+ *   owner of it and the mode of it);
+ * - it runs a program as the account of the agent, and not as the developer;
+ * - it says that every invariant of the isolation holds;
+ * - it reads the manifest of a project, when it can — then the project
+ *   isolation of the host is the manifest resolved against the root-owned
+ *   policy.
  *
- * A launcher without the last two is not broken: the account is still
- * enforced, and the cleanup of a run falls back to the process group. The
- * check says so instead of hiding it.
+ * A launcher that is there but broken is named with the reason: a check
+ * that says `ok` for a guarantee it did not verify is worse than no check.
+ * The lifecycle is the group of the invocation, stopped through the account:
+ * no version of the launcher exposes a lifecycle of its own.
  */
 async function agentAccountCheck(options: DoctorOptions): Promise<DoctorCheck> {
   const title = 'The launcher of the account of the agent is the supported one';
@@ -593,40 +595,87 @@ async function agentAccountCheck(options: DoctorOptions): Promise<DoctorCheck> {
     return {
       id: 'agent-account',
       title,
-      status: 'ok',
-      detail: `The account is turned off (${AGENT_ACCOUNT_ENV}=off) — the agent-controlled programs run as the developer.`,
+      status: 'unsupported',
+      detail: `The account of the agent is off (${AGENT_ACCOUNT_ENV}=off) — the agent-controlled programs run as the developer.`,
+      hint: `Unset ${AGENT_ACCOUNT_ENV}: the opt-out is for a developer outside of the isolation, and a service environment must never export it.`,
     };
   }
-  const capabilities = await probeAgentAccount({ runner: options.runner });
-  if (!capabilities.present) {
+  const probe = await probeAgentAccount({ runner: options.runner });
+  if (!probe.installed) {
     return {
       id: 'agent-account',
       title,
       status: 'missing',
-      detail: 'The launcher of the account of the agent is not on the PATH.',
-      hint: `Install the launcher of the agent isolation (${AGENT_ACCOUNT_COMMAND} on the PATH), or set ${AGENT_ACCOUNT_ENV}=off to run the agent-controlled programs as the developer.`,
+      detail: `There is no launcher of the agent account — ${probe.problems.join('; ')}.`,
+      hint: `Install the launcher of the agent isolation, or point ${AGENT_ACCOUNT_BIN_ENV} at it (an absolute path) — or set ${AGENT_ACCOUNT_ENV}=off to run the agent-controlled programs as the developer.`,
     };
   }
-  const level = capabilities.scope
-    ? 'the tree of a launch is one systemd scope, and a cancellation stops that scope'
-    : 'the cleanup of a run falls back to the process group of the invocation';
-  const project = capabilities.project
+  const project = probe.projectIsolation
     ? 'the manifest of the project decides what the agent may run'
     : 'the launcher reads no manifest of a project';
-  const isolation = capabilities.isolation
-    ? `the filesystem isolation is ${capabilities.isolation}`
-    : 'the launcher does not isolate the filesystem';
-  return {
-    id: 'agent-account',
-    title,
-    status: 'ok',
-    detail: `The launcher of the account of the agent is there — the account is enforced; ${level}; ${project}; ${isolation}.`,
-    ...(capabilities.scope && capabilities.project
-      ? {}
-      : {
-          hint: 'A launcher with the scope of a launch and the manifest of a project gives the project isolation — a newer launcher of the agent isolation has both.',
-        }),
-  };
+  const lifecycle = probe.scopeLifecycle
+    ? 'the launcher exposes a lifecycle of its own'
+    : 'the cleanup of a run is the process group of the invocation, stopped through the account';
+  const measured = `The launcher at ${probe.path} is trusted and runs a program as the account of the agent (uid ${probe.agentUid ?? '?'}); ${project}; ${lifecycle}.`;
+  if (!probe.trusted) {
+    return {
+      id: 'agent-account',
+      title,
+      status: 'unsupported',
+      detail: `The launcher at ${probe.path} may not be run — ${probe.problems.join('; ')}.`,
+      hint: 'The launcher is the boundary of every agent-controlled program: it must be a file of root or of the developer that nobody else may replace.',
+    };
+  }
+  if (!probe.runnable) {
+    return {
+      id: 'agent-account',
+      title,
+      status: 'unsupported',
+      detail: `The launcher at ${probe.path} does not answer — ${probe.problems.join('; ')}.`,
+      hint: 'The launcher of the agent isolation is installed but does not work; the agent-controlled programs are not started.',
+    };
+  }
+  if (!probe.accountEnforced) {
+    return {
+      id: 'agent-account',
+      title,
+      status: 'unsupported',
+      detail: `The launcher at ${probe.path} does not enforce the account — ${probe.problems.join('; ')}.`,
+      hint: 'A program of the account ran as the developer: the isolation of this machine is not in place.',
+    };
+  }
+  if (probe.invariants !== true) {
+    return {
+      id: 'agent-account',
+      title,
+      status: 'unsupported',
+      detail: `The launcher at ${probe.path} does not say that every invariant of the isolation holds — ${probe.problems.join('; ')}.`,
+      hint: 'Run the launcher of the agent isolation to repair the machine, then run this command again.',
+    };
+  }
+  // The worktree of this project: the approval of the operator is the state
+  // of the launcher, and 10x-chat never grants it.
+  if (options.cwd !== undefined) {
+    const verdict = await checkWorktree(options.cwd, {
+      ...(options.runner ? { runner: options.runner } : {}),
+    });
+    if (!verdict.approved && !verdict.unknown) {
+      return {
+        id: 'agent-account',
+        title,
+        status: 'unsupported',
+        detail: `${measured} The worktree of this project is not approved: ${verdict.failures.join('; ')}.`,
+        hint: `The operator approves the worktree with \`agent-account apply ${options.cwd}\` (root). Until then the agent cannot reach it.`,
+      };
+    }
+    return {
+      id: 'agent-account',
+      title,
+      status: 'ok',
+      detail: `${measured} The worktree of this project is approved.`,
+    };
+  }
+  return { id: 'agent-account', title, status: 'ok', detail: measured };
 }
 
 /**

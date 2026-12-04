@@ -360,15 +360,17 @@ describe('the stop of the invocation', () => {
       ['-e', 'setInterval(() => {}, 1000)'],
       {
         timeoutMs: 100,
-        stopInvocation: async (invocation) => {
-          await new Promise((resolve) => setTimeout(resolve, 200));
-          // The account owns the group: it is the one that stops it.
-          try {
-            process.kill(-invocation.pgid, 'SIGKILL');
-          } catch {
-            // The group may be gone already.
-          }
-          stopped = true;
+        lifecycle: {
+          stop: async (invocation) => {
+            await new Promise((resolve) => setTimeout(resolve, 200));
+            // The account owns the group: it is the one that stops it.
+            try {
+              process.kill(-invocation.pgid, 'SIGKILL');
+            } catch {
+              // The group may be gone already.
+            }
+            stopped = true;
+          },
         },
       },
     );
@@ -385,14 +387,16 @@ describe('the stop of the invocation', () => {
       ['-e', 'setInterval(() => {}, 1000)'],
       {
         timeoutMs: 100,
-        stopInvocation: async (invocation) => {
-          // The account stops the group and reports the failure of it.
-          try {
-            process.kill(-invocation.pgid, 'SIGKILL');
-          } catch {
-            // The group may be gone already.
-          }
-          throw new Error('the scope did not stop');
+        lifecycle: {
+          stop: async (invocation) => {
+            // The account stops the group and reports the failure of it.
+            try {
+              process.kill(-invocation.pgid, 'SIGKILL');
+            } catch {
+              // The group may be gone already.
+            }
+            throw new Error('the scope did not stop');
+          },
         },
       },
     );
@@ -405,29 +409,64 @@ describe('the stop of the invocation', () => {
     await nodeProcessRunner.run(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], {
       timeoutMs: 100,
       cwd: os.tmpdir(),
-      stopInvocation: async (invocation) => {
-        seen.push(invocation.cwd);
-        try {
-          process.kill(-invocation.pgid, 'SIGKILL');
-        } catch {
-          // The group may be gone already.
-        }
+      lifecycle: {
+        stop: async (invocation) => {
+          seen.push(invocation.cwd);
+          try {
+            process.kill(-invocation.pgid, 'SIGKILL');
+          } catch {
+            // The group may be gone already.
+          }
+        },
       },
     });
 
     expect(seen[0]).toBe(os.tmpdir());
   });
 
-  it('hands the live diagnostics of a process over while it runs', async () => {
-    const chunks: string[] = [];
-    await nodeProcessRunner.run(
-      '/bin/sh',
-      ['-c', 'echo "the launcher: systemd scope: agent-session-42.scope" >&2'],
-      { onStderr: (chunk) => chunks.push(chunk) },
+  it('escalates to the SIGKILL when the SIGTERM is ignored', async () => {
+    // A process that ignores the SIGTERM is the reason the escalation
+    // exists: the second signal is a stop of its own, not a repetition.
+    const signals: string[] = [];
+    const result = await nodeProcessRunner.run(
+      process.execPath,
+      ['-e', "process.on('SIGTERM', () => {}); setInterval(() => {}, 1000);"],
+      {
+        // The child needs the time to start and to install its handler: a
+        // SIGTERM that arrives before the handler is there kills it, and the
+        // escalation would have nothing to escalate.
+        timeoutMs: 1_000,
+        lifecycle: {
+          stop: async (invocation) => {
+            signals.push(invocation.signal);
+            try {
+              process.kill(-invocation.pgid, invocation.signal);
+            } catch {
+              // The group may be gone already.
+            }
+          },
+        },
+      },
     );
 
-    expect(chunks.join('')).toContain('systemd scope: agent-session-42.scope');
-  });
+    expect(signals[0]).toBe('SIGTERM');
+    // The process ignores the first one: the escalation reaches it.
+    expect(signals).toContain('SIGKILL');
+    expect(result.timedOut).toBe(true);
+    expect(result.orphaned).toBeUndefined();
+  }, 20_000);
+
+  it('kills a process that ignores the SIGTERM when no account owns it', async () => {
+    const result = await nodeProcessRunner.run(
+      process.execPath,
+      ['-e', "process.on('SIGTERM', () => {}); setInterval(() => {}, 1000);"],
+      { timeoutMs: 1_000 },
+    );
+
+    // The group is gone: the escalation really killed the process.
+    expect(result.timedOut).toBe(true);
+    expect(result.orphaned).toBeUndefined();
+  }, 20_000);
 });
 
 describe('the program of a descriptor', () => {

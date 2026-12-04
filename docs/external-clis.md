@@ -52,12 +52,23 @@ Two consequences for the installation:
   not under the one of the developer: `chatgpt-use init` has to be run there.
 
 The launcher of the account publishes **no version**: there is nothing to
-compare a number against, so its contract is **what it does**. `10x-chat
-doctor` **measures** it — the scope of a launch, the manifest of a project and
-the filesystem isolation — and names the level of the isolation the machine
-has. The **minimum** that 10x-chat needs is that the launcher is there at
-all: the handover `agent-account run -- <program> <args...>` must run the
-program as the account.
+compare a number against, so its contract is **what it does** — and it is
+**measured**, not declared. `10x-chat doctor` asks the launcher alone (no
+program under the account takes part in it) and names what it found: whether the
+launcher is installed, trusted, runnable, whether the account is really
+enforced (the uid of a trivial run), whether the invariants of the isolation
+hold and whether the launcher reads the manifest of a project. The doctor never
+reports `ok` for a guarantee it could not verify. The **minimum** that 10x-chat
+needs is that the launcher is there, trusted and enforces the account: the
+handover `agent-account run -- <program> <args...>` must run the program as
+the account.
+
+The launcher is resolved from an **absolute path** — `TEN_X_CHAT_AGENT_ACCOUNT_BIN`,
+then `/usr/local/bin/agent-account`, then `/usr/bin/agent-account` — and never
+from the `PATH` of the project: a shim of a repository would otherwise replace
+the boundary itself. The path must pass a trust check (root or the developer
+owns it, neither it nor a directory of its path is writable by the group or by
+others).
 
 The contract of the boundary is in
 [docs/agent-account-runner.md](agent-account-runner.md).

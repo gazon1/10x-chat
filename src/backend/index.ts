@@ -1,13 +1,20 @@
 export {
+  AGENT_ACCOUNT_BIN_ENV,
   AGENT_ACCOUNT_COMMAND,
   AGENT_ACCOUNT_ENV,
-  type AgentAccountCapabilities,
+  type AgentAccountProbe,
   type AgentAccountProbeOptions,
   type AgentAccountRunnerOptions,
   agentAccountDisabled,
+  checkWorktree,
   createAgentAccountRunner,
+  DEFAULT_LAUNCHER_PATHS,
   defaultProcessRunner,
+  inspectLauncher,
+  type LauncherTrust,
   probeAgentAccount,
+  type WorktreeVerdict,
+  warnAboutDisabledAccount,
 } from './agent-account-runner.js';
 export {
   CHATGPT_USE_BACKEND_NAME,
@@ -37,6 +44,7 @@ export {
 export {
   hostProcessRunner,
   nodeProcessRunner,
+  type ProcessLifecycle,
   type ProcessResult,
   type ProcessRunner,
 } from './process-runner.js';

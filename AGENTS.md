@@ -75,20 +75,30 @@ A provider is a **name** and a **backend**:
   agent controls runs under the **account of the agent**, never as the developer — the
   CLIs of the providers (`chatgpt-use`, `notebooklm`) go through `defaultProcessRunner()`,
   and the launcher `agent-account run -- <argv>` starts them. The rule is **fail closed**:
-  a launcher that is not there fails the run, it is never a silent fallback to the host
-  runner; `TEN_X_CHAT_AGENT_ACCOUNT=off` is the explicit opt-out of a developer. The
-  trusted host-side programs — the git and the `gh` of the developer, the probes of the
-  doctor, the login, the orchestration of the worktrees — run through `hostProcessRunner`
-  as the developer. The **lifecycle of a run belongs to the launcher**: the **scope** it
-  names is the unit that is stopped, in **one awaited operation**, through the account
-  (the scope lives in the user manager of the agent, so the runner uses the stop command
-  the launcher names for it); a launcher without a scope falls back to the group of the
-  invocation, and the signal goes through the account too (the developer may not signal
-  the group of the account). The runner **awaits** the stop and reports its failure as
-  `cleanupError`; a group that outlives the forced kill is reported as `orphaned`. The
-  descriptor of the program does **not** survive the handover, so the program runs by its
-  path under the account and the guarantee of the file is the one of the shared toolchain
-  — the hash of the file around the run stays. Linux only. See `docs/agent-account-runner.md`
+  a launcher that is not there, that is not trusted or that does not run fails the run, it
+  is never a silent fallback to the host runner; `TEN_X_CHAT_AGENT_ACCOUNT=off` is the
+  explicit opt-out of a developer, and it is **loud** (a warning at the start of the CLI,
+  a warning at the first run, `unsupported` in the doctor). The launcher is resolved from
+  an **absolute path only** (`TEN_X_CHAT_AGENT_ACCOUNT_BIN` → `/usr/local/bin/agent-account`
+  → `/usr/bin/agent-account`), never from the `PATH` of the project, and it must pass a
+  trust check (root or the developer owns it, no group/other write, the whole chain of its
+  directories). The trusted host-side programs — the git and the `gh` of the developer,
+  the probes of the doctor, the login, the orchestration of the worktrees — run through
+  `hostProcessRunner` as the developer. The **lifecycle of a run has one owner**: the seam
+  (`src/backend/process-runner.ts`) signals the group of the invocation **through the
+  account** (`agent-account run -- /bin/kill -<SIG> -<pgid>`), escalates from SIGTERM to
+  SIGKILL (each signal once), and **awaits** the stop; a failed stop is reported as
+  `cleanupError` and a group that outlives the forced kill as `orphaned`. **Nothing of
+  the stop is taken from the output of a program under the account** — a controlled program
+  cannot forge the stop. The capabilities of the launcher are **measured**
+  (`probeAgentAccount()`), never declared: the doctor names the path, the trust verdict
+  and the level of the isolation, and never reports `ok` for a guarantee it could not
+  verify. A separate UID is **not** a project boundary — the project isolation is the
+  launcher’s, and 10x-chat names the project only where the launcher reads the manifest.
+  The descriptor of the program does **not** survive the handover, so the program runs by
+  its path under the account and the guarantee of the file is the one of the shared
+  toolchain — the hash of the file around the run stays a diagnostic. Linux only. See
+  `docs/agent-account-runner.md`
 - **Secrets**: credentials live in the secrets store — the system keyring (the Secret Service of the
   desktop session) or, as a fallback, `~/.10x-chat/secrets.json` (`0600` on Unix), a map of names
   to values. The names are free (`proxy.username` of a previous version is still decoded, so an old

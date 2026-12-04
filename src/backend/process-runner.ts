@@ -40,6 +40,40 @@ export interface ProcessResult {
   cleanupError?: string;
 }
 
+/**
+ * The lifecycle of an invocation — how it is stopped.
+ *
+ * The runner that starts a process owns its timeout and its cancellation.
+ * The STOP of the invocation is a separate seam: a runner whose processes
+ * belong to another account cannot signal them itself — the account that owns
+ * the group is the one that may stop it.
+ *
+ * It is one extension point, not a callback per signal and per diagnostic:
+ * the launcher of the account owns the stop, and the runner of the host
+ * awaits it.
+ */
+export interface ProcessLifecycle {
+  /**
+   * Stop the invocation.
+   *
+   * The runner AWAITS the operation: the report of the run may not say that
+   * the cleanup is confirmed while the stop is still on its way. A failure
+   * is not swallowed — it is reported as the `cleanupError` of the run.
+   *
+   * The signals are transitions of the lifecycle, not repetitions of one
+   * operation: a SIGTERM and the SIGKILL that follows it are two stops, and
+   * the lifecycle decides what each of them means.
+   */
+  stop(invocation: {
+    /** The group of the invocation — the leader of it. */
+    pgid: number;
+    /** The signal that was asked for. */
+    signal: NodeJS.Signals;
+    /** The directory the invocation runs in. */
+    cwd?: string;
+  }): Promise<void>;
+}
+
 /** How the adapter starts a process — the seam the unit tests replace. */
 export interface ProcessRunner {
   /**
@@ -66,32 +100,13 @@ export interface ProcessRunner {
        */
       cwd?: string;
       /**
-       * How the invocation is stopped.
+       * The lifecycle of the invocation — how it is stopped.
        *
        * The default signals the group of the child directly. A runner whose
        * processes belong to another account hands the stop over to that
        * account: the account that owns the group is the one that may stop it.
-       *
-       * The runner AWAITS the operation: the report of the run may not say
-       * that the cleanup is confirmed while the stop is still on its way.
        */
-      stopInvocation?: (invocation: {
-        /** The group of the invocation — the leader of it. */
-        pgid: number;
-        /** The signal that was asked for. */
-        signal: NodeJS.Signals;
-        /** The directory the invocation runs in. */
-        cwd?: string;
-      }) => void | Promise<void>;
-      /**
-       * The live diagnostics of the process — a chunk of its stderr.
-       *
-       * The captured stderr is the answer of the run, and it is delivered
-       * when the run is over. A runner that hands the process over needs the
-       * words of the launcher WHILE the run is on: the launcher names the
-       * unit of the lifecycle in them.
-       */
-      onStderr?: (chunk: string) => void;
+      lifecycle?: ProcessLifecycle;
       /**
        * A descriptor of the program to start.
        *
@@ -297,14 +312,14 @@ export const nodeProcessRunner: ProcessRunner = {
         if (pid === undefined) return;
         // The account that owns the group is the one that may stop it: a
         // runner that hands its processes over hands the stop over too.
-        const stopInvocation = options.stopInvocation;
-        if (stopInvocation) {
+        const lifecycle = options.lifecycle;
+        if (lifecycle) {
           // The operation of the stop is kept, so the report of the run is
           // not written before the stop is over: a report that claims a
           // confirmed cleanup while the stop is on its way is a wrong report.
           const stop = (async (): Promise<void> => {
             try {
-              await stopInvocation({
+              await lifecycle.stop({
                 pgid: pid,
                 signal,
                 ...(options.cwd ? { cwd: options.cwd } : {}),
@@ -394,12 +409,7 @@ export const nodeProcessRunner: ProcessRunner = {
       child.stderr?.on('data', (chunk: Buffer) => {
         stderrBytes += chunk.length;
         if (stderrBytes > MAX_CAPTURE_BYTES) stderrTruncated = true;
-        const text = stderrDecoder.write(chunk);
-        stderr = append(stderr, text);
-        // The live diagnostics of the process: the captured stderr arrives
-        // when the run is over, and a runner that hands the process over
-        // needs the words of the launcher while the run is on.
-        options.onStderr?.(text);
+        stderr = append(stderr, stderrDecoder.write(chunk));
       });
       /**
        * The result of the run, with the state of the cleanup in it.

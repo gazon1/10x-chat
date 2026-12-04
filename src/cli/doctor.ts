@@ -28,6 +28,9 @@ export function createDoctorCommand(): Command {
       const report = await runDoctor({
         skipChrome: options.chrome === false,
         timeoutMs,
+        // The worktree of this project is the project context of the runs of
+        // this machine: the launcher is asked about it.
+        cwd: process.cwd(),
       });
 
       console.log(chalk.bold('10x-chat doctor\n'));
