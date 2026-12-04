@@ -3,6 +3,17 @@ import os from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import {
+  AssessmentOutputSchema,
+  PlanItemSchema,
+  ReviewerOutputSchema,
+  StrictDecisionSchema,
+  StrictFindingSchema,
+  StrictVerdictSchema,
+  toJsonSchema,
+  VerificationOutputSchema,
+} from '../src/pipeline/contracts/index.js';
+import { composeStagePrompt } from '../src/pipeline/prompts.js';
+import {
   ASSESSMENT_OUTPUT_SCHEMA,
   isStructuredStage,
   REVIEWER_OUTPUT_SCHEMA,
@@ -132,6 +143,100 @@ describe('the stage schemas of the review', () => {
   });
 });
 
+describe('the agreement of the contract with the schema', () => {
+  it('writes the schema of the parser, and never a second copy of it', async () => {
+    // The schema the CLI validates the answer against and the schema the
+    // parser validates it against are one definition: the JSON Schema of the
+    // request is the one the contract emits, so the two cannot drift apart.
+    const pairs = [
+      ['reviewer', toJsonSchema(ReviewerOutputSchema), REVIEWER_OUTPUT_SCHEMA],
+      ['verification', toJsonSchema(VerificationOutputSchema), VERIFICATION_OUTPUT_SCHEMA],
+      ['assessment', toJsonSchema(AssessmentOutputSchema), ASSESSMENT_OUTPUT_SCHEMA],
+    ] as const;
+    for (const [stage, emitted, written] of pairs) {
+      expect(JSON.stringify(written), stage).toBe(JSON.stringify(emitted));
+      const file = await schemaPathFor(stage);
+      expect(JSON.parse(await readFile(file, 'utf8')), stage).toEqual(emitted);
+    }
+  });
+
+  it('leaves the entries of the plan open in the request', () => {
+    // The parser keeps the plan items it can read and drops only the broken
+    // ones. That is only reachable if the request schema lets a partly
+    // readable answer through: a request schema that constrained every entry
+    // to a whole PlanItemSchema would let the upstream validator reject the
+    // answer before the parser ever saw it, and the partial reading would be
+    // dead code.
+    const request = toJsonSchema(AssessmentOutputSchema);
+    const recommendations = request.properties.recommendations as {
+      items: Record<string, unknown>;
+    };
+    const rejected = request.properties.rejected as { items: Record<string, unknown> };
+    expect(recommendations.items).toEqual({});
+    expect(rejected.items).toEqual({});
+    // The shell itself is still closed and still requires both lists.
+    expect(request.additionalProperties).toBe(false);
+    expect(request.required).toEqual(['recommendations', 'rejected']);
+  });
+
+  it('refuses an answer the schema of the request refuses', () => {
+    // The parser validates the answer with the schema of the request: a key
+    // the request forbids, a list the request requires and a shape the
+    // request names are refused on both sides, by one definition.
+    const cases: unknown[] = [
+      { recommendations: [] },
+      { recommendations: [], rejected: 'none' },
+      { recommendations: [], rejected: [], plan: 'unknown' },
+      { recommendations: {}, rejected: [] },
+      [],
+      'an answer of prose',
+    ];
+    for (const value of cases) {
+      expect(AssessmentOutputSchema.safeParse(value).success, JSON.stringify(value)).toBe(false);
+    }
+    // And the answer is accepted once its two lists are there, whatever they
+    // carry: the shape of the answer is not the shape of its entries.
+    expect(AssessmentOutputSchema.safeParse({ recommendations: [], rejected: [] }).success).toBe(
+      true,
+    );
+    expect(AssessmentOutputSchema.safeParse({ recommendations: [{}], rejected: [1] }).success).toBe(
+      true,
+    );
+  });
+
+  it('accepts a plan item the schema promises and refuses the ones it forbids', () => {
+    // The conditional field of the contract is structural: the work that
+    // adopts an existing solution must name it, and no other kind may.
+    const item = {
+      id: 'guard-the-empty-input',
+      title: 'Guard the empty input',
+      rationale: 'why',
+      evidence: ['src/app.ts'],
+      benefit: 'the benefit',
+      scope: 'the scope',
+      priority: 'REQUIRED',
+      kind: 'fix',
+      findingIds: [],
+      separateWork: true,
+      acceptanceCriteria: ['the guard is in place'],
+      nonGoals: [],
+    };
+    expect(
+      AssessmentOutputSchema.safeParse({ recommendations: [item], rejected: [] }).success,
+    ).toBe(true);
+    for (const broken of [
+      { ...item, id: 'Guard the empty input' },
+      { ...item, id: 'guard the empty input' },
+      { ...item, kind: 'reuse' },
+      { ...item, findingIds: undefined },
+      { ...item, acceptanceCriteria: [] },
+      { ...item, extra: true },
+    ]) {
+      expect(PlanItemSchema.safeParse(broken).success, JSON.stringify(broken)).toBe(false);
+    }
+  });
+});
+
 describe('the names of the stages', () => {
   it('knows the stages the application owns and refuses the others', () => {
     // The kinds of the stages are closed and owned by the application: a name
@@ -152,48 +257,76 @@ describe('the texts of the stage schemas', () => {
     // `minLength: 1` accepts a single space, and the parser of the pipeline
     // refuses it: the schema asked the model for a value that its own parser
     // then rejected. The pattern closes that gap before the answer is sent.
-    const reviewer = REVIEWER_OUTPUT_SCHEMA.properties.findings as {
-      items: { properties: Record<string, { pattern?: string }> };
+    //
+    // The shape of an entry lives in the strict schema of the entry, not in
+    // the shell of the request: the request leaves its entries open so that a
+    // malformed entry costs that entry and not the whole answer, and the
+    // parser judges each one with the strict schema below.
+    const finding = toJsonSchema(StrictFindingSchema) as {
+      properties: Record<string, { pattern?: string }>;
     };
-    expect(reviewer.items.properties.title?.pattern).toBe('\\S');
-    expect(reviewer.items.properties.problem?.pattern).toBe('\\S');
-    expect(reviewer.items.properties.impact?.pattern).toBe('\\S');
+    expect(finding.properties.title?.pattern).toBe('\\S');
+    expect(finding.properties.problem?.pattern).toBe('\\S');
+    expect(finding.properties.impact?.pattern).toBe('\\S');
 
-    const decisions = REVIEWER_OUTPUT_SCHEMA.properties.decisions as {
-      items: { properties: Record<string, { pattern?: string }> };
+    const decision = toJsonSchema(StrictDecisionSchema) as {
+      properties: Record<string, { pattern?: string }>;
     };
     for (const field of ['decision', 'previous', 'rationale', 'consequence', 'risk']) {
-      expect(decisions.items.properties[field]?.pattern, field).toBe('\\S');
+      expect(decision.properties[field]?.pattern, field).toBe('\\S');
     }
 
-    const verdicts = VERIFICATION_OUTPUT_SCHEMA.properties.verdicts as {
-      items: { properties: Record<string, { pattern?: string }> };
+    const verdict = toJsonSchema(StrictVerdictSchema) as {
+      properties: Record<string, { pattern?: string }>;
     };
-    expect(verdicts.items.properties.id?.pattern).toBe('\\S');
+    expect(verdict.properties.id?.pattern).toBe('\\S');
     // The evidence of a verdict is a text the parser reads: it is required,
     // and a text of spaces is no evidence at all.
-    expect(verdicts.items.properties.evidence?.pattern).toBe('\\S');
-
-    const recommendations = ASSESSMENT_OUTPUT_SCHEMA.properties.recommendations as {
-      items: { properties: Record<string, { pattern?: string }> };
-    };
-    for (const field of ['title', 'rationale', 'benefit', 'scope']) {
-      expect(recommendations.items.properties[field]?.pattern, field).toBe('\\S');
-    }
-    // The evidence of a recommendation is a list of texts: every one of them
-    // is a text the parser reads, and a list of spaces is no evidence at all.
-    expect(recommendations.items.properties.evidence?.items?.pattern).toBe('\\S');
+    expect(verdict.properties.evidence?.pattern).toBe('\\S');
   });
 
-  it('writes the pattern of the texts into the file of the schema', async () => {
+  it('leaves the entries of every answer open in the request', () => {
+    // The entries are judged one by one by the parser, and that is only
+    // reachable if the request lets a partly readable answer through: a
+    // request that bound its entries to the whole strict schema would let the
+    // upstream validator reject the answer for one malformed entry, and the
+    // remaining entries would be lost before the parser saw them.
+    for (const [stage, schema, key] of [
+      ['reviewer', REVIEWER_OUTPUT_SCHEMA, 'findings'],
+      ['reviewer', REVIEWER_OUTPUT_SCHEMA, 'decisions'],
+      ['verification', VERIFICATION_OUTPUT_SCHEMA, 'verdicts'],
+    ] as const) {
+      const request = schema.properties[key] as { items: Record<string, unknown> };
+      expect(request.items, `${stage}.${key}`).toEqual({});
+      expect(schema.additionalProperties, stage).toBe(false);
+    }
+  });
+
+  it('keeps one entry the parser reads and the prompt asks for', () => {
+    // The shape of an entry is stated to the model by the prompt and judged by
+    // the parser — one definition of it, emitted from the strict schema. The
+    // prompt of a reviewer states it, because the request cannot.
+    const prompt = composeStagePrompt('correctness', {
+      instructions: 'The configured instructions.',
+      context: [],
+    });
+    expect(prompt).toContain(JSON.stringify(toJsonSchema(StrictFindingSchema)));
+    expect(prompt).toContain(JSON.stringify(toJsonSchema(StrictDecisionSchema)));
+    const verification = composeStagePrompt('verification', { context: [] });
+    expect(verification).toContain(JSON.stringify(toJsonSchema(StrictVerdictSchema)));
+  });
+
+  it('writes the schema of every stage to its file', async () => {
+    // The file a request names carries the schema the contract emits: the
+    // entries of the plan are open there, and the shell is closed.
     const file = await schemaPathFor('assessment');
     const written = JSON.parse(await readFile(file, 'utf8')) as {
-      properties: {
-        recommendations: {
-          items: { properties: { evidence: { items: { pattern?: string } } } };
-        };
-      };
+      additionalProperties: boolean;
+      required: string[];
+      properties: Record<string, { items: Record<string, unknown> }>;
     };
-    expect(written.properties.recommendations.items.properties.evidence.items.pattern).toBe('\\S');
+    expect(written.additionalProperties).toBe(false);
+    expect(written.required).toEqual(['recommendations', 'rejected']);
+    expect(written.properties.recommendations.items).toEqual({});
   });
 });

@@ -26,7 +26,7 @@ import { lstatSync, readdirSync, readSync, realpathSync, type Stats } from 'node
 import { createRequire } from 'node:module';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import type { z } from 'zod';
+import type { z as ZodNamespace, ZodType } from 'zod';
 import {
   checkContainedDirectory,
   checkTrustedRoot,
@@ -45,9 +45,16 @@ import {
 import {
   type ConfigurableReviewStageId,
   isConfigurableStage,
+  PROMPT_FORMAT_VERSION,
+  PROMPT_ID_PATTERN,
+  PROMPT_ID_RULE,
+  promptDefinitionSchema,
   REVIEW_STAGE_IDS,
   type ReviewStageId,
+  renderPrompt,
+  type StructuredPrompt,
 } from './prompts.js';
+import { supersededPromptOf } from './superseded.js';
 import {
   BUILTIN_REVIEW_PROFILE_IDS,
   REVIEW_ROLES,
@@ -86,8 +93,14 @@ function zod(): typeof import('zod') {
   return zodModule;
 }
 
-/** The version of the definitions this version reads. */
-const DEFINITION_VERSION = 1;
+/**
+ * The version of the format of a profile definition this version reads.
+ *
+ * The prompt format does not reach the profile format: a prompt is rendered
+ * before it is asked for, and a profile of the version 1 format runs it the
+ * same way it ran its own.
+ */
+export const PROFILE_FORMAT_VERSION = 1;
 
 /** The largest definition the loader reads — a prompt is text, not a payload. */
 const MAX_DEFINITION_BYTES = 256 * 1024;
@@ -96,7 +109,9 @@ const MAX_DEFINITION_BYTES = 256 * 1024;
 const MAX_ALIAS_COUNT = 100;
 
 /** The shape of an id — a name, never a path. */
-const ID_PATTERN = /^[a-z0-9][a-z0-9-]{0,63}$/;
+const ID_PATTERN = PROMPT_ID_PATTERN;
+
+/** A definition that cannot be read, parsed or understood. */
 
 /** A definition that cannot be read, parsed or understood. */
 export class ReviewCatalogError extends Error {
@@ -174,12 +189,43 @@ export interface ReviewProfileDefinition {
  */
 export type ReviewCatalogRecord<T> = Readonly<Record<string, T | undefined>>;
 
+/**
+ * A copy of a built-in definition that a format this version no longer reads
+ * left in the home of the application.
+ *
+ * It is not a definition of the user and it is not an error: it is the file an
+ * older `review init` wrote, and the packaged definition is what the copy
+ * meant. The copy stays in the catalog for the reader to see and for `review
+ * init` to replace — the loader reads the packaged definition in its place, so
+ * a review never runs a format nobody reads.
+ */
+export interface SupersededPromptCopy {
+  /** The id of the definition. */
+  readonly id: string;
+  /** The file the copy lives in. */
+  readonly source: string;
+  /** The format version the copy carries. */
+  readonly version: number;
+  /** The format version this application reads. */
+  readonly format: number;
+  /** The name of the packaged file that replaces the copy. */
+  readonly replacement: string;
+}
+
 /** The definitions of the application and of the user. */
 export interface ReviewCatalog {
   /** The profiles of the catalog, by id. */
   readonly profiles: ReviewCatalogRecord<ReviewProfileDefinition>;
   /** The prompts of the catalog, by id. */
   readonly prompts: ReviewCatalogRecord<ReviewPromptDefinition>;
+  /**
+   * The copies of a built-in definition of a format nobody reads.
+   *
+   * Empty when the home holds none, which is the normal case: they exist only
+   * between the upgrade of the application and the `review init` that brings
+   * the copies up to date.
+   */
+  readonly superseded?: readonly SupersededPromptCopy[];
   /**
    * The layer of the repository — absent when it was not read.
    *
@@ -279,9 +325,11 @@ function recordOf<T>(definitions: Map<string, T>): ReviewCatalogRecord<T> {
 function definitionSchemas() {
   const { z } = zod();
 
-  const idSchema = z
-    .string()
-    .regex(ID_PATTERN, 'an id is a name in lowercase letters, digits and dashes');
+  const idSchema = z.string().regex(ID_PATTERN, PROMPT_ID_RULE);
+
+  // The version of a definition file — the only part of a document that a
+  // version check reads before the shape of the document is known.
+  const versionSchema = z.object({ version: z.number().int() });
 
   // A text that is only whitespace carries no instruction: it would be read
   // as an empty stage. The text itself is never trimmed — the instructions of
@@ -295,12 +343,11 @@ function definitionSchemas() {
   // The version is a number here and not a literal: a file of a version this
   // application does not read is refused with a message that names the
   // version, and not with the message of a malformed document.
-  const promptSchema = z.strictObject({
-    version: z.number().int(),
-    id: idSchema,
-    stage: z.enum(REVIEW_STAGE_IDS),
-    instructions: textSchema('the instructions'),
-  });
+  //
+  // The prompt has one shape and one definition of it: the schema lives beside
+  // the model the renderer reads, so the file the catalog validates and the
+  // prompt the renderer renders are the same document.
+  const promptSchema = promptDefinitionSchema(z);
 
   const coverageSchema = z.strictObject({
     roles: z
@@ -327,7 +374,7 @@ function definitionSchemas() {
     }),
   });
 
-  return { promptSchema, profileSchema };
+  return { promptSchema, profileSchema, versionSchema };
 }
 
 let schemaCache: ReturnType<typeof definitionSchemas> | undefined;
@@ -662,6 +709,19 @@ function yamlProblem(problem: {
  * a definition is a plain mapping, and everything else is either a mistake or
  * an attempt to run something.
  */
+/**
+ * The id a document declares, when it can be read at all.
+ *
+ * A file that is refused for its version or for a shape this application does
+ * not read still names the definition it meant to declare, and that name
+ * belongs to its layer: the layers above may not take it.
+ */
+function declaredIdOf(value: unknown): string | undefined {
+  if (value === null || typeof value !== 'object') return undefined;
+  const id = (value as Record<string, unknown>).id;
+  return typeof id === 'string' && ID_PATTERN.test(id) ? id : undefined;
+}
+
 function parseDefinition(file: DefinitionFile, readChunk: DefinitionChunkReader): unknown {
   const documents = yaml().parseAllDocuments(readDefinition(file, readChunk), { uniqueKeys: true });
   if (documents.length !== 1) {
@@ -688,7 +748,11 @@ function parseDefinition(file: DefinitionFile, readChunk: DefinitionChunkReader)
 }
 
 /** The value of a definition file, checked against its schema. */
-function validate<T extends z.ZodType>(schema: T, value: unknown, file: string): z.infer<T> {
+function validate<T extends ZodType>(
+  schema: T,
+  value: unknown,
+  file: string,
+): ZodNamespace.infer<T> {
   const result = schema.safeParse(value);
   if (result.success) return result.data;
   const issues = result.error.issues.map(
@@ -698,16 +762,50 @@ function validate<T extends z.ZodType>(schema: T, value: unknown, file: string):
 }
 
 /**
- * The format version of a definition.
+ * The format version of a prompt definition.
+ *
+ * A file of a version this application does not read is refused by its
+ * version: the reader is told which format the file carries and which ones it
+ * reads, and not only that the document does not match a schema.
+ *
+ * There is one format of a prompt — the structured one — and the version of a
+ * file is how the reader tells it apart from a format of another version. The
+ * version 1 format — a document whose whole is one `instructions` string — is
+ * no longer read: the refusal names the version and the shape to write instead,
+ * because a file that only says "version 2" leaves the reader to guess the
+ * migration. The file is not converted: the instructions of the old format were
+ * a text, and a structure cannot be guessed out of it without inventing what
+ * the author meant.
+ */
+function checkPromptFormatVersion(version: number, file: string): void {
+  if (version === PROMPT_FORMAT_VERSION) return;
+  // The refusal names the version, the one this version reads, and — for the
+  // format that was replaced — what the file has to become. A reader has to
+  // know three things to migrate a file: that it is not read, what to write
+  // instead, and whether the file is theirs to write. The last one is not a
+  // property of the message: it is a property of the bytes, and the command
+  // that lists the catalog says it (`review prompts validate`).
+  const migration =
+    version === 1
+      ? ' The version 1 format is not read: rewrite the file as version 2 with the role, the workflow and the boundaries of the stage, and copy the old instructions into them — the steps are rendered in the order you write them (see docs/review-custom-pipelines.md, "Migrating a prompt of the version 1 format").'
+      : '';
+  throw new ReviewCatalogError(
+    `carries the format version ${version}, which this version of the application does not read — the prompt format is ${PROMPT_FORMAT_VERSION}.${migration}`,
+    file,
+  );
+}
+
+/**
+ * The format version of a profile definition.
  *
  * A file of a version this application does not read is refused by its
  * version: the reader is told which format the file carries and which one is
  * read, and not only that the document does not match a schema.
  */
-function checkFormatVersion(version: number, file: string): void {
-  if (version === DEFINITION_VERSION) return;
+function checkProfileFormatVersion(version: number, file: string): void {
+  if (version === PROFILE_FORMAT_VERSION) return;
   throw new ReviewCatalogError(
-    `carries the format version ${version}, which this version of the application does not read — the format version is ${DEFINITION_VERSION}`,
+    `carries the format version ${version}, which this version of the application does not read — the profile format is ${PROFILE_FORMAT_VERSION}.`,
     file,
   );
 }
@@ -943,24 +1041,37 @@ function readPrompt(
   readChunk: DefinitionChunkReader,
   claim?: (id: string, source: string) => void,
 ): ReviewPromptDefinition {
-  const parsed = validate(schemas().promptSchema, parseDefinition(file, readChunk), file.path);
-  // The id is claimed as soon as the document is understood: a file that is
-  // refused after this — a format version this application does not read, a
-  // name that does not match the id, a stage the application owns — still
-  // declares the id it carries.
-  claim?.(parsed.id, file.path);
-  checkFormatVersion(parsed.version, file.path);
+  const value = parseDefinition(file, readChunk);
+  // The version is read before the shape of the document: a file of a version
+  // this application does not read is refused by the name of the version it
+  // carries, and not by the message of a malformed document.
+  //
+  // The id is claimed before the version is judged: a file of a version this
+  // application does not read still declares the id it carries, and a
+  // definition of another layer must not take that id because the file is
+  // refused. A file whose id cannot be read at all claims nothing — there is
+  // no id to reserve.
+  const { promptSchema, versionSchema } = schemas();
+  const declared = declaredIdOf(value);
+  if (declared !== undefined) claim?.(declared, file.path);
+  const versionCheck = versionSchema.safeParse(value);
+  if (versionCheck.success) {
+    checkPromptFormatVersion(versionCheck.data.version, file.path);
+  }
+  const parsed = validate(promptSchema, value, file.path);
   if (!isConfigurableStage(parsed.stage)) {
     throw new ReviewCatalogError(
       `names the stage "${parsed.stage}", which the application owns — that stage takes no prompt of its own`,
       file.path,
     );
   }
+  // The instructions of a prompt are the rendered text of its structure.
+  const instructions = renderPrompt(parsed as StructuredPrompt);
   const prompt: ReviewPromptDefinition = {
     id: parsed.id,
     version: parsed.version,
     stage: parsed.stage,
-    instructions: parsed.instructions,
+    instructions,
     source: file.path,
     layer,
     builtin: layer === 'packaged',
@@ -983,7 +1094,7 @@ function readProfile(
 ): ReviewProfileDefinition {
   const parsed = validate(schemas().profileSchema, parseDefinition(file, readChunk), file.path);
   claim?.(parsed.id, file.path);
-  checkFormatVersion(parsed.version, file.path);
+  checkProfileFormatVersion(parsed.version, file.path);
   const profile: ReviewProfileDefinition = {
     id: parsed.id,
     version: parsed.version,
@@ -1204,6 +1315,10 @@ export function loadReviewCatalog(options: LoadReviewCatalogOptions = {}): Revie
   const claimedPrompts = new Map<string, ReviewCatalogLayer>();
   // The layer of the repository — it is absent when it was not read.
   let project: ReviewProjectProvenance | undefined;
+  // The editable copies of a built-in definition that were left behind by a
+  // format this version no longer reads: they are not part of the catalog, and
+  // they are named so that the upgrade can replace them.
+  const supersededPrompts: SupersededPromptCopy[] = [];
   const readChunk = options.readChunk ?? readFileChunk;
 
   // The packaged definitions are the ones every review uses: a broken one is a
@@ -1260,8 +1375,37 @@ export function loadReviewCatalog(options: LoadReviewCatalogOptions = {}): Revie
       claimed: claimedProfiles,
       problems,
     });
+    // An untouched copy of a built-in definition of a format this version no
+    // longer reads is not a definition of the user: it is the file an older
+    // `review init` wrote, and the packaged definition is what it meant. The
+    // file is left out of the layer — the packaged definition stays in its
+    // place — and it is named, so `review init` brings it up to date and the
+    // reader knows why the file they see is not the one that runs. A copy the
+    // user edited is not in the table, and it stays theirs: the refusal names
+    // the migration.
+    const superseded = promptFiles.filter((file) => {
+      let content: string;
+      try {
+        content = readDefinition(file, readChunk);
+      } catch {
+        // A file that cannot be read is no copy of a built-in definition: the
+        // layer reads it and reports what is wrong with it.
+        return false;
+      }
+      const copy = supersededPromptOf(file.path, content);
+      if (!copy) return false;
+      supersededPrompts.push({
+        id: copy.id,
+        source: file.path,
+        version: copy.version,
+        format: PROMPT_FORMAT_VERSION,
+        replacement: path.basename(file.path),
+      });
+      return true;
+    });
+    const currentPromptFiles = promptFiles.filter((file) => !superseded.includes(file));
     loadLayer({
-      files: promptFiles,
+      files: currentPromptFiles,
       read: (file, claim) => readPrompt(file, 'home', readChunk, claim),
       map: prompts,
       kind: 'prompts',
@@ -1348,6 +1492,7 @@ export function loadReviewCatalog(options: LoadReviewCatalogOptions = {}): Revie
   return {
     profiles: recordOf(orderProfiles(profiles)),
     prompts: recordOf(prompts),
+    ...(supersededPrompts.length > 0 ? { superseded: deepFreeze(supersededPrompts) } : {}),
     ...(project ? { project } : {}),
   };
 }

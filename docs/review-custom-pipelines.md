@@ -251,27 +251,220 @@ defaults and the ones of your home, exactly as before.
 
 ## The schema of a prompt
 
+A prompt says what a stage is about, and the application decides what a stage
+means. The format of a prompt has **one** shape, and the **version** of the
+file names it: a **structured** prompt, which names the title and the objective
+of the role, the ordered workflow of the steps with their checklists, and the
+boundaries of the stage.
+
 ```yaml
-version: 1
+version: 2
 id: security
 stage: correctness
-instructions: |-
-  # Role: correctness
-
-  You are an independent reviewer of a change. Your role: correctness, regressions, security and edge cases.
-
-  Focus on security: authentication and authorization, secrets in the logs and in the responses, injection, unsafe deserialization, path traversal, SSRF, and the handling of untrusted input. Ignore everything that is not a security defect.
+role:
+  title: security
+  objective: >-
+    You are an independent reviewer of a change. Focus on security: authentication and authorization, secrets in the logs and in the responses, injection, unsafe deserialization, path traversal, SSRF, and the handling of untrusted input. Ignore everything that is not a security defect.
+workflow:
+  - instruction: Read the repository before you judge — inspect the current state of the code the change touches, before you propose a correction.
+    checklist:
+      - the callers and call sites of the change
+  - instruction: Report all the independently actionable defects of the change.
+  - instruction: The smallest complete correction of every finding — not a patch of the symptom, not a redesign.
+boundaries:
+  owns:
+    - correctness
+    - security
+  excludes:
+    - architectural redesign
 ```
 
 | Field | What it is |
 |---|---|
-| `version` | The version of the schema. It is `1` today, and a file with another version is refused — by the name of the version it carries. |
+| `version` | The version of the format — `2`. A file of any other version is refused, by the name of the version it carries. |
 | `id` | The id of the prompt — the name of the file without its extension. |
 | `stage` | The stage the prompt belongs to: `correctness`, `architecture`, `tests` or `assessment`. |
-| `instructions` | The text the stage is asked with. It is added before the contract of the application, so it should start with the header of the role (`# Role: correctness`). |
+| `role.title` | The title of the role — the heading of the instructions the stage is asked with. |
+| `role.objective` | The objective of the role — the first paragraph of the instructions. |
+| `workflow` | The ordered steps of the work: each one carries an `instruction` and an optional `checklist` of the points the step asks to check. The steps are numbered in the order of the file, and the number is how a step is named. |
+| `boundaries.owns` | The work the stage owns — the kinds of defect it looks for. |
+| `boundaries.excludes` | The work the stage does not own — the redesigns and the plans. |
+
+The prompt is rendered into the instructions of the stage before the run: the
+steps are numbered in the order of the file, the checklist of a step is nested
+under it, and the boundaries become the owns and excludes of the role. The
+rendering is deterministic and readable — no template, no evaluation, no
+interpolation of anything but the values the author wrote.
+
+A prompt of the version 1 format — a document whose whole is one `instructions`
+string — is not read: the application has one format of a prompt, and a file of
+another version is refused by the name of the version it carries.
+
+#### The copies `review init` left behind
+
+`review init` writes an editable copy of every built-in definition into
+`~/.10x-chat/review/`, and it never overwrites a file that is already there.
+That rule is right for a file you edited and wrong for one you never touched:
+after an upgrade, an untouched copy of a version 1 prompt is exactly the file
+this version refuses, and a home full of them used to come up with an **empty
+catalog** — every built-in profile referring to a prompt that could not be read.
+
+The copy of an older built-in definition is therefore recognised by **the bytes
+a release shipped** (`src/pipeline/superseded.ts` holds their SHA-256), and it
+is not an edit:
+
+| What the file is | What happens |
+|---|---|
+| An untouched copy of a built-in definition of an older format | The packaged definition runs in its place, the copy is named, and `review prompts reset <id>` replaces it with the current bytes |
+| A copy of a built-in definition that you edited | Left exactly as it is — the format is refused with the migration, and the file is yours |
+| A prompt you wrote yourself in an older format | Left exactly as it is — the refusal names the version and the shape to write instead |
+
+Nothing is guessed: a copy is recognised only when its bytes are the ones a
+release wrote **and** the file is named after the id those bytes declare. A file
+that carries the content of one definition under the name of another is not a
+copy — it is a file you moved, and it is read as yours.
+
+The commands say which copies are left: `review prompts list`,
+`review prompts validate` and `review profiles validate` name them, and
+`review init` names the ones that are behind — it replaces nothing, because a
+file of the home is never replaced by a command the user did not name:
+
+```bash
+10x-chat review prompts list    # names every copy that is not the one that runs
+10x-chat review init            # names the copies that are behind
+10x-chat review prompts reset correctness  # replaces one copy with the packaged definition
+```
+
+The format versions of prompts and profiles are versioned independently: the
+prompt format is `2`, and the profile format is `1`.
 
 The stage of a prompt is the stage it may be used for: a prompt of the stage
 `correctness` cannot be referenced as the prompt of the stage `architecture`.
+
+### Migrating a prompt of the version 1 format
+
+The version 1 format is **no longer supported**. A file of it is refused by
+the name of its version, and the refusal says which format to write instead.
+The file is never converted: the old format was a single block of prose, and
+there is no algorithm that recovers a workflow from prose. The migration is a
+**manual** task — you read what the old prompt said, and you write the
+structure that means it.
+
+#### What version 1 was
+
+One field, and one only:
+
+```text
+version: 1
+id: house-security
+stage: correctness
+instructions: |-
+  # Independent security reviewer
+
+  Look only for security defects: injection, authz, secrets, unsafe input, and
+  never a missing null check — that is the correctness pass.
+
+  Check the callers of every function the change touches, and report only what
+  you can prove from the source. Do not propose a redesign of the module.
+
+  Answer with the JSON below, without prose around it: { "findings": [...],
+  "decisions": [...] }
+```
+
+#### What each version 2 field is for
+
+| Field | What it is for | How to write it |
+|---|---|---|
+| `role.title` | The heading of the instructions — the name of the role as the model meets it. | The old heading, if it had one; otherwise the name of the stage and the role in one line. |
+| `role.objective` | The whole task in one paragraph, before the steps: who the model is and what it judges. | The opening paragraph that says what the role is for. It is a summary — the details belong in the steps, not here twice. |
+| `workflow[].instruction` | **One** piece of the work the stage performs: a thing to look for, to check, or to do. | One paragraph of the old text that names one piece of work. Split at the point where the subject changes; never merge two pieces into one step. |
+| `workflow[].checklist` | The points under a step — what that step must not forget. | The list the old text already carried, if it carried one; the examples inside a paragraph, when they are a list of things of one kind. |
+| `boundaries.owns` | The kinds of work the stage owns — what it is allowed to report. | The kinds of defect the old text named as its own, as words: `security`, `correctness`, `tests`. When the old text named none, name the kind the stage is for. |
+| `boundaries.excludes` | The work the stage must **not** do: the redesigns, the other roles' work, the follow-up plan. | Every prohibition the old text stated — "do not propose a redesign", "that is the correctness pass", "do not create issues". A prohibition left in a step reads as a suggestion; a boundary reads as a limit. |
+
+Two rules decide where a sentence goes:
+
+1. **A prohibition is a boundary, never a step.** "Do not ...", "never ...",
+   "that is <another role>'s work" belong in `boundaries.excludes`. A step
+   asks for work; a boundary forbids it.
+2. **A step is one piece of work.** If a paragraph carries two verbs that act
+   on different things ("check the callers" and "report only what you can
+   prove"), it is two steps — or one step and one rule, when the second is the
+   standard the first is judged by.
+
+#### The same prompt as version 2
+
+```yaml
+version: 2
+id: house-security
+stage: correctness
+role:
+  title: Independent security reviewer
+  objective: >-
+    You are an independent reviewer of a change. Look only for security
+    defects, and prove each one from the source.
+workflow:
+  - instruction: Look only for security defects.
+    checklist:
+      - injection and unsafe deserialization
+      - authentication and authorization
+      - secrets in the logs and in the responses
+  - instruction: Check the callers of every function the change touches.
+  - instruction: Report only what you can prove from the source.
+boundaries:
+  owns:
+    - security
+  excludes:
+    - the correctness pass and its missing null checks
+    - a redesign of the module
+```
+
+Why each piece of the old text landed where it did:
+
+- The heading became `role.title`, and the opening sentence
+  `role.objective` — the role, in one paragraph.
+- "Look only for security defects" stayed a step: it is the work. Its list of
+  kinds became its `checklist` — the same words, now nested under the step
+  they belong to.
+- "Check the callers ..." is a second kind of work, so it is a second step.
+- "Report only what you can prove from the source" is the standard a finding
+  is judged by. It is a step of its own and not a boundary: it asks for work,
+  it does not forbid any.
+- "never a missing null check — that is the correctness pass" **left the
+  workflow**: it is the other role's work, so it is a boundary, together with
+  "do not propose a redesign".
+- The JSON block of the old prompt **is not migrated at all**. The schema of
+  the answer is the contract of the application: it is added to every prompt
+  whether the definition carries it or not, and a copy of it in a definition
+  is a copy that drifts from the real one.
+
+#### Check the migration before you run it
+
+A migrated prompt is not correct because it validates: the schema proves the
+shape, not the meaning. Render it and read it as the model will:
+
+```bash
+10x-chat review prompts show house-security
+```
+
+Then walk the old prompt sentence by sentence and find each one in the
+rendered text:
+
+- every **requirement** of the old text is an `instruction` or an item of a
+  `checklist`, in the words that still mean it;
+- every **condition or exception** ("only when", "unless", "except") is still
+  attached to the requirement it limits;
+- every **prohibition** is in `boundaries.excludes`, and no prohibition is
+  left inside a step;
+- every **example** the model must follow is still there — an example that was
+  dropped is a requirement that was dropped;
+- the old answer schema, if it had one, is **not** in the definition: the
+  application's contract closes the prompt, and the copy would only disagree
+  with it.
+
+The rendered prompt ends with the contract of the application — the schema of
+the answer, the rules and the fencing of the untrusted data. That part is not
+yours to migrate and never was.
 
 The **verification** is not a stage you can configure. The application owns
 it: it decides what a confirmed, a rejected and an unverified finding mean, and
@@ -354,15 +547,25 @@ table above; every one of them passes the real validator.
 `~/.10x-chat/review/prompts/security.yaml`:
 
 ```yaml
-version: 1
+version: 2
 id: security
 stage: correctness
-instructions: |-
-  # Role: correctness
-
-  You are an independent reviewer of a change. Your role: correctness, regressions, security and edge cases.
-
-  Focus on security: authentication and authorization, secrets in the logs and in the responses, injection, unsafe deserialization, path traversal, SSRF, and the handling of untrusted input. Ignore everything that is not a security defect.
+role:
+  title: security
+  objective: >-
+    You are an independent reviewer of a change. Focus on security: authentication and authorization, secrets in the logs and in the responses, injection, unsafe deserialization, path traversal, SSRF, and the handling of untrusted input. Ignore everything that is not a security defect.
+workflow:
+  - instruction: Read the repository before you judge — inspect the current state of the code the change touches, before you propose a correction.
+    checklist:
+      - the callers and call sites of the change
+  - instruction: Report all the independently actionable defects of the change.
+  - instruction: The smallest complete correction of every finding — not a patch of the symptom, not a redesign.
+boundaries:
+  owns:
+    - correctness
+    - security
+  excludes:
+    - architectural redesign
 ```
 
 ### 2. A security profile
@@ -395,15 +598,25 @@ It runs one pass, verifies what it found and skips the advisory assessment.
 `~/.10x-chat/review/prompts/house-correctness.yaml`:
 
 ```yaml
-version: 1
+version: 2
 id: house-correctness
 stage: correctness
-instructions: |-
-  # Role: correctness
-
-  You are an independent reviewer of a change. Your role: correctness, regressions, security and edge cases.
-
-  Look for real defects: logic that is wrong, callers that break, data loss, security holes, missing error handling, unhandled boundary values, injection, authz, secrets, unsafe input and races.
+role:
+  title: Independent house correctness reviewer
+  objective: >-
+    You are an independent reviewer of a change. Your role: correctness, regressions, security and edge cases.
+workflow:
+  - instruction: Read the repository before you judge, and report all the independently actionable defects of the change.
+    checklist:
+      - logic that is wrong, callers that break, data loss
+      - security holes, missing error handling, unhandled boundary values
+      - injection, authz, secrets, unsafe input and races
+boundaries:
+  owns:
+    - correctness
+    - security
+  excludes:
+    - architectural redesign
 ```
 
 `~/.10x-chat/review/profiles/house-style.yaml`:
@@ -465,6 +678,7 @@ an approval of it.
 10x-chat review profiles list
 10x-chat review profiles show security-review
 10x-chat review profiles validate
+10x-chat review prompts validate
 10x-chat review prompts list
 10x-chat review prompts show security
 ```
@@ -478,6 +692,11 @@ an approval of it.
   **every** problem is reported: the file, the line of the YAML, the schema
   error and the reference that does not resolve. It asks no model, starts no
   browser and needs no repository.
+- `prompts validate` — the same check as `profiles validate`, for a reader who
+  is migrating a prompt: every problem of **every prompt** is reported in one
+  run, never the first one, and the copies of an older built-in definition that
+  are still in the home are named separately from the files you have to
+  rewrite.
 - `prompts list` / `prompts show <id>` — the prompts of the catalog and the
   exact instructions of one of them, with their path and their format version.
 
@@ -626,7 +845,8 @@ built-in definitions*.
 | `has the id "security", which the user layer claims — a repository may not replace a definition` | The id is **claimed** by a file of your home that could not be read, or that two files of your home declare. The repository may not take it over: a broken override of yours is not an invitation to the repository. |
 | `Invalid --profile value: security-review (… is not valid YAML …)` | The profile you asked for could not be read — the file and the problem are named. |
 | `Invalid --profile value: security-review (available: quick, standard, deep, critical, security-review)` | The id is not in the catalog. The available ids are listed. |
-| `carries the format version 2, which this version of the application does not read — the format version is 1` | The file declares a format this application does not know. The definition is refused, and the id it carries still shadows the lower layer. |
+| `carries the format version 3, which this version of the application does not read — the prompt format is 2.` | The file declares a prompt format this version of the application does not read — the prompt format is version 2. The definition is refused, and the id it carries still shadows the lower layer. A version 1 file carries the sentence that says what to write instead. |
+| `carries the format version 2, which this version of the application does not read — the profile format is 1.` | The file declares a profile format this version of the application does not read — the profile format is version 1. The definition is refused, and the id it carries still shadows the lower layer. |
 | `is not a regular file` | A `.yaml` or a `.yml` of a definition is a directory, a link or something else. Only the names that claim an id are read, and they are read strictly. |
 | `The reset of "correctness" was applied, but … is a directory` | A directory claims the id `correctness`. The reset never removes a tree: remove the directory yourself and run the reset again. |
 

@@ -29,8 +29,37 @@
  *   refuses a prompt for that stage, and the runtime refuses it too.
  */
 
+import type { z } from 'zod';
 import { fenceFor } from '../core/bundle.js';
+import {
+  PlanItemSchema,
+  RejectedIdeaSchema,
+  StrictDecisionSchema,
+  StrictFindingSchema,
+  StrictVerdictSchema,
+  toJsonSchema,
+} from './contracts/index.js';
+import {
+  ASSESSMENT_OUTPUT_SCHEMA,
+  REVIEWER_OUTPUT_SCHEMA,
+  VERIFICATION_OUTPUT_SCHEMA,
+} from './schemas.js';
 import type { IssueRequirements, ReviewContext } from './types.js';
+
+/**
+ * The version of a prompt definition this version reads.
+ *
+ * The prompt format is versioned on its own: a version 2 prompt is rendered
+ * before it is asked for, and a profile of the version 1 format runs it the
+ * same way it ran its own prompt.
+ */
+export const PROMPT_FORMAT_VERSION = 2;
+
+/** The shape of the id of a definition — a name, never a path. */
+export const PROMPT_ID_PATTERN = /^[a-z0-9][a-z0-9-]{0,63}$/;
+
+/** What an id of a definition may be — the message of the schema. */
+export const PROMPT_ID_RULE = 'an id is a name in lowercase letters, digits and dashes';
 
 /** The stages of a review that own a prompt. */
 export const REVIEW_STAGE_IDS = Object.freeze([
@@ -84,20 +113,55 @@ export function isConfigurableStage(stage: string): stage is ConfigurableReviewS
   return (CONFIGURABLE_REVIEW_STAGE_IDS as readonly string[]).includes(stage);
 }
 
-/** The schema of a finding — the same for every role. */
-const FINDING_SCHEMA = `{ "title": "a short title", "severity": "BLOCKING|MAJOR|MINOR|INFO", "category": "correctness|security|architecture|maintainability|tests|compatibility|scope|other", "file": "path/of/the/file.ts", "line": 42, "problem": "one or two sentences", "impact": "the concrete failure scenario — inputs or state -> wrong result", "evidence": ["the code, the trace or the reproduction"], "fix": "the minimal correction" }`;
+/**
+ * The answer of a reviewer — the findings and the decisions.
+ *
+ * Two schemas and one contract: the shell is the schema of the request, the
+ * `REVIEWER_OUTPUT_SCHEMA` of `schemas.ts`, and the shape of an entry is the
+ * strict schema of that entry, emitted from the same definition the parser
+ * judges it with.
+ *
+ * The request schema leaves the entries open on purpose — a malformed finding
+ * must cost that finding and not the whole answer — so the shape of an entry
+ * is stated beside it instead of being copied by hand: the model reads the
+ * contract of the entry, and the parser reads the same definition.
+ */
+const REVIEWER_ANSWER = `Answer with JSON only, without prose around it:\n${JSON.stringify(REVIEWER_OUTPUT_SCHEMA)}\n\nEvery entry of "findings" is an item of this shape, and every entry of "decisions" is an item of the shape that follows it:\n${JSON.stringify(toJsonSchema(StrictFindingSchema))}\n${JSON.stringify(toJsonSchema(StrictDecisionSchema))}`;
 
 /**
- * The schema of an implicit decision — the same for every role.
+ * The answer of the verification pass — the verdict of every finding.
  *
- * The kinds say what kind of attention a decision needs: a change of behavior
- * is observed, an intended decision is stated, an implicit decision was never
- * asked for, an assumption is not verified.
+ * The shell is the `VERIFICATION_OUTPUT_SCHEMA` of `schemas.ts`, and the
+ * shape of a verdict is the strict schema the parser judges every entry with.
  */
-const DECISION_SCHEMA = `{ "decision": "what was decided", "kind": "behavior_change|intended|implicit|assumption", "previous": "the previous behavior or the alternative that was available", "rationale": "the evidence and the rationale", "consequence": "what changes because of it", "risk": "the failure scenario or the unresolved risk", "needsHuman": false }`;
+const VERDICT_ANSWER = `Answer with JSON only, without prose around it:\n${JSON.stringify(VERIFICATION_OUTPUT_SCHEMA)}\n\nEvery entry of "verdicts" is an item of this shape:\n${JSON.stringify(toJsonSchema(StrictVerdictSchema))}`;
 
-/** The answer of a reviewer — the findings and the decisions. */
-const ANSWER_SCHEMA = `{ "findings": [ ${FINDING_SCHEMA} ], "decisions": [ ${DECISION_SCHEMA} ] }`;
+/**
+ * A schema of an entry, as the prompt states it: without the marker of a
+ * document.
+ *
+ * `$schema` identifies a document, and an entry is not one — it is a value
+ * inside the answer. The marker is dropped here and nowhere else: what the
+ * model reads is the same definition the parser judges the entry with, one
+ * document in and one value out.
+ */
+function entrySchema(schema: z.ZodType<unknown>): string {
+  const { $schema, ...rest } = toJsonSchema(schema);
+  return JSON.stringify(rest);
+}
+
+/**
+ * The answer of the advisory assessment — the remediation plan.
+ *
+ * The shell is the schema of the application, the `ASSESSMENT_OUTPUT_SCHEMA`
+ * of `schemas.ts`. Its lists are open in the schema — a plan item that misses
+ * a field must cost that item, not the advice next to it — so the shape of an
+ * entry is stated beside the rule that asks for it, emitted from the very
+ * schema the parser judges the entry with: a plan item from `PlanItemSchema`
+ * and an idea that was left out from `RejectedIdeaSchema`. There is no
+ * hand-written example of either to fall out of step with the parser.
+ */
+const ASSESSMENT_ANSWER = `Answer with JSON only, without prose around it:\n${JSON.stringify(ASSESSMENT_OUTPUT_SCHEMA)}\n\nEvery entry of "recommendations" is an item of this shape ("kind" chooses the branch of the oneOf):\n${entrySchema(PlanItemSchema)}\n\nEvery entry of "rejected" is an item of this shape:\n${entrySchema(RejectedIdeaSchema)}`;
 
 /**
  * The closing rule of every role.
@@ -178,15 +242,6 @@ You are an independent verifier of the candidate findings of a code review. You 
 
 For every finding, check the claim against the source excerpt, the callers and the tests that are given to you. A finding is confirmed only when the excerpt and the callers show the failure scenario. Reject a finding whose scenario the code cannot reach. When the material does not settle the question, answer unverified — an unverified answer is a good answer.`;
 
-/** The answer of the verification pass — the verdict of every finding. */
-const VERDICT_SCHEMA = `{ "verdicts": [ { "id": "f-00000000", "verdict": "confirmed|rejected|unverified", "evidence": "the lines that show it", "note": "why" } ] }`;
-
-/** The answer of the advisory assessment — the remediation plan. */
-const RECOMMENDATION_SCHEMA = `{ "recommendations": [ { "id": "a-short-slug", "title": "a short title", "rationale": "why it is worth considering", "evidence": ["path, symbol or finding id"], "benefit": "the expected benefit", "scope": "the suggested scope", "priority": "REQUIRED|RECOMMENDED|OPTIONAL", "kind": "fix|refactor|reuse|test|docs", "findingIds": ["the id of the finding the item fixes"], "existingSolution": "a maintained library or existing project capability, if applicable", "separateWork": true, "order": 1, "dependsOn": ["the id of the plan item that comes first"], "acceptanceCriteria": ["what says that the item is done"], "nonGoals": ["what the item deliberately does not do"] } ], "rejected": [ { "title": "the idea that was left out", "reason": "why it was not taken" } ] }`;
-
-/** The answer of a reviewer, as the prompt asks for it. */
-const REVIEWER_ANSWER = `Answer with JSON only, without prose around it:\n${ANSWER_SCHEMA}`;
-
 /**
  * The contract of every stage — the mandatory, application-owned instructions.
  *
@@ -211,17 +266,127 @@ export const APPLICATION_CONTRACT: Readonly<Record<ReviewStageId, readonly strin
     tests: Object.freeze([REVIEWER_ANSWER, ANSWER_RULE, DECISIONS_RULE, DATA_RULE]),
     verification: Object.freeze([
       VERIFICATION_PROMPT,
-      `Answer with JSON only, without prose around it:\n${VERDICT_SCHEMA}`,
+      VERDICT_ANSWER,
       'Answer for every finding that is given to you.',
       VERIFIER_RULE,
     ]),
     assessment: Object.freeze([
-      `Answer with JSON only, without prose around it:\n${RECOMMENDATION_SCHEMA}`,
-      'The priority of an item says how urgent the work is: REQUIRED is the fix of a confirmed finding, RECOMMENDED and OPTIONAL are improvements nobody is blocked by. The kind of an item says what kind of work it is: fix, refactor, reuse, test or docs. An optional improvement never becomes required work. Every item carries a stable id — a short slug in lower case and dashes, unique in the plan — and the dependencies of an item name those ids, never the titles: the title is the text a reader sees and two items may carry the same one. A required item names the finding it fixes in its findingIds — the ids of the confirmed findings of the review, and nothing else. An item that names no confirmed finding is demoted to a recommendation, and an item that names a finding the review does not have is refused.',
-      'If the change needs no work and no improvement is worth considering, return an empty array. The plan is advisory: it never changes the verdict of the review. Do not modify source code, install dependencies, or create issues.',
+      ASSESSMENT_ANSWER,
+      'The priority of an item says how urgent the work is: REQUIRED is the fix of a confirmed finding, RECOMMENDED and OPTIONAL are improvements nobody is blocked by. The kind of an item says what kind of work it is: fix, refactor, reuse, test or docs — every item carries a kind. An optional improvement never becomes required work. Every item carries a stable id — a slug of lowercase words and dashes, e.g. "guard-the-empty-input", unique in the plan; the answer is refused when the id holds a space or a capital letter — and the dependencies of an item name those ids, never the titles: the title is the text a reader sees and two items may carry the same one. Every item carries every one of its fields, including an empty nonGoals array: the schema requires them, and an item that leaves one out is a broken answer. Every item carries findingIds: the ids of the confirmed findings it fixes, or an empty array when the work is not grounded in a finding. A REQUIRED item must name at least one confirmed finding in findingIds. An item that names no confirmed finding is demoted to a recommendation, and an item that names a finding the review does not have is refused. When kind is reuse, existingSolution names the concrete maintained library or existing project capability the item adopts.',
+      'If the change needs no work and no improvement is worth considering, return an object with an empty "recommendations" array and an empty "rejected" array. The plan is advisory: it never changes the verdict of the review. Do not modify source code, install dependencies, or create issues.',
       DATA_RULE,
     ]),
   });
+
+/* ── the structured prompt of the version 2 format ───────────────────── */
+
+/**
+ * The shape of a prompt definition — one schema for the file and its model.
+ *
+ * The catalog validates a file against it, and the model of the prompt the
+ * renderer reads is its inferred type: a prompt that reaches the renderer has
+ * already passed the schema, so there is no second description of the same
+ * document that could fall out of step with the one the file was read by.
+ *
+ * The schema is built by a function and not at import: Zod is loaded by the
+ * catalog when it reads a definition, and the commands that never touch a
+ * review definition do not pay for it.
+ */
+export function promptDefinitionSchema(z: typeof import('zod').z) {
+  // A text that is only whitespace carries no instruction: it would be read as
+  // an empty stage. The text itself is never trimmed — the instructions of the
+  // application are byte for byte the ones that were packaged.
+  const text = (what: string) =>
+    z
+      .string()
+      .min(1)
+      .refine((value) => value.trim().length > 0, `${what} carry nothing but whitespace`);
+
+  return z.strictObject({
+    version: z.literal(PROMPT_FORMAT_VERSION),
+    id: z.string().regex(PROMPT_ID_PATTERN, PROMPT_ID_RULE),
+    stage: z.enum(REVIEW_STAGE_IDS),
+    role: z
+      .strictObject({
+        title: text('the title of the role'),
+        objective: text('the objective of the role'),
+      })
+      .strict(),
+    // A step carries no id: nothing addresses a step, and the renderer
+    // numbers the steps in the order of the file. The id was a name the YAML
+    // had to invent for a reader that never asked for it, and the validator
+    // could not promise the slug the guide described — an id with a space or a
+    // newline passed it, and the renderer then put that text into the heading
+    // of a step.
+    workflow: z
+      .array(
+        z
+          .strictObject({
+            instruction: text('the instruction of a step of the workflow'),
+            checklist: z.array(text('a checklist item')).optional(),
+          })
+          .strict(),
+      )
+      .min(1),
+    boundaries: z
+      .strictObject({
+        owns: z.array(text('a boundaries.owns item')),
+        excludes: z.array(text('a boundaries.excludes item')),
+      })
+      .strict(),
+  });
+}
+
+/**
+ * A structured prompt — the model the renderer reads, inferred from the schema.
+ *
+ * The inferred type is readonly, the way the depth of a configuration is
+ * frozen everywhere else of the pipeline: nothing downstream may rewrite the
+ * instructions a run was resolved with.
+ */
+type PromptDefinition = import('zod').infer<ReturnType<typeof promptDefinitionSchema>>;
+
+/** A step of the workflow of a structured prompt. */
+export type PromptWorkflowStep = Readonly<PromptDefinition['workflow'][number]>;
+
+/** The scope boundaries of a structured prompt. */
+export type PromptBoundaries = Readonly<PromptDefinition['boundaries']>;
+
+/** The structured prompt of the version 2 format. */
+export type StructuredPrompt = Readonly<PromptDefinition>;
+
+/**
+ * Render the structured prompt of a stage into the instructions of the stage.
+ *
+ * The rendering is deterministic and readable: a heading, the objective, the
+ * ordered workflow with its checklists, and the boundaries. The order of the
+ * steps is the order of the definition and their number is that order, the
+ * checklist of a step is nested under it, and no value is transformed beyond
+ * what the text needs — the configured values reach the model as the text they
+ * are, and the renderer adds the numbering and the two lists and nothing else.
+ */
+export function renderPrompt(prompt: StructuredPrompt): string {
+  const lines: string[] = [
+    `# ${prompt.role.title}`,
+    '',
+    prompt.role.objective,
+    '',
+    '## Workflow',
+    '',
+  ];
+  prompt.workflow.forEach((step, index) => {
+    // The number of a step is its place in the list: a step is addressed by
+    // its order, and a name of it would be a second address to keep in step.
+    lines.push(`${index + 1}. ${step.instruction}`);
+    for (const item of step.checklist ?? []) lines.push(`   - ${item}`);
+    lines.push('');
+  });
+  lines.push('## Boundaries', '', 'Owns:');
+  for (const own of prompt.boundaries.owns) lines.push(`- ${own}`);
+  lines.push('', 'Excludes:');
+  for (const exclude of prompt.boundaries.excludes) lines.push(`- ${exclude}`);
+  return lines.join('\n');
+}
 
 /** What a stage of the pipeline is given. */
 export interface StagePromptInput {

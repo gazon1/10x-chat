@@ -49,7 +49,10 @@ describe('the copy of the packaged definitions', () => {
     const out = buildRoot();
     const stale = path.join(out, 'pipeline', 'builtin', 'prompts', 'old-role.yaml');
     mkdirSync(path.dirname(stale), { recursive: true });
-    writeFileSync(stale, 'version: 1\nid: old-role\nstage: correctness\ninstructions: gone\n');
+    writeFileSync(
+      stale,
+      'version: 2\nid: old-role\nstage: correctness\nrole:\n  title: Old\n  objective: Gone.\nworkflow:\n  - instruction: Gone.\nboundaries:\n  owns: [gone]\n  excludes: []\n',
+    );
     execFileSync(process.execPath, [SCRIPT, out], { cwd: REPO_ROOT, stdio: 'ignore' });
     expect(existsSync(stale)).toBe(false);
     expect(existsSync(path.join(out, 'pipeline', 'builtin', 'prompts', 'correctness.yaml'))).toBe(

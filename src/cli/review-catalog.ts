@@ -118,6 +118,32 @@ function inspectionOrExit(projectConfig?: boolean): ReviewCatalogInspection {
 }
 
 /**
+ * Say which copies of a built-in definition an older format left behind.
+ *
+ * They are not a problem of the catalog — the packaged definition runs in
+ * their place — but the reader sees those files in the directory, and a file
+ * that is not the one that runs has to be named. The `reset` of that id
+ * replaces the one nobody edited, and a copy the user edited is theirs to
+ * migrate.
+ */
+function describeSuperseded(catalog: ReviewCatalog): string[] {
+  const copies = catalog.superseded ?? [];
+  if (copies.length === 0) return [];
+  const lines = [
+    `${copies.length === 1 ? '1 copy' : `${copies.length} copies`} of a built-in prompt definition ${copies.length === 1 ? 'carries' : 'carry'} a format this version does not read — the packaged ${copies.length === 1 ? 'definition runs' : 'definitions run'} in ${copies.length === 1 ? 'its' : 'their'} place:`,
+  ];
+  for (const copy of copies) {
+    lines.push(
+      `  ${copy.id} — ${copy.source} (format version ${copy.version}, this version reads ${copy.format})`,
+    );
+  }
+  lines.push(
+    'Run `10x-chat review prompts reset <id>` to bring a copy up to date. A copy you edited is kept: rewrite it as the current format (see docs/review-custom-pipelines.md).',
+  );
+  return lines;
+}
+
+/**
  * Say that the list above is not the whole catalog.
  *
  * A broken file of the user does not break a review of a profile that does not
@@ -257,6 +283,11 @@ export function createReviewProfilesCommand(): Command {
       console.log(
         `The catalog holds ${profiles.length} profile(s) and ${prompts.length} prompt(s) — ${profiles.filter((profile) => profile.builtin).length} and ${prompts.filter((prompt) => prompt.builtin).length} of them are built-in.`,
       );
+      // A copy of a built-in definition of an older format is not a problem:
+      // the packaged definition runs in its place, and `review init` brings the
+      // copy up to date when nobody edited it. It is still named — a reader who
+      // sees the file has to know which one runs.
+      for (const line of describeSuperseded(catalog)) console.log(line);
       if (errors.length === 0) {
         console.log('No problem found.');
         return;
@@ -305,6 +336,7 @@ export function createReviewPromptsCommand(): Command {
         ]);
       }
       console.log(table(rows).join('\n'));
+      for (const line of describeSuperseded(catalog)) console.log(line);
       for (const line of describeProjectLayer(catalog)) console.log(line);
       warnAbout(errors);
     });
@@ -330,6 +362,32 @@ export function createReviewPromptsCommand(): Command {
       console.log(`Format version: ${prompt.version}`);
       console.log('Instructions:');
       console.log(prompt.instructions);
+    });
+
+  prompts
+    .command('validate')
+    .description('Check every prompt and report every problem of the catalog')
+    .option(...PROJECT_CONFIG_OPTION)
+    .action((options: { projectConfig?: boolean }) => {
+      // The command of the migration: the profiles command checks the whole
+      // catalog, and a reader who is migrating a prompt asks about the
+      // prompts. The problems are collected and never thrown, so every file
+      // that has to be rewritten is named in one run — a reader who fixes one
+      // file at a time would run the command once per file.
+      const { catalog, errors } = inspectionOrExit(options.projectConfig === true);
+      const prompts = Object.values(catalog.prompts).filter(
+        (prompt): prompt is NonNullable<typeof prompt> => Boolean(prompt),
+      );
+      console.log(
+        `The catalog holds ${prompts.length} prompt(s) — ${prompts.filter((prompt) => prompt.builtin).length} of them are built-in.`,
+      );
+      for (const line of describeSuperseded(catalog)) console.log(line);
+      if (errors.length > 0) {
+        console.error(chalk.red(`${errors.length} problem(s) found:`));
+        for (const error of errors) console.error(chalk.red(`  - ${error.message}`));
+        process.exit(1);
+      }
+      console.log('No problem found.');
     });
 
   prompts
@@ -391,8 +449,13 @@ export function createReviewInitCommand(): Command {
         const result = materializeBuiltinDefinitions();
         for (const file of result.written) console.log(`Wrote ${file}`);
         console.log(
-          `Materialized ${result.written.length} definition(s); ${result.kept.length} were already there and were left alone.`,
+          `Materialized ${result.written.length} definition(s); ${result.kept.length} were already there and were left alone`,
         );
+        // The copies of a built-in definition of an older format are files that
+        // are there: the command never replaces a file it finds, and the
+        // packaged definition runs in their place. They are named, and the
+        // reset of the id is the way to bring one up to date.
+        for (const line of describeSuperseded(inspectionOrExit().catalog)) console.log(line);
       } catch (error) {
         console.error(
           chalk.red(`Error: ${error instanceof Error ? error.message : String(error)}`),

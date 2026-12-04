@@ -2,7 +2,6 @@ import { readFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { nodeProcessRunner, type ProcessRunner } from '../backend/process-runner.js';
-import { inspectReviewCatalog } from '../pipeline/catalog.js';
 import { inspectProjectSkills } from '../skills.js';
 
 /**
@@ -550,7 +549,7 @@ export async function runDoctor(options: DoctorOptions = {}): Promise<DoctorRepo
   // The catalog of the review definitions and the skills of the repository:
   // the configuration a review of this machine runs on. Both are read, and
   // neither asks a model anything.
-  checks.push(reviewCatalogCheck(options));
+  checks.push(await reviewCatalogCheck(options));
   checks.push(projectSkillsCheck(options));
 
   return { checks, ok: checks.every((check) => check.status === 'ok') };
@@ -570,9 +569,13 @@ export async function runDoctor(options: DoctorOptions = {}): Promise<DoctorRepo
  * that no review of this machine consults. `10x-chat review profiles validate
  * --project-config` is where they are named.
  */
-function reviewCatalogCheck(options: DoctorOptions): DoctorCheck {
+async function reviewCatalogCheck(options: DoctorOptions): Promise<DoctorCheck> {
   const title = 'The catalog of the review definitions is valid';
   try {
+    // The catalog is imported by the check itself: the doctor is a command of
+    // its own, and a command that only prints its version must not pay for
+    // the catalog of the review definitions.
+    const { inspectReviewCatalog } = await import('../pipeline/catalog.js');
     const { catalog, errors } = inspectReviewCatalog({
       ...(options.home ? { home: options.home } : {}),
       ...(options.cwd ? { cwd: options.cwd } : {}),

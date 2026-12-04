@@ -27,7 +27,7 @@ function writeDefinition(directory: string, name: string, content: string): stri
 
 /** A prompt of a layer. */
 function prompt(id: string, instructions: string): string {
-  return `version: 1\nid: ${id}\nstage: correctness\ninstructions: ${instructions}\n`;
+  return `version: 2\nid: ${id}\nstage: correctness\nrole:\n  title: A role\n  objective: An objective.\nworkflow:\n  - instruction: ${instructions}\nboundaries:\n  owns: [own]\n  excludes: [other]\n`;
 }
 
 /**
@@ -85,7 +85,7 @@ describe('the definitions of a repository', () => {
 
     const catalog = loadReviewCatalog({ home, cwd: worktree, includeProject: true });
     expect(catalog.prompts.security?.layer).toBe('project');
-    expect(catalog.prompts.security?.instructions).toBe('from the project.');
+    expect(catalog.prompts.security?.instructions).toContain('from the project.');
     // The addition carries the kind of the definition: a profile and a prompt
     // live in two namespaces, and a bare id cannot say which is which.
     expect(catalog.project?.added).toEqual([{ id: 'security', kind: 'prompts' }]);
@@ -137,7 +137,7 @@ describe('the definitions of a repository', () => {
     });
     // The built-in prompt stays the one that runs, and the refusal is named.
     expect(catalog.prompts.correctness?.layer).toBe('home');
-    expect(catalog.prompts.correctness?.instructions).toBe('from the home.');
+    expect(catalog.prompts.correctness?.instructions).toContain('from the home.');
     expect(errors.map((error) => error.message).join('\n')).toContain(
       'may not replace a definition',
     );
@@ -450,7 +450,7 @@ describe('the definitions of a repository', () => {
     const catalog = loadReviewCatalog({ home, cwd: scratchWorktree() });
     const correctness = catalog.prompts.correctness;
     expect(correctness?.layer).toBe('home');
-    expect(correctness?.instructions).toBe('from the home.');
+    expect(correctness?.instructions).toContain('from the home.');
     // The packaged default is still the default of a home that holds no copy.
     expect(
       loadReviewCatalog({ home: scratchHome(), cwd: scratchWorktree() }).prompts.correctness?.layer,
@@ -475,7 +475,7 @@ describe('the definitions of a repository', () => {
 
     const catalog = loadReviewCatalog({ home, cwd: nested, includeProject: true });
     expect(catalog.profiles['security-review']?.layer).toBe('project');
-    expect(catalog.prompts.security?.instructions).toBe('from the project.');
+    expect(catalog.prompts.security?.instructions).toContain('from the project.');
   });
 
   it('behaves as before outside of a repository', () => {
@@ -569,7 +569,7 @@ describe('the definitions of a repository', () => {
     );
 
     const catalog = loadReviewCatalog({ home, cwd: worktree, includeProject: true });
-    expect(catalog.prompts.security?.instructions).toBe('from the linked worktree.');
+    expect(catalog.prompts.security?.instructions).toContain('from the linked worktree.');
     expect(catalog.prompts.security?.source).toContain(worktree);
   });
 
@@ -611,7 +611,10 @@ describe('the definitions of a repository', () => {
     mkdirSync(directory, { recursive: true });
     writeFileSync(
       path.join(directory, 'binary.yaml'),
-      Buffer.concat([Buffer.from('version: 1\nid: binary\n'), Buffer.from([0xc3, 0x28])]),
+      Buffer.concat([
+        Buffer.from('version: 2\nid: binary\nrole:\n  title: '),
+        Buffer.from([0xc3, 0x28]),
+      ]),
     );
 
     const { errors } = inspectReviewCatalog({
@@ -629,7 +632,7 @@ describe('the definitions of a repository', () => {
     writeDefinition(
       directory,
       'large.yaml',
-      `version: 1\nid: large\nstage: correctness\ninstructions: ${'a'.repeat(300 * 1024)}\n`,
+      `version: 2\nid: large\nstage: correctness\nrole:\n  title: ${'a'.repeat(300 * 1024)}\n`,
     );
 
     const { errors } = inspectReviewCatalog({

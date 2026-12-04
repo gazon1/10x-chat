@@ -21,16 +21,18 @@ import {
   normalizeRepoPath,
   revisionEntry,
 } from './context.js';
+import { dedupeDecisions, dedupeFindings } from './findings.js';
+// The structured side of the review: a value a schema-driven request was
+// validated by, and the plan it carries. The tolerant parsers of a
+// hand-written answer are not reachable through this import.
 import {
-  dedupeDecisions,
-  dedupeFindings,
   groundRequirements,
-  parseImprovementRecommendationsFromValue,
-  parseReviewerDecisionsFromValue,
-  parseReviewerFindingsFromValue,
-  parseVerdictsFromValue,
+  parseStructuredAssessment,
+  parseStructuredDecisions,
+  parseStructuredFindings,
+  parseStructuredVerdicts,
   reconcilePlan,
-} from './findings.js';
+} from './parsing/structured.js';
 import { DEFAULT_REVIEW_PROFILE, gateOf, resolveCatalogProfile } from './profiles.js';
 import { composeStagePrompt, contextBlock, requirementsBlock } from './prompts.js';
 import { renderReviewReport, verdictOf } from './report.js';
@@ -236,12 +238,6 @@ function cancelledOutcome(requestId: string): BackendOutcome<BackendResponse> {
       submission: 'not_submitted',
     },
   };
-}
-
-function throwIfAborted(signal: AbortSignal | undefined): void {
-  if (!signal?.aborted) return;
-  const reason = (signal as AbortSignal & { reason?: unknown }).reason;
-  throw reason instanceof Error ? reason : new Error('Review run cancelled');
 }
 
 /**
@@ -927,7 +923,7 @@ async function verifyCandidates(options: {
     material.push(prepared.material);
   }
 
-  type ParsedVerdict = ReturnType<typeof parseVerdictsFromValue>['verdicts'][number];
+  type ParsedVerdict = ReturnType<typeof parseStructuredVerdicts>['verdicts'][number];
   const resolveFinding = (
     finding: Finding,
     verdict: ParsedVerdict | undefined,
@@ -1168,7 +1164,7 @@ async function verifyCandidates(options: {
       ),
     };
   }
-  const parsed = parseVerdictsFromValue(structured);
+  const parsed = parseStructuredVerdicts(structured);
   // Two verdicts for one finding that contradict each other settle nothing:
   // the order of the answer must not decide the state of a finding.
   const verdicts = new Map<string, (typeof parsed.verdicts)[number]>();
@@ -1445,8 +1441,8 @@ async function runReviewerStage(
   }
   // Structured output comes from the upstream schema-validated envelope.
   // Do not scrape JSON from free-form text for structured stages.
-  const parsed = parseReviewerFindingsFromValue(structured, role);
-  const parsedDecisions = parseReviewerDecisionsFromValue(structured, role);
+  const parsed = parseStructuredFindings(structured, role);
+  const parsedDecisions = parseStructuredDecisions(structured, role);
   const invalidEntries = [...parsed.invalid, ...parsedDecisions.invalid];
   const invalid = invalidEntries.length > 0 ? `, ${invalidEntries.length} invalid` : '';
   return {
@@ -2263,7 +2259,7 @@ async function assessImprovements(options: {
       detail: 'the assessment answered without the validated structured result',
     });
   }
-  const parsed = parseImprovementRecommendationsFromValue(structured);
+  const parsed = parseStructuredAssessment(structured);
   if (parsed.missing) {
     return timed({
       status: 'failed',
@@ -2272,10 +2268,14 @@ async function assessImprovements(options: {
     });
   }
   // A malformed entry is not a recommendation: the answer is read, and the
-  // invalid parts are named instead of being turned into advice.
+  // invalid parts are named instead of being turned into advice. The status
+  // says that the answer was only partly read — a "completed" assessment that
+  // silently dropped the items it could not read is a lie about the plan.
   const notes: string[] = [];
   if (parsed.invalid.length > 0) {
-    notes.push(`${parsed.invalid.length} invalid recommendation(s)`);
+    notes.push(
+      `${parsed.invalid.length} item(s) could not be read and are not in the plan: ${parsed.invalid.join('; ')}`,
+    );
   }
   // The required work of the plan is the fix of a confirmed finding: an item
   // that claims it and names none is demoted, and the demotion is named. An
@@ -2307,7 +2307,11 @@ async function assessImprovements(options: {
   }
   const detail = notes.length > 0 ? notes.join('; ') : undefined;
   return timed({
-    status: 'completed',
+    // An answer that lost items — to its own syntax, to the graph of its
+    // dependencies or to the grounding — is not a clean answer: the plan is
+    // still the advice that was read, and the status says that it is
+    // incomplete. Every loss is named in `detail`.
+    status: notes.length > 0 ? 'incomplete' : 'completed',
     recommendations: reconciled.items,
     ...(parsed.rejected && parsed.rejected.length > 0 ? { rejected: parsed.rejected } : {}),
     ...(detail ? { detail } : {}),

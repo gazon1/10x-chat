@@ -10,7 +10,10 @@
  *
  * - **nothing is overwritten by accident** — `init` never replaces a file that
  *   is already there, and `reset` only replaces the file of the id it was
- *   asked about.
+ *   asked about. An untouched copy of a built-in definition of an older
+ *   format is not replaced either: the packaged definition runs in its place
+ *   (the catalog reads it that way) and the user is told which files are
+ *   behind — `reset` is the way to bring one up to date.
  * - **nothing is written in place** — a definition is written beside its final
  *   name and moved onto it, so a reader never sees half a file. The file is
  *   private (`0600`) and its directory is private (`0700`) from the start.
@@ -166,6 +169,16 @@ export function publishDefinition(file: string, content: string, replace: boolea
  * The command is idempotent: a file that is already there is left alone, and
  * an edit is never overwritten by an initialization. The packaged definitions
  * stay the defaults — a home that holds no copy of them resolves to them.
+ *
+ * A file that is already there is kept whatever it is: an edit of the user, a
+ * copy of a built-in definition of an older format, a link. The command
+ * writes no file of its own over a file of somebody else, and it never
+ * follows a link — the file it names is not of the home and is not touched.
+ *
+ * The copies of an older format are named by the catalog, which reads the
+ * packaged definition in their place: a review runs, and the user is told
+ * which files are behind. Bringing one up to date is the `reset` of that id —
+ * a command the user asks for by name.
  */
 export function materializeBuiltinDefinitions(home: string = getAppDir()): MaterializeResult {
   const written: string[] = [];
@@ -177,11 +190,11 @@ export function materializeBuiltinDefinitions(home: string = getAppDir()): Mater
       const target = path.join(directory, path.basename(definition.file));
       // The file is published with a link: a file that appears between the
       // check and the write is kept, not overwritten.
-      if (!publishDefinition(target, definition.content, false)) {
-        kept.push(target);
+      if (publishDefinition(target, definition.content, false)) {
+        written.push(target);
         continue;
       }
-      written.push(target);
+      kept.push(target);
     }
   }
   return { written, kept };

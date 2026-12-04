@@ -775,14 +775,28 @@ part of the audit in the same way.
 ## The structured answers of the stages
 
 The reviewer, verification and assessment stages ask for a **structured
-answer**: the request carries a stage-specific JSON Schema
-([src/pipeline/schemas.ts](../src/pipeline/schemas.ts)), the CLI validates the
-answer of the model against it, and the pipeline reads the validated value.
+answer**. The contract of that answer is written once, in Zod
+([src/pipeline/contracts/](../src/pipeline/contracts/)): it emits the
+stage-specific JSON Schema the request carries, it validates the value at the
+trust boundary of the application, and it yields the TypeScript types of the
+parsed answer. The request, the parser and the types are the same definition,
+so they cannot describe different documents.
+
+[src/pipeline/schemas.ts](../src/pipeline/schemas.ts) is not a second copy of
+the contract: it writes the emitted JSON Schema to the stable file the request
+names and identifies it by its hash. The CLI validates the answer of the model
+against that file, and the pipeline reads the validated value.
 
 - The reviewer stage answers with the findings and the decisions, the
   verification stage with the verdicts and the assessment stage with the
-  recommendations. The schemas reuse the shapes of the domain types of the
-  pipeline ([src/pipeline/types.ts](../src/pipeline/types.ts)).
+  recommendations. The words of those answers — a severity, a category, a
+  verification, a kind of decision and a kind of work — are declared once in
+  the same module, and the model of the pipeline
+  ([src/pipeline/types.ts](../src/pipeline/types.ts)) names them rather than
+  repeating them.
+- A plan item is judged on its own: an item that does not pass the contract is
+  left out and named, and the assessment says that it is `incomplete` instead
+  of reporting a clean plan that lost an item.
 - A stage that asks for a schema **never** extracts JSON from free-form text:
   there is no fence-stripping, no repair of malformed JSON and no second
   extraction pipeline. A backend that answers a schema-requesting stage
@@ -797,6 +811,27 @@ answer of the model against it, and the pipeline reads the validated value.
   a string of one character — and the schema asked the model for a value that
   its own parser then refused. The pattern closes that gap upstream: the CLI
   rejects the answer before it reaches the parser.
+### The envelope and the entries
+
+The schema of a stage is the **envelope**: the shape of the answer, and
+nothing else. Its entries are open — `findings` is a list of anything — and
+that is deliberate: the CLI validates the answer against the envelope, and an
+envelope that bound every entry to the whole strict schema would let it
+reject the entire answer for one malformed finding, so the partial reading
+the pipeline implements would never run.
+
+The **entries** are read by the parser, one by one, with the strict schemas of
+the same module (`StrictFindingSchema`, `StrictDecisionSchema`,
+`StrictVerdictSchema`). The envelope guarantees the shape of the answer; the
+parser guarantees the correctness of an entry. An entry the envelope admits
+may be an entry the parser refuses — a severity nobody knows, a finding
+without evidence — and the pipeline names that entry and keeps the rest of the
+answer.
+
+The two levels are one definition, but they are not the same contract, and
+the upstream validation does not judge `StrictFindingSchema`: it judges the
+envelope.
+
 - A backend that cannot answer with a validated structured result cannot
   serve a review at all: the pipeline refuses it **before** the context is
   collected and before the first request is issued, and the message names the

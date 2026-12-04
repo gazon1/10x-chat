@@ -20,10 +20,17 @@ prompts:
   correctness: security
 `;
 
-const USER_PROMPT = `version: 1
+const USER_PROMPT = `version: 2
 id: security
 stage: correctness
-instructions: Look for security defects.
+role:
+  title: Security reviewer
+  objective: Look for security defects.
+workflow:
+  - instruction: Look for security defects.
+boundaries:
+  owns: [security]
+  excludes: [redesign]
 `;
 
 /**
@@ -126,7 +133,7 @@ describe('the catalog commands of the review', () => {
 
     const prompts = await run(['prompts', 'list']);
     expect(prompts.code).toBe(0);
-    expect(prompts.output).toMatch(/security\s+user\s+1\s+correctness/);
+    expect(prompts.output).toMatch(/security\s+user\s+2\s+correctness/);
     expect(prompts.output).toContain(path.join(home, 'review', 'prompts', 'security.yaml'));
   });
 
@@ -137,7 +144,9 @@ describe('the catalog commands of the review', () => {
 
     const prompt = await run(['prompts', 'show', 'correctness']);
     expect(prompt.code).toBe(0);
-    expect(prompt.output).toContain('Format version: 1');
+    // The packaged prompt of the stage is of the structured format version 2;
+    // the profile of the application is of the version 1 format.
+    expect(prompt.output).toContain('Format version: 2');
   });
 
   it('refuses a definition of a format version it does not read, and names the version', async () => {
@@ -151,6 +160,40 @@ describe('the catalog commands of the review', () => {
     expect(code).toBe(1);
     expect(output).toContain('future.yaml');
     expect(output).toContain('format version 99');
+    // A version nobody knows is not the migration case: the refusal says the
+    // format and nothing more, because there is nothing to migrate to.
+    expect(output).not.toContain('rewrite the file as version 2');
+  });
+
+  it('names the migration of a version 1 prompt, and never guesses it', async () => {
+    // The version 1 format is gone. A file of it is refused with what to
+    // write instead: the reader is left with a task, not with a puzzle.
+    await writeDefinition(
+      'prompts',
+      'house.yaml',
+      [
+        'version: 1',
+        'id: house',
+        'stage: correctness',
+        'instructions: |-',
+        '  # Independent house reviewer',
+        '',
+        '  Look for the house style.',
+        '',
+      ].join('\n'),
+    );
+
+    const { output, code } = await run(['profiles', 'validate']);
+    expect(code).toBe(1);
+    expect(output).toContain('house.yaml');
+    expect(output).toContain('format version 1');
+    expect(output).toContain('rewrite the file as version 2');
+    expect(output).toContain('role, the workflow and the boundaries');
+    expect(output).toContain('docs/review-custom-pipelines.md');
+    // The file is not rewritten behind the back of its author.
+    expect(await readFile(path.join(home, 'review', 'prompts', 'house.yaml'), 'utf-8')).toContain(
+      'version: 1',
+    );
   });
 
   it('names the profiles it knows when it is asked for one that does not exist', async () => {
@@ -262,7 +305,7 @@ describe('the catalog commands of the review', () => {
     await mkdir(directory, { recursive: true });
     await writeFile(
       path.join(directory, 'security.yaml'),
-      'version: 1\nid: security\nstage: correctness\ninstructions: From the repository.\n',
+      'version: 2\nid: security\nstage: correctness\nrole:\n  title: Repository role\n  objective: From the repository.\nworkflow:\n  - instruction: From the repository.\nboundaries:\n  owns: [own]\n  excludes: [other]\n',
       'utf-8',
     );
 
@@ -301,6 +344,32 @@ describe('the lifecycle of the editable definitions', () => {
     expect(prompt).toContain('id: correctness');
     const profile = await readFile(path.join(home, 'review', 'profiles', 'standard.yaml'), 'utf-8');
     expect(profile).toContain('id: standard');
+  });
+
+  it('names the copies of an older format and points at the reset', async () => {
+    // A home that holds the copies of a release: `init` keeps every file it
+    // finds, the packaged definition runs in the place of the copies, and the
+    // user is told which files are behind and how to bring one up to date.
+    const v1 = await readFile(
+      path.join(
+        import.meta.dirname,
+        'fixtures',
+        'released-prompts',
+        'v1-first',
+        'correctness.yaml',
+      ),
+      'utf-8',
+    );
+    await writeDefinition('prompts', 'correctness.yaml', v1);
+
+    const { output, code } = await run(['init']);
+    expect(code).toBe(0);
+    expect(output).toContain('correctness');
+    expect(output).toContain('review prompts reset');
+    // The copy is kept: the file of the home is never replaced by the command.
+    expect(await readFile(path.join(home, 'review', 'prompts', 'correctness.yaml'), 'utf-8')).toBe(
+      v1,
+    );
   });
 
   it('never overwrites an edit when it is initialized again', async () => {

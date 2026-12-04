@@ -75,13 +75,16 @@ describe('the editable copies of the packaged definitions', () => {
     materializeBuiltinDefinitions(home);
 
     const edited = fileOf(home, 'prompts', 'correctness');
-    writeFileSync(edited, 'version: 1\nid: correctness\nstage: correctness\ninstructions: mine.\n');
+    writeFileSync(
+      edited,
+      'version: 2\nid: correctness\nstage: correctness\nrole:\n  title: Mine\n  objective: Mine.\nworkflow:\n  - instruction: Mine.\nboundaries:\n  owns: [mine]\n  excludes: []\n',
+    );
     chmodSync(edited, 0o600);
 
     const second = materializeBuiltinDefinitions(home);
     expect(second.written).toHaveLength(0);
     expect(second.kept.length).toBeGreaterThan(0);
-    expect(readFileSync(edited, 'utf-8')).toContain('instructions: mine.');
+    expect(readFileSync(edited, 'utf-8')).toContain('objective: Mine.');
   });
 
   it('never replaces a file that another writer took in the meantime', () => {
@@ -118,7 +121,10 @@ describe('the editable copies of the packaged definitions', () => {
     // A second file of the same id — the extension does not make it another
     // id, and the reset leaves the home with exactly one file of it.
     const sibling = path.join(home, 'review', 'prompts', 'correctness.yml');
-    writeFileSync(sibling, 'version: 1\nid: correctness\nstage: correctness\ninstructions: x\n');
+    writeFileSync(
+      sibling,
+      'version: 2\nid: correctness\nstage: correctness\nrole:\n  title: X\n  objective: X.\nworkflow:\n  - instruction: X.\nboundaries:\n  owns: [x]\n  excludes: []\n',
+    );
 
     resetBuiltinDefinition('prompts', 'correctness', home);
     expect(

@@ -98,9 +98,9 @@ function answerWith(): string {
 /** A backend that answers every reviewer. */
 function backend() {
   return createFakeBackend([
-    { prompt: '# Role: correctness', answer: answerWith() },
-    { prompt: '# Role: architecture', answer: answerWith() },
-    { prompt: '# Role: tests', answer: answerWith() },
+    { prompt: '# Independent correctness reviewer', answer: answerWith() },
+    { prompt: '# Independent architecture reviewer', answer: answerWith() },
+    { prompt: '# Independent tests reviewer', answer: answerWith() },
   ]);
 }
 

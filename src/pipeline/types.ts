@@ -6,29 +6,32 @@
  */
 
 import type { BackendFailureKind, BackendSubmission } from '../backend/contract.js';
+import type {
+  DecisionKind,
+  FindingCategory,
+  FindingSeverity,
+  FindingVerification,
+  ImprovementKind,
+  ImprovementPriority,
+} from './contracts/index.js';
 import type { StructuredStage } from './schemas.js';
 
-/** The severities of the report format of the repository. */
-export type FindingSeverity = 'BLOCKING' | 'MAJOR' | 'MINOR' | 'INFO';
-
 /**
- * The state of a finding.
+ * The words of the contract — the kinds the pipeline and the schemas share.
  *
- * A finding is `unverified` until a verification pass has checked it against
- * the source: a model that produced valid JSON has not proven anything.
+ * They are declared once, beside the Zod schema that emits the JSON Schema of
+ * the answer and validates it. A severity, a category, a verification, a kind
+ * of decision and a kind of work that a type of this model names are the words
+ * of the contract, so a type cannot promise a value the schema refuses.
  */
-export type FindingVerification = 'unverified' | 'confirmed' | 'rejected';
-
-/** The categories a finding can carry. */
-export type FindingCategory =
-  | 'correctness'
-  | 'security'
-  | 'architecture'
-  | 'maintainability'
-  | 'tests'
-  | 'compatibility'
-  | 'scope'
-  | 'other';
+export type {
+  DecisionKind,
+  FindingCategory,
+  FindingSeverity,
+  FindingVerification,
+  ImprovementKind,
+  ImprovementPriority,
+} from './contracts/index.js';
 
 /**
  * The reviewer roles of the pipeline — the perspectives of the review.
@@ -40,15 +43,6 @@ export const REVIEW_ROLES = Object.freeze(['correctness', 'architecture', 'tests
 
 /** The reviewer roles of the pipeline. */
 export type ReviewRole = (typeof REVIEW_ROLES)[number];
-
-/**
- * The kinds of an implicit decision.
- *
- * A decision is not a defect: it is what the implementation chose where the
- * requirements said nothing. The kind says how much attention it needs — a
- * change of behavior is observed, an assumption is not.
- */
-export type DecisionKind = 'behavior_change' | 'intended' | 'implicit' | 'assumption';
 
 /**
  * An implicit decision of a change — what the implementation chose on its own.
@@ -401,24 +395,40 @@ export interface ReviewProfileCoverage {
 }
 
 /**
- * The priority of a plan item of the remediation plan.
+ * A plan item of the remediation plan — a fix or an improvement.
  *
- * `REQUIRED` is the fix of a confirmed finding — the work the change cannot
- * ship without. `RECOMMENDED` and `OPTIONAL` are improvements nobody is
- * blocked by: an optional improvement never becomes required work.
- */
-export type ImprovementPriority = 'REQUIRED' | 'RECOMMENDED' | 'OPTIONAL';
-
-/**
- * What a plan item of the remediation plan is — the kind of the work.
+ * The item is the answer of the assessment stage, and its fields are the ones
+ * the contract of that answer requires: an item without a kind, without the
+ * findings it fixes, without its acceptance criteria or without its non-goals
+ * is an answer the contract refuses, so the model of the pipeline cannot say
+ * that such an item may exist.
  *
- * It is not a priority: a fix, a refactoring, the adoption of an existing
- * solution, a test and a documentation are kinds of work, and the priority
- * of the item says how urgent it is.
+ * The kind of the work is not the priority of it. `REQUIRED` is the fix of a
+ * confirmed finding; `RECOMMENDED` and `OPTIONAL` are improvements nobody is
+ * blocked by, and an optional improvement never becomes required work.
+ *
+ * **Breaking, for a consumer of the package.** `kind`, `findingIds`,
+ * `acceptanceCriteria` and `nonGoals` were optional and are required, and
+ * `order` was removed — the position of an item is the order of the plan, not
+ * a field of the item. A `ReviewRun` built by a consumer with the previous
+ * shape does not compile until those fields are supplied. The change is the
+ * contract the assessment of the model is held to, so the type says what that
+ * contract says; a consumer that only reads a run it did not build is not
+ * affected.
+ *
+ * **This is the model of the application, not the answer of the model.** The
+ * answer is `PlanItemSchema` in `contracts/assessment.ts`, and the two are not
+ * the same document: the schema is what a request asks for and what its parser
+ * validates, and this interface is what the rest of the pipeline reads. They
+ * agree today, and that is why they are not merged — the transport contract
+ * may tighten (a new field of the request, a stricter rule) without a
+ * consumer of a run seeing it, and this model may carry what the answer never
+ * does (the identifiers `findingId` and `decisionId` derive, `reportedBy`, the
+ * verification state). The seam between them is `toPlanItem()` in
+ * `findings.ts`: a field this model carries and the schema does not is added
+ * there, and a field the schema carries and this model does not is dropped
+ * there, in one place that a reader can find.
  */
-export type ImprovementKind = 'fix' | 'refactor' | 'reuse' | 'test' | 'docs';
-
-/** A plan item of the remediation plan — a fix or an improvement. */
 export interface ReviewImprovement {
   /**
    * The stable machine id of the item — the key the dependencies name.
@@ -444,23 +454,22 @@ export interface ReviewImprovement {
   /** Whether it should be a separate Issue/PR. */
   separateWork: boolean;
   /** The kind of the work of the item — a fix, a refactoring, a reuse, a test, a documentation. */
-  kind?: ImprovementKind;
+  kind: ImprovementKind;
   /**
    * The ids of the findings the item fixes.
    *
    * The link is explicit: a required item is the fix of a confirmed finding,
    * and the ids say which one. A substring of the title is not a link — the
-   * title is a text, and the same id may appear in it by accident.
+   * title is a text, and the same id may appear in it by accident. An empty
+   * array means the item is not grounded in a finding.
    */
-  findingIds?: string[];
-  /** The position of the item in the dependency-ordered plan. */
-  order?: number;
+  findingIds: string[];
   /** The ids of the plan items that come before this one. */
   dependsOn?: string[];
   /** What says that the item is done. */
-  acceptanceCriteria?: string[];
+  acceptanceCriteria: string[];
   /** What the item deliberately does not do. */
-  nonGoals?: string[];
+  nonGoals: string[];
 }
 
 /** An idea that was considered and left out of the plan. */
@@ -473,8 +482,20 @@ export interface RejectedIdea {
 
 /** The advisory post-review assessment — separate from findings and steps. */
 export interface ReviewImprovements {
-  /** The outcome of the assessment. */
-  status: 'completed' | 'unavailable' | 'failed';
+  /**
+   * The outcome of the assessment.
+   *
+   * `completed` is a plan that was read whole. `incomplete` is a plan that was
+   * read in part: its items were judged one by one, the ones that could not be
+   * read are left out, and `detail` names them. It is not a failure — the
+   * advice that was read is still advice — and it never gates the verdict.
+   *
+   * A consumer that switches over the three previous states exhaustively does
+   * not compile until the third one is handled: that is the point of the added
+   * state, and it is named here so the break is found at the build, not at run
+   * time.
+   */
+  status: 'completed' | 'incomplete' | 'unavailable' | 'failed';
   /** The recommendations — empty when there are none. */
   recommendations: ReviewImprovement[];
   /** The ideas that were considered and left out of the plan. */

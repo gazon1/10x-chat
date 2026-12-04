@@ -1561,3 +1561,27 @@ The state of the change at this head:
 | build | pass |
 | CI on the head | **SUCCESS** |
 | the unit suite without the installed CLI | 56 files, 1288 tests, pass |
+
+## 35. The migration of the built-in prompts is gone
+
+The second architectural review of the structured prompt (pull request #152,
+head `b985938`) found two **MAJOR** in the lifecycle of the editable
+definitions of a review: the automatic upgrade of a copy of an older release
+followed a symbolic link and could delete it, and its replacement of a file
+was a compare-and-swap of its own that a concurrent write could lose. Both are
+closed by the same change — **`review init` replaces nothing**.
+
+| Item | State | Notes |
+|---|---|---|
+| The upgrade of a copy of a release could follow a symbolic link and delete it (MAJOR) | **verified (unit)** | the automatic replacement is gone: `init` writes what is missing and keeps every file it finds, a link among them. The link stays a link and the file it names is byte for byte untouched; the catalog refuses a link as a definition, so the packaged definition runs and a review works (`tests/review-upgrade.test.ts`) |
+| The replacement of a file could lose the write of another process (MAJOR) | **verified (unit)** | there is no replacement any more — no hard link, no unlink, no swap of the name — so there is no window in which a write can be lost. Bringing a copy up to date is the `reset` of its id, a command the user names (`tests/review-upgrade.test.ts`) |
+| The copies of a release that nobody edited still work | **verified (unit)** | the catalog recognises them by the bytes a release shipped, the packaged definition runs in their place, and `review init` names them (`tests/review-catalog-cli.test.ts`) |
+| The schema of the request was judged by a hand-written validator | **verified (unit)** | the judge is Ajv (draft 2020-12), a devDependency and no runtime dependency. The tests of the partial reading are kept: an answer with one broken finding passes the envelope and is refused entry by entry (`tests/wire-schema.test.ts`) |
+| The envelope and the entry were described as one contract | **documented** | the envelope is the shape of the answer and the strict schema judges an entry; the upstream validation does not judge `StrictFindingSchema`. `docs/review-pipeline.md` and the header of `src/pipeline/contracts/index.ts` say so |
+
+The check set: typecheck, lint (0 errors), knip, test (69 files / **1477 tests**),
+e2e (34 CLI scenarios, 10 live scenarios skipped) and build — all pass.
+
+**Not covered:** the compatibility of the emitted JSON Schema with the installed
+`chatgpt-use` is not checked here — it needs the CLI itself, and the live
+scenarios of the e2e suite are the opt-in place for it.

@@ -63,7 +63,7 @@ describe('the snapshot of the configuration of a run', () => {
     mkdirSync(directory, { recursive: true });
     writeFileSync(
       path.join(directory, 'security.yaml'),
-      'version: 1\nid: security\nstage: correctness\ninstructions: From the repository.\n',
+      'version: 2\nid: security\nstage: correctness\nrole:\n  title: Repository role\n  objective: From the repository.\nworkflow:\n  - instruction: From the repository.\nboundaries:\n  owns: [own]\n  excludes: [other]\n',
     );
 
     const catalog = loadReviewCatalog({ home, cwd: worktree, includeProject: true });

@@ -192,9 +192,18 @@ function requirementsOf(overrides: Partial<IssueRequirements> = {}): IssueRequir
 /** A backend that answers with no finding at all. */
 function quietBackend() {
   return createFakeBackend([
-    { prompt: '# Role: correctness', answer: JSON.stringify({ findings: [], decisions: [] }) },
-    { prompt: '# Role: architecture', answer: JSON.stringify({ findings: [], decisions: [] }) },
-    { prompt: '# Role: tests', answer: JSON.stringify({ findings: [], decisions: [] }) },
+    {
+      prompt: '# Independent correctness reviewer',
+      answer: JSON.stringify({ findings: [], decisions: [] }),
+    },
+    {
+      prompt: '# Independent architecture reviewer',
+      answer: JSON.stringify({ findings: [], decisions: [] }),
+    },
+    {
+      prompt: '# Independent tests reviewer',
+      answer: JSON.stringify({ findings: [], decisions: [] }),
+    },
   ]);
 }
 
@@ -252,11 +261,17 @@ describe('the requirements of a review', () => {
     // asks for changes.
     const backend = createFakeBackend([
       {
-        prompt: '# Role: correctness',
+        prompt: '# Independent correctness reviewer',
         answer: JSON.stringify({ findings: [FINDING], decisions: [] }),
       },
-      { prompt: '# Role: architecture', answer: JSON.stringify({ findings: [], decisions: [] }) },
-      { prompt: '# Role: tests', answer: JSON.stringify({ findings: [], decisions: [] }) },
+      {
+        prompt: '# Independent architecture reviewer',
+        answer: JSON.stringify({ findings: [], decisions: [] }),
+      },
+      {
+        prompt: '# Independent tests reviewer',
+        answer: JSON.stringify({ findings: [], decisions: [] }),
+      },
       {
         prompt: '# Verification',
         answer: JSON.stringify({
@@ -454,11 +469,17 @@ describe('the requirements of a review', () => {
     const prompts: string[] = [];
     const backend = createFakeBackend([
       {
-        prompt: '# Role: correctness',
+        prompt: '# Independent correctness reviewer',
         answer: JSON.stringify({ findings: [FINDING], decisions: [] }),
       },
-      { prompt: '# Role: architecture', answer: JSON.stringify({ findings: [], decisions: [] }) },
-      { prompt: '# Role: tests', answer: JSON.stringify({ findings: [], decisions: [] }) },
+      {
+        prompt: '# Independent architecture reviewer',
+        answer: JSON.stringify({ findings: [], decisions: [] }),
+      },
+      {
+        prompt: '# Independent tests reviewer',
+        answer: JSON.stringify({ findings: [], decisions: [] }),
+      },
       {
         prompt: '# Verification',
         answer: JSON.stringify({
@@ -586,9 +607,15 @@ describe('the requirements of a review', () => {
   it('does not advance the baseline when the review is incomplete', async () => {
     await fakeGh({});
     const backend = createFakeBackend([
-      { prompt: '# Role: correctness', answer: JSON.stringify({ findings: [], decisions: [] }) },
-      { prompt: '# Role: architecture', failure: 'unavailable' },
-      { prompt: '# Role: tests', answer: JSON.stringify({ findings: [], decisions: [] }) },
+      {
+        prompt: '# Independent correctness reviewer',
+        answer: JSON.stringify({ findings: [], decisions: [] }),
+      },
+      { prompt: '# Independent architecture reviewer', failure: 'unavailable' },
+      {
+        prompt: '# Independent tests reviewer',
+        answer: JSON.stringify({ findings: [], decisions: [] }),
+      },
     ]);
     const run = await runReviewPipeline({
       backend,
@@ -1105,11 +1132,17 @@ describe('the requirements of a review', () => {
     const major = { ...FINDING, severity: 'MAJOR' };
     const backend = createFakeBackend([
       {
-        prompt: '# Role: correctness',
+        prompt: '# Independent correctness reviewer',
         answer: JSON.stringify({ findings: [major], decisions: [] }),
       },
-      { prompt: '# Role: architecture', answer: JSON.stringify({ findings: [], decisions: [] }) },
-      { prompt: '# Role: tests', answer: JSON.stringify({ findings: [], decisions: [] }) },
+      {
+        prompt: '# Independent architecture reviewer',
+        answer: JSON.stringify({ findings: [], decisions: [] }),
+      },
+      {
+        prompt: '# Independent tests reviewer',
+        answer: JSON.stringify({ findings: [], decisions: [] }),
+      },
       {
         prompt: '# Verification',
         answer: JSON.stringify({
