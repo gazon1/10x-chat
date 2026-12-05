@@ -164,11 +164,22 @@ jobs:
           echo "--- the program that answers the probe of the image"
           dpkg -S /usr/bin/test 2>/dev/null || true
           cd /tmp
-          apt-get download coreutils
           rm -rf /tmp/gnu-coreutils
           mkdir -p /tmp/gnu-coreutils
-          dpkg-deb -x /tmp/coreutils_*.deb /tmp/gnu-coreutils
-          sudo install -m 0755 /tmp/gnu-coreutils/usr/bin/test /usr/local/bin/test
+          # The GNU coreutils of the archive ship their programs under the
+          # `gnu` prefix (`gnutest`); the unprefixed `test` of the image is
+          # the Rust one. The package is DOWNLOADED, not installed: the image
+          # keeps the Rust `test` for everything else, and only the probe of
+          # the launcher sees the GNU one.
+          if [ ! -x /usr/bin/gnutest ]; then
+            apt-get download gnu-coreutils
+            dpkg-deb -x /tmp/gnu-coreutils_*.deb /tmp/gnu-coreutils
+          fi
+          gnu_test=/tmp/gnu-coreutils/usr/bin/gnutest
+          if [ ! -x "$gnu_test" ]; then
+            gnu_test=/usr/bin/gnutest
+          fi
+          sudo install -m 0755 "$gnu_test" /usr/local/bin/test
           echo "--- the program that answers the probe now"
           dpkg -S /usr/local/bin/test 2>/dev/null || true
           echo "--- the probe of the image, against the tree"

@@ -1720,7 +1720,9 @@ machine) and build — all pass.
   heavy pool, although the modes and the ACLs say so. The job now prints **the
   facts of the machine** (the group, the uid of the account, the group set the
   kernel gives it, the ACL, the modes and the probes of the kernel) before the
-  verdict of the launcher, so the failure can be read against them.
+  verdict of the launcher, so the failure can be read against them. **The cause was
+  found in round 6**: the verdict of the launcher depends on the implementation of
+  `test` the image answers with — see [§38](#38-round-6--the-sixth-review-of-the-account-of-the-agent).
 
 ## 38. Round 6 — the sixth review of the account of the agent
 
@@ -1748,18 +1750,29 @@ build — all pass.
 
 **Not covered:**
 
-- The **session API** is not exercised on this machine: the launcher installed here is
-  an agent-isolation without the verb, so the e2e measured the limit of the group kill
-  (the descendant that called `setsid()` outlived the stop) instead of the scope. The
-  behaviour of the scope is covered by the unit tests (the id of the session is taken
-  from the line of the launcher, the stop of the scope, the state after the stop, the
-  `unknown` that is never a cleanup, the forged line of a program) and by the CI job,
-  which asks the verb of the launcher before it runs the scenarios.
-- The two invariants of the launcher that fail in the **CI job** `agent-account` are an
-  upstream matter (round 5): the launcher's own `check` reports that the account
-  cannot write or traverse the worktree, although the modes and the ACLs say so. The
-  job prints the facts of the machine before the verdict, and the pinned commit is the
-  one this round checks.
+- The **session API** is not exercised on **this** machine: the launcher installed here
+  is an agent-isolation without the verb, so the e2e measured the limit of the group
+  kill (the descendant that called `setsid()` outlived the stop) instead of the scope.
+  The behaviour of the scope is covered by the unit tests (the id of the session is
+  taken from the line of the launcher, the stop of the scope, the state after the stop,
+  the `unknown` that is never a cleanup, the forged line of a program) and by the **CI
+  job**: it installs the audited commit that carries the verb, so there the scenario
+  `stops the whole tree of the run` asserts the state after the stop (`stopped`) and
+  that the descendant which left the group is gone with the scope.
+- The **verdict of the launcher** depends on the implementation of `test` — an upstream
+  matter (round 5) that this round located. The launcher asks the kernel about a grant
+  with `test -w`, and the image of the runner answers with the Rust coreutils
+  (`coreutils-from-uutils`): its `test` weighs the **mode bits** of the path against
+  the caller and never looks at the POSIX ACLs, so it says "no" for a grant the kernel
+  really grants. The facts of the machine said so in the job: the kernel answered
+  `w_ok true` to python's `os.access`, `touch` and `mkdir` under the account succeeded,
+  and the builtin `test` of `dash` said yes. The job now puts the **GNU** `test` — the
+  reference implementation of that probe, which asks the kernel (`faccessat` with
+  `AT_EACCESS`, so an ACL counts) — into `/usr/local/bin`, the first directory of the
+  PATH of the probe, and the verdict is asked against it. The launcher itself is
+  unchanged, and the defect stays upstream: a verdict that depends on a program of the
+  PATH is a verdict about the image of the runner, not about the isolation. The launcher
+  has to ask the kernel itself (`os.access`), not a program it inherits.
 - The `leftBehind` change and the scope of the session are covered by the unit tests
   of the seam and of the adapter, but **not** against a real `chatgpt-use`: the backend
   passes `keepGroup: true`, and no CLI of the backend ran here.

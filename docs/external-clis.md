@@ -127,6 +127,18 @@ cleanup. Whether the launcher answers the API is **measured** (`sessionApi` in t
 probe and in the doctor), never assumed: without it the group of the processes is the
 only handle there is, and the limit is named and measured by the e2e.
 
+The **probe of the launcher** asks the kernel about a grant with `test -w`, and the
+image of the CI runner answers with the Rust coreutils (`coreutils-from-uutils`):
+its `test` weighs the **mode bits** of the path against the caller and never looks
+at the POSIX ACLs, so it says "no" for a grant the kernel really grants. The GNU
+`test` is the reference of that probe — it asks the kernel (`faccessat` with
+`AT_EACCESS`, so an ACL counts) — and the job installs it into `/usr/local/bin`,
+the first directory of the PATH of the probe. The package is **downloaded, not
+installed**: the image keeps the Rust `test` for everything else, and only the
+probe of the launcher sees the GNU one. The launcher is not changed by this, and
+the defect is upstream's: a verdict that depends on the implementation of `test`
+is a verdict about the image of the runner, not about the isolation.
+
 The contract of the boundary is in
 [docs/agent-account-runner.md](agent-account-runner.md).
 
