@@ -174,6 +174,45 @@ jobs:
             echo "probe -x rc=$?"
           fi
 
+      - name: What the kernel says about the grants
+        # The grant of the launcher is a group entry, and the kernel refuses
+        # it on this machine. The facts say the group is there, so the
+        # question is which part of the access check the kernel applies: the
+        # account, its groups, the ACL of the inode or the mode. Every
+        # experiment below restores what it changed, and the verdict of the
+        # launcher below runs against the tree as it was.
+        run: |
+          echo "--- the groups of the account, from the kernel"
+          sudo -n -u agent sh -c 'grep -E "^(Uid|Gid|Groups)" /proc/self/status' || true
+          echo "--- the ACL of the tree, numerically"
+          sudo getfacl -n -p /workspace/10x-chat || true
+          echo "--- write, with the grant as it is (a group entry)"
+          sudo -n -u agent sh -c 'touch /workspace/10x-chat/.probe && echo WRITE-OK' || echo WRITE-FAILED
+          rm -f /workspace/10x-chat/.probe
+          echo "--- write, with a grant for the account itself"
+          sudo setfacl -m u:agent:rwx /workspace/10x-chat || true
+          sudo -n -u agent sh -c 'touch /workspace/10x-chat/.probe && echo WRITE-OK' || echo WRITE-FAILED
+          rm -f /workspace/10x-chat/.probe
+          sudo setfacl -x u:agent /workspace/10x-chat || true
+          echo "--- write, with the private group of the account as a named entry"
+          sudo setfacl -m g:agent:rwx /workspace/10x-chat || true
+          sudo -n -u agent sh -c 'touch /workspace/10x-chat/.probe && echo WRITE-OK' || echo WRITE-FAILED
+          rm -f /workspace/10x-chat/.probe
+          sudo setfacl -x g:agent /workspace/10x-chat || true
+          echo "--- write, with the owning group and the mode alone"
+          sudo chgrp agent-dev /workspace/10x-chat || true
+          sudo chmod g+w /workspace/10x-chat || true
+          sudo -n -u agent sh -c 'touch /workspace/10x-chat/.probe && echo WRITE-OK' || echo WRITE-FAILED
+          rm -f /workspace/10x-chat/.probe
+          sudo chown runner:runner /workspace/10x-chat || true
+          sudo chmod 0775 /workspace/10x-chat || true
+          echo "--- the shared pool of the launcher"
+          sudo -n -u agent sh -c 'ls -ld /var/lib/agent-account/heavy/default /var/lib/agent-account/heavy/default/slot-0' || true
+          sudo -n -u agent sh -c 'test -w /var/lib/agent-account/heavy/default/slot-0 && echo SLOT-WRITE-OK || echo SLOT-WRITE-FAILED' || true
+          echo "--- the mount that holds the tree"
+          findmnt -T /workspace/10x-chat -o TARGET,SOURCE,FSTYPE,OPTIONS || true
+          grep " / " /proc/mounts || true
+
       - name: The verdict of the launcher
         # The invariants of the isolation, answered by the launcher itself.
         # A verdict that could not be made is a failure of the job: the
