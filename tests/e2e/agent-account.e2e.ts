@@ -432,6 +432,11 @@ describe.skipIf(process.platform !== 'linux' || (runner === undefined && !requir
       expect(result.orphaned).toBeUndefined();
       expect(result.cleanupError).toBeUndefined();
       expect(await processesOf(marker)).toEqual([]);
+      // The scope is the evidence of the cleanup: the tree of the run is
+      // gone and the scope says so — whatever the kill of the group
+      // answered (the group holds the launcher of the run itself, a
+      // process of the developer, which the account may not signal).
+      if (sessionApi) expect(result.sessionState).toBe('stopped');
     }, 30_000);
 
     it('does not run a program through its descriptor', async () => {

@@ -75,6 +75,12 @@ interface FakeLauncher {
   noSessionLine?: boolean;
   /** The state the launcher answers for a session. */
   sessionState?: 'running' | 'stopped' | 'unknown';
+  /** The exit code of the kill of the group. */
+  killCode?: number;
+  /** What the launcher says when the kill of the group fails. */
+  killStderr?: string;
+  /** The failure of the cleanup the seam recorded — the group answered. */
+  runCleanupError?: string;
 }
 
 /**
@@ -172,11 +178,15 @@ function fakeHost(options: FakeLauncher = {}): { runner: ProcessRunner; calls: H
         });
       }
       if (args[0] === 'run' && args.includes('/bin/kill')) {
-        return answer({ code: 0 });
+        return answer({
+          code: options.killCode ?? 0,
+          stderr: options.killStderr ?? '',
+        });
       }
       return answer({
         ...(options.runCode !== undefined ? { code: options.runCode } : {}),
         ...(options.runStderr !== undefined ? { stderr: options.runStderr } : {}),
+        ...(options.runCleanupError !== undefined ? { cleanupError: options.runCleanupError } : {}),
       });
     },
   };
@@ -464,11 +474,16 @@ describe('the runner of the agent account', () => {
     host.runner.run = async () => ({
       code: 1,
       stdout: '',
-      stderr: '',
+      stderr: 'kill: (1234) - Operation not permitted',
       timedOut: false,
     });
     try {
-      await expect(stop?.({ pgid, signal: 'SIGTERM' })).rejects.toThrow(/did not take the signal/);
+      // The reason of the launcher is in the message: the answer of the
+      // launcher is the only thing that tells a failed cleanup from a
+      // refused one.
+      await expect(stop?.({ pgid, signal: 'SIGTERM' })).rejects.toThrow(
+        /did not take the signal.*Operation not permitted/,
+      );
     } finally {
       process.kill(-pgid, 'SIGKILL');
     }
@@ -763,6 +778,52 @@ describe('the session that owns a run', () => {
 
     expect(result.sessionState).toBe('unknown');
     expect(result.cleanupError).toMatch(/not confirmed/);
+  });
+
+  it('confirms the cleanup of a scope that is stopped, whatever the group answered', async () => {
+    // The group of the processes holds the launcher of the run itself — a
+    // process of the DEVELOPER, which the account may not signal — so the
+    // kill of the group answers with a failure even when it took the whole
+    // tree down. The scope is the evidence of the cleanup.
+    const host = fakeHost({
+      sessionApi: true,
+      sessionState: 'stopped',
+      runCleanupError:
+        'the group of the invocation did not take the signal KILL (the launcher answered 1)',
+    });
+    const runner = createAgentAccountRunner({
+      command: LAUNCHER,
+      hostRunner: host.runner,
+      isolation: 'uid-only',
+    });
+
+    const result = await runner.run('chatgpt-use', [], { cwd: DIRECTORY });
+
+    expect(result.sessionState).toBe('stopped');
+    expect(result.cleanupError).toBeUndefined();
+    expect(result.orphaned).toBeUndefined();
+  });
+
+  it('keeps the failure of a cleanup that no scope confirmed', async () => {
+    // The scope could not be asked: nothing is confirmed, and the failure
+    // of the group stays the failure of the cleanup.
+    const host = fakeHost({
+      sessionApi: true,
+      sessionState: 'unknown',
+      runCleanupError:
+        'the group of the invocation did not take the signal KILL (the launcher answered 1)',
+    });
+    const runner = createAgentAccountRunner({
+      command: LAUNCHER,
+      hostRunner: host.runner,
+      isolation: 'uid-only',
+    });
+
+    const result = await runner.run('chatgpt-use', [], { cwd: DIRECTORY });
+
+    expect(result.sessionState).toBe('unknown');
+    expect(result.cleanupError).toMatch(/did not take the signal KILL/);
+    expect(result.orphaned).toBe(true);
   });
 
   it('fails the stop of a session that cannot be confirmed stopped', async () => {

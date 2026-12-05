@@ -11,6 +11,7 @@ import {
   sessionIdIn,
   stateOfSession,
   stopSession,
+  waitForStoppedSession,
 } from './launcher-client.js';
 import {
   nodeProcessRunner,
@@ -463,8 +464,12 @@ export function createAgentAccountRunner(options: AgentAccountRunnerOptions = {}
             // A group that is gone is not a failure of the cleanup: the stop
             // of a group that is not there any more is a stop that is done.
             if (!groupAlive(invocation.pgid)) return;
+            // The answer of the launcher is in the message: a kill that
+            // failed has a reason, and the reason is the only thing that
+            // tells a failed cleanup from a refused one.
+            const said = killed.stderr.trim().split('\n')[0] ?? '';
             throw new Error(
-              `the group of the invocation did not take the signal ${name} (the launcher answered ${killed.code})`,
+              `the group of the invocation did not take the signal ${name} (the launcher answered ${killed.code}${said ? `: ${said}` : ''})`,
             );
           },
         };
@@ -503,7 +508,13 @@ export function createAgentAccountRunner(options: AgentAccountRunnerOptions = {}
             cleanup =
               'the launcher published no session id — the launch never reached a scope of the launcher, so the cleanup of the invocation is not confirmed';
           } else {
-            const state = await stateOfSession(host, program, id);
+            // A scope that was stopped is deactivating for a moment: it
+            // is waited for, because a scope that is reported as running
+            // right after the stop is a scope that has not finished
+            // stopping — not one that never stops.
+            const state = stopAsked
+              ? await waitForStoppedSession(host, program, id)
+              : await stateOfSession(host, program, id);
             sessionState = state;
             if (state !== 'stopped' && !stopAsked) {
               const stopped = await stopSession(host, program, id);
@@ -536,8 +547,23 @@ export function createAgentAccountRunner(options: AgentAccountRunnerOptions = {}
               'The group of the processes is not a substitute for that scope: a descendant that left the group outlives the stop of it.',
           );
         }
+        // The SCOPE is the evidence of the cleanup. A scope that is stopped
+        // holds no tree of the run, so the cleanup is confirmed — whatever
+        // the intermediate stops of the group said: a group holds the
+        // launcher of the run itself, a process of the DEVELOPER, which
+        // the account may not signal, so the kill of the group answers
+        // with a failure even when it took the whole tree down. A scope
+        // that is still there — or that could not be asked — confirms
+        // nothing.
+        const confirmed = scope && sessionState === 'stopped';
+        const cleanupError = confirmed ? undefined : (result.cleanupError ?? cleanup);
+        // A cleanup that could not be confirmed leaves the tree of the run
+        // unconfirmed: the caller is told that a process of it may still
+        // be there.
+        const orphaned = !confirmed && (cleanup !== undefined || result.orphaned === true);
+        const { cleanupError: _groupError, orphaned: _groupOrphaned, ...rest } = result;
         return {
-          ...result,
+          ...rest,
           // The level of the isolation the run really had — never a promise
           // that the policy of the project is in force when it is not.
           isolationLevel: project.state === 'active' ? ('project' as const) : ('uid-only' as const),
@@ -550,11 +576,8 @@ export function createAgentAccountRunner(options: AgentAccountRunnerOptions = {}
           // group of the processes.
           ...(id !== undefined ? { sessionId: id } : {}),
           ...(sessionState !== undefined ? { sessionState } : {}),
-          ...(cleanup !== undefined ? { cleanupError: result.cleanupError ?? cleanup } : {}),
-          // A cleanup that could not be confirmed leaves the tree of the run
-          // unconfirmed: the caller is told that a process of it may still
-          // be there.
-          ...(cleanup !== undefined || result.orphaned === true ? { orphaned: true } : {}),
+          ...(cleanupError !== undefined ? { cleanupError } : {}),
+          ...(orphaned ? { orphaned: true } : {}),
         };
       })();
     },
