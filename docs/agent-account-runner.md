@@ -225,9 +225,45 @@ stop of a run reaches. They are two axes, and they are told apart everywhere.
   the launcher publishes no id for it ("a launch that never reached the scope leaves
   it none") — and its cleanup is reported as not confirmed.
 
+### The two units of the cleanup: the group and the scope
+
+The **group of the processes** and the **scope of the session** are two different
+units of the cleanup, and the runner says which one it is:
+
+- **Without a lifecycle the group is the unit**: a group that is gone is a
+  cleanup that is done, and the escalation is dropped with it.
+- **With a lifecycle the scope is the unit**: a descendant that left the group
+  is still in the scope, so the death of the group says **nothing** about the
+  lifecycle. The escalation is **not** dropped when the group disappears, the
+  stop of the scope is asked for even when the group is already gone, and the
+  report of the run is written only **after** the cleanup of the invocation is
+  over — the escalation is a **promise**, not only a timer.
+
+This is the defect the eleventh review named: the `close` of the run looked at
+the group alone (`invocationAlive()`), so a leader that ended quickly dropped
+the escalation while the scope was still alive — and the descendant that left
+the group was still there. The fix is in the seam
+(`src/backend/process-runner.ts`): the branch of the group that is gone has two
+paths, and only the path **without** a lifecycle drops the escalation.
+
+The lifecycle of a run is an **explicit state machine** and not a set of flags
+(`ScopeState` in `src/backend/agent-account-runner.ts`):
+
+    starting --the id of the scope is published--> running --a stop is asked--> stopping --the state AFTER the stop--> stopped
+                                                 |                                  |
+                                                 +----the scope cannot be asked-----> unknown
+
+- `stopped` is **final**: a scope that was stopped stays stopped, and a stop
+  that is late cannot un-stop a scope that another stop already stopped.
+- A scope that is being stopped is **not** a scope that is stopped: the report
+  of the run carries `running` while the stop is on its way, and only the state
+  AFTER the stop is the evidence of the cleanup.
+- `unknown` is never a cleanup — a scope that could not be asked confirms
+  nothing, and the run says so (`cleanupError` and `orphaned`).
+
 ### What the launcher owes us (upstream)
 
-Two gaps of the protocol of the launcher are **requests to agent-isolation**, not
+Three gaps of the protocol of the launcher are **requests to agent-isolation**, not
 problems of this adapter — 10x-chat does not build a protocol on top of a
 human-readable one, and it does not implement a cgroup supervisor of its own:
 
@@ -275,6 +311,25 @@ human-readable one, and it does not implement a cgroup supervisor of its own:
   honest report instead of a cleanup that did not happen. **The guarantee of the
   lifecycle of a run is not met with that launcher**, and it is not counted as met.
 
+  The verb is missing **upstream as well**: the CLI of the launcher on the
+  current `main` of agent-isolation (`ccb6953be606ce416dbd0da20114a350cb434467`)
+  still defines `session(session_id, stop_it, agent_user)` — `agent-account session
+  ID [--stop]` and nothing else — and a search for `--kill` in that file finds
+  nothing. There is therefore **no commit to pin**: the requirement stays open, and
+  10x-chat never claims that the scope of a run ends within the grace of the runner
+  with that launcher.
+
+- **A versioned contract of the capabilities.** The capability of the hard stop is
+  measured by the **text of the help** of the verb (`hardStopIn()`) — the help
+  proves that the verb is **advertised**, and not that the command really ends the
+  whole scope. It is a **syntax pre-check**, not a proof of the guarantee. The
+  launcher should publish its capabilities as a **versioned value** (a version and
+  the list of the verbs it offers), so that the client does not have to read a help
+  text to know what it may ask for. Until that exists, the guarantee itself is
+  proven by the **integration test** of the e2e — the scenario that asserts the
+  strong property — and the launcher of the CI job is the **pinned commit** that is
+  audited there.
+
 Until then, 10x-chat **measures** both limits. The e2e scenario `measures the limit
 of a launcher that has no hard stop of a scope` runs them at once (a descendant that
 left the group **and** ignores the SIGTERM) and asserts that the run reports the
@@ -283,6 +338,16 @@ scenario instead — `the scope of the session ends the descendant that left the
 which asserts the **strong** property: the scope is force-killed, the descendant is
 really gone, the state of the scope is `stopped`, and the run carries neither
 `cleanupError` nor `orphaned`.
+
+The third scenario measures the **fix of the eleventh review**: `the scope of the
+session outlives the group of the invocation` — the leader of the invocation ends
+quickly, the descendant that left the group is still in the scope, and the
+escalation has to reach the hard stop of the scope **even though the group is
+gone**. The scenario asserts the strong property where the launcher offers the hard
+stop (`sessionState === 'stopped'`, no `cleanupError`, no `orphaned`, the descendant
+is really gone, and the hard stop happened **before** the timeout of the unit —
+`DefaultTimeoutStopUSec` is read from the machine) and the honest limit where it
+does not.
 
 ## What is guaranteed, and what is not
 
@@ -305,6 +370,16 @@ really gone, the state of the scope is `stopped`, and the run carries neither
   is reported as `cleanupError`, never swallowed. The stop does not depend on
   the directory of the invocation: the tree may be gone by the time the
   cleanup runs, and a cleanup that needs it fails exactly when it is needed;
+- the **group of the processes and the scope of the session are two different
+  units of the cleanup.** Without a lifecycle the group is the unit — a group
+  that is gone is a cleanup that is done. With a lifecycle the scope is the
+  unit: the death of the group **neither cancels the escalation nor ends the
+  lifecycle**, the stop of the scope is asked for even when the group is
+  already gone, and the report of the run is written only after the hard stop
+  is over. The lifecycle is an explicit state machine (`starting` → `running` →
+  `stopping` → `stopped`, plus `unknown`), not a set of flags: `stopped` is
+  final, a scope that is being stopped is reported as `running`, and `unknown`
+  is never a cleanup;
 - the **two signals are two different stops.** The SIGTERM is the graceful
   one: with the session API it stops the **scope** of the session, which owns
   the whole tree of the run. The SIGKILL is the hard one — systemd stops a
@@ -377,7 +452,10 @@ really gone, the state of the scope is `stopped`, and the run carries neither
   hidden (the run carries `cleanupError` and `orphaned`, and the state of the
   scope is not `stopped`), the e2e scenario asserts the honest report, and the
   verb that ends a scope at once is an upstream request
-  (`docs/external-clis.md`, "What the launcher owes us").
+  (`docs/external-clis.md`, "What the launcher owes us"). **The scope therefore
+  does not always end within the two seconds of the grace of the runner** — with
+  the pinned launcher it does not end within them at all, unless the program of the
+  run stops on its own. 10x-chat does not claim it.
 - **The hash around a run is a detection, not a pinning.** The guarantee of the
   file is the one of the shared toolchain (see below).
 - **The launcher is not trusted blindly** — the trust check is detection, and
@@ -459,7 +537,11 @@ checks.
   reported as `leftBehind`. A **cancellation is never lost**: the signal is
   read again after the listener is registered, and a cancellation that came
   before the process had spawned waits for the pid instead of leaving the
-  process running.
+  process running. The **two units of the cleanup** are measured apart: a
+  descendant that left the group does **not** cancel the escalation while a scope
+  owns the run (the scope is stopped after the grace), and a group that is gone
+  without a scope does **not** wait for an escalation that was never needed (the
+  run ends at once).
 - `tests/launcher-client.test.ts` — the state of a scope is an **answer only
   when the answer ended**: the code, the timeout, the cancellation, the cut
   answer, the process left behind, the failed cleanup and the launcher that
@@ -503,7 +585,11 @@ checks.
   the session API **fails** the mandatory job instead of passing it on a
   weaker one. A local machine without the API measures the limit instead:
   the scenario sees the descendant survive the stop of the invocation and
-  stops it through the account.
+  stops it through the account. The **third scenario** measures the two units
+  apart: `the scope of the session outlives the group of the invocation` — the
+  leader ends quickly, the scope outlives the group, and the hard stop of the
+  scope has to reach the descendant that left the group **before** the timeout
+  of the unit.
 
 The integration tests need the launcher of the machine, so they **skip**
 themselves where there is none. A CI job that is meant to check the isolation

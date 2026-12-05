@@ -265,8 +265,14 @@ Two things the launcher does not offer yet, and 10x-chat does not work around.
    — the developer may not signal it, so the launcher is the one that can. The
    launcher has to **verify the state afterwards** and answer `stopped` only when
    the scope is really gone. The verb does not exist in the pinned commit
-   `0ee13eef8b49857a9d43f51897a6254290a46c67`: `src/agent_isolation/cli.py`
-   defines `agent-account session ID [--stop]` and nothing else, and the verb
+   `0ee13eef8b49857a9d43f51897a6254290a46c67` — and it does not exist
+   **upstream**: on the current `main` of agent-isolation
+   (`ccb6953be606ce416dbd0da20114a350cb434467`) `src/agent_isolation/cli.py`
+   still defines `session(session_id, stop_it, agent_user)` — `agent-account
+   session ID [--stop]` and nothing else, and a search for `--kill` in that file
+   finds nothing. There is therefore **no commit to pin**: the requirement stays
+   open, and 10x-chat does not claim that the scope of a run ends within the
+   grace of the runner with that launcher. The verb
    answers one word (`running` / `stopped` / `unknown`) with the exit code 3 when
    the state is `unknown` or when the stop did not reach `stopped`.
 
@@ -277,6 +283,15 @@ Two things the launcher does not offer yet, and 10x-chat does not work around.
    it, and the state AFTER the kill is the evidence. A launcher that does not
    advertise the verb is asked nothing it cannot answer, and the escalation falls
    back to the group of the processes — which reaches no descendant that left it.
+
+   The **help probe is a syntax pre-check, not a proof of the guarantee**: it
+   proves that the verb is **advertised**, and not that the command really ends the
+   whole scope. The launcher should publish a **versioned contract of its
+   capabilities** (a version and the list of the verbs it offers) so that the
+   client does not have to read a help text to know what it may ask for. Until it
+   does, the guarantee is proven by the **integration test** of the e2e (the
+   scenario that asserts the strong property), and the launcher of the CI job is the
+   pinned commit that is audited there.
 
    **This is an accepted security limitation of 10x-chat, not a closed item:**
    with the pinned commit, until the verb exists, a descendant that left the group

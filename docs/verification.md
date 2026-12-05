@@ -2202,3 +2202,110 @@ local runs of the earlier rounds had only been green because the shell of the ma
   launcher installed here has no `--kill`, so the local e2e measures the limit, and
   the strong scenario runs in the CI job `agent-account` when the launcher offers
   the verb.
+
+## 43. Round 11 — the eleventh review of the account of the agent
+
+The eleventh review of pull request #164 asked for four things (two P1s, two P2s)
+and proposed an architecture. The theme of the first P1 is the same one as the
+tenth round, one level deeper: a **unit of the cleanup** was assumed where there
+are two. The runner looked at the **group of the processes** and treated its
+disappearance as the end of the cleanup — while the unit of the cleanup, when a
+launcher owns a scope, is the **scope**. A descendant that called `setsid()` is
+in the scope and not in the group, so the death of the group proved nothing, and
+the escalation that should have ended it was dropped.
+
+| Item of the review | State | Notes |
+|---|---|---|
+| P1-1 — the SIGTERM→SIGKILL escalation is cancelled when the process group dies while the scope is alive | **done** | the **group of the processes and the scope of the session are two different units of the cleanup**. Without a lifecycle the group is the unit (a group that is gone is a cleanup that is done); with a lifecycle the scope is the unit, so the death of the group **neither cancels the escalation nor ends the lifecycle**: the stop of the scope is asked for even when the group is already gone, and the report of the run is written only **after** the hard stop is over — the escalation is a **promise**, not only a timer. The unit test measures it (`keeps the escalation of the stop when the group is gone and a scope owns the run`) and **fails without the fix** (the signals of the scope were `[]`) |
+| P1-2 (conditional) — the pinned launcher has no `session ID --kill`, so the strong e2e is skipped and the guarantee "the timeout ends the whole tree quickly" is not provided | **the limitation is now explicit; the requirement stays open upstream** | the verb is missing **upstream as well**: on the current `main` of agent-isolation (`ccb6953be606ce416dbd0da20114a350cb434467`) the CLI still defines `session(session_id, stop_it, agent_user)` — `agent-account session ID [--stop]` and nothing else, and a search for `--kill` in that file finds nothing. There is therefore **no commit to pin**: 10x-chat takes the **second** option of the review — the limitation stays documented and it is **never** claimed that the scope ends within two seconds |
+| P2-1 — the session id still travels on the shared stderr | **the standing decision** | a **versioned machine protocol** (JSON, explicit fields, stable error codes) on a channel of its own is the business of **agent-isolation**; 10x-chat adds no second parser — a better parser of a worse contract is not a fix. The contract that is read today is the contract of the **pinned commit**, and the format and the order of the publication of the id are written down |
+| P2-2 — the detection of `--kill` by the text of the help is weak | **the probe is named for what it is** | `hardStopIn()` is a **syntax pre-check**: it proves that the verb is **advertised**, not that the command really ends the whole scope. The guarantee itself is proven by the **integration test** of the e2e (the scenario that asserts the strong property), and the launcher of the CI job is the pinned commit that is audited there. A **versioned contract of the capabilities** is an upstream request, written down |
+| The architecture — an explicit state machine, the escalation independent of `invocationAlive()`, a thin client, no new classes, an unchanged public DTO | **done** | the lifecycle of a run is a state machine (`ScopeState`: `starting` → `running` → `stopping` → `stopped`, plus `unknown`) with one-way transitions, not a set of flags; the escalation no longer depends on `invocationAlive()` — the death of the group decides only where the group **is** the unit; `launcher-client.ts` stays a thin client and no class per operation was added; the public `ProcessResult` is **unchanged** (`sessionState` keeps `running` / `stopped` / `unknown`, and a scope that is being stopped is reported as `running`) |
+
+**P1-1 — the group and the scope are told apart.** The seam
+(`src/backend/process-runner.ts`) had one question: *is the invocation alive?* — and
+the answer was read from the group of the processes. The `close` of the run used it
+twice: to drop the pending escalation and to settle the report. With a launcher
+that owns a scope, both readings are wrong. The branch of the group that is gone
+has two paths now: without a lifecycle it drops the escalation and settles (the
+group **is** the unit); with a lifecycle it does **not** drop it — the escalation
+of the stop is still owed, the scope is stopped even when the group is already
+gone, and `settle()` **awaits** the escalation before the report is written. The
+escalation became a promise for that reason: a timer that is dropped is a stop
+that never happens, and a report that is written before the hard stop is a report
+of a cleanup that had not happened yet.
+
+The unit test measures the two units apart: `keeps the escalation of the stop when
+the group is gone and a scope owns the run` spawns a descendant that leaves the
+group, lets the leader end, and expects the scope to receive `SIGTERM` and
+`SIGKILL` (the signals were `[]` without the fix), and `does not wait for the
+escalation when the group of the run is gone` asserts the other side — without a
+scope the run ends at once and does not wait for a grace that was never needed.
+
+**The lifecycle is a state machine, not a set of flags.** `ScopeState` is
+`starting` → `running` → `stopping` → `stopped`, plus `unknown` for a scope that
+could not be asked. The transitions are one-way: `stopped` is final (a stop that
+is late cannot un-stop a scope that another stop already stopped), a scope that is
+being stopped is **not** a scope that is stopped (the report carries `running`
+while the stop is on its way, and only the state AFTER the stop is the evidence),
+and `unknown` is never a cleanup. The boolean that stood next to the scope is
+gone — the state carries it.
+
+**P1-2 — the hard stop of a scope: the requirement stays open, and the claim is
+gone.** The client half of the verb has been in place since the tenth round, and
+the review confirmed the rest: with the pinned launcher `hardStop === false`, the
+strong scenario is skipped, and the guarantee "the timeout ends the whole tree
+quickly" is **not** provided. The round verified the upstream side this time, so
+the limitation is no longer a guess about an old commit: the verb does not exist
+on the current `main` of agent-isolation either, and there is no commit that could
+be pinned to close it. The answer is the **second option of the review** — the
+limitation stays explicitly documented, and 10x-chat never claims that the scope
+of a run ends within the two seconds of the grace of the runner. The words are
+now in `docs/agent-account-runner.md` (the section of the guarantees), in
+`docs/external-clis.md` (the upstream request) and in `AGENTS.md`.
+
+The e2e of the round measures the **honest limit** and the **strong property**
+apart. The new scenario `the scope of the session outlives the group of the
+invocation` is the one the review asked for: the descendant calls `setsid()` and
+ignores the SIGTERM, the leader of the invocation ends quickly, the scope outlives
+the group — and the escalation has to reach the hard stop of the scope all the
+same. Where the launcher offers the verb, the scenario asserts the **strong**
+property (`sessionState === 'stopped'`, no `cleanupError`, no `orphaned`, the
+descendant really gone) **and** that the hard stop happened **before**
+`DefaultTimeoutStopUSec` — the timeout of the unit is read from the machine
+(`systemctl show --property=DefaultTimeoutStopUSec`), so the assertion is not
+"the descendant died eventually" but "the hard stop ended the scope in the
+window of the runner". Where the launcher does not offer the verb, the same
+scenario asserts the **limit** (`sessionState !== 'stopped'`, `cleanupError`,
+`orphaned`, the descendant is still there and is stopped through the account), and
+the suite says which of the two it measured.
+
+**P2-1 and P2-2 — the protocol of the launcher.** Both are **upstream** requests,
+and the decision of the round is to keep the current implementation and to write
+the contract down instead of building a second parser on top of a text protocol.
+The id of the session is published by the launcher **before** the program of the
+agent starts, and only the first line of that shape is taken — the naive forging
+of the id does not apply. What is left is the protocol itself, and it is upstream's
+to fix. The help probe is named for what it is: a **syntax pre-check**, not a proof
+of the guarantee.
+
+**The check set of the round is green**: typecheck ✅ · lint ✅ (0 errors, 49
+warnings, 6 infos — all of them pre-existing) · knip ✅ · unit ✅ **72 files / 1616
+tests** (the round added 4: 2 for the two units of the cleanup and 2 for the state
+of the scope) · e2e ✅ 50 passed / 21 skipped · build ✅. The log of the run is
+`build/diagnostics/round11-checks.log`.
+
+**Not covered:**
+
+- The **hard stop of a scope** does not exist upstream (P1-2), not even on the
+  current `main` of agent-isolation: with the pinned launcher an escaped
+  descendant that ignores the SIGTERM may outlive the timeout of the unit. The
+  client half is in place, the guarantee is **not met**, and the requirement
+  stays **open**.
+- The **machine protocol of the launcher** is still human-readable (P2-1), and
+  the **capabilities** of the launcher are still detected by the text of its help
+  (P2-2): a syntax pre-check, proven by the e2e and not by the probe.
+- The **strong property** of the lifecycle is not exercised on **this** machine:
+  the launcher installed here has no `--kill`, so the local e2e measures the limit
+  and the strong scenario runs in the CI job `agent-account` when the launcher
+  offers the verb.

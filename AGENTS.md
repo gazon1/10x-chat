@@ -118,7 +118,9 @@ A provider is a **name** and a **backend**:
   would keep the run pending for that whole timeout; the escalation therefore asks the
   **launcher** to kill the scope — the verb `agent-account session <id> --kill`, of a
   launcher that advertises it (the help of the verb is the contract, `hardStopIn()`: the
-  capability is measured, never declared): the launcher kills the tree of the run itself,
+  capability is measured, never declared — the help proves that the verb is advertised,
+  not that it ends the scope: it is a syntax pre-check, and the guarantee itself is
+  proven by the e2e): the launcher kills the tree of the run itself,
   the descendants that left the group of the processes included. A launcher that does not
   advertise the verb has only the **group** of the invocation to kill, through the account
   (`agent-account run -- /bin/kill -<SIG> -<pgid>`) — and **only the group**: a
@@ -128,7 +130,22 @@ A provider is a **name** and a **backend**:
   `agent-account session <id> --kill`), an escaped descendant that ignores the SIGTERM may
   outlive the timeout of the run: an **accepted security limitation**, reported
   (`cleanupError`, `orphaned`) and written down as an upstream request
-  (`docs/external-clis.md`, "What the launcher owes us"). The grace period between the two signals is armed
+  (`docs/external-clis.md`, "What the launcher owes us"). The verb is missing
+  **upstream** as well — the CLI of the launcher on the current `main` of
+  agent-isolation (`ccb6953`) defines `session ID [--stop]` and nothing else — so
+  the requirement stays **open**, and 10x-chat never claims that the scope ends
+  within the two seconds of the grace of the runner with that launcher. The
+  **group of the processes and the scope of the session are two different units of
+  the cleanup**: without a lifecycle the group is the unit (a group that is gone is
+  a cleanup that is done), and with a lifecycle the scope is the unit — the death
+  of the group **neither cancels the escalation nor ends the lifecycle**: the stop
+  of the scope is asked for even when the group is already gone, and the report of
+  the run is written only after the hard stop of the scope is over (the escalation
+  is a promise, not only a timer). The lifecycle of a run is an **explicit state
+  machine** (`ScopeState`: `starting` → `running` → `stopping` → `stopped`, plus
+  `unknown`), not a set of flags: `stopped` is final, a scope that is being stopped
+  is reported as `running`, and `unknown` is never a cleanup. The grace period
+  between the two signals is armed
   **before** the first stop is awaited: a stop that takes long must not delay the signal
   that follows it. Whether the launcher answers the session API is **measured**
   (`sessionApi`), never assumed, and the **lifecycle of a run is its own axis**:
