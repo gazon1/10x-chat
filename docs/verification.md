@@ -1934,16 +1934,33 @@ required, not bound and not verified.
 | P2-3 — no combined e2e for the most dangerous cleanup | **done** | one **mandatory** scenario was added to the Linux job: the program of the agent spawns a descendant, the descendant calls `setsid()` **and** ignores the SIGTERM, the run is cut by a timeout, and the scenario checks that the descendant is absent after the cleanup and asks the state of the scope. The scenario asserts the honest report — the descendant survives, the scope is not `stopped`, and the run carries `cleanupError` and `orphaned` — because the hard stop of the scope is upstream's. It is not skipped and not local-only: the job fails when the launcher has no session API |
 | P2-4 — `maintenance` looks like an ordinary `uid-only` | **answered** | `ProcessResult.isolationLevel` is **not** extended: the three reasons are told apart in the **doctor** and in the documentation — the policy of a project (the default of the programs of a model), the explicit UID-only opt-out (`TEN_X_CHAT_AGENT_ACCOUNT_ISOLATION=uid-only`, loud) and the **fixed maintenance commands** of the operator (no directory, no policy, a project that is forced to `none`). The lifecycle of a run is a fourth, separate axis and is reported on its own field |
 
-The check set of the round (one run, `build/diagnostics/round8-checks-final.log`):
+The check set of the round (one run, `build/diagnostics/round8-checks-2.log`, taken after the fix of
+the CI below):
 
 | Check | Result |
 |---|---|
 | `bun run typecheck` | passed |
 | `bun run lint` | passed — 0 errors, 49 warnings and 6 infos, **all of them pre-existing**: this round adds no new diagnostic (the two of the new files are gone, and two of the old ones became template literals) |
 | `bun run knip` | passed — no unused file, export or dependency |
-| `bun run test` | passed — 71 files, 1572 tests |
+| `bun run test` | passed — 71 files, 1573 tests |
 | `bun run test:e2e` | passed — 49 tests, 19 skipped (the live provider round trips) |
 | `bun run build` | passed |
+
+The first CI of the round **failed**, and the failure was a real one: run `47519256496` — the job `ci`
+passed, the job `agent-account` failed in the scenario `does not run a program through its descriptor`
+with "The launcher of the agent account published no session id …". The rule of P1-3 was **too strict**:
+the upstream launcher publishes the id **inside** the scope, and a program that cannot be started is
+refused **before** the transition — such a launch never reaches a scope and gets no id at all ("a launch
+that never reached the scope leaves it none"). The rule now tells the two cases apart: a run that
+**succeeded** and received no id is a protocol violation (the runner throws), a run that **failed** keeps
+its failure with the cleanup reported as not confirmed (`cleanupError`, `orphaned: true`,
+`sessionState: 'unknown'`). The group is never used as a fallback in either case.
+The second CI of the round is **green on the head of the branch** (`5f197e7`): the run
+[47520183739](https://github.com/gazon1/10x-chat/actions/runs/47520183739) — the job `ci` and the job
+`agent-account`, whose mandatory e2e runs **24** scenarios with **23** of them passing (the one that is
+skipped is the scenario of a machine *without* the launcher — not one of the facts the job has to have),
+among them the new combined one (`does not claim a cleanup that the scope of the session did not
+confirm`).
 
 The e2e of the account of the agent runs 24 scenarios here, 9 of them skipped: the local
 launcher of this machine is an agent-isolation without the verb of the session, so the
