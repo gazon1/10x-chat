@@ -2203,90 +2203,6 @@ local runs of the earlier rounds had only been green because the shell of the ma
   the strong scenario runs in the CI job `agent-account` when the launcher offers
   the verb.
 
-## 44. Round 12 — the twelfth review of the account of the agent
-
-The twelfth review of pull request #164 is a review **of the method** rather than
-of a defect: it asks for the invariants of the boundary to be written down before
-any code changes, for the matrix of the mandatory scenarios to be checked against
-the suite, and for the requirement of a bounded cleanup to be **chosen explicitly**.
-Its own recommendation is not to refactor: "the main architecture already has the
-right boundaries". The round therefore changed **no behaviour** of the adapter —
-it fixed the invariants in a document, audited the matrix against the tests, and
-closed the two gaps that the audit found.
-
-| Item of the review | State | Notes |
-|---|---|---|
-| P1-1 — do not substitute the hard stop of a scope with the stop of the process group | **holds, and it is now written down** | the SIGKILL of the group reaches no descendant that left it, the hard stop of a scope is the business of the launcher, and 10x-chat writes neither a systemd manager nor a cgroup supervisor of its own. The invariant is in the new document |
-| P1-2 — one of the two requirements has to be chosen explicitly | **the second one: a cleanup that ends in the bound of the runner is NOT a criterion of this pull request** | the consequence is written down: the scope of a session ends when systemd ends it (the own stop timeout of the unit), a descendant that left the group and ignores the SIGTERM outlives the run, and the run **reports** that (`sessionState` is not `stopped`, `cleanupError`, `orphaned`). Nothing claims that the scope ends within two seconds. The other requirement — the verb `agent-account session <id> --kill` in agent-isolation — is an **open upstream request**, and the strong e2e becomes **mandatory** the day it arrives |
-| P2-1 — the help must not be the source of truth about the capabilities of the launcher | **holds** | `hardStopIn()` is a **syntax pre-check**: it proves that the verb is advertised, not that it ends the scope. The guarantee is proven by the e2e against the real launcher, and a versioned contract of the capabilities is an upstream request |
-| P2-2 — do not mix the control protocol with the stderr of the program | **the interim contract is now tested** | the id of the session arrives on the stderr of the run, and the parser of it is strict: a line of another shape carries no id, a line that the stream cut in half is held until the line is whole, and a line that the program of the agent writes later never changes the id that was already taken. Three tests were missing and are now there |
-| P2-3 — do not pass the unit tests off as a proof that a scope is stopped | **holds: the two levels are kept apart** | the unit suite proves the **coordination** of the adapter (the death of the group does not cancel the escalation of the scope), and the e2e against the real launcher proves the **behaviour** of the scope. Neither replaces the other, and the new document says which is which |
-| The plan — fix the threat model and the acceptance criteria before the code, and change no more than the tests demand | **done** | [docs/threat-model.md](threat-model.md): the three facts of a run, the ten mandatory invariants with the place that enforces them and the test that proves them, the matrix of the mandatory scenarios, what happens without each guarantee, and the things a later change must never add |
-| The matrix of the mandatory scenarios | **18 of 18 covered; the 2 gaps it found are closed** | every scenario of the matrix of the review already had a test that proves it — the audit is the table in the new document, row by row |
-
-**The threat model is written down.** The new
-[docs/threat-model.md](threat-model.md) fixes three things before the code: the
-**three facts** of a run that are often mistaken for one (the command ended —
-`code`; the group of the processes is gone — the absence of `leftBehind`; the
-scope of the session is stopped — `sessionState`, `cleanupError`, `orphaned`), the
-**ten mandatory invariants** with the place that enforces each of them and the
-test that proves it, and the **acceptance criteria** — the matrix of the
-mandatory scenarios, the decision about the bounded cleanup, and the rule that a
-guarantee is written down only for the **measured** launcher. The invariants are
-not new behaviour: every one of them was already in the code, and the document
-names the test that holds it. The result of the process and the result of the
-cleanup stay apart in the DTO as well: `code: 0` with `sessionState: 'unknown'`
-is a command that succeeded and a cleanup that is not confirmed, and the caller
-sees both.
-
-**The matrix of the review was checked against the suite, row by row.** The
-eighteen scenarios of the matrix — the launcher missing, the launcher untrusted,
-the launcher that failed before the program started, the launcher that succeeded
-without publishing an id, the manifest that is absent, the manifest that was not
-applied, the policy in force, the descendant that stayed in the group, the
-descendant that called `setsid()`, the graceful stop that did not finish the
-scope, the `unknown` of the launcher, the launcher that hung or was cut off, the
-group that is gone while the scope lives, the worktree that is unreachable at the
-cleanup, `keepGroup`, the maintenance command, `uid-only` and the `group`
-lifecycle — every one of them already had a test that proves it. The table of the
-new document names that test for each row.
-
-**Two gaps were found and are closed.** The audit of the matrix also looked at the
-properties of the text protocol, which the review names as the interim contract
-until the machine protocol of the launcher exists: the **strict format of the id**
-and the **handling of a line that the stream cut in half**. The parser did both
-(`SESSION_LINE` is anchored, and the observer holds the tail of an unfinished
-line), but **neither was tested**. The three new tests are `takes the id of a line
-of the launcher`, `refuses a line of another shape` (a short id, a long id, an
-uppercase id, an id that is not hex, a line with something after the id, a line of
-another prefix) and `takes the session of a line that the stream cut in half`.
-
-**The three protocol facts are told apart.** The review is right that they are
-one capability too many: the presence of `session --help` does not prove that a
-run got a correct id, and the presence of `--kill` in a help does not prove that
-the scope is killed. The code already told them apart — a run that succeeded and
-published no id is a **protocol violation** that fails the run and never falls
-back to the group, and the capability of the hard stop is a pre-check that the
-e2e confirms — and the document says it in one place now, next to the tests.
-
-**The check set of the round is green**: typecheck ✅ · lint ✅ (0 errors, 49
-warnings, 6 infos — all of them pre-existing) · knip ✅ · unit ✅ **72 files / 1619
-tests** (the round added 3) · e2e ✅ 50 passed / 21 skipped · build ✅. The log of
-the run is `build/diagnostics/round12-checks.log`.
-
-**Not covered:**
-
-- The **hard stop of a scope** is still an open upstream request (P1-2 of the
-  eleventh round): the verb does not exist in the pinned commit nor on the
-  current `main` of agent-isolation, and the strong e2e waits for it.
-- The **machine protocol of the launcher** is still human-readable (P2-1 of the
-  eleventh round): the id of the session travels on the stderr of the launch, and
-  a separate control channel is upstream's to build.
-- The **strong property** of the lifecycle is not exercised on **this** machine:
-  the launcher installed here has no `--kill`, so the local e2e measures the
-  limit, and the strong scenario runs in the CI job `agent-account` when the
-  launcher offers the verb.
-
 ## 43. Round 11 — the eleventh review of the account of the agent
 
 The eleventh review of pull request #164 asked for four things (two P1s, two P2s)
@@ -2407,3 +2323,101 @@ waits for the verb that upstream does not have.
   the launcher installed here has no `--kill`, so the local e2e measures the limit
   and the strong scenario runs in the CI job `agent-account` when the launcher
   offers the verb.
+## 44. Round 12 — the twelfth review of the account of the agent
+
+The twelfth review of pull request #164 is a review **of the method** rather than
+of a defect: it asks for the invariants of the boundary to be written down before
+any code changes, for the matrix of the mandatory scenarios to be checked against
+the suite, and for the requirement of a bounded cleanup to be **chosen explicitly**.
+Its own recommendation is not to refactor: "the main architecture already has the
+right boundaries". The round therefore changed **no behaviour** of the adapter —
+it fixed the invariants in a document, audited the matrix against the tests, and
+closed the two gaps that the audit found.
+
+| Item of the review | State | Notes |
+|---|---|---|
+| P1-1 — do not substitute the hard stop of a scope with the stop of the process group | **holds, and it is now written down** | the SIGKILL of the group reaches no descendant that left it, the hard stop of a scope is the business of the launcher, and 10x-chat writes neither a systemd manager nor a cgroup supervisor of its own. The invariant is in the new document |
+| P1-2 — one of the two requirements has to be chosen explicitly | **the second one: a cleanup that ends in the bound of the runner is NOT a criterion of this pull request** | the consequence is written down: the scope of a session ends when systemd ends it (the own stop timeout of the unit), a descendant that left the group and ignores the SIGTERM outlives the run, and the run **reports** that (`sessionState` is not `stopped`, `cleanupError`, `orphaned`). Nothing claims that the scope ends within two seconds. The other requirement — the verb `agent-account session <id> --kill` in agent-isolation — is an **open upstream request**, and the strong e2e becomes **mandatory** the day it arrives |
+| P2-1 — the help must not be the source of truth about the capabilities of the launcher | **holds** | `hardStopIn()` is a **syntax pre-check**: it proves that the verb is advertised, not that it ends the scope. The guarantee is proven by the e2e against the real launcher, and a versioned contract of the capabilities is an upstream request |
+| P2-2 — do not mix the control protocol with the stderr of the program | **the interim contract is now tested** | the id of the session arrives on the stderr of the run, and the parser of it is strict: a line of another shape carries no id, a line that the stream cut in half is held until the line is whole, and a line that the program of the agent writes later never changes the id that was already taken. Three tests were missing and are now there |
+| P2-3 — do not pass the unit tests off as a proof that a scope is stopped | **holds: the two levels are kept apart** | the unit suite proves the **coordination** of the adapter (the death of the group does not cancel the escalation of the scope), and the e2e against the real launcher proves the **behaviour** of the scope. Neither replaces the other, and the new document says which is which |
+| The plan — fix the threat model and the acceptance criteria before the code, and change no more than the tests demand | **done** | [docs/threat-model.md](threat-model.md): the three facts of a run, the ten mandatory invariants with the place that enforces them and the test that proves them, the matrix of the mandatory scenarios, what happens without each guarantee, and the things a later change must never add |
+| The matrix of the mandatory scenarios | **18 of 18 covered; the 2 gaps it found are closed** | every scenario of the matrix of the review already had a test that proves it — the audit is the table in the new document, row by row |
+
+**The threat model is written down.** The new
+[docs/threat-model.md](threat-model.md) fixes three things before the code: the
+**three facts** of a run that are often mistaken for one (the command ended —
+`code`; the group of the processes is gone — the absence of `leftBehind`; the
+scope of the session is stopped — `sessionState`, `cleanupError`, `orphaned`), the
+**ten mandatory invariants** with the place that enforces each of them and the
+test that proves it, and the **acceptance criteria** — the matrix of the
+mandatory scenarios, the decision about the bounded cleanup, and the rule that a
+guarantee is written down only for the **measured** launcher. The invariants are
+not new behaviour: every one of them was already in the code, and the document
+names the test that holds it. The result of the process and the result of the
+cleanup stay apart in the DTO as well: `code: 0` with `sessionState: 'unknown'`
+is a command that succeeded and a cleanup that is not confirmed, and the caller
+sees both.
+
+**The matrix of the review was checked against the suite, row by row.** The
+eighteen scenarios of the matrix — the launcher missing, the launcher untrusted,
+the launcher that failed before the program started, the launcher that succeeded
+without publishing an id, the manifest that is absent, the manifest that was not
+applied, the policy in force, the descendant that stayed in the group, the
+descendant that called `setsid()`, the graceful stop that did not finish the
+scope, the `unknown` of the launcher, the launcher that hung or was cut off, the
+group that is gone while the scope lives, the worktree that is unreachable at the
+cleanup, `keepGroup`, the maintenance command, `uid-only` and the `group`
+lifecycle — every one of them already had a test that proves it. The table of the
+new document names that test for each row.
+
+**Two gaps were found and are closed.** The audit of the matrix also looked at the
+properties of the text protocol, which the review names as the interim contract
+until the machine protocol of the launcher exists: the **strict format of the id**
+and the **handling of a line that the stream cut in half**. The parser did both
+(`SESSION_LINE` is anchored, and the observer holds the tail of an unfinished
+line), but **neither was tested**. The three new tests are `takes the id of a line
+of the launcher`, `refuses a line of another shape` (a short id, a long id, an
+uppercase id, an id that is not hex, a line with something after the id, a line of
+another prefix) and `takes the session of a line that the stream cut in half`.
+
+**The three protocol facts are told apart.** The review is right that they are
+one capability too many: the presence of `session --help` does not prove that a
+run got a correct id, and the presence of `--kill` in a help does not prove that
+the scope is killed. The code already told them apart — a run that succeeded and
+published no id is a **protocol violation** that fails the run and never falls
+back to the group, and the capability of the hard stop is a pre-check that the
+e2e confirms — and the document says it in one place now, next to the tests.
+
+**The check set of the round is green**: typecheck ✅ · lint ✅ (0 errors, 49
+warnings, 6 infos — all of them pre-existing) · knip ✅ · unit ✅ **72 files / 1619
+tests** (the round added 3) · e2e ✅ 50 passed / 21 skipped · build ✅. The log of
+the run is `build/diagnostics/round12-checks.log`.
+
+**The CI of the round is green on the head of the round** (`d961a1c`): the run
+[47579074102](https://github.com/gazon1/10x-chat/actions/runs/47579074102) — the job `ci` (72 files, 1619 unit
+tests, the CLI flows) and the job `agent-account` (the e2e under the account of the
+agent, with the launcher that answers the session API).
+
+**What the CI job measured.** The launcher of the pinned commit answers the session
+API — the job asserts it — and has no `--kill`, so the lifecycle scenario ran its
+**limit** branch there, exactly as in the eleventh round: the limit is reported
+(`cleanupError`, `orphaned`, a scope that is not `stopped`), never claimed as a
+cleanup. The three new tests of the round are unit tests: they prove the
+**coordination** of the adapter (the strict format of the id of a session, and the
+line of the launcher that the stream cut in half), not the behaviour of a scope —
+the two levels stay apart, as the review asks.
+
+**Not covered:**
+
+- The **hard stop of a scope** is still an open upstream request (P1-2 of the
+  eleventh round): the verb does not exist in the pinned commit nor on the
+  current `main` of agent-isolation, and the strong e2e waits for it.
+- The **machine protocol of the launcher** is still human-readable (P2-1 of the
+  eleventh round): the id of the session travels on the stderr of the launch, and
+  a separate control channel is upstream's to build.
+- The **strong property** of the lifecycle is not exercised on **this** machine:
+  the launcher installed here has no `--kill`, so the local e2e measures the
+  limit, and the strong scenario runs in the CI job `agent-account` when the
+  launcher offers the verb.
+
