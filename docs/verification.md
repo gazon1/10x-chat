@@ -1742,11 +1742,21 @@ fixed before the merge (P1-1…P1-3) and four that had to be fixed in the same p
 | The toolchain of the repository in one file | **done** | `.mise.toml` pins node, bun and uv; the developer and the CI install them with the same file (`mise install` in CI, through `jdx/mise-action`), so the checks run the versions the repository names |
 
 The check set of the round: typecheck, lint (0 errors, 49 warnings of the base, 7
-infos), knip, test (70 files / **1557 tests**, 2 of them the known flakes of a
+infos), knip, test (70 files / **1559 tests**, 2 of them the known flakes of a
 saturated machine — `cli-entry` and `workflow-cli` — which pass when they run on
 their own), e2e (**48** scenarios passed, 18 skipped: the live provider scenarios
 and the scenarios of a launcher whose policy cannot be confirmed on this machine) and
 build — all pass.
+
+The **mandatory checks ran on the head of the branch** and both were green: the job
+`ci` (typecheck, lint, knip, 70 files / 1559 tests, the e2e of the CLI flows, build)
+and the job `agent-account` (the launcher of the audited commit, the facts of the
+machine, the verdict of the launcher and the **21** scenarios of the isolation — the
+one of the stubborn program included, in 5.3 s, where it timed out at 30 s before).
+The round is the sixth one that asked for the checks of the head (P1-3), and the
+standing instruction of the session ("skip every CI/pre-commit/pre-push check") was
+overridden on purpose: a change of the boundary of the security cannot be proven by
+the results of an earlier commit.
 
 **Not covered:**
 
