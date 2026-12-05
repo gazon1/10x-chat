@@ -115,8 +115,12 @@ A provider is a **name** and a **backend**:
   is the graceful one (it stops the scope, which owns the whole tree of the run), and
   the SIGKILL is the hard one — systemd stops a scope by waiting for the unit's own
   timeout before the kernel kills what is left, so a program that ignores the SIGTERM
-  would keep the run pending for that whole timeout; the escalation therefore kills the
-  **group** of the invocation through the account
+  would keep the run pending for that whole timeout; the escalation therefore asks the
+  **launcher** to kill the scope — the verb `agent-account session <id> --kill`, of a
+  launcher that advertises it (the help of the verb is the contract, `hardStopIn()`: the
+  capability is measured, never declared): the launcher kills the tree of the run itself,
+  the descendants that left the group of the processes included. A launcher that does not
+  advertise the verb has only the **group** of the invocation to kill, through the account
   (`agent-account run -- /bin/kill -<SIG> -<pgid>`) — and **only the group**: a
   descendant that left it is in the scope of the session, and a signal to the group does
   not reach it. The hard stop of a scope is the business of the launcher (agent-isolation),
@@ -178,9 +182,17 @@ A provider is a **name** and a **backend**:
   launcher. The **login** applies the same check before it runs `chatgpt-use init`
   under the account of the agent — one shared mechanism
   (`resolveTrustedToolchainProgram()`), so the login and the doctor never disagree
-  about the file they run, and there is no second, weaker check for the login. Linux
-  only. See
-  `docs/agent-account-runner.md`
+  about the file they run, and there is no second, weaker check for the login.
+  The **backend itself** applies the trust check to the CLI in its own launch path
+  (`openProgram()`), before the file is opened and before the version and the help of the
+  CLI are probed: the program has to be an **absolute path**, and the file and every
+  directory of its path have to be ones the account of the agent may not replace. A
+  program that fails the check is **never started** (`unavailable`, `not_submitted`), and
+  not a single call of the CLI is made — the backend fails closed on its own, and the
+  doctor is not its guarantee. A hash proves that a file did not change between two
+  checks, never that it was **trusted**. Linux only. See
+  `docs/agent-account-runner.md` and
+  `docs/chatgpt-use-backend.md`
 - **Secrets**: credentials live in the secrets store — the system keyring (the Secret Service of the
   desktop session) or, as a fallback, `~/.10x-chat/secrets.json` (`0600` on Unix), a map of names
   to values. The names are free (`proxy.username` of a previous version is still decoded, so an old

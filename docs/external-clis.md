@@ -234,6 +234,13 @@ Two things the launcher does not offer yet, and 10x-chat does not work around.
    program of the agent writes later is never taken), and the launcher that
    publishes no id on a run that **succeeded** is a **protocol violation** that
    fails the run.
+
+   The **naive forging of the id does not apply**: the launcher publishes the id
+   **before** the program of the agent starts, and the first line of that shape is
+   the one of the launcher. What is left is the protocol itself — text without a
+   version, without stable error codes and without a control channel of its own —
+   and that is upstream's to fix. 10x-chat does not add a second parser on top of
+   it: a better parser of a worse contract is not a fix.
 2. **A hard stop of the scope.** The launcher stops a scope as a unit
    (`systemctl --user stop`), and systemd waits for the timeout of the unit before
    the kernel kills what is left (`DefaultTimeoutStopUSec`: 45 s on the machine of
@@ -263,12 +270,22 @@ Two things the launcher does not offer yet, and 10x-chat does not work around.
    answers one word (`running` / `stopped` / `unknown`) with the exit code 3 when
    the state is `unknown` or when the stop did not reach `stopped`.
 
+   **The client half of the verb is in place**: 10x-chat asks for it as soon as
+   the launcher advertises it — the help of the verb is the contract
+   (`hardStopIn()`), never a declaration — and the escalation of the SIGKILL
+   carries it: the launcher kills the scope, the whole tree of the run goes with
+   it, and the state AFTER the kill is the evidence. A launcher that does not
+   advertise the verb is asked nothing it cannot answer, and the escalation falls
+   back to the group of the processes — which reaches no descendant that left it.
+
    **This is an accepted security limitation of 10x-chat, not a closed item:**
-   until the verb exists, a descendant that left the group of the processes and
-   ignores the SIGTERM may outlive the timeout of the run by the timeout of the
-   unit. The run reports it — the scope is not `stopped`, the cleanup carries
-   `cleanupError` and `orphaned` — but the process is still there. 10x-chat does
-   not write a cgroup supervisor of its own to hide the gap.
+   with the pinned commit, until the verb exists, a descendant that left the group
+   of the processes and ignores the SIGTERM may outlive the timeout of the run by
+   the timeout of the unit. The run reports it — the scope is not `stopped`, the
+   cleanup carries `cleanupError` and `orphaned` — but the process is still there.
+   10x-chat does not write a cgroup supervisor of its own to hide the gap, and
+   the guarantee of the lifecycle of a run is **not counted as met** with that
+   launcher.
 ## What each CLI can actually do
 
 The inventory was taken from the CLIs themselves, not from their documentation.

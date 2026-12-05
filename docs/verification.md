@@ -2112,3 +2112,77 @@ green one of the eighth round.
   here is an agent-isolation without the verb of the session, so the local e2e measures
   the limit and the strong property is asserted by the **CI job** `agent-account`, which
   installs the audited commit that carries the verb.
+## 42. Round 10 — the tenth review of the account of the agent
+
+The tenth review of pull request #164 asked for four things: two P1s about the
+boundary itself and two P2s about the protocol and about the CI. The theme of the
+first P1 is one thing again: a guarantee was **claimed** where the code only
+**measured** it — the backend ran a program of the shared toolchain without asking
+who may replace it, and the hard stop of a scope was promised while the only handle
+was the group of the processes.
+
+| Item of the review | State | Notes |
+|---|---|---|
+| P1-1 — the backend does not apply the trust check to `chatgpt-use` | **done** | the trust check sits in the **launch path of the backend itself** (`openProgram()`), before the file is opened and before the version and the help of the CLI are probed. The program has to be an absolute path, and the file and **every directory of its path** have to be ones the account of the agent may not replace. A program that fails the check is **never started** (`unavailable`, `not_submitted`): not a single call of the CLI is made. The backend fails closed **on its own** — the doctor is not its guarantee, and a hash never proved that a file was *trusted* |
+| P1-2 — the SIGKILL still does not stop the whole scope | **the client half is done, the guarantee stays an open upstream requirement** | 10x-chat asks the launcher to kill the scope (`agent-account session <id> --kill`) — but only of a launcher that **advertises** the verb: the help of the verb is the contract (`hardStopIn()`), and the capability is **measured**, never declared. The state after the kill is the evidence, as after the graceful stop. What 10x-chat does **not** do is name a unit of systemd of its own or write a cgroup supervisor. The verb does not exist in the pinned commit, so with that launcher the guarantee is **not met** — the requirement stays **open** |
+| P2-1 — the session id still travels on the shared stderr | **answered, the standing decision** | a versioned machine protocol (JSON, explicit fields, stable error codes) on a channel of its own is the business of **agent-isolation**; 10x-chat adds no second parser — a better parser of a worse contract is not a fix. The nuance of the review is written down: the id is published **before** the program of the agent starts and only the first line of that shape is taken, so the naive forging of the id does not apply. The dependency is **pinned**: the CI job installs the audited commit by its own name and asserts the tree it checked out is that commit |
+| P2-2 — the CI pins the upstream commit but not the GitHub Actions | **done** | every action of the three workflows is pinned to the commit of its release: `actions/checkout` v4.4.0, `actions/setup-node` v4.4.0, `jdx/mise-action` v2.4.4, `oven-sh/setup-bun` v2.2.0, `softprops/action-gh-release` v2.6.2. A major tag is a moving target, and the CI of a security boundary must not change under the run that checks it — the rule the job already applied to the launcher itself |
+
+**P1-1 — the backend checks the trust of the CLI itself.** `resolveProgram()` used
+`resolveToolchainProgram()` — the lookup of the shared toolchain — and not
+`resolveTrustedToolchainProgram()`, the trust check that the doctor and the login
+share. A hash proves that a file did not change between two checks; it never proves
+that the file was **trusted**, and a `command` that carries a path separator bypassed
+the lookup of the toolchain altogether: the doctor could report `chatgpt-use` as
+replaceable while the backend ran that very file. The check now sits in
+`openProgram()` — **before** the file is opened, so before the probes of the version
+and of the help and before any request — and every operation goes through it
+(`ask`, `resume`, `status`, `cancel`). The three refusals of the unit suite — a CLI
+in a directory that others may write, an absolute `command` that names a file nobody
+may replace, a resume from an untrusted program — assert that **not a single call of
+the CLI was made**, and a fourth test asserts that a trusted CLI of the shared
+toolchain keeps working. They fail without the fix (3 failed / 207 passed with the
+backend stashed). The case that needs the account of the agent — a CLI **owned by
+the agent** — is in the e2e of the job `agent-account`.
+
+**P1-2 — the hard stop is asked for, and the limit is still measured.** The
+escalation of the SIGKILL now asks the launcher to kill the scope, and the cleanup
+of a run that ended on its own escalates to it as well; the state after the kill is
+the evidence, exactly as after the graceful stop. The capability is measured, never
+declared: `hardStopIn()` reads the help of the verb of the launcher, so a launcher
+that does not advertise `--kill` is asked nothing it cannot answer. The e2e says
+**which** of the two it measured, and exactly one of the two scenarios runs:
+`the scope of the session ends the descendant that left the group` asserts the
+**strong** property (the scope is force-killed, the descendant is really gone, the
+state of the scope is `stopped`, the run carries neither `cleanupError` nor
+`orphaned`), and `measures the limit of a launcher that has no hard stop of a scope`
+asserts the honest limit. The guarantee of the lifecycle of a run is therefore never
+counted as met by the limit — with the pinned launcher it is **not met**, and the
+requirement stays open.
+
+**P2-2 — the actions are pinned to their commits.** The SHAs were taken from the
+upstream repositories (the commit every major tag points at today, each with its
+release tag), not guessed: `actions/checkout` `11d5960` (v4.4.0),
+`actions/setup-node` `49933ea` (v4.4.0), `jdx/mise-action` `c37c932` (v2.4.4),
+`oven-sh/setup-bun` `0c5077e` (v2.2.0), `softprops/action-gh-release` `3bb1273`
+(v2.6.2). The version is named at the end of every line, and the policy is written
+down once per workflow.
+
+**The check set of the round is green**: typecheck ✅ · lint ✅ (0 errors, 49 warnings,
+6 infos — all of them pre-existing) · knip ✅ · unit ✅ **72 files / 1612 tests** (the
+round added 18: 4 for the trust of the CLI, 9 for the hard stop of a scope and 5 for
+the escalation that carries it) · e2e ✅ 49 passed / 21 skipped · build ✅. The log of
+the run is `build/diagnostics/round10-checks.log`.
+
+**Not covered:**
+
+- The **hard stop of a scope** does not exist upstream (P1-2): with the pinned
+  launcher the escaped descendant may outlive the timeout of the unit — the client
+  half is in place, the guarantee is **not met**, and the requirement stays open.
+- The **machine protocol of the launcher** is still human-readable (P2-1): the id of
+  the session travels on the stderr of the launch, the identity of the account by a
+  regex, the reasons of a refusal by the `FAIL` lines.
+- The **strong property** of the lifecycle is not exercised on **this** machine: the
+  launcher installed here has no `--kill`, so the local e2e measures the limit, and
+  the strong scenario runs in the CI job `agent-account` when the launcher offers
+  the verb.

@@ -104,6 +104,21 @@ chatgpt-use ask --json --request-id <id> --busy fail [--session <name>] \
   and hands back its exit status. A launcher that is not there is a failure of
   the run, not a silent run as the developer. See
   [docs/agent-account-runner.md](agent-account-runner.md).
+- The **trust of the CLI is checked in the launch path of the backend itself**,
+  before the file is opened: the program has to be an **absolute path**, and the
+  file and **every directory of its path** (the real path included) have to be
+  ones that the account of the agent may not replace — nothing of them may be
+  writable by the group or by the others, and the file has to belong to the root
+  or to the developer. A program that fails the check is **never started**: the
+  request is `unavailable` with `not_submitted`, and not a single call of the CLI
+  is made. The check is **not** delegated to the doctor — the backend fails
+  closed on its own, before the version and the help of the CLI are probed and
+  before anything is submitted.
+  A hash proves that a file did not change between two checks; it never proves
+  that the file was **trusted**. And a name that carries a path separator is no
+  name of the shared toolchain: the path it names is checked like any other
+  path. The option `command` is therefore a **path of the shared toolchain**,
+  and it is checked exactly like the resolved one.
 - The **descriptor of the program does not survive the handover** to the
   account: the launcher sanitizes the environment and the `sudo` of the
   account passes no extra descriptor on, so `/proc/self/fd/3` does not exist

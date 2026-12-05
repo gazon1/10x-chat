@@ -157,7 +157,8 @@ The **session API** of the launcher is the handle of the lifecycle of a run:
 agent-account run --project DIR -- PROGRAM [ARGS...]
 agent-account: session: <id>        ← published on stderr, before the program starts
 agent-account session <id>           → running | stopped | unknown
-agent-account session <id> --stop    → the state AFTER the stop
+agent-account session <id> --stop    → the state AFTER the graceful stop
+agent-account session <id> --kill    → the state AFTER the hard stop (the launcher that offers it)
 ```
 
 - The launcher mints the id of the session and publishes it **from inside
@@ -180,6 +181,14 @@ agent-account session <id> --stop    → the state AFTER the stop
   answer: the launcher exits 3 when the scope is not stopped.
 - The **argv of the stop is built by 10x-chat**; nothing of the stop is
   taken from the output of a program under the account.
+- The **hard stop of a scope is asked for, and only of a launcher that offers
+  it**: the help of the verb is the contract the launcher publishes
+  (`hardStopIn()`), and a launcher that advertises `--kill` is asked
+  `agent-account session <id> --kill` — the launcher kills the tree of the
+  run itself, the descendants that left the group of the processes included.
+  The state AFTER the kill is the evidence, exactly as after the graceful
+  stop. A launcher that does not advertise the verb has only the graceful
+  stop, and the limit stays: the run reports the cleanup as not confirmed.
 - A launcher **without** the API is measured, not assumed:
   `probeAgentAccount()` asks `agent-account session --help` and reports
   `sessionApi`. Without it the group of the processes is the only handle
@@ -230,6 +239,15 @@ human-readable one, and it does not implement a cgroup supervisor of its own:
   program that an agent controls. The launcher should answer with **JSON with explicit
   fields and stable error codes**, on a channel of its own (a pipe, a file descriptor,
   a field of an envelope).
+
+  The naive forging of the id does **not** apply: the launcher publishes the id
+  **before** the program of the agent starts, and only the first line of that shape
+  is taken. What is left is the protocol itself — text without a version, without
+  stable error codes and without a control channel of its own — and the answer to it
+  is upstream, not a second parser in this repository: a better parser of a worse
+  contract is not a fix. Until the protocol exists, the contract 10x-chat reads is
+  the contract of the **pinned commit** of the launcher (see
+  [docs/external-clis.md](external-clis.md)), so the text does not move under the run.
 - **A hard stop of the scope.** `agent-account session <id> --stop` is a *graceful*
   stop: systemd waits for the unit's own timeout before the kernel kills what is
   left. A program that ignores the SIGTERM therefore keeps the scope alive for that
@@ -239,18 +257,32 @@ human-readable one, and it does not implement a cgroup supervisor of its own:
   `systemctl --user kill --kill-whom=all` of the scope `agent-session-<id>.scope` of
   the **user manager of the account** (the developer may not signal it), answered
   with the state of the scope afterwards — so that the cleanup of a run ends in the
-  bound of the runner. The verb does **not** exist in the pinned commit
+  bound of the runner.
+
+  **The client half of that verb is in place**: 10x-chat asks for it as soon as the
+  launcher advertises it — the help of the verb is the contract (`hardStopIn()`),
+  never a declaration — and the escalation of the SIGKILL carries it: the launcher
+  kills the scope, the whole tree of the run goes with it, the descendants that left
+  the group of the processes included, and the state AFTER the kill is the evidence.
+  A launcher that does not advertise the verb is asked nothing it cannot answer.
+
+  The verb does **not** exist in the pinned commit
   `0ee13eef8b49857a9d43f51897a6254290a46c67`: the CLI of the launcher defines
   `agent-account session ID [--stop]` and nothing else. Until it exists, an escaped
   descendant may outlive the timeout of the run: this is an **accepted security
   limitation** of the adapter, reported and not hidden — the scope is not `stopped`,
   the run carries `cleanupError` and `orphaned`, and the e2e scenario asserts the
-  honest report instead of a cleanup that did not happen.
+  honest report instead of a cleanup that did not happen. **The guarantee of the
+  lifecycle of a run is not met with that launcher**, and it is not counted as met.
 
-Until then, 10x-chat **measures** both limits: the e2e scenario `does not claim a
-cleanup that the scope of the session did not confirm` runs them at once (a descendant
-that left the group **and** ignores the SIGTERM) and asserts that the run reports the
-cleanup as **not** confirmed.
+Until then, 10x-chat **measures** both limits. The e2e scenario `measures the limit
+of a launcher that has no hard stop of a scope` runs them at once (a descendant that
+left the group **and** ignores the SIGTERM) and asserts that the run reports the
+cleanup as **not** confirmed. A launcher that offers the hard stop runs the other
+scenario instead — `the scope of the session ends the descendant that left the group` —
+which asserts the **strong** property: the scope is force-killed, the descendant is
+really gone, the state of the scope is `stopped`, and the run carries neither
+`cleanupError` nor `orphaned`.
 
 ## What is guaranteed, and what is not
 
@@ -278,13 +310,18 @@ cleanup as **not** confirmed.
   the whole tree of the run. The SIGKILL is the hard one — systemd stops a
   scope by waiting for the unit's own timeout before the kernel kills what is
   left, so a program that ignores the SIGTERM would keep the run pending for
-  that whole timeout. The escalation therefore kills the **group** of the
-  invocation through the account — and **only the group**: a descendant that
-  left the group is in the scope, and a signal to the group does not reach
-  it. The **hard stop of a scope is the business of the launcher**
-  (agent-isolation); this adapter never claims it. The grace period between
-  the two signals is armed **before** the first stop is awaited: a stop that
-  takes long must not delay the signal that follows it, and a run that waits
+  that whole timeout. The escalation therefore asks the **launcher** to kill
+  the scope — the verb `agent-account session <id> --kill`, of a launcher that
+  advertises it (`hardStopIn()` reads the help of the verb: the capability is
+  measured, never declared). The launcher kills the tree of the run itself, the
+  descendants that left the group of the processes included. A launcher that does
+  not advertise the verb has only the **group** of the invocation to kill,
+  through the account — and **only the group**: a descendant that left the group
+  is in the scope, and a signal to the group does not reach it. The **hard stop
+  of a scope is the business of the launcher** (agent-isolation); this adapter
+  asks for it and never names a unit of systemd of its own. The grace period
+  between the two signals is armed **before** the first stop is awaited: a stop
+  that takes long must not delay the signal that follows it, and a run that waits
   for it is a run that hangs;
 - the **scope that owns the run** is stopped with it, and the state after the
   stop is verified: `stopped` is a confirmed cleanup, `unknown` is not one. A
