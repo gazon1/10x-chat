@@ -1955,7 +1955,7 @@ that never reached the scope leaves it none"). The rule now tells the two cases 
 **succeeded** and received no id is a protocol violation (the runner throws), a run that **failed** keeps
 its failure with the cleanup reported as not confirmed (`cleanupError`, `orphaned: true`,
 `sessionState: 'unknown'`). The group is never used as a fallback in either case.
-The second CI of the round is **green on the head of the branch** (`5f197e7`): the run
+The second CI of the round was **green on the head of the branch** (`5f197e7`): the run
 [47520183739](https://github.com/gazon1/10x-chat/actions/runs/47520183739) — the job `ci` and the job
 `agent-account`, whose mandatory e2e runs **24** scenarios with **23** of them passing (the one that is
 skipped is the scenario of a machine *without* the launcher — not one of the facts the job has to have),
@@ -1976,6 +1976,14 @@ answered, and a scope that is still `running` — or that could not be asked at 
 the failure of the group as the failure of the cleanup (`cleanupError` and `orphaned`). The
 message of a failed kill carries the answer of the launcher, so the reason is visible
 instead of a bare exit code.
+
+The fourth CI of the round is **green on the head of the code** (`9a18d15`): the run
+[47522993516](https://github.com/gazon1/10x-chat/actions/runs/47522993516) — the job `ci` (1575 unit tests, the
+CLI flows) and the job `agent-account`, whose mandatory e2e runs **24** scenarios with **23** of
+them passing (the one that is skipped is the scenario of a machine *without* the launcher — not
+one of the facts the job has to have). The stubborn program of the scenario `kills a program
+that ignores the SIGTERM` is stopped in ~5 s and the scope confirms it (`sessionState`:
+`stopped`).
 
 The e2e of the account of the agent runs 24 scenarios here, 9 of them skipped: the local
 launcher of this machine is an agent-isolation without the verb of the session, so the
