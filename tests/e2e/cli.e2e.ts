@@ -1,14 +1,18 @@
 import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
-import { describe, expect, it } from 'vitest';
-import { runCli, withTempHome } from './helpers.ts';
+import { afterEach, describe, expect, it } from 'vitest';
+import { removeToolchainDirs, runCli, toolchainDir, withTempHome } from './helpers.ts';
 
 /**
  * End-to-end scenarios of the CLI flows that need neither a browser nor a
  * login. They are stable enough for CI and cover the argument surface of the
  * CLI (every command, the config round-trip and the error paths).
  */
+afterEach(async () => {
+  await removeToolchainDirs();
+});
+
 describe('cli flows', () => {
   it('lists every command', async () => {
     const result = await runCli(['--help']);
@@ -550,7 +554,7 @@ it('cancels the request of the backend when the review is interrupted', async ()
   await withTempHome(async (home) => {
     const repo = await createReviewRepo();
     await gitIn(repo, 'remote', 'add', 'origin', 'https://github.com/owner/name.git');
-    const bin = path.join(home, 'bin');
+    const bin = await toolchainDir();
     const argsLog = path.join(home, 'args.log');
     const asked = path.join(home, 'asked');
     const cancelled = path.join(home, 'cancelled');
@@ -603,7 +607,7 @@ it('passes the session of the command line to the backend and to the record', as
   await withTempHome(async (home) => {
     const repo = await createReviewRepo();
     await gitIn(repo, 'remote', 'add', 'origin', 'https://github.com/owner/name.git');
-    const bin = path.join(home, 'bin');
+    const bin = await toolchainDir();
     const argsLog = path.join(home, 'args.log');
     try {
       await mkdir(bin, { recursive: true });
@@ -650,7 +654,7 @@ it('keeps the session of the command line and the profile of the review together
   await withTempHome(async (home) => {
     const repo = await createReviewRepo();
     await gitIn(repo, 'remote', 'add', 'origin', 'https://github.com/owner/name.git');
-    const bin = path.join(home, 'bin');
+    const bin = await toolchainDir();
     const argsLog = path.join(home, 'args.log');
     try {
       await mkdir(bin, { recursive: true });
@@ -707,7 +711,7 @@ it('gives a run its own session when the command line names none', async () => {
   await withTempHome(async (home) => {
     const repo = await createReviewRepo();
     await gitIn(repo, 'remote', 'add', 'origin', 'https://github.com/owner/name.git');
-    const bin = path.join(home, 'bin');
+    const bin = await toolchainDir();
     const argsLog = path.join(home, 'args.log');
     try {
       await mkdir(bin, { recursive: true });
@@ -754,7 +758,7 @@ it('reviews a pull request against the requirements of its issue', async () => {
     const repo = await createReviewRepo();
     // The repository of the checkout: the Issue is read from it.
     await gitIn(repo, 'remote', 'add', 'origin', 'https://github.com/owner/name.git');
-    const bin = path.join(home, 'bin');
+    const bin = await toolchainDir();
     try {
       await mkdir(bin, { recursive: true });
       await writeFile(path.join(bin, 'chatgpt-use'), FAKE_CHATGPT_USE, 'utf-8');
@@ -794,7 +798,7 @@ it('reviews a pull request against the requirements of its issue', async () => {
 it('tells the caller of a review what the verdict is', async () => {
   await withTempHome(async (home) => {
     const repo = await createReviewRepo();
-    const bin = path.join(home, 'bin');
+    const bin = await toolchainDir();
     try {
       await mkdir(bin, { recursive: true });
       await writeFile(path.join(bin, 'chatgpt-use'), FAKE_CHATGPT_USE, 'utf-8');
@@ -885,7 +889,7 @@ it('refuses a critical review that has no issue to judge the change against', as
 it('runs a quick review as an explicitly incomplete review', async () => {
   await withTempHome(async (home) => {
     const repo = await createReviewRepo();
-    const bin = path.join(home, 'bin');
+    const bin = await toolchainDir();
     try {
       await mkdir(bin, { recursive: true });
       await writeFile(path.join(bin, 'chatgpt-use'), FAKE_CHATGPT_USE, 'utf-8');
@@ -920,7 +924,7 @@ it('runs a quick review as an explicitly incomplete review', async () => {
 it('runs a review with a profile of the user', async () => {
   await withTempHome(async (home) => {
     const repo = await createReviewRepo();
-    const bin = path.join(home, 'bin');
+    const bin = await toolchainDir();
     try {
       await mkdir(bin, { recursive: true });
       await writeFile(path.join(bin, 'chatgpt-use'), FAKE_CHATGPT_USE, 'utf-8');
@@ -977,7 +981,7 @@ it('runs a review with a profile of the user', async () => {
 it('asks the backend with the prompt of the user and keeps its snapshot', async () => {
   await withTempHome(async (home) => {
     const repo = await createReviewRepo();
-    const bin = path.join(home, 'bin');
+    const bin = await toolchainDir();
     const log = path.join(home, 'requests.log');
     try {
       await mkdir(bin, { recursive: true });
@@ -1075,7 +1079,7 @@ it('asks the backend with the prompt of the user and keeps its snapshot', async 
 it('runs the full review through the CLI when no profile is named', async () => {
   await withTempHome(async (home) => {
     const repo = await createReviewRepo();
-    const bin = path.join(home, 'bin');
+    const bin = await toolchainDir();
     try {
       await mkdir(bin, { recursive: true });
       await writeFile(path.join(bin, 'chatgpt-use'), FAKE_CHATGPT_USE, 'utf-8');
@@ -1152,7 +1156,7 @@ it('explains the cost and coverage of every profile in the help', async () => {
 it('runs a deep review through the CLI and applies its stricter gate', async () => {
   await withTempHome(async (home) => {
     const repo = await createReviewRepo();
-    const bin = path.join(home, 'bin');
+    const bin = await toolchainDir();
     try {
       await mkdir(bin, { recursive: true });
       await writeFile(path.join(bin, 'chatgpt-use'), FAKE_CHATGPT_USE, 'utf-8');
@@ -1192,7 +1196,7 @@ it('runs a critical review through the CLI with its Issue', async () => {
     const repo = await createReviewRepo();
     // The repository of the checkout: the Issue is read from it.
     await gitIn(repo, 'remote', 'add', 'origin', 'https://github.com/owner/name.git');
-    const bin = path.join(home, 'bin');
+    const bin = await toolchainDir();
     try {
       await mkdir(bin, { recursive: true });
       await writeFile(path.join(bin, 'chatgpt-use'), FAKE_CHATGPT_USE, 'utf-8');

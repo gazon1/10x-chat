@@ -1,8 +1,9 @@
 import { chmod, mkdtemp, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
-import { describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it } from 'vitest';
 import { runCli } from './e2e/helpers.js';
+import { fixtureDir, removeFixtureDirs } from './trusted-fixtures.js';
 
 /** A data directory of its own, so a test run never touches the real profile. */
 async function tempHome(): Promise<string> {
@@ -17,7 +18,9 @@ async function tempHome(): Promise<string> {
  * browser and without ChatGPT.
  */
 async function stubCli(): Promise<string> {
-  const dir = await mkdtemp(path.join(os.tmpdir(), '10x-chat-stub-cli-'));
+  // The stub stands in for a program of the shared toolchain: it lives in a
+  // directory the trust check of the backend accepts.
+  const dir = await fixtureDir('ten-x-chat-stub-cli-');
   const stub = path.join(dir, 'chatgpt-use');
   await writeFile(
     stub,
@@ -68,7 +71,7 @@ async function stubEnv(): Promise<Record<string, string>> {
  * tell the user to send it again.
  */
 async function garbageEnv(): Promise<Record<string, string>> {
-  const dir = await mkdtemp(path.join(os.tmpdir(), '10x-chat-garbage-cli-'));
+  const dir = await fixtureDir('ten-x-chat-garbage-cli-');
   const stub = path.join(dir, 'chatgpt-use');
   await writeFile(
     stub,
@@ -98,6 +101,10 @@ async function garbageEnv(): Promise<Record<string, string>> {
 }
 
 describe('the --backend option of chat (CLI)', () => {
+  afterEach(async () => {
+    await removeFixtureDirs();
+  });
+
   it('rejects an unknown backend and names the ones that exist', async () => {
     const res = await runCli(['chat', '-p', 'hi', '--backend', 'nope'], {
       TEN_X_CHAT_HOME: await tempHome(),
