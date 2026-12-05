@@ -2494,6 +2494,13 @@ infos — all of them pre-existing) · knip ✅ · unit ✅ **72 files / 1623 te
 (the round added 4) · e2e ✅ 50 passed / 21 skipped · build ✅. The log of the
 run is `build/diagnostics/round13-checks.log`.
 
+**The CI of the round is green on the head of the round** (`f01c5b9`): the run
+[47583797236](https://github.com/gazon1/10x-chat/actions/runs/47583797236) — the job `ci` (72 files, 1623 unit
+tests, the CLI flows) and the job `agent-account` (the e2e under the account of the
+agent, with the launcher that answers the session API). The four new tests of
+the round ran there too — they are unit tests of the coordination of the
+runner, not a proof that a scope is stopped.
+
 **Not covered:**
 
 - The **window between the fork and the `setsid()`** of the child is not closed:
