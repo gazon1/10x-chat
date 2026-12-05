@@ -77,6 +77,8 @@ interface FakeLauncher {
   stopLeavesRunning?: boolean;
   /** The launcher publishes no session id — a broken protocol. */
   noSessionLine?: boolean;
+  /** The launcher publishes its session line in two chunks. */
+  splitSessionLine?: boolean;
   /** The state the launcher answers for a session. */
   sessionState?: 'running' | 'stopped' | 'unknown';
   /** The exit code of the kill of the group. */
@@ -159,7 +161,15 @@ function fakeHost(options: FakeLauncher = {}): { runner: ProcessRunner; calls: H
       // one is data, never the session of the run.
       if (args[0] === 'run' && args[1] !== '--help') {
         if (!options.noSessionLine) {
-          runOptions?.stderrObserver?.(`agent-account: session: ${SESSION_ID}\n`);
+          const line = `agent-account: session: ${SESSION_ID}\n`;
+          if (options.splitSessionLine) {
+            // A stream cuts a line wherever it happens to: the id is
+            // still the id of the run.
+            runOptions?.stderrObserver?.(line.slice(0, 20));
+            runOptions?.stderrObserver?.(line.slice(20));
+          } else {
+            runOptions?.stderrObserver?.(line);
+          }
         }
         if (options.runStderr !== undefined) runOptions?.stderrObserver?.(options.runStderr);
       }
@@ -898,6 +908,22 @@ describe('the session that owns a run', () => {
     const result = await runner.run('chatgpt-use', [], { cwd: DIRECTORY });
 
     expect(result.sessionId).toBeUndefined();
+  });
+
+  it('takes the session of a line that the stream cut in half', async () => {
+    // The id of the session is published on a line of its own, and a
+    // chunk of a stream may cut it in half: the halves are held until the
+    // line is whole, and the id is the id of the launcher.
+    const host = fakeHost({ sessionApi: true, splitSessionLine: true });
+    const runner = createAgentAccountRunner({
+      command: LAUNCHER,
+      hostRunner: host.runner,
+      isolation: 'uid-only',
+    });
+
+    const result = await runner.run('chatgpt-use', [], { cwd: DIRECTORY });
+
+    expect(result.sessionId).toBe(SESSION_ID);
   });
 
   it('never takes the session of a program instead of the one of the launcher', async () => {

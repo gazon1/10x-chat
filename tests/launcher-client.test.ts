@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 import {
   hardStopIn,
   killSession,
+  sessionIdIn,
   stateOfSession,
   stopSession,
 } from '../src/backend/launcher-client.js';
@@ -225,5 +226,27 @@ describe('the kill of a session', () => {
     });
 
     expect(await killSession(runner, PROGRAM, SESSION)).toBe('running');
+  });
+});
+
+describe('the id of a session', () => {
+  it('takes the id of a line of the launcher', () => {
+    // The id is the handle of the lifecycle, and the format is strict:
+    // 32 lowercase hex characters on a line of their own.
+    expect(sessionIdIn(`agent-account: session: ${SESSION}`)).toBe(SESSION);
+  });
+
+  it('refuses a line of another shape', () => {
+    // The text protocol is fragile, so the parser is strict: a line that
+    // is not exactly the line of the launcher carries no id. A line that
+    // merely looks like it does is data, and the id of the run is not
+    // taken from it.
+    expect(sessionIdIn(`agent-account: session: ${SESSION.slice(0, 31)}`)).toBeUndefined();
+    expect(sessionIdIn(`agent-account: session: ${SESSION}f`)).toBeUndefined();
+    expect(sessionIdIn(`agent-account: session: ${SESSION.toUpperCase()}`)).toBeUndefined();
+    expect(sessionIdIn(`agent-account: session: ${'z'.repeat(32)}`)).toBeUndefined();
+    expect(sessionIdIn(`agent-account: session: ${SESSION} and more`)).toBeUndefined();
+    expect(sessionIdIn(`agent-account: sessions: ${SESSION}`)).toBeUndefined();
+    expect(sessionIdIn('')).toBeUndefined();
   });
 });
