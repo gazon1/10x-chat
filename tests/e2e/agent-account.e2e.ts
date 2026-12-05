@@ -323,6 +323,17 @@ describe('the machine of the isolation', () => {
     },
   );
 
+  it.skipIf(!required || process.platform !== 'linux')(
+    'has the session API of the launcher',
+    () => {
+      // The lifecycle of a run belongs to the scope of the session: without
+      // the API the stop of a run reaches the group of the processes only,
+      // and a descendant that left that group survives. The mandatory job
+      // checks the whole lifecycle, so it needs the API.
+      expect(sessionApi, 'the launcher of the agent account has no session API').toBe(true);
+    },
+  );
+
   it.skipIf(!required || process.platform !== 'linux')('has an approved worktree', async () => {
     // The verdict of the operator: the launcher reads the sudo rules of the
     // agent only for a caller that may read them, and that caller is root.
@@ -544,7 +555,16 @@ describe.skipIf(process.platform !== 'linux' || (runner === undefined && !requir
       expect(result.orphaned).toBeUndefined();
 
       const alive = await waitForProcesses(marker, sessionApi ? 5_000 : 0);
-      if (sessionApi) {
+      if (required) {
+        // The mandatory job checks the whole lifecycle: the scope of the
+        // session owns the whole tree, so the descendant that left the group
+        // of the processes is gone with the scope. A job that measured the
+        // limit instead of the property would pass on a launcher that cannot
+        // stop a run at all.
+        expect(sessionApi, 'the launcher of the agent account has no session API').toBe(true);
+        expect(result.sessionState).toBe('stopped');
+        expect(alive).toEqual([]);
+      } else if (sessionApi) {
         // The scope owns the whole tree: the descendant that left the group
         // is gone with the scope, and the state after the stop is the
         // evidence — `unknown` is never a cleanup.
