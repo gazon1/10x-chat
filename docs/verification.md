@@ -2174,6 +2174,22 @@ round added 18: 4 for the trust of the CLI, 9 for the hard stop of a scope and 5
 the escalation that carries it) · e2e ✅ 49 passed / 21 skipped · build ✅. The log of
 the run is `build/diagnostics/round10-checks.log`.
 
+**The CI of the round is green on the head of the code** (`33494db`): the run
+[47539568168](https://github.com/gazon1/10x-chat/actions/runs/47539568168) — the job `ci` (72 files, 1612 unit
+tests, the CLI flows) and the job `agent-account` (the e2e under the account of the agent).
+
+The first run of the head of the docs ([47535103291](https://github.com/gazon1/10x-chat/actions/runs/47535103291))
+was **red** in the job `ci`, and the reason was the fix of P1-1 itself: the new trust check refuses a
+program whose path anybody may replace, and the fake `chatgpt-use` of the unit and of the e2e suite lived
+in `/tmp` — the runner of the CI has no `TMPDIR`. The check did its job; the **tests** were wrong: a
+program that impersonates the CLI has to live in a directory the account of the agent may not replace. The
+stubs now live in the trusted fixtures of the repository (`build/`), the home of the tests stays in `/tmp`
+(a home is a directory of data, not the path of a program), and the e2e installs its fake toolchain in a
+directory of its own with a `package.json` of its own, so a CommonJS stub stays CommonJS under the module
+root of the repository. The fix is `33494db`, and the set was run again without a `TMPDIR`
+(`build/diagnostics/round10-ci-fix.log`: unit 72 files / 1612 tests, e2e 49 passed / 21 skipped) — the
+local runs of the earlier rounds had only been green because the shell of the machine exported a `TMPDIR`.
+
 **Not covered:**
 
 - The **hard stop of a scope** does not exist upstream (P1-2): with the pinned
