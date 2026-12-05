@@ -133,7 +133,12 @@ A provider is a **name** and a **backend**:
   success and it never falls back to the group. A run that **failed** keeps its failure —
   a program that could not be started never reaches the scope, and the launcher
   publishes no id for it. A cleanup that could not be confirmed — a scope that is still
-  `running` or `unknown` — is reported as `cleanupError` **and** `orphaned`. **Nothing of
+  `running` or `unknown` — is reported as `cleanupError` **and** `orphaned`. The **scope is
+  the evidence of the cleanup**: a scope that is `stopped` holds no tree of the run, so the
+  cleanup is confirmed whatever the intermediate kill of the group answered — the group
+  holds the launcher of the run itself, a process of the **developer**, which the account
+  may not signal, so the kill of the group answers with a failure even when it took the
+  whole tree down. **Nothing of
   the stop is taken from the output of a program under the account** — a controlled program
   cannot forge the stop, and it does not depend on the directory of the invocation. The
   capabilities of the launcher are **measured** (`probeAgentAccount()`), never declared: the

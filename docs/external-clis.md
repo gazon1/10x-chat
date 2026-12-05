@@ -164,7 +164,11 @@ not ask for), but it does **not** reach a descendant that left the group. 10x-ch
 therefore claims no more than it does: the SIGKILL is the hard stop of the **group**,
 and the **hard stop of a scope is the launcher's business**. A scope that is still
 `running` or `unknown` after the stop is reported as an **unconfirmed cleanup**
-(`cleanupError` and `orphaned`), never as a success. The two diagnostics of the launcher
+(`cleanupError` and `orphaned`), never as a success. The **scope is the evidence of
+the cleanup**: a scope that is `stopped` holds no tree of the run, so the cleanup is
+confirmed whatever the kill of the group answered — the group holds the launcher of the
+run itself, a process of the developer, which the account may not signal, so the
+`/bin/kill` answers 1 even when the tree went down. The two diagnostics of the launcher
 — the id of the session among them — are published on the **stderr** of the run, so the
 stderr of the program is in that stream and not the whole of it.
 

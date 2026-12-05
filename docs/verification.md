@@ -1927,14 +1927,14 @@ required, not bound and not verified.
 | Item of the review | State | Notes |
 |---|---|---|
 | P1-1 — a launcher without the session API is allowed to run, and the cleanup falls back to the group | **done** | the lifecycle became an **axis of its own**, next to the isolation: `AgentAccountLifecycle = 'session' \| 'group'`, the default `session`, and the opt-out is explicit and loud (`TEN_X_CHAT_AGENT_ACCOUNT_LIFECYCLE=group`). Under `session` a launcher **without** the session API is a **refusal to launch** — the agent-controlled isolations (`project`, `uid-only`) never start a run whose lifecycle cannot be bound to a concrete session, and the group is **not** an equivalent handle (a descendant that called `setsid()` outlives it). The group mode is a **separate, explicit** mode: a loud one-time warning ("the stop of a run reaches the group of the processes only — a descendant that left the group outlives it") and a **separate field** of the result (`lifecycleLevel: 'group' \| 'session'` on `ProcessResult`). It is **not** uid-only and is never mixed with it: uid-only is the *isolation* (the policy of a project), the lifecycle is the *handle* of the stop. The fixed commands of the operator (the maintenance mode) are the one exemption — they run under the account without a session and are warned about |
-| P1-2 — the SIGKILL is not a hard stop of the whole scope | **done** | the escalation kills the **group** (`agent-account run -- /bin/kill -KILL -<pgid>`) and **only** the group — the claim of a hard stop of the scope is removed from the code, from `AGENTS.md` and from the documentation. A scope that is still `running` or `unknown` after the stop is an **unconfirmed cleanup**: the result carries `cleanupError` **and** `orphaned: true`, and never reports success. The **hard stop of a scope is the launcher's business** — it is now an explicit upstream request (see `docs/external-clis.md`, "What the launcher owes us") |
+| P1-2 — the SIGKILL is not a hard stop of the whole scope | **done** | the escalation kills the **group** (`agent-account run -- /bin/kill -KILL -<pgid>`) and **only** the group — the claim of a hard stop of the scope is removed from the code, from `AGENTS.md` and from the documentation. A scope that is still `running` or `unknown` after the stop is an **unconfirmed cleanup**: the result carries `cleanupError` **and** `orphaned: true`, and never reports success. The **hard stop of a scope is the launcher's business** — it is now an explicit upstream request (see `docs/external-clis.md`, "What the launcher owes us"). The **scope is the evidence of the cleanup**: a scope that is `stopped` holds no tree of the run, so the cleanup is confirmed whatever the intermediate kill of the group answered — the group holds the launcher of the run itself, a process of the **developer**, which the account may not signal |
 | P1-3 — a launcher with the session API that publishes no session id lets the run continue | **done** | a run that **succeeded** and received no valid id is a **protocol violation**: the runner throws ("The launcher of the agent account published no session id …"), and a run that had already failed keeps its result with the protocol note in `cleanupError`, `orphaned: true` and `sessionState: 'unknown'`. The group is **never** used as a fallback. The rule was **refined by the CI**: a program that cannot be started never reaches the scope, and the launcher publishes no id for it ("a launch that never reached the scope leaves it none") — such a run is a failed launch, not a broken protocol, and it keeps its failure. The id is still taken from the stderr of the launch — the launcher should publish it on a machine channel of its own |
 | P2-1 — the protocol of the launcher is human-readable text | **answered, the standing decision** | the fix belongs to **agent-isolation**: a **versioned machine protocol** (JSON, explicit fields, stable error codes, on a channel of its own — not the stderr of the program). 10x-chat does **not** build a protocol on top of a human-readable one, and the regexes it reads today are **not** improved here: a better parser of a worse contract is not a fix. The request is written down in `docs/external-clis.md` |
 | P2-2 — `agent-account-runner.ts` grew into a security subsystem of its own | **done** | the file is split into three modules with one responsibility each: `src/backend/launcher-client.ts` (the trust check, the resolution of the launcher, the calls and the parsing of the answers), `src/backend/project-context.ts` (the manifest of the project and the project context) and `src/backend/agent-account-runner.ts` (the run, the arguments, the lifecycle and the modes). No new service, manager, factory or abstraction was added to split the file, and **no** systemd, cgroup or session management moved into TypeScript — that stays the launcher's |
 | P2-3 — no combined e2e for the most dangerous cleanup | **done** | one **mandatory** scenario was added to the Linux job: the program of the agent spawns a descendant, the descendant calls `setsid()` **and** ignores the SIGTERM, the run is cut by a timeout, and the scenario checks that the descendant is absent after the cleanup and asks the state of the scope. The scenario asserts the honest report — the descendant survives, the scope is not `stopped`, and the run carries `cleanupError` and `orphaned` — because the hard stop of the scope is upstream's. It is not skipped and not local-only: the job fails when the launcher has no session API |
 | P2-4 — `maintenance` looks like an ordinary `uid-only` | **answered** | `ProcessResult.isolationLevel` is **not** extended: the three reasons are told apart in the **doctor** and in the documentation — the policy of a project (the default of the programs of a model), the explicit UID-only opt-out (`TEN_X_CHAT_AGENT_ACCOUNT_ISOLATION=uid-only`, loud) and the **fixed maintenance commands** of the operator (no directory, no policy, a project that is forced to `none`). The lifecycle of a run is a fourth, separate axis and is reported on its own field |
 
-The check set of the round (one run, `build/diagnostics/round8-checks-2.log`, taken after the fix of
+The check set of the round (one run, `build/diagnostics/round8-checks-3.log`, taken after the fix of
 the CI below):
 
 | Check | Result |
@@ -1942,7 +1942,7 @@ the CI below):
 | `bun run typecheck` | passed |
 | `bun run lint` | passed — 0 errors, 49 warnings and 6 infos, **all of them pre-existing**: this round adds no new diagnostic (the two of the new files are gone, and two of the old ones became template literals) |
 | `bun run knip` | passed — no unused file, export or dependency |
-| `bun run test` | passed — 71 files, 1573 tests |
+| `bun run test` | passed — 71 files, 1575 tests |
 | `bun run test:e2e` | passed — 49 tests, 19 skipped (the live provider round trips) |
 | `bun run build` | passed |
 
@@ -1961,6 +1961,21 @@ The second CI of the round is **green on the head of the branch** (`5f197e7`): t
 skipped is the scenario of a machine *without* the launcher — not one of the facts the job has to have),
 among them the new combined one (`does not claim a cleanup that the scope of the session did not
 confirm`).
+
+The third CI of the round **failed** as well, and the failure was a **race** and not a
+regression: run `47520728403` — the job `ci` passed, the job `agent-account` failed in the
+scenario `kills a program that ignores the SIGTERM` with "the group of the invocation did
+not take the signal KILL (the launcher answered 1)". Only the documentation changed
+between the green run and this one, so the race was already in the code of the round. The
+reason: the group of the invocation holds the **launcher of the run itself** — a process of
+the **developer**, which the account may not signal — so the `/bin/kill` of the escalation
+answers 1 even when it took the whole tree down, and that answer was the verdict of the
+cleanup. The **scope is the evidence of the cleanup** now: a scope that is `stopped` holds
+no tree of the run, so the cleanup is confirmed whatever the intermediate kill of the group
+answered, and a scope that is still `running` — or that could not be asked at all — keeps
+the failure of the group as the failure of the cleanup (`cleanupError` and `orphaned`). The
+message of a failed kill carries the answer of the launcher, so the reason is visible
+instead of a bare exit code.
 
 The e2e of the account of the agent runs 24 scenarios here, 9 of them skipped: the local
 launcher of this machine is an agent-isolation without the verb of the session, so the

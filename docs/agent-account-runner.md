@@ -270,6 +270,14 @@ cleanup as **not** confirmed.
   scope that is still `running` or `unknown` after the stop is reported as
   `cleanupError` **and** `orphaned`: the cleanup of the run is **not**
   confirmed, and the caller is told that a process of it may still be there;
+- the **scope is the evidence of the cleanup.** A scope that is `stopped`
+  holds no tree of the run, so the cleanup is confirmed — whatever the
+  intermediate stops of the group said: a group holds the launcher of the run
+  itself, a process of the **developer**, which the account may not signal, so
+  the kill of the group answers with a failure (`the launcher answered 1`)
+  even when it took the whole tree down. A scope that is still `running`, or
+  that could not be asked at all, confirms nothing: the failure of the group
+  stays the failure of the cleanup;
 - the program runs in the directory the caller names (`cwd`);
 - the **level of the isolation** the run really had is in its result.
 
