@@ -70,7 +70,10 @@ A provider is a **name** and a **backend**:
   `unknown_submission` / `rejected` — `backendFailureHint()` turns them into a message the
   user can act on; `printFailureHint()` prints it in every command
 - **The subprocess boundary**: `src/backend/process-runner.ts` is the only place that starts a
-  process — no shell, a bounded capture (8 MiB per stream, `truncated?`) and a redacted stderr
+  process — no shell, a bounded capture (8 MiB per stream, `truncated?`) and a redacted stderr.
+  A **cancellation is never lost**: the signal is read again after the listener is registered,
+  and a cancellation that came before the process had spawned waits for the pid — a run that
+  was cancelled does not leave its process running
 - **The account of the agent** (`src/backend/agent-account-runner.ts`, with the client of the
   launcher in `src/backend/launcher-client.ts` and the policy of a project in
   `src/backend/project-context.ts`): a program that an
@@ -117,7 +120,11 @@ A provider is a **name** and a **backend**:
   (`agent-account run -- /bin/kill -<SIG> -<pgid>`) — and **only the group**: a
   descendant that left it is in the scope of the session, and a signal to the group does
   not reach it. The hard stop of a scope is the business of the launcher (agent-isolation),
-  never a claim of this adapter. The grace period between the two signals is armed
+  never a claim of this adapter — and until the launcher offers it (the verb we ask for is
+  `agent-account session <id> --kill`), an escaped descendant that ignores the SIGTERM may
+  outlive the timeout of the run: an **accepted security limitation**, reported
+  (`cleanupError`, `orphaned`) and written down as an upstream request
+  (`docs/external-clis.md`, "What the launcher owes us"). The grace period between the two signals is armed
   **before** the first stop is awaited: a stop that takes long must not delay the signal
   that follows it. Whether the launcher answers the session API is **measured**
   (`sessionApi`), never assumed, and the **lifecycle of a run is its own axis**:
@@ -133,7 +140,12 @@ A provider is a **name** and a **backend**:
   success and it never falls back to the group. A run that **failed** keeps its failure —
   a program that could not be started never reaches the scope, and the launcher
   publishes no id for it. A cleanup that could not be confirmed — a scope that is still
-  `running` or `unknown` — is reported as `cleanupError` **and** `orphaned`. The **scope is
+  `running` or `unknown` — is reported as `cleanupError` **and** `orphaned`. The **state of
+  a scope is an answer only when the answer ended**: the verb has to exit normally, with
+  the code 0, and to print exactly `running` or `stopped` — a launcher that hung, that was
+  cancelled, that left a process behind, whose answer was cut off or that failed reports
+  `unknown`, and `unknown` is never `stopped`. The exit code of the `--stop` is a
+  **verdict**, not an answer: the state asked after the stop is the evidence. The **scope is
   the evidence of the cleanup**: a scope that is `stopped` holds no tree of the run, so the
   cleanup is confirmed whatever the intermediate kill of the group answered — the group
   holds the launcher of the run itself, a process of the **developer**, which the account
@@ -152,7 +164,9 @@ A provider is a **name** and a **backend**:
   project". The policy of the project is **required by default** — a run whose project policy
   is not in force is refused — and `TEN_X_CHAT_AGENT_ACCOUNT_ISOLATION=uid-only` is the
   explicit UID-only mode: it warns loudly and the result of the run says
-  `isolationLevel: 'uid-only'`. The chat path carries the project: the request of the
+  `isolationLevel: 'uid-only'`. It is a **real opt-out**: the policy of a project is not
+  looked for and not passed — the launcher is never asked about one, and the run carries
+  no `--project`. The chat path carries the project: the request of the
   backend names the directory of the run. A
   separate UID is **not** a project boundary — the project isolation is the launcher’s.
   The descriptor of the program does **not** survive the handover, so the program runs by
@@ -161,7 +175,11 @@ A provider is a **name** and a **backend**:
   backend is resolved in the **shared toolchain** (`/usr/local/bin`, `/usr/bin`,
   `/bin`), never in the `PATH` of the developer, and the doctor checks that
   **nobody may replace it** (`chatgpt-use:toolchain`) with the same rule as the
-  launcher. Linux only. See
+  launcher. The **login** applies the same check before it runs `chatgpt-use init`
+  under the account of the agent — one shared mechanism
+  (`resolveTrustedToolchainProgram()`), so the login and the doctor never disagree
+  about the file they run, and there is no second, weaker check for the login. Linux
+  only. See
   `docs/agent-account-runner.md`
 - **Secrets**: credentials live in the secrets store — the system keyring (the Secret Service of the
   desktop session) or, as a fallback, `~/.10x-chat/secrets.json` (`0600` on Unix), a map of names

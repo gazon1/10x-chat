@@ -2009,3 +2009,99 @@ measures the limit.
   a refusal by the `FAIL` lines. This round did not improve those parsers — the fix is the
   versioned protocol of `agent-isolation`, and a better parser of a worse contract is not a
   fix.
+## 41. Round 9 — the ninth review of the account of the agent
+
+The ninth review of the issue #153 brought six findings. Four of them are ours and are
+closed in this round; two of them belong to the launcher (`agent-isolation`) and are
+recorded as upstream requests, not as work.
+
+| Finding | Kind | Verdict |
+|---|---|---|
+| P1-1 — `stateOfSession()` may confirm a cleanup it never saw | ours | **fixed** — the state of a scope is an answer only when the answer ended |
+| P1-2 — the whole scope is not guaranteed to stop within the timeout | upstream | **open** — an upstream request; recorded as an accepted limitation |
+| P2-1 — `uid-only` is not always uid-only | ours | **fixed** — the UID-only mode names no project at all |
+| P2-2 — a race on cancel in `nodeProcessRunner` | ours | **fixed** — a cancellation is never lost |
+| P2-3 — the session id still comes from the shared stderr | upstream | **open** — an upstream request (a versioned machine protocol) |
+| P2-4 — the login bypasses the shared-toolchain trust check | ours | **fixed** — the login and the doctor use the one shared check |
+
+**P1-1 — the state of a scope is an answer only when the answer ended.** The state of a
+session was read as a word, and a launcher that answered a non-zero code, that timed out,
+that was cancelled, that answered a truncated text or that was not there at all could be
+read as `stopped`. That was a false confirmation of a cleanup: the run reported a clean
+stop on the strength of an answer nobody read. The state is now an answer only when the
+answer **ended** (`checkEnded(state) && state.code === 0`) **and** the trimmed stdout is
+exactly the word `running` or `stopped`; everything else is `unknown`, and `unknown` is
+never `stopped`. The same rule reached the stop: `stopSession()` returns `unknown` when
+the `--stop` call itself did not end normally, and otherwise asks the state **after** the
+stop — the exit code of the stop is a verdict about the stop, not an answer about the
+scope. `tests/launcher-client.test.ts` (15 tests, new) covers every branch: a non-zero
+code, a timeout, a cancellation, a truncated answer, an `orphaned` run, a `cleanupError`,
+a launcher that could not be started, a text that is not exactly the word, and the three
+answers of a stop.
+
+**P2-1 — `uid-only` is really uid-only.** The UID-only mode is the explicit opt-out of a
+developer who does not want the policy of the project, but the runner kept looking for a
+manifest and kept passing `--project` whenever it found one — so the mode was only
+uid-only on the machines without a project. In the UID-only mode the runner now never
+calls `projectOf()` and never passes `--project`; the project state is `{ state: 'none',
+reason: 'the run is UID-only by the explicit choice of the operator' }`, the warning of
+the mode is emitted, and the result carries `isolationLevel: 'uid-only'`. The test *names
+no project in the UID-only mode, even when the project has one* asserts that no call of
+the host contains `--project` — it fails without the fix (the runner was stashed: 1 failed
+/ 63 passed).
+
+**P2-2 — a cancellation is never lost.** `nodeProcessRunner` registered its abort listener
+after the spawn and returned early when the child had no pid yet. A cancellation that
+arrived in that window — or before the listener was registered — was dropped and the
+program kept running. The runner remembers the abort (`abortRequested`), re-checks
+`options.signal.aborted` right after the listener is registered, and the stop follows the
+`spawn` event of the child (`child.on('spawn', …)`), so the signal that was asked for is
+the signal that is delivered. Two tests guard it (a signal whose `aborted` getter answers
+`false` on the first read and `true` afterwards); they fail without the fix (1 failed / 26
+passed with the runner stashed).
+
+**P2-4 — the login checks the trust of the toolchain program.** `10x-chat login` ran
+`chatgpt-use init` from the shared toolchain without asking who may replace that program,
+so the login was the one path that ran an unverified program of the account. The check of
+the doctor (`inspectTrustedProgram()`) is now reachable from the login through the one
+shared helper `resolveTrustedToolchainProgram()`, which the doctor uses as well — there is
+no second and weaker check. The login **refuses** a program that anybody else may replace
+(`'chatgpt-use' may be replaced — <problems>`) and no run of the account is started. The
+test *refuses a CLI that anybody else may replace* asserts the refusal and that the agent
+runner recorded no call; it fails without the fix (1 failed / 13 passed with the login
+stashed).
+
+**P1-2 and P2-3 — the upstream requests.** The launcher stops a scope as a unit and
+systemd waits for the timeout of the unit before the kernel kills what is left, and the
+scope belongs to the **user manager of the account** — the developer cannot `systemctl
+kill` it. The verb that ends a scope at once does not exist: the pinned commit
+`0ee13eef8b49857a9d43f51897a6254290a46c67` defines `agent-account session ID [--stop]`
+and nothing else. The request to the launcher is therefore concrete: `agent-account
+session <id> --kill` (`systemctl --user kill --signal=SIGKILL --kill-whom=all` of
+`agent-session-<id>.scope` of the user manager of the account), and the state of the scope
+verified afterwards. Until that verb exists, an escaped descendant may outlive the
+timeout: that is an **accepted security limitation**, named in `AGENTS.md` and in
+`docs/agent-account-runner.md`, not a closed item. The same holds for the id of the
+session: it still travels on the stderr of the launch, and the fix is a versioned machine
+protocol of the launcher — a better parser of a worse contract is not a fix, so 10x-chat
+adds no second parser.
+
+**The check set of the round is green**: typecheck ✅ · lint ✅ (0 errors, 49 warnings, 6
+infos — all of them pre-existing) · knip ✅ · unit ✅ **72 files / 1594 tests** (the round
+added 19: 15 in the new `tests/launcher-client.test.ts`, 1 for the UID-only mode, 2 for
+the cancellation and 1 for the login) · e2e ✅ 49 passed / 19 skipped · build ✅. The log
+of the run is `build/diagnostics/round9-checks-2.log`; the first attempt of the set
+(`round9-checks.log`) failed on one **formatting** error of Biome in `src/cli/login.ts`
+only — `bunx biome check --write .` fixed that one file and the set was run again.
+
+**Not covered:**
+
+- The **hard stop of a scope** does not exist upstream (P1-2): the escaped descendant may
+  outlive the timeout of the unit — an upstream request and an accepted limitation.
+- The **machine protocol of the launcher** is still human-readable (P2-3): the id of the
+  session travels on the stderr of the launch, the identity of the account by a regex, the
+  reasons of a refusal by the `FAIL` lines.
+- The **session API** is still not exercised on **this** machine: the launcher installed
+  here is an agent-isolation without the verb of the session, so the local e2e measures
+  the limit and the strong property is asserted by the **CI job** `agent-account`, which
+  installs the audited commit that carries the verb.

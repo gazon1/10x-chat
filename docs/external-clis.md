@@ -224,6 +224,16 @@ Two things the launcher does not offer yet, and 10x-chat does not work around.
    an **upstream** contract: 10x-chat does not build a protocol on top of a
    human-readable one, and the regexes it reads today are **not** improved in this
    repository — a better parser of a worse contract is not a fix.
+
+   **Until that protocol exists**, the contract 10x-chat reads is the contract of
+   the **pinned commit** of [agent-isolation](https://github.com/gazon1/agent-isolation)
+   (see the pin above): the CI job installs that commit by its own name and
+   asserts the tree it checked out is that commit, so the text protocol does not
+   move under the run. The interim limit is documented and measured: the **first**
+   line of the shape `agent-account: session: <id>` is taken (a line that the
+   program of the agent writes later is never taken), and the launcher that
+   publishes no id on a run that **succeeded** is a **protocol violation** that
+   fails the run.
 2. **A hard stop of the scope.** The launcher stops a scope as a unit
    (`systemctl --user stop`), and systemd waits for the timeout of the unit before
    the kernel kills what is left (`DefaultTimeoutStopUSec`: 45 s on the machine of
@@ -234,6 +244,31 @@ Two things the launcher does not offer yet, and 10x-chat does not work around.
    unit. Until it exists, a scope that is still `running` or `unknown` after the
    stop is an **unconfirmed cleanup** that 10x-chat reports (`cleanupError` and
    `orphaned`) instead of hiding.
+
+   The contract we ask for is one more verb of the same family:
+
+   ```
+   agent-account session <id> --stop    → the state AFTER the graceful stop
+   agent-account session <id> --kill    → the state AFTER the hard stop
+   agent-account session <id>           → running | stopped | unknown
+   ```
+
+   The hard stop is the `systemctl --user kill --signal=SIGKILL --kill-whom=all`
+   of the scope `agent-session-<id>.scope` of the **user manager of the account**
+   — the developer may not signal it, so the launcher is the one that can. The
+   launcher has to **verify the state afterwards** and answer `stopped` only when
+   the scope is really gone. The verb does not exist in the pinned commit
+   `0ee13eef8b49857a9d43f51897a6254290a46c67`: `src/agent_isolation/cli.py`
+   defines `agent-account session ID [--stop]` and nothing else, and the verb
+   answers one word (`running` / `stopped` / `unknown`) with the exit code 3 when
+   the state is `unknown` or when the stop did not reach `stopped`.
+
+   **This is an accepted security limitation of 10x-chat, not a closed item:**
+   until the verb exists, a descendant that left the group of the processes and
+   ignores the SIGTERM may outlive the timeout of the run by the timeout of the
+   unit. The run reports it — the scope is not `stopped`, the cleanup carries
+   `cleanupError` and `orphaned` — but the process is still there. 10x-chat does
+   not write a cgroup supervisor of its own to hide the gap.
 ## What each CLI can actually do
 
 The inventory was taken from the CLIs themselves, not from their documentation.

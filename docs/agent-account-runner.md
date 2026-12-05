@@ -120,7 +120,12 @@ guarantees, and they are told apart everywhere — in the probe, in the doctor
   without the policy of its project runs everywhere the account may reach.
   The explicit UID-only mode is `TEN_X_CHAT_AGENT_ACCOUNT_ISOLATION=uid-only`
   (`isolation: 'uid-only'` in the runner): it warns loudly, and the result of
-  the run says `uid-only`. There is no fallback — a machine that cannot apply
+  the run says `uid-only`. It is a **real opt-out**: the policy of a project is
+  **not looked for and not passed** — the launcher is never asked about a
+  project, the run carries no `--project`, and the level of the run is
+  `uid-only`. A run whose configuration says one thing and that does another is
+  a run that lies about its own boundary, so the choice of the operator is the
+  choice of the run. There is no fallback — a machine that cannot apply
   the policy refuses the run. The **maintenance** mode of the fixed commands
   of the operator is a third mode, but it is not an opt-out and it is not
   reachable from the environment: see the section above.
@@ -166,6 +171,13 @@ agent-account session <id> --stop    → the state AFTER the stop
   only the state after the stop counts. `unknown` is never `stopped` — a
   cleanup that could not be confirmed is reported as `cleanupError`, never
   swallowed.
+- The **state is an answer only when the answer ended**: the verb has to
+  exit normally, with the code 0, and to print exactly `running` or
+  `stopped`. A launcher that hung, that was cancelled, that left a process
+  behind, whose answer was cut off or that failed did not report the state
+  of the scope — whatever it wrote before it died. Such an answer is
+  `unknown`, and the exit code of the `--stop` is a **verdict**, not an
+  answer: the launcher exits 3 when the scope is not stopped.
 - The **argv of the stop is built by 10x-chat**; nothing of the stop is
   taken from the output of a program under the account.
 - A launcher **without** the API is measured, not assumed:
@@ -223,8 +235,17 @@ human-readable one, and it does not implement a cgroup supervisor of its own:
   left. A program that ignores the SIGTERM therefore keeps the scope alive for that
   whole timeout — 45 to 90 seconds on a default installation — and the stop of the
   scope does not end in the bound of the runner. The launcher should offer a hard stop
-  of the scope (a `--kill` of its own, or a `TimeoutStopSec` of its own), so that the
-  cleanup of a run ends in the bound of the runner.
+  of the scope — the verb we ask for is `agent-account session <id> --kill`, the
+  `systemctl --user kill --kill-whom=all` of the scope `agent-session-<id>.scope` of
+  the **user manager of the account** (the developer may not signal it), answered
+  with the state of the scope afterwards — so that the cleanup of a run ends in the
+  bound of the runner. The verb does **not** exist in the pinned commit
+  `0ee13eef8b49857a9d43f51897a6254290a46c67`: the CLI of the launcher defines
+  `agent-account session ID [--stop]` and nothing else. Until it exists, an escaped
+  descendant may outlive the timeout of the run: this is an **accepted security
+  limitation** of the adapter, reported and not hidden — the scope is not `stopped`,
+  the run carries `cleanupError` and `orphaned`, and the e2e scenario asserts the
+  honest report instead of a cleanup that did not happen.
 
 Until then, 10x-chat **measures** both limits: the e2e scenario `does not claim a
 cleanup that the scope of the session did not confirm` runs them at once (a descendant
@@ -277,7 +298,9 @@ cleanup as **not** confirmed.
   the kill of the group answers with a failure (`the launcher answered 1`)
   even when it took the whole tree down. A scope that is still `running`, or
   that could not be asked at all, confirms nothing: the failure of the group
-  stays the failure of the cleanup;
+  stays the failure of the cleanup. And a scope whose state was not reported
+  by an answer that **ended** is not a scope that is `stopped`: it is
+  `unknown`, and `unknown` is never a cleanup;
 - the program runs in the directory the caller names (`cwd`);
 - the **level of the isolation** the run really had is in its result.
 
@@ -307,6 +330,17 @@ cleanup as **not** confirmed.
   (`lifecycleLevel: 'group'`). The limit is a limit and not a promise, and the
   e2e measures it instead of hiding it. A group that outlives the forced kill
   is reported as `orphaned` — the cleanup is not confirmed.
+- **The stop of a scope is graceful, and that has a price.** The launcher stops
+  a scope as a unit and systemd waits for the timeout of the unit (45–90 s on a
+  default installation) before the kernel kills what is left, and the launcher
+  of the pinned commit has **no** hard stop of a scope. A descendant that left
+  the group of the processes **and** ignores the SIGTERM therefore outlives the
+  timeout of the run: it is in the scope, and the scope is still stopping. This
+  is an **accepted security limitation** of the adapter — it is reported, not
+  hidden (the run carries `cleanupError` and `orphaned`, and the state of the
+  scope is not `stopped`), the e2e scenario asserts the honest report, and the
+  verb that ends a scope at once is an upstream request
+  (`docs/external-clis.md`, "What the launcher owes us").
 - **The hash around a run is a detection, not a pinning.** The guarantee of the
   file is the one of the shared toolchain (see below).
 - **The launcher is not trusted blindly** — the trust check is detection, and
@@ -355,6 +389,13 @@ the group or by others. The doctor reports it as `chatgpt-use:toolchain` —
 `ok` when nobody may replace the program, `unsupported` when somebody may. A
 CLI that anybody may replace is a CLI of the developer, not of the account.
 
+The **login** applies the same check before it runs `chatgpt-use init` under
+the account of the agent: the setup of the token is a program of a third
+party, and a program that another user may replace is not a boundary. The
+resolution and the check are **one** mechanism (`resolveTrustedToolchainProgram()`
+in `src/backend/chatgpt-use.ts`), so the login and the doctor never disagree
+about the file they run — and there is no second, weaker check for the login.
+
 The directories of the toolchain are the seam of the tests: the doctor, the
 backend and the login take them as the option `toolchainDirs`. The
 environment may name them too (`TEN_X_CHAT_TOOLCHAIN_DIRS`, colon-separated) —
@@ -372,12 +413,22 @@ checks.
   diagnostics of a child that are never executed, the levels of the isolation
   and the capabilities the probe measures — a launcher that names another uid,
   a program that ran as root, a verdict that timed out, a verdict whose answer
-  was cut off.
+  was cut off. The **UID-only mode names no project**: the launcher is never
+  even asked about one, and the level of the run is `uid-only`.
 - `tests/process-runner.test.ts` — the seam itself: the runner **awaits** the
   stop of the invocation, the failure of the stop is in the report
   (`cleanupError`), the escalation to SIGKILL kills a process that ignores
   the SIGTERM, and a group that outlives a leader that ended on its own is
-  reported as `leftBehind`.
+  reported as `leftBehind`. A **cancellation is never lost**: the signal is
+  read again after the listener is registered, and a cancellation that came
+  before the process had spawned waits for the pid instead of leaving the
+  process running.
+- `tests/launcher-client.test.ts` — the state of a scope is an **answer only
+  when the answer ended**: the code, the timeout, the cancellation, the cut
+  answer, the process left behind, the failed cleanup and the launcher that
+  could not be started are all `unknown`, and `unknown` is never `stopped`.
+  The stop is verified by the state **after** it — the exit code of the stop
+  is a verdict, not an answer.
 - `tests/doctor.test.ts` — the two checks of the launcher: the account of
   the agent and the policy of the project are told apart, the path that is
   used and the verdict of the trust check are named, and a launcher that does
@@ -390,7 +441,9 @@ checks.
   is run is the file that was resolved — not the name of it.
 - `tests/login-cli.test.ts` — the split of the login: the setup of the token
   runs under the account of the agent, the status of the login as the
-  developer.
+  developer. The setup **refuses** a CLI that anybody else may replace — the
+  trust of the toolchain is checked before the CLI is started, with the same
+  rule the doctor applies to the same file.
 - `tests/agent-account-maintenance.test.ts` — the **real** runner with a real
   launcher: a maintenance command runs without a directory and names no
   project, the fail-closed mode refuses a run without a directory, and the
