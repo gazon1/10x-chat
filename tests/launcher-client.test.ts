@@ -1,0 +1,150 @@
+import { describe, expect, it } from 'vitest';
+import { stateOfSession, stopSession } from '../src/backend/launcher-client.js';
+import type { ProcessResult, ProcessRunner } from '../src/backend/process-runner.js';
+
+/** The program of the launcher — the path is only used for its directory. */
+const PROGRAM = '/usr/local/bin/agent-account';
+
+/** The id of a session. */
+const SESSION = '0123456789abcdef'.repeat(2);
+
+/** A result of a runner, with the fields of a run. */
+function result(overrides: Partial<ProcessResult> = {}): ProcessResult {
+  return { code: 0, stdout: '', stderr: '', timedOut: false, ...overrides };
+}
+
+/**
+ * A runner that answers with the answers of the map.
+ *
+ * The key is the verb of the launcher: `session` asks the state of a scope,
+ * `session --stop` stops it. An answer that is an error is a run that could
+ * not be started at all.
+ */
+function runnerOf(answers: Record<string, ProcessResult | Error>): ProcessRunner {
+  return {
+    run: async (_command, args) => {
+      const key = args.includes('--stop') ? 'stop' : 'state';
+      const answer = answers[key];
+      if (answer === undefined) throw new Error('the launcher was not asked that');
+      if (answer instanceof Error) throw answer;
+      return answer;
+    },
+  };
+}
+
+describe('the state of a session', () => {
+  it('reads the word of the launcher', async () => {
+    // The launcher answers with one word: the state of the scope.
+    const runner = runnerOf({ state: result({ stdout: 'stopped\n' }) });
+
+    expect(await stateOfSession(runner, PROGRAM, SESSION)).toBe('stopped');
+  });
+
+  it('reads a scope that is still there as running', async () => {
+    const runner = runnerOf({ state: result({ stdout: 'running\n' }) });
+
+    expect(await stateOfSession(runner, PROGRAM, SESSION)).toBe('running');
+  });
+
+  it('confirms nothing when the launcher failed', async () => {
+    // The word is in the answer, but the answer is a failure: the launcher
+    // did not report the state of the scope.
+    const runner = runnerOf({ state: result({ stdout: 'stopped', code: 1 }) });
+
+    expect(await stateOfSession(runner, PROGRAM, SESSION)).toBe('unknown');
+  });
+
+  it('confirms nothing when the launcher did not answer in time', async () => {
+    // The launcher hung after it wrote the word: the word is not a state.
+    const runner = runnerOf({ state: result({ stdout: 'stopped', timedOut: true }) });
+
+    expect(await stateOfSession(runner, PROGRAM, SESSION)).toBe('unknown');
+  });
+
+  it('confirms nothing when the answer was cancelled', async () => {
+    const runner = runnerOf({ state: result({ stdout: 'stopped', cancelled: true }) });
+
+    expect(await stateOfSession(runner, PROGRAM, SESSION)).toBe('unknown');
+  });
+
+  it('confirms nothing when the answer was cut off', async () => {
+    const runner = runnerOf({ state: result({ stdout: 'stopped', truncated: true }) });
+
+    expect(await stateOfSession(runner, PROGRAM, SESSION)).toBe('unknown');
+  });
+
+  it('confirms nothing when the launcher left a process behind', async () => {
+    const runner = runnerOf({ state: result({ stdout: 'stopped', orphaned: true }) });
+
+    expect(await stateOfSession(runner, PROGRAM, SESSION)).toBe('unknown');
+  });
+
+  it('confirms nothing when the cleanup of the launcher failed', async () => {
+    const runner = runnerOf({ state: result({ stdout: 'stopped', cleanupError: 'boom' }) });
+
+    expect(await stateOfSession(runner, PROGRAM, SESSION)).toBe('unknown');
+  });
+
+  it('confirms nothing when the launcher could not be started', async () => {
+    // The manager of the account could not be asked: nothing is confirmed.
+    const runner = runnerOf({ state: new Error('ENOENT') });
+
+    expect(await stateOfSession(runner, PROGRAM, SESSION)).toBe('unknown');
+  });
+
+  it('confirms nothing when the answer is not the word of the launcher', async () => {
+    // The word is exact: a text that holds it is not the state of a scope.
+    const runner = runnerOf({ state: result({ stdout: 'stopped\nsomething else\n' }) });
+
+    expect(await stateOfSession(runner, PROGRAM, SESSION)).toBe('unknown');
+  });
+});
+
+describe('the stop of a session', () => {
+  it('reports the state of the scope after the stop', async () => {
+    const runner = runnerOf({
+      stop: result({ code: 0 }),
+      state: result({ stdout: 'stopped' }),
+    });
+
+    expect(await stopSession(runner, PROGRAM, SESSION)).toBe('stopped');
+  });
+
+  it('trusts the state of the scope and not the exit code of the stop', async () => {
+    // The launcher exits 3 when the scope is not stopped: that is a verdict,
+    // not an answer. The state that is asked afterwards is the evidence.
+    const runner = runnerOf({
+      stop: result({ code: 3 }),
+      state: result({ stdout: 'stopped' }),
+    });
+
+    expect(await stopSession(runner, PROGRAM, SESSION)).toBe('stopped');
+  });
+
+  it('confirms nothing when the stop did not end', async () => {
+    // The launcher may still be stopping the scope: the state asked now
+    // would be the state of a stop in flight.
+    const runner = runnerOf({
+      stop: result({ timedOut: true }),
+      state: result({ stdout: 'stopped' }),
+    });
+
+    expect(await stopSession(runner, PROGRAM, SESSION)).toBe('unknown');
+  });
+
+  it('confirms nothing when the launcher could not be started', async () => {
+    const runner = runnerOf({ stop: new Error('ENOENT') });
+
+    expect(await stopSession(runner, PROGRAM, SESSION)).toBe('unknown');
+  });
+
+  it('reports a scope that is still running', async () => {
+    // The scope did not stop: the run says so, and it is not a cleanup.
+    const runner = runnerOf({
+      stop: result({ code: 3 }),
+      state: result({ stdout: 'running' }),
+    });
+
+    expect(await stopSession(runner, PROGRAM, SESSION)).toBe('running');
+  });
+});

@@ -310,12 +310,22 @@ export function createAgentAccountRunner(options: AgentAccountRunnerOptions = {}
         }
         // A maintenance command belongs to no project: it has no directory
         // and no worktree, and the launcher is told nothing about one.
+        //
+        // The UID-only mode is an opt-OUT of the policy of a project: it
+        // does not look for one and it does not pass one. A run that was
+        // told "uid-only" and that runs with the policy of a project is a
+        // run whose configuration says something else than what it does.
         const project = maintenance
           ? {
               state: 'none' as const,
               reason: 'a maintenance command runs without the policy of a project',
             }
-          : await projectOf(program, runOptions.cwd);
+          : isolation === 'uid-only'
+            ? {
+                state: 'none' as const,
+                reason: 'the run is UID-only by the explicit choice of the operator',
+              }
+            : await projectOf(program, runOptions.cwd);
         // The session of the run: the launcher mints it and publishes it
         // from inside the scope it created. The stop of the invocation
         // uses it — the scope holds the whole tree of the run, the group of
@@ -373,9 +383,11 @@ export function createAgentAccountRunner(options: AgentAccountRunnerOptions = {}
                 `The run is refused: the operator approves the worktree with 'agent-account apply ${runOptions.cwd}'.`,
             );
           }
-        } else if (isolation === 'uid-only' && project.state !== 'active') {
+        } else if (isolation === 'uid-only') {
           // The explicit mode without the policy of a project: the account
           // holds, and the run says out loud that nothing else does. The
+          // policy of a project is NOT looked for and NOT passed — the
+          // choice of the operator is the choice of the run. The
           // maintenance mode is not that: it is the documented mode of the
           // fixed commands, and it is not a warning.
           warnAboutProject(project);

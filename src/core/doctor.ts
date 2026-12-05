@@ -5,12 +5,12 @@ import {
   isolationFromEnv,
   maintenanceProcessRunner,
 } from '../backend/agent-account-runner.js';
-import { resolveToolchainProgram, toolchainDirsFromEnv } from '../backend/chatgpt-use.js';
+import { resolveTrustedToolchainProgram, toolchainDirsFromEnv } from '../backend/chatgpt-use.js';
 import {
   AGENT_ACCOUNT_BIN_ENV,
   diagnoseWorktree,
-  inspectTrustedProgram,
   probeAgentAccount,
+  type TrustedProgram,
 } from '../backend/launcher-client.js';
 import {
   hostProcessRunner,
@@ -296,22 +296,21 @@ const AGENT_TOKEN_PROBE =
  * of the launcher — a regular file, owned by root or by the developer, and
  * no directory of its path writable by the group or by the others.
  */
-async function toolchainTrustCheck(program: string): Promise<DoctorCheck> {
+function toolchainTrustCheck(program: TrustedProgram): DoctorCheck {
   const title = 'chatgpt-use may not be replaced';
-  const trust = await inspectTrustedProgram(program);
-  if (trust.trusted) {
+  if (program.trusted) {
     return {
       id: 'chatgpt-use:toolchain',
       title,
       status: 'ok',
-      detail: `The program at ${trust.realPath} is owned by root or by the developer, and no directory of its path may be written by anybody else.`,
+      detail: `The program at ${program.realPath} is owned by root or by the developer, and no directory of its path may be written by anybody else.`,
     };
   }
   return {
     id: 'chatgpt-use:toolchain',
     title,
     status: 'unsupported',
-    detail: `The program at ${trust.path} may be replaced — ${trust.problems.join('; ')}.`,
+    detail: `The program at ${program.path} may be replaced — ${program.problems.join('; ')}.`,
     hint:
       'Install chatgpt-use into the shared toolchain of the host (see docs/external-clis.md) — ' +
       'the account of the agent may not run a program that another user may replace.',
@@ -598,7 +597,7 @@ export async function runDoctor(options: DoctorOptions = {}): Promise<DoctorRepo
   // is checked is the one of the shared toolchain, the same file the backend
   // runs: a check of another copy of the CLI proves nothing about the one
   // that answers.
-  const chatgptUseProgram = await resolveToolchainProgram('chatgpt-use', toolchainDirs);
+  const chatgptUseProgram = await resolveTrustedToolchainProgram('chatgpt-use', toolchainDirs);
   if (chatgptUseProgram === undefined) {
     checks.push({
       id: 'chatgpt-use',
@@ -614,11 +613,11 @@ export async function runDoctor(options: DoctorOptions = {}): Promise<DoctorRepo
     // nobody else may replace: the account of the agent is a third party,
     // and a file that a third party may write is not the file the doctor
     // checked.
-    checks.push(await toolchainTrustCheck(chatgptUseProgram));
-    const chatgptUse = await checkVersion('chatgpt-use', chatgptUseProgram, agent);
+    checks.push(toolchainTrustCheck(chatgptUseProgram));
+    const chatgptUse = await checkVersion('chatgpt-use', chatgptUseProgram.path, agent);
     if (chatgptUse) {
       for (const [subcommand, flags] of Object.entries(CHATGPT_USE_FLAGS)) {
-        await checkFlags('chatgpt-use', chatgptUseProgram, subcommand, flags, agent);
+        await checkFlags('chatgpt-use', chatgptUseProgram.path, subcommand, flags, agent);
       }
       checks.push(await checkChatgptToken(agent));
     }

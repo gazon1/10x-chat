@@ -15,6 +15,7 @@ import type {
   BackendStatus,
   BackendSubmission,
 } from './contract.js';
+import { inspectTrustedProgram, type TrustedProgram } from './launcher-client.js';
 import { nodeProcessRunner, type ProcessResult, type ProcessRunner } from './process-runner.js';
 import { getSharedRequestQueue, type RequestQueue } from './queue.js';
 
@@ -222,6 +223,29 @@ export async function resolveToolchainProgram(
     }
   }
   return undefined;
+}
+
+/**
+ * The program of the shared toolchain, with the verdict of its trust.
+ *
+ * The account of the agent is a third party: a file that another user may
+ * replace is not a boundary, and the programs that run under that account
+ * (the CLI of the backend, the setup of its token) must not be one. The
+ * rule is the one of the launcher (`inspectTrustedProgram`) — the same check
+ * the doctor applies, so the login and the doctor never disagree about the
+ * file they run.
+ *
+ * `undefined` is the answer when the toolchain does not hold the program at
+ * all; a program that is there but not trusted is returned with the
+ * problems that say why.
+ */
+export async function resolveTrustedToolchainProgram(
+  name: string,
+  dirs: readonly string[] = toolchainDirsFromEnv(),
+): Promise<TrustedProgram | undefined> {
+  const program = await resolveToolchainProgram(name, dirs);
+  if (program === undefined) return undefined;
+  return inspectTrustedProgram(program);
 }
 
 /** The options of the backend. */

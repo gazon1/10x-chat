@@ -69,6 +69,25 @@ const timer = setInterval(() => {
 }, 10);
 `;
 
+/**
+ * A signal that was aborted before the runner could listen to it.
+ *
+ * The signal of the platform dispatches its event when it is aborted, and
+ * this one does not: it only says that it is aborted, which is the state
+ * the runner has to read again after it registered its listener.
+ */
+function abortedBeforeTheListener(): AbortSignal {
+  let reads = 0;
+  return {
+    get aborted(): boolean {
+      reads += 1;
+      return reads > 1;
+    },
+    addEventListener: () => {},
+    removeEventListener: () => {},
+  } as unknown as AbortSignal;
+}
+
 /** Wait until the predicate is true — the child processes work on their own. */
 async function waitFor(predicate: () => Promise<boolean>, timeoutMs = 10_000): Promise<void> {
   const deadline = Date.now() + timeoutMs;
@@ -274,6 +293,38 @@ describe('the runner of the processes', () => {
     const result = await running;
 
     expect(result.cancelled).toBe(true);
+  });
+
+  it('stops a process that was cancelled before it had spawned', async () => {
+    // The event of the abort may reach the runner before the process has
+    // spawned: the stop waits for the pid, and the process does not outlive
+    // the run.
+    const controller = new AbortController();
+    const running = nodeProcessRunner.run(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], {
+      timeoutMs: 30_000,
+      signal: controller.signal,
+    });
+    controller.abort();
+
+    const result = await running;
+
+    expect(result.cancelled).toBe(true);
+    expect(result.timedOut).toBe(false);
+  });
+
+  it('does not lose a cancellation that came before the listener was registered', async () => {
+    // The runner reads the signal before it starts the process and
+    // registers its listener after that. A signal that is aborted in
+    // between must not be lost: the flag of the signal is what says that
+    // it is aborted, and the runner has to read it again.
+    const result = await nodeProcessRunner.run(
+      process.execPath,
+      ['-e', 'setInterval(() => {}, 1000)'],
+      { timeoutMs: 2_000, signal: abortedBeforeTheListener() },
+    );
+
+    expect(result.cancelled).toBe(true);
+    expect(result.timedOut).toBe(false);
   });
 
   it('kills the subprocesses the process spawned before the timeout', async () => {

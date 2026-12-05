@@ -1,7 +1,7 @@
 import chalk from 'chalk';
 import { Command } from 'commander';
 import { maintenanceProcessRunner } from '../backend/agent-account-runner.js';
-import { resolveToolchainProgram } from '../backend/chatgpt-use.js';
+import { resolveTrustedToolchainProgram } from '../backend/chatgpt-use.js';
 import { hostProcessRunner, type ProcessRunner } from '../backend/process-runner.js';
 import { isValidProvider, listProviders } from '../provider-name.js';
 
@@ -124,7 +124,7 @@ async function setupToken(runner: ProcessRunner, toolchainDirs?: readonly string
   console.log(chalk.bold('ChatGPT login\n'));
   // The executable is the one of the shared toolchain: the account of the
   // agent cannot reach the PATH of the developer.
-  const program = await resolveToolchainProgram('chatgpt-use', toolchainDirs);
+  const program = await resolveTrustedToolchainProgram('chatgpt-use', toolchainDirs);
   if (program === undefined) {
     console.error(
       chalk.red(
@@ -133,7 +133,14 @@ async function setupToken(runner: ProcessRunner, toolchainDirs?: readonly string
     );
     process.exit(1);
   }
-  const result = await callCli(runner, program, ['init'], DEFAULT_TIMEOUT_MS);
+  // The CLI runs under the account of the agent: a third party. A file that
+  // another user may replace is not a boundary, and the login must not run
+  // it — the doctor checks the same file with the same rule.
+  if (!program.trusted) {
+    console.error(chalk.red(`'chatgpt-use' may be replaced — ${program.problems.join('; ')}.`));
+    process.exit(1);
+  }
+  const result = await callCli(runner, program.path, ['init'], DEFAULT_TIMEOUT_MS);
 
   if (result.missing) {
     console.error(

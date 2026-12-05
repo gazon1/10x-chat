@@ -343,6 +343,17 @@ export const nodeProcessRunner: ProcessRunner = {
       const stderrDecoder = new StringDecoder('utf8');
       let timedOut = false;
       let cancelled = false;
+      /**
+       * The cancellation was asked for, but the child had no pid yet.
+       *
+       * The event of the abort can reach the runner before the process has
+       * spawned: a stop of a child without a pid is a stop of nothing, and
+       * the child would keep running. The request is kept, and the stop
+       * happens when the process is there.
+       */
+      let abortRequested = false;
+      /** The process has spawned: it has a pid, and it may be stopped. */
+      let spawned = false;
       let stdoutTruncated = false;
       let stderrTruncated = false;
       // The bytes the process wrote, counted on the wire: the decoder holds
@@ -483,11 +494,27 @@ export const nodeProcessRunner: ProcessRunner = {
       };
       const onAbort = (): void => {
         cancelled = true;
+        abortRequested = true;
+        // A cancellation that arrives before the process has spawned is not
+        // lost: the stop waits for the pid.
+        if (!spawned) return;
         void killTree('SIGTERM');
       };
       if (options.signal) {
         options.signal.addEventListener('abort', onAbort, { once: true });
+        // The signal may have been aborted between the check at the top of
+        // the run and the registration of the listener: the event was
+        // already dispatched, and a listener that comes later never sees
+        // it. The flag of the signal is sticky — the cancellation is not
+        // lost, and the stop follows the spawn.
+        if (options.signal.aborted) onAbort();
       }
+      // The process is spawned: it has a pid, and a cancellation that was
+      // asked for before this moment is answered now.
+      child.on('spawn', () => {
+        spawned = true;
+        if (abortRequested) void killTree('SIGTERM');
+      });
       if (options.input !== undefined) {
         // The stdin of the process is closed after the input: the CLI reads it
         // until the end and then it has the whole of it. A process that dies

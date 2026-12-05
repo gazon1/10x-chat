@@ -632,6 +632,13 @@ export async function stateOfSession(
       timeoutMs: STOP_TIMEOUT_MS,
       cwd: path.dirname(program),
     });
+    // The word of the launcher is an answer only when the answer ENDED:
+    // a launcher that hung, that was cancelled, that left a process
+    // behind, whose answer was cut off or that failed did not report the
+    // state of the scope — whatever it wrote before it died. A word that
+    // arrives in such an answer is not a state, and a state that is not
+    // confirmed is 'unknown'.
+    if (!checkEnded(state) || state.code !== 0) return 'unknown';
     const word = state.stdout.trim();
     return word === 'running' || word === 'stopped' ? word : 'unknown';
   } catch {
@@ -691,12 +698,19 @@ export async function stopSession(
   id: string,
 ): Promise<SessionState> {
   try {
-    await runner.run(program, ['session', id, '--stop'], {
+    const stopped = await runner.run(program, ['session', id, '--stop'], {
       timeoutMs: STOP_TIMEOUT_MS,
       cwd: path.dirname(program),
     });
+    // A stop that did not END is a stop that is not known to have
+    // happened: the launcher may still be stopping the scope, and the
+    // state asked now would be the state of a stop in flight.
+    if (!checkEnded(stopped)) return 'unknown';
   } catch {
     return 'unknown';
   }
+  // The state AFTER the stop is the evidence — the exit code of the stop
+  // is not: the launcher exits 3 when the scope is not stopped, and that
+  // is a verdict, not an answer.
   return waitForStoppedSession(runner, program, id);
 }

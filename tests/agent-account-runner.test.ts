@@ -532,6 +532,29 @@ describe('the runner of the agent account', () => {
     expect(result.isolationLevel).toBe('uid-only');
   });
 
+  it('names no project in the UID-only mode, even when the project has one', async () => {
+    // The operator chose UID-only: the policy of the project is not looked
+    // for and not passed. A run whose configuration says one thing and
+    // that does another is a run that lies about its own boundary.
+    const host = fakeHost({ help: 'usage: agent-account run [--project DIR] [--] PROGRAM' });
+    const project = path.join(DIRECTORY, 'project');
+    await mkdir(project, { recursive: true });
+    await writeFile(path.join(project, '.agent-isolation.yaml'), 'capabilities: []\n');
+    const runner = createAgentAccountRunner({
+      command: LAUNCHER,
+      hostRunner: host.runner,
+      isolation: 'uid-only',
+      lifecycle: 'group',
+    });
+
+    const result = await runner.run('chatgpt-use', [], { cwd: project });
+
+    // The launcher is never even asked about the project.
+    expect(host.calls.some((call) => call.args.includes('--project'))).toBe(false);
+    expect(host.calls.at(-1)?.args).toEqual(['run', '--', 'chatgpt-use']);
+    expect(result.isolationLevel).toBe('uid-only');
+  });
+
   it('refuses a run whose project policy is not in force', async () => {
     const host = fakeHost({
       projectCode: 127,
