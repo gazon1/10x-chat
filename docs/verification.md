@@ -2094,6 +2094,13 @@ of the run is `build/diagnostics/round9-checks-2.log`; the first attempt of the 
 (`round9-checks.log`) failed on one **formatting** error of Biome in `src/cli/login.ts`
 only — `bunx biome check --write .` fixed that one file and the set was run again.
 
+The CI of the round is **green on the head of the branch** (`8f311ca`): the run
+[47526378738](https://github.com/gazon1/10x-chat/actions/runs/47526378738) — the job `ci` (72 files, 1594 unit
+tests, the CLI flows) and the job `agent-account`, whose mandatory e2e runs **24** scenarios with **23** of them
+passing (the one that is skipped is the scenario of a machine *without* the launcher — not one of the facts the job
+has to have). The run before it ([47523566728](https://github.com/gazon1/10x-chat/actions/runs/47523566728)) is the
+green one of the eighth round.
+
 **Not covered:**
 
 - The **hard stop of a scope** does not exist upstream (P1-2): the escaped descendant may
