@@ -2,7 +2,7 @@ import { spawn } from 'node:child_process';
 import { mkdtemp, open, readFile, rename, rm, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import {
   MAX_CAPTURE_BYTES,
   nodeProcessRunner,
@@ -335,6 +335,177 @@ describe('the runner of the processes', () => {
     expect(result.cancelled).toBe(true);
     expect(result.timedOut).toBe(false);
   });
+
+  /**
+   * Advance the clock of the test until the run has settled.
+   *
+   * The escalation and the polls of the cleanup are on the clock of the test,
+   * and the events of the process are real: the clock is advanced until the
+   * promise of the run is over.
+   */
+  const advanceUntilSettled = async (running: Promise<unknown>): Promise<void> => {
+    let settled = false;
+    const watched = running.then(
+      () => {
+        settled = true;
+      },
+      () => {
+        settled = true;
+      },
+    );
+    for (let step = 0; step < 60 && !settled; step += 1) {
+      await vi.advanceTimersByTimeAsync(500);
+    }
+    await watched;
+  };
+
+  it('stops a process whose timeout came before it had spawned', async () => {
+    // The timer of the timeout and the event of the spawn are two queues of
+    // the event loop: the event of the spawn is the next tick, and the next
+    // tick is drained before the timers. A timeout that fires before that
+    // drain is a timeout of a process that has no pid yet — the stop waits
+    // for the process instead of being lost.
+    vi.useFakeTimers();
+    try {
+      const running = nodeProcessRunner.run(
+        process.execPath,
+        ['-e', 'setInterval(() => {}, 1000)'],
+        { timeoutMs: 30 },
+      );
+      // The timeout fires before the event of the spawn: the queue of the
+      // next tick has not been drained yet.
+      vi.advanceTimersByTime(30);
+      await advanceUntilSettled(running);
+      const result = await running;
+
+      expect(result.timedOut).toBe(true);
+      // The process was stopped: it did not end on its own.
+      expect(result.code).toBeNull();
+    } finally {
+      vi.useRealTimers();
+    }
+  }, 20_000);
+
+  it('sends one stop when the timeout and the cancellation come together', async () => {
+    // The timeout and the cancellation are ONE stop: the first request wins,
+    // and the second one does not send a second signal. A stop that is sent
+    // twice is a second stop of the scope, and the scope of a session is
+    // stopped once.
+    const signals: string[] = [];
+    const controller = new AbortController();
+    vi.useFakeTimers();
+    try {
+      const running = nodeProcessRunner.run(
+        process.execPath,
+        ['-e', "process.on('SIGTERM', () => {}); setInterval(() => {}, 1000);"],
+        {
+          timeoutMs: 30,
+          signal: controller.signal,
+          lifecycle: {
+            stop: async (invocation) => {
+              signals.push(invocation.signal);
+              try {
+                process.kill(-invocation.pgid, invocation.signal);
+              } catch {
+                // The group may be gone already.
+              }
+            },
+          },
+        },
+      );
+      // The timeout fires, and the cancellation comes right after it: both
+      // of them are before the event of the spawn.
+      vi.advanceTimersByTime(30);
+      controller.abort();
+      await advanceUntilSettled(running);
+      const result = await running;
+
+      // The stop was not lost.
+      expect(result.timedOut).toBe(true);
+      expect(result.cancelled).toBe(true);
+      // And it was not duplicated: one SIGTERM, and the escalation of it.
+      expect(signals).toEqual(['SIGTERM', 'SIGKILL']);
+    } finally {
+      vi.useRealTimers();
+    }
+  }, 20_000);
+
+  it('asks the lifecycle for the stop when the timeout came before the spawn', async () => {
+    // The stop of a run with a lifecycle is the stop of the scope, and it
+    // needs the pid of the invocation: a stop that is asked for before the
+    // process has one waits for it.
+    const stops: Array<{ pgid: number; signal: string }> = [];
+    let aliveAtTheStop = false;
+    vi.useFakeTimers();
+    try {
+      const running = nodeProcessRunner.run(
+        process.execPath,
+        ['-e', 'setInterval(() => {}, 1000)'],
+        {
+          timeoutMs: 30,
+          lifecycle: {
+            stop: async (invocation) => {
+              stops.push({ pgid: invocation.pgid, signal: invocation.signal });
+              try {
+                process.kill(invocation.pgid, 0);
+                aliveAtTheStop = true;
+              } catch {
+                // The process is gone.
+              }
+              try {
+                process.kill(-invocation.pgid, invocation.signal);
+              } catch {
+                // The group may be gone already.
+              }
+            },
+          },
+        },
+      );
+      vi.advanceTimersByTime(30);
+      await advanceUntilSettled(running);
+      const result = await running;
+
+      expect(result.timedOut).toBe(true);
+      // The lifecycle was asked after the process appeared: the pid of the
+      // invocation was there, and it was the pid of a live process.
+      expect(stops.length).toBeGreaterThan(0);
+      expect(stops[0].pgid).toBeGreaterThan(0);
+      expect(aliveAtTheStop).toBe(true);
+    } finally {
+      vi.useRealTimers();
+    }
+  }, 20_000);
+
+  it('settles the run only after the stop of the invocation is over', async () => {
+    // The promise of the run is the report of the run: it is written after
+    // the cleanup of the invocation is over, and a report that claims a
+    // confirmed cleanup while the stop is still on its way is a wrong
+    // report.
+    let stopOver = false;
+    const result = await nodeProcessRunner.run(
+      process.execPath,
+      ['-e', 'setInterval(() => {}, 1000)'],
+      {
+        timeoutMs: 50,
+        lifecycle: {
+          stop: async (invocation) => {
+            // The stop takes long: the graceful stop of a scope waits for
+            // the timeout of the unit of its own.
+            await new Promise((resolve) => setTimeout(resolve, 300));
+            stopOver = true;
+            try {
+              process.kill(-invocation.pgid, invocation.signal);
+            } catch {
+              // The group may be gone already.
+            }
+          },
+        },
+      },
+    );
+
+    expect(stopOver).toBe(true);
+    expect(result.timedOut).toBe(true);
+  }, 20_000);
 
   it('does not lose a cancellation that came before the listener was registered', async () => {
     // The runner reads the signal before it starts the process and

@@ -344,14 +344,23 @@ export const nodeProcessRunner: ProcessRunner = {
       let timedOut = false;
       let cancelled = false;
       /**
-       * The cancellation was asked for, but the child had no pid yet.
+       * A stop of the invocation was asked for, and it is not delivered yet.
        *
-       * The event of the abort can reach the runner before the process has
-       * spawned: a stop of a child without a pid is a stop of nothing, and
-       * the child would keep running. The request is kept, and the stop
-       * happens when the process is there.
+       * The timeout and the cancellation are ONE state: the first request
+       * wins, and the second one does not send a second signal. The event
+       * of the abort and the timer of the timeout can both reach the runner
+       * before the process has spawned: a stop of a child without a pid is
+       * a stop of nothing, and the child would keep running. The request
+       * is kept, and the stop happens when the process is there.
        */
-      let abortRequested = false;
+      let stopRequested = false;
+      /**
+       * The first signal of the stop was sent — one stop, one signal.
+       *
+       * A timeout and a cancellation that happen almost at the same time
+       * are one stop of the invocation, not two.
+       */
+      let stopSignalled = false;
       /** The process has spawned: it has a pid, and it may be stopped. */
       let spawned = false;
       let stdoutTruncated = false;
@@ -426,7 +435,12 @@ export const nodeProcessRunner: ProcessRunner = {
        */
       const kill = async (signal: NodeJS.Signals): Promise<void> => {
         const pid = child.pid;
-        if (pid === undefined) return;
+        if (pid === undefined) {
+          // The stop could not be delivered: there was no process to stop.
+          // The end of an escalation is not a confirmed cleanup.
+          cleanupError ??= 'the process had no pid — the stop of the invocation was not delivered';
+          return;
+        }
         // The account that owns the group is the one that may stop it: a
         // runner that hands its processes over hands the stop over too.
         const lifecycle = options.lifecycle;
@@ -551,15 +565,30 @@ export const nodeProcessRunner: ProcessRunner = {
         killTimer ??= setTimeout(() => {
           void escalate();
         }, KILL_GRACE_MS);
+        // The first signal of the stop goes once: a timeout and a
+        // cancellation that happen almost at the same time are one stop,
+        // not two signals and not two escalations.
+        if (stopSignalled) return;
+        stopSignalled = true;
         await kill(signal);
+      };
+      /**
+       * Ask for the stop of the invocation.
+       *
+       * The timeout and the cancellation are one stop: the first request
+       * wins, and the second one does not send a second signal. A stop that
+       * is asked for before the process has spawned waits for the pid — a
+       * stop of a child without a pid is a stop of nothing.
+       */
+      const requestStop = (): void => {
+        if (stopRequested) return;
+        stopRequested = true;
+        if (!spawned) return;
+        void killTree('SIGTERM');
       };
       const onAbort = (): void => {
         cancelled = true;
-        abortRequested = true;
-        // A cancellation that arrives before the process has spawned is not
-        // lost: the stop waits for the pid.
-        if (!spawned) return;
-        void killTree('SIGTERM');
+        requestStop();
       };
       if (options.signal) {
         options.signal.addEventListener('abort', onAbort, { once: true });
@@ -574,7 +603,10 @@ export const nodeProcessRunner: ProcessRunner = {
       // asked for before this moment is answered now.
       child.on('spawn', () => {
         spawned = true;
-        if (abortRequested) void killTree('SIGTERM');
+        // A stop that was asked for before the process had a pid is not
+        // lost: the stop happens now, and the signal it carries reaches
+        // the group of the invocation.
+        if (stopRequested) void killTree('SIGTERM');
       });
       if (options.input !== undefined) {
         // The stdin of the process is closed after the input: the CLI reads it
@@ -587,7 +619,7 @@ export const nodeProcessRunner: ProcessRunner = {
       const timer = options.timeoutMs
         ? setTimeout(() => {
             timedOut = true;
-            void killTree('SIGTERM');
+            requestStop();
           }, options.timeoutMs)
         : undefined;
       child.stdout?.on('data', (chunk: Buffer) => {
