@@ -150,6 +150,15 @@ another directory would never be asked. The launcher is not changed by this, and
 defect stays upstream's: a refusal of a shape the launcher does not know is a
 refusal, but the reason it names ("an unrecognised reason") is not the reason.
 
+The **shared pool** is the fourth fact of the machine, and the launcher refuses a host
+that has one and no `heavy` the agent can run: the budget would count nothing, so
+every run is refused (the exit code 2). The tool is
+[heavy](https://github.com/mokevnin/heavy) — the version upstream measured (`v0.1.2`) —
+and the job installs it from its **pinned release** into `/usr/local/bin`, the shared
+toolchain the agent may execute, with the checksum of the archive verified against
+the checksum of that release. A shim of mise is not a binary the agent can run: the
+launcher skips the shims by name, because a shim needs the environment of the
+developer and the run drops it on purpose.
 The contract of the boundary is in
 [docs/agent-account-runner.md](agent-account-runner.md).
 

@@ -1816,3 +1816,16 @@ build — all pass.
   login, and it still refuses with a message about the pool, which names a directory
   and not the session that is stale. The refusal of a stale session is a fact about the
   session of the developer, and the launcher has to say so.
+
+- The **shared pool needs a `heavy` the agent can run** — the fourth fact of the machine.
+  The launcher counts every heavy BUILD the agent runs against the shared pool at
+  `/var/lib/agent-account/heavy/default`, and it **refuses** a host that has such a
+  pool and no `heavy` the agent can execute: none of the builds of the agent could
+  take a slot, so the budget would count nothing (the exit code 2, and every scenario
+  of the suite fails). The tool is [heavy](https://github.com/mokevnin/heavy) — the
+  version upstream measured (`v0.1.2`, the flags `--dir`, `--pool`, `--slots` and
+  `--no-skip-ci` are the ones the launcher hands it) — and the job installs it from
+  its pinned release into `/usr/local/bin`, the shared toolchain the agent may
+  execute, with the checksum of the archive verified. A shim of mise is not a binary
+  the agent can run: the launcher skips the shims by name, because a shim needs the
+  environment of the developer and the run drops it on purpose.

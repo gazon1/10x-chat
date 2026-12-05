@@ -172,6 +172,33 @@ jobs:
         # provisions the worktree of the checkout it runs in.
         run: sudo agent-account apply /workspace/10x-chat
 
+      - name: The heavy of the shared pool is installed
+        # The launcher refuses a host that counts every heavy BUILD the agent
+        # runs and has no `heavy` the agent can run: the budget would count
+        # nothing. The tool is the one upstream measured (heavy v0.1.2), it is
+        # pinned by its release, the checksum of the archive is verified
+        # against the checksum of that release, and it goes into
+        # /usr/local/bin — the shared toolchain the agent may execute. A shim
+        # of mise is not a binary the agent can run: the launcher skips the
+        # shims by name, because a shim needs the environment of the
+        # developer, and the run drops it on purpose.
+        env:
+          HEAVY_VERSION: v0.1.2
+        run: |
+          set -euo pipefail
+          archive=heavy-x86_64-unknown-linux-gnu.tar.xz
+          base="https://github.com/mokevnin/heavy/releases/download/$HEAVY_VERSION"
+          cd /tmp
+          curl -fsSLO "$base/$archive"
+          curl -fsSLO "$base/$archive.sha256"
+          sha256sum -c "$archive.sha256"
+          tar -xJf "$archive"
+          sudo install -m 0755 -o root -g root "heavy-x86_64-unknown-linux-gnu/heavy" /usr/local/bin/heavy
+          echo "--- the heavy of the machine"
+          /usr/local/bin/heavy --version
+          echo "--- the agent may execute it"
+          sudo --non-interactive --user=agent -- /usr/bin/test -x /usr/local/bin/heavy && echo EXECUTABLE-OK || echo EXECUTABLE-FAILED
+
       - name: Give the agent its own systemd manager
         # The scope that owns the process tree of the agent is created by the
         # manager of the agent, and the account has no session of its own:
