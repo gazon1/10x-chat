@@ -33,6 +33,7 @@
 | `tests/` | Vitest unit tests |
 | `tests/e2e/` | End-to-end scenarios: CLI flows (always) and live provider round trips (opt-in) |
 | `docs/verification.md` | The result of the last full check run and the documented exceptions |
+| `docs/threat-model.md` | The invariants of the account of the agent, the matrix of the mandatory scenarios and the acceptance criteria ([docs/agent-account-runner.md](docs/agent-account-runner.md) is the contract of the boundary) |
 | `docs/secrets.md` | The secrets store: CLI, permissions, backup, rotation |
 | `docs/usage.md` | Practical setup: login, models, sessions, timeouts |
 | `docs/external-clis.md` | The external CLIs: tested versions, the capability audit, the upgrade process, the decision per consumer of the old browser runtime |

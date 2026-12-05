@@ -8,6 +8,10 @@ implementation — read the source, not this document, when the two disagree.
 
 The issue is [#153](https://github.com/gazon1/10x-chat/issues/153).
 
+The **invariants** of the boundary — what the account of the agent guarantees, what
+it does not, and the test that proves each of them — are in
+[docs/threat-model.md](threat-model.md).
+
 ## Which programs are agent-controlled
 
 Two kinds of programs, and the difference is **who decides the arguments**:
