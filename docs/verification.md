@@ -2420,4 +2420,90 @@ the two levels stay apart, as the review asks.
   the launcher installed here has no `--kill`, so the local e2e measures the
   limit, and the strong scenario runs in the CI job `agent-account` when the
   launcher offers the verb.
+## 45. Round 13 — the thirteenth review of the account of the agent
+
+The thirteenth review of pull request #164 named one P1: **the timeout is lost
+when it fires before the event of the spawn**. The runner treated the timeout
+and the cancellation as two different things: the cancellation remembered that
+it had to wait for the pid (`abortRequested`), and the timeout did not — it
+called the stop of the tree right away, and `kill()` returns without a thing
+when the pid is not there. The review asked for one state of the requested stop,
+the event of the spawn to deliver it, exactly one first SIGTERM and one
+escalation, a stop that could not be delivered never to be counted as a
+cleanup, and four mandatory tests.
+
+| Item of the review | State | Notes |
+|---|---|---|
+| The timeout and the cancellation are one state of the requested stop | **done** | `requestStop()` is the one door: the timeout and the abort go through it, the first request wins, and the event of the spawn asks for the stop when it was asked for before the process was there |
+| The stop is delivered when the process is there | **done** | the handler of the `spawn` event looks at the state of the requested stop and starts the stop; the signal it carries reaches the group of the invocation |
+| Exactly one first SIGTERM and one escalation | **done, and the old code did not hold it** | the guard of the first signal is in `killTree()`. The old code sent **two** SIGTERMs when a timeout and a cancellation met — the new test measures it: against the old runner the signals were `['SIGTERM', 'SIGTERM', 'SIGKILL']` |
+| The end of an escalation is not a confirmed cleanup when the pid never came | **done** | a stop that could not be delivered is a `cleanupError` in the report, not a silent success |
+| The four mandatory tests | **done** | `stops a process whose timeout came before it had spawned`, `sends one stop when the timeout and the cancellation come together`, `asks the lifecycle for the stop when the timeout came before the spawn`, `settles the run only after the stop of the invocation is over` |
+
+**The scenario of the review is narrower than it looks, and the shape of it is
+real.** Two facts of the runtime were measured before the code was touched:
+`spawn()` sets the pid of the child **synchronously** (node 22 and bun 1.3
+answer the same), and the event of the spawn is delivered on the queue of the
+next tick, which is drained **before** the timers. A timeout therefore cannot
+reach a runner before the event of the spawn, and it never finds a child
+without a pid — the literal sequence of the review does not happen through the
+public API. But the **shape** of the defect is real, and the round fixed it:
+the two paths were apart, the stop of a timeout was delivered at a moment that
+has nothing to do with the group of the invocation (the child calls `setsid()`
+after the fork, so a signal to the group before that is lost), and a timeout
+and a cancellation that met sent two SIGTERMs — two stops of a scope, where a
+scope is stopped once. Measured against the **old** runner, the question of the
+review is answered by that duplication: the signals of the run were
+`['SIGTERM', 'SIGTERM', 'SIGKILL']`.
+
+**One state of the requested stop.** `stopRequested` is the state, `requestStop()`
+is the door, and the timeout and the abort both go through it. The first
+request wins — the flags of the report (`timedOut`, `cancelled`) still say
+which of them happened, but the **stop** is one. The event of the spawn asks
+for the stop when it was asked for before: a stop that is delivered when the
+process is there reaches the group of the invocation, and a run whose launcher
+hung cannot keep the promise of a timeout that was never delivered.
+
+**One first signal.** `stopSignalled` guards the first signal of the stop in
+`killTree()`: the escalation was already once-only (the timer and the promise
+of it are `??=`), and now the SIGTERM is too. A scope of a session is stopped
+once — the adapter of the launch is told `TERM` once, and the `KILL` of the
+escalation is a stop of its own.
+
+**A stop that could not be delivered is not a cleanup.** `kill()` used to
+return in silence when the child had no pid. It now says so: the report of the
+run carries a `cleanupError`, because the end of an escalation that signalled
+nothing confirms nothing.
+
+**The tests.** The four mandatory tests of the review are in
+`tests/process-runner.test.ts`. They reach the state of the review with the
+clock of the test: the timer of the timeout fires before the event of the spawn
+(the queue of the next tick is not drained yet), and the clock is advanced
+until the run has settled — the polls of the cleanup and the escalation are on
+it, and the events of the process are real. The proof that the fix is not a
+ceremony: against the **old** runner the second test fails with the signals
+`['SIGTERM', 'SIGTERM', 'SIGKILL']` — the stop was duplicated. The other three
+pass against the old runner as well: the pid is set synchronously, so the
+timeout of the old code did find a process to stop. They are the guards the
+review asked for: the process is really stopped, the lifecycle is asked with
+the pid of a live process, and the promise of the run is settled only after
+the check of the cleanup.
+
+**The check set of the round**: typecheck ✅ · lint ✅ (0 errors, 49 warnings, 6
+infos — all of them pre-existing) · knip ✅ · unit ✅ **72 files / 1623 tests**
+(the round added 4) · e2e ✅ 50 passed / 21 skipped · build ✅. The log of the
+run is `build/diagnostics/round13-checks.log`.
+
+**Not covered:**
+
+- The **window between the fork and the `setsid()`** of the child is not closed:
+  a signal to the group in that window is lost, and the leader is signalled
+  instead. The stop is now delivered at the event of the spawn, which narrows
+  the window but does not remove it — the group of the invocation is the
+  unit of the cleanup, and the group is a unit of the kernel.
+- The **hard stop of a scope** is still an open upstream request (P1-2 of the
+  eleventh round): the verb `agent-account session <id> --kill` does not exist
+  in the pinned commit nor on the current `main` of agent-isolation.
+- The **machine protocol of the launcher** is still human-readable (P2-1 of the
+  eleventh round): the id of the session travels on the stderr of the launch.
 

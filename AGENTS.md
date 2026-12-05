@@ -74,7 +74,10 @@ A provider is a **name** and a **backend**:
   process — no shell, a bounded capture (8 MiB per stream, `truncated?`) and a redacted stderr.
   A **cancellation is never lost**: the signal is read again after the listener is registered,
   and a cancellation that came before the process had spawned waits for the pid — a run that
-  was cancelled does not leave its process running
+  was cancelled does not leave its process running. The **timeout and the cancellation are
+  one stop**: one state of the requested stop, the first signal goes once, and a stop that
+  was asked for before the process was there is delivered when it is there — a stop that
+  could not be delivered is never a confirmed cleanup
 - **The account of the agent** (`src/backend/agent-account-runner.ts`, with the client of the
   launcher in `src/backend/launcher-client.ts` and the policy of a project in
   `src/backend/project-context.ts`): a program that an

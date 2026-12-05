@@ -47,6 +47,7 @@ forbids something, is enforced in one place, and is proven by one test.
 | **The signals and the confirmation of the state are two things** | taking the exit code of a `--stop` for the evidence of a cleanup | the state is asked again after the stop, and only the state counts | `trusts the state of the scope and not the exit code of the stop` |
 | **The stop does not depend on the directory of the run** | losing the cleanup when the worktree is gone or unreachable | the stop of the scope is asked by the id of the session, never by the path | `does not stop the invocation through the directory of the run` |
 | **The exceptions are named** | leaving a descendant or a browser session behind after an ordinary end | the group is stopped on a normal exit too; `keepGroup` is the named exception | `stops the group that outlives the leader that ended on its own`, `reports the group it was told to keep` |
+| **A stop of a run is one stop** | sending a second SIGTERM when a timeout and a cancellation meet, or losing a stop that was asked for before the process had a pid | one state of the requested stop in the seam; the first signal goes once, and a stop that waits for the process is delivered when it is there | `sends one stop when the timeout and the cancellation come together`, `stops a process whose timeout came before it had spawned`, `asks the lifecycle for the stop when the timeout came before the spawn` |
 
 The properties of the implementation below the line are **not** invariants of the
 boundary: they are the way it is built, and a change of them is allowed as long as
@@ -90,6 +91,7 @@ adapter, the e2e for the behaviour of the launcher and of systemd.
 | A maintenance command | it gets no policy of a project, and no environment opt-out makes it reachable | `runs a fixed command without a directory` (tests/agent-account-maintenance.test.ts) |
 | `uid-only` | the manifest is neither looked for nor passed, and the result says `uid-only` | `names no project in the UID-only mode, even when the project has one` |
 | The `group` lifecycle | the result says `group`, and never passes it off as the session lifecycle | `runs with the group of the processes when the developer asks for it` |
+| The timeout came before the process had spawned | the stop is not lost: it waits for the process, and it is one stop | `stops a process whose timeout came before it had spawned`, `sends one stop when the timeout and the cancellation come together`, `asks the lifecycle for the stop when the timeout came before the spawn` |
 
 The unit tests are **not** a proof that a scope is stopped — they are the proof
 that the coordination of the adapter is right. The proof that the scope really

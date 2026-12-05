@@ -265,6 +265,23 @@ The lifecycle of a run is an **explicit state machine** and not a set of flags
 - `unknown` is never a cleanup — a scope that could not be asked confirms
   nothing, and the run says so (`cleanupError` and `orphaned`).
 
+### A stop of a run is one stop
+
+The **timeout** and the **cancellation** are two ways to ask for the same thing,
+and the runner holds them in **one state of the requested stop**: the first
+request wins, and the second one does not send a second signal. Before the
+thirteenth review the two paths were apart — the cancellation remembered that
+it had to wait for the pid, and the timeout did not — so a timeout and a
+cancellation that met sent **two** SIGTERMs (a second stop of the scope), and a
+stop that was asked for before the process had a pid could be delivered into the
+void.
+
+- The stop is **delivered when the process is there**: the event of the spawn
+  asks for it, and the signal it carries reaches the group of the invocation.
+- The first signal of the stop goes **once**: one SIGTERM, and one escalation.
+- A stop that could **not** be delivered is **not** a confirmed cleanup: the
+  report of the run says that the cleanup is not confirmed (`cleanupError`).
+
 ### What the launcher owes us (upstream)
 
 Three gaps of the protocol of the launcher are **requests to agent-isolation**, not
@@ -545,7 +562,10 @@ checks.
   descendant that left the group does **not** cancel the escalation while a scope
   owns the run (the scope is stopped after the grace), and a group that is gone
   without a scope does **not** wait for an escalation that was never needed (the
-  run ends at once).
+  run ends at once). **A stop is one stop**: a timeout and a cancellation that
+  come together send one SIGTERM and one escalation, and a timeout that came
+  before the process had spawned is not lost — the stop waits for the process,
+  and the lifecycle is asked only after the pid is there.
 - `tests/launcher-client.test.ts` — the state of a scope is an **answer only
   when the answer ended**: the code, the timeout, the cancellation, the cut
   answer, the process left behind, the failed cleanup and the launcher that
