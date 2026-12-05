@@ -153,7 +153,10 @@ agent-account session <id> --stop    → the state AFTER the stop
 - the **argv** is handed over as it is — no shell builds a command line;
 - the **stdin**, **stdout**, **stderr** and the **exit status** of the program
   are the ones of the run; the output is bounded (8 MiB per stream) and the
-  secrets of the diagnostics are redacted;
+  secrets of the diagnostics are redacted. The **stderr** of the run also
+  carries the diagnostics of the launcher — the id of the session is published
+  there, and the id of the session is read from there — so the stderr of the
+  program is *in* the stream and not the whole of it;
 - the **timeout** and the **cancellation** of the run reach the tree of the
   process: the runner signals the group of the invocation **through the
   account** (the developer may not signal the processes of the account),
@@ -161,6 +164,16 @@ agent-account session <id> --stop    → the state AFTER the stop
   is reported as `cleanupError`, never swallowed. The stop does not depend on
   the directory of the invocation: the tree may be gone by the time the
   cleanup runs, and a cleanup that needs it fails exactly when it is needed;
+- the **two signals are two different stops.** The SIGTERM is the graceful
+  one: with the session API it stops the **scope** of the session, which owns
+  the whole tree of the run. The SIGKILL is the hard one — systemd stops a
+  scope by waiting for the unit's own timeout before the kernel kills what is
+  left, so a program that ignores the SIGTERM would keep the run pending for
+  that whole timeout. The escalation therefore kills the **group** of the
+  invocation through the account, and the tree of the scope goes down with it.
+  The grace period between the two signals is armed **before** the first stop
+  is awaited: a stop that takes long must not delay the signal that follows
+  it, and a run that waits for it is a run that hangs;
 - the **scope that owns the run** is stopped with it, and the state after the
   stop is verified: `stopped` is a confirmed cleanup, `unknown` is not one;
 - the program runs in the directory the caller names (`cwd`);

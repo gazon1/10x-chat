@@ -89,9 +89,8 @@ A provider is a **name** and a **backend**:
   **split**: the version, the flags and the token of `chatgpt-use` and the login of
   `notebooklm` are asked **under the account**, because that state lives in the home
   of the account. The **lifecycle of a run has one owner**: the seam
-  (`src/backend/process-runner.ts`) signals the group of the invocation **through the
-  account** (`agent-account run -- /bin/kill -<SIG> -<pgid>`), escalates from SIGTERM to
-  SIGKILL (each signal once), and **awaits** the stop; a failed stop is reported as
+  (`src/backend/process-runner.ts`) escalates from SIGTERM to SIGKILL (each signal once) and
+  **awaits** the stop; a failed stop is reported as
   `cleanupError` and a group that outlives the forced kill as `orphaned`; a program that ends
   on its own and leaves a live group behind is reported as `leftBehind` — the group is
   stopped on a normal exit too, and `keepGroup` is the named exception (the ChatGPT
@@ -101,7 +100,16 @@ A provider is a **name** and a **backend**:
   program of the agent starts — the first line of that shape is taken, a line that a
   program writes later is never taken), and the stop of the scope
   (`agent-account session <id> --stop`) is verified by the state AFTER it: `unknown` is
-  never a confirmed cleanup. Whether the launcher answers the session API is **measured**
+  never a confirmed cleanup. The **two signals are two different stops**: the SIGTERM
+  is the graceful one (it stops the scope, which owns the whole tree of the run), and
+  the SIGKILL is the hard one — systemd stops a scope by waiting for the unit's own
+  timeout before the kernel kills what is left, so a program that ignores the SIGTERM
+  would keep the run pending for that whole timeout; the escalation therefore kills the
+  **group** of the invocation through the account
+  (`agent-account run -- /bin/kill -<SIG> -<pgid>`), and the tree of the scope goes
+  down with it. The grace period between the two signals is armed **before** the first
+  stop is awaited: a stop that takes long must not delay the signal that follows it.
+  Whether the launcher answers the session API is **measured**
   (`sessionApi`), never assumed; without it the group of the processes is the only handle
   there is, and the limit is measured by the e2e instead of being hidden. **Nothing of
   the stop is taken from the output of a program under the account** — a controlled program

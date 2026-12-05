@@ -438,13 +438,19 @@ export const nodeProcessRunner: ProcessRunner = {
        * ignores the first one must not keep the run pending.
        */
       const killTree = async (signal: NodeJS.Signals): Promise<void> => {
-        await kill(signal);
         // The escalation follows the group, not the leader: the leader may
         // exit while a descendant of the group is still running, and the
         // descendant must not outlive the invocation.
+        //
+        // The grace period is armed BEFORE the first stop is awaited: a
+        // stop that takes long — the graceful stop of a scope waits for
+        // the unit's own timeout — must not delay the signal that follows
+        // it. A process that ignores the first signal does not keep the
+        // run pending, and a run that waits for it is a run that hangs.
         killTimer ??= setTimeout(() => {
           void escalate();
         }, KILL_GRACE_MS);
+        await kill(signal);
       };
       const onAbort = (): void => {
         cancelled = true;

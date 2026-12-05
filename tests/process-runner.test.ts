@@ -459,6 +459,46 @@ describe('the stop of the invocation', () => {
     expect(result.orphaned).toBeUndefined();
   }, 20_000);
 
+  it('escalates while the first stop is still on its way', async () => {
+    // The stop of an account may take long — the graceful stop of a scope
+    // waits for the unit's own timeout — and the escalation must not wait
+    // for it: a program that ignores the first signal does not keep the
+    // run pending.
+    const signals: string[] = [];
+    let firstStopEnded = false;
+    let escalatedWhilePending = false;
+    const result = await nodeProcessRunner.run(
+      process.execPath,
+      ['-e', "process.on('SIGTERM', () => {}); setInterval(() => {}, 1000);"],
+      {
+        timeoutMs: 100,
+        lifecycle: {
+          stop: async (invocation) => {
+            signals.push(invocation.signal);
+            if (invocation.signal === 'SIGTERM') {
+              // The first stop is slow: it waits for the account.
+              await new Promise((resolve) => setTimeout(resolve, 4_000));
+              firstStopEnded = true;
+              return;
+            }
+            escalatedWhilePending = !firstStopEnded;
+            try {
+              process.kill(-invocation.pgid, 'SIGKILL');
+            } catch {
+              // The group may be gone already.
+            }
+          },
+        },
+      },
+    );
+
+    expect(signals).toEqual(['SIGTERM', 'SIGKILL']);
+    // The escalation happened while the first stop was still on its way.
+    expect(escalatedWhilePending).toBe(true);
+    expect(result.timedOut).toBe(true);
+    expect(result.orphaned).toBeUndefined();
+  }, 20_000);
+
   it('stops the group that outlives the leader that ended on its own', async () => {
     // The invocation ends on its own and leaves a descendant behind: a
     // descendant of an agent-controlled program that keeps running after the

@@ -127,6 +127,16 @@ cleanup. Whether the launcher answers the API is **measured** (`sessionApi` in t
 probe and in the doctor), never assumed: without it the group of the processes is the
 only handle there is, and the limit is named and measured by the e2e.
 
+The stop of a scope is **graceful**: systemd stops a unit by signalling it and by
+waiting for the unit's own timeout (`DefaultTimeoutStopUSec`) before the kernel
+kills what is left, and the launcher has no verb that shortens the window. The
+escalation of 10x-chat is therefore the hard stop: the SIGKILL kills the **group**
+of the invocation through the account (`agent-account run -- /bin/kill -KILL -<pgid>`),
+which reaches the program of the agent and empties the scope, so the graceful stop
+that is on its way finds nothing left. The two diagnostics of the launcher — the id
+of the session among them — are published on the **stderr** of the run, so the stderr
+of the program is in that stream and not the whole of it.
+
 The **probe of the launcher** asks the kernel about a grant with `test -w`, and the
 image of the CI runner answers with the Rust coreutils (`coreutils-from-uutils`):
 its `test` weighs the **mode bits** of the path against the caller and never looks

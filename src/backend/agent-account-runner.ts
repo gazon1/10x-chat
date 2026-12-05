@@ -1042,10 +1042,15 @@ export function createAgentAccountRunner(options: AgentAccountRunnerOptions = {}
           // holds, and the run says out loud that nothing else does.
           warnAboutProject(project);
         }
-        const launchArgs = ['run'];
-        if (project.state === 'active' && project.project !== undefined) {
-          launchArgs.push('--project', project.project);
-        }
+        // The project of the run, when there is one: the launch of the
+        // program and the launch that stops it are the same kind of
+        // launch, and a stop that goes outside the policy of the project
+        // is a launch outside it.
+        const projectArgs: string[] =
+          project.state === 'active' && project.project !== undefined
+            ? ['--project', project.project]
+            : [];
+        const launchArgs = ['run', ...projectArgs];
         // The argv of the agent program is handed over as it is: the
         // launcher runs it without a shell, so a prompt or a path is never
         // interpolated into a command line.
@@ -1068,7 +1073,16 @@ export function createAgentAccountRunner(options: AgentAccountRunnerOptions = {}
             // invocation: the stop goes through it when the launcher
             // offers the session API, and the state AFTER the stop is the
             // evidence — `unknown` is never a cleanup.
-            if (sessionApi && sessionIdOf() !== undefined) {
+            //
+            // The SIGTERM is that graceful stop, and the SIGKILL is not:
+            // systemd stops a scope by signalling it and by waiting for
+            // the unit's own timeout before the kernel kills what is
+            // left, so a program that ignores the SIGTERM would keep the
+            // run pending for that whole timeout. The escalation is
+            // therefore the group of the invocation, killed through the
+            // account: the tree of the scope goes down with it, and the
+            // graceful stop that is on its way finds nothing left.
+            if (name === 'TERM' && sessionApi && sessionIdOf() !== undefined) {
               const state = await stopSession(program, sessionIdOf() as string);
               sessionState = state;
               if (state !== 'stopped') {
@@ -1088,7 +1102,7 @@ export function createAgentAccountRunner(options: AgentAccountRunnerOptions = {}
             // cleanup that needs it fails exactly when it is needed.
             const killed = await host.run(
               program,
-              ['run', '--', '/bin/kill', `-${name}`, `-${invocation.pgid}`],
+              ['run', ...projectArgs, '--', '/bin/kill', `-${name}`, `-${invocation.pgid}`],
               {
                 timeoutMs: STOP_TIMEOUT_MS,
                 cwd: path.dirname(program),

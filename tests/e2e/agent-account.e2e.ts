@@ -364,10 +364,19 @@ describe.skipIf(process.platform !== 'linux' || (runner === undefined && !requir
       const input = await run('/bin/cat', [], { input: 'through the stdin' });
       expect(input.stdout).toBe('through the stdin');
 
-      const failure = await run('/bin/sh', ['-c', 'printf out; printf err >&2; exit 42']);
+      const failure = await run('/bin/sh', [
+        '-c',
+        'printf out; printf the-stderr-of-the-program >&2; exit 42',
+      ]);
       expect(failure.code).toBe(42);
+      // The stdout of the run is the stdout of the program: the launcher
+      // publishes its own diagnostics on the stderr, never on the stdout.
       expect(failure.stdout).toBe('out');
-      expect(failure.stderr).toBe('err');
+      // The stderr of the run is the stderr of the LAUNCH: the launcher
+      // publishes the id of the session and its own facts on it — the
+      // session id is read from there — so the stderr of the program is
+      // IN the stream and not the whole of it.
+      expect(failure.stderr).toContain('the-stderr-of-the-program');
     });
 
     it('runs the program in the directory of the run', async () => {

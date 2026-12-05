@@ -1829,3 +1829,34 @@ build — all pass.
   execute, with the checksum of the archive verified. A shim of mise is not a binary
   the agent can run: the launcher skips the shims by name, because a shim needs the
   environment of the developer and the run drops it on purpose.
+
+- The **stop of a scope is graceful, and its window is systemd's** — the fifth fact
+  of the machine. `agent-account session <id> --stop` stops the scope as a unit
+  (`systemctl --user stop`), and systemd stops a unit by signalling it and by
+  **waiting for the unit's own timeout** (`DefaultTimeoutStopUSec`: 45 s on the
+  machine of the developer, 90 s by default) before the kernel kills what is left.
+  A program that ignores the SIGTERM therefore keeps the run pending for that whole
+  window, and the launcher has **no verb that shortens it** (there is no "kill the
+  scope now"). Two things follow, and both are in 10x-chat:
+  the **grace period between the two signals is armed before the first stop is
+  awaited** (the seam armed it *after*, so a slow stop delayed the escalation that
+  was supposed to end it — a real bug of the seam, not a limit of the machine), and
+  the **escalation is the hard stop**: the SIGKILL kills the **group** of the
+  invocation through the account (`agent-account run -- /bin/kill -KILL -<pgid>`),
+  which reaches the program of the agent — the group of the invocation holds the
+  whole chain of the launch (measured: `systemd-run --user --scope` keeps the
+  process group of its caller, and bubblewrap only calls `setsid()` behind
+  `--new-session`, which the launcher does not ask for) — and empties the scope,
+  so the graceful stop that is on its way finds nothing left. The window itself
+  stays upstream's: a launcher that owns the scope should be able to say "kill it
+  now" as well as "stop it".
+
+- The **stderr of the run is the stderr of the launch**, not only of the program.
+  The launcher publishes its own facts on it — the id of the session
+  (`agent-account: session: <id>`, which the adapter reads from there), the
+  filesystem isolation, the shared pool and the scope — and the program writes on
+  the same stream. The e2e asserted that the stderr of the run was exactly the
+  stderr of the program; that was wrong, and the assertion now says what the
+  launcher does: the stderr of the program is *in* the stream, and the stdout of
+  the run is exactly the stdout of the program (the launcher writes nothing
+  there).

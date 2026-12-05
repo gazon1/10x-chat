@@ -669,6 +669,30 @@ describe('the session that owns a run', () => {
     expect(host.calls.map((call) => call.args)).toContainEqual(['session', SESSION_ID]);
   });
 
+  it('kills the group of the invocation when the escalation asks for it', async () => {
+    // The scope is stopped gracefully: systemd waits for the unit's own
+    // timeout before the kernel kills what is left, and a program that
+    // ignores the SIGTERM would keep the run pending for that whole
+    // timeout. The escalation is therefore the group of the invocation,
+    // killed through the account.
+    const host = fakeHost({ sessionApi: true });
+    const runner = createAgentAccountRunner({
+      command: LAUNCHER,
+      hostRunner: host.runner,
+      isolation: 'uid-only',
+    });
+
+    await runner.run('chatgpt-use', [], { cwd: DIRECTORY });
+    const stop = launchOf(host.calls)?.options?.lifecycle?.stop;
+    await stop?.({ pgid: 4_242, signal: 'SIGKILL' });
+
+    // The developer may not signal the account: the kill goes through the
+    // launcher, and the argv is the one 10x-chat builds itself.
+    const kill = host.calls.at(-1);
+    expect(kill?.command).toBe(LAUNCHER);
+    expect(kill?.args).toEqual(['run', '--', '/bin/kill', '-KILL', '-4242']);
+  });
+
   it('never counts an unknown state as a cleanup', async () => {
     // The manager of the account cannot be asked: nothing is confirmed.
     const host = fakeHost({ sessionApi: true, sessionState: 'unknown' });
