@@ -2295,6 +2295,20 @@ tests** (the round added 4: 2 for the two units of the cleanup and 2 for the sta
 of the scope) · e2e ✅ 50 passed / 21 skipped · build ✅. The log of the run is
 `build/diagnostics/round11-checks.log`.
 
+**The CI of the round is green on the head of the round** (`48ef420`): the run
+[47576691996](https://github.com/gazon1/10x-chat/actions/runs/47576691996) — the job `ci` (72 files, 1616 unit
+tests, the CLI flows) and the job `agent-account` (the e2e under the account of the
+agent, with the launcher that answers the session API).
+
+**What the CI job measured.** The launcher of the pinned commit answers the session
+API — the job asserts it — but it has **no** `--kill`, so the new scenario ran its
+**limit** branch there: the scope outlived the group of the invocation, the graceful
+stop did not reach the descendant that left the group, and the run reported the
+cleanup as **not** confirmed (`cleanupError` and `orphaned`) instead of claiming a
+cleanup that did not happen. The strong branch of the scenario — the hard stop of
+the scope, and the assertion that it happened before `DefaultTimeoutStopUSec` —
+waits for the verb that upstream does not have.
+
 **Not covered:**
 
 - The **hard stop of a scope** does not exist upstream (P1-2), not even on the
