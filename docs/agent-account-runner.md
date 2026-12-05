@@ -171,7 +171,62 @@ agent-account session <id> --stop    → the state AFTER the stop
 - A launcher **without** the API is measured, not assumed:
   `probeAgentAccount()` asks `agent-account session --help` and reports
   `sessionApi`. Without it the group of the processes is the only handle
-  there is — the limit is stated below and measured by the e2e.
+  there is — and it is **not** a substitute for the scope: the run of an
+  agent-controlled program is **refused** (see the next section).
+
+### The lifecycle of a run: the scope or the group
+
+The **isolation** says what the agent may reach; the **lifecycle** says what the
+stop of a run reaches. They are two axes, and they are told apart everywhere.
+
+| lifecycle | what the stop of a run reaches | when |
+|-----------|-------------------------------|------|
+| `session` (the default) | the **scope of the session** of the launcher — the whole tree of the run | the launcher has the session API |
+| `group` | the **group of the processes** only — a descendant that left the group outlives it | the explicit opt-out of a developer |
+
+- The default is **fail closed**: a launcher **without** the session API **refuses**
+  the run of an agent-controlled program. The group of the processes is **not** a
+  substitute for the scope: a descendant that called `setsid()` is in the scope and
+  not in the group, so the stop of the group does not reach it. The refusal names
+  the way out — a launcher with the API, or `TEN_X_CHAT_AGENT_ACCOUNT_LIFECYCLE=group`.
+- `TEN_X_CHAT_AGENT_ACCOUNT_LIFECYCLE=group` is the explicit mode of a developer whose
+  launcher predates the API. It is **loud** (a warning on the first run), it is a mode
+  of its own, and every run says which lifecycle it had: `lifecycleLevel: 'group'`. It
+  is **not** the UID-only mode — `TEN_X_CHAT_AGENT_ACCOUNT_ISOLATION=uid-only` says what
+  the agent may reach, the lifecycle says what the stop of a run reaches.
+- The **fixed commands of the operator** (`maintenanceProcessRunner()`) are not
+  agent-controlled: they compose no model, so a launcher without the session API does
+  not refuse them — they run with the group of the processes, and they say so out loud.
+- A launcher that **has** the session API and publishes **no id** breaks its protocol:
+  the lifecycle of the run cannot be bound to a scope, so the run **fails** and never
+  falls back to the group.
+
+### What the launcher owes us (upstream)
+
+Two gaps of the protocol of the launcher are **requests to agent-isolation**, not
+problems of this adapter — 10x-chat does not build a protocol on top of a
+human-readable one, and it does not implement a cgroup supervisor of its own:
+
+- **A versioned machine protocol.** The id of the session arrives as a line of text on
+  the shared stderr of the run (`agent-account: session: <id>`), the identity of the
+  account is read from a sentence of a verdict, and the verdict about a worktree is a
+  set of `FAIL` lines. A boundary that speaks in text cannot be parsed safely by a
+  client, and the id of the session must not share a channel with the output of a
+  program that an agent controls. The launcher should answer with **JSON with explicit
+  fields and stable error codes**, on a channel of its own (a pipe, a file descriptor,
+  a field of an envelope).
+- **A hard stop of the scope.** `agent-account session <id> --stop` is a *graceful*
+  stop: systemd waits for the unit's own timeout before the kernel kills what is
+  left. A program that ignores the SIGTERM therefore keeps the scope alive for that
+  whole timeout — 45 to 90 seconds on a default installation — and the stop of the
+  scope does not end in the bound of the runner. The launcher should offer a hard stop
+  of the scope (a `--kill` of its own, or a `TimeoutStopSec` of its own), so that the
+  cleanup of a run ends in the bound of the runner.
+
+Until then, 10x-chat **measures** both limits: the e2e scenario `does not claim a
+cleanup that the scope of the session did not confirm` runs them at once (a descendant
+that left the group **and** ignores the SIGTERM) and asserts that the run reports the
+cleanup as **not** confirmed.
 
 ## What is guaranteed, and what is not
 
@@ -200,12 +255,18 @@ agent-account session <id> --stop    → the state AFTER the stop
   scope by waiting for the unit's own timeout before the kernel kills what is
   left, so a program that ignores the SIGTERM would keep the run pending for
   that whole timeout. The escalation therefore kills the **group** of the
-  invocation through the account, and the tree of the scope goes down with it.
-  The grace period between the two signals is armed **before** the first stop
-  is awaited: a stop that takes long must not delay the signal that follows
-  it, and a run that waits for it is a run that hangs;
+  invocation through the account — and **only the group**: a descendant that
+  left the group is in the scope, and a signal to the group does not reach
+  it. The **hard stop of a scope is the business of the launcher**
+  (agent-isolation); this adapter never claims it. The grace period between
+  the two signals is armed **before** the first stop is awaited: a stop that
+  takes long must not delay the signal that follows it, and a run that waits
+  for it is a run that hangs;
 - the **scope that owns the run** is stopped with it, and the state after the
-  stop is verified: `stopped` is a confirmed cleanup, `unknown` is not one;
+  stop is verified: `stopped` is a confirmed cleanup, `unknown` is not one. A
+  scope that is still `running` or `unknown` after the stop is reported as
+  `cleanupError` **and** `orphaned`: the cleanup of the run is **not**
+  confirmed, and the caller is told that a process of it may still be there;
 - the program runs in the directory the caller names (`cwd`);
 - the **level of the isolation** the run really had is in its result.
 
@@ -228,10 +289,13 @@ agent-account session <id> --stop    → the state AFTER the stop
   the stop of the invocation does not reach it. The **scope of the session**
   does reach it — that is what the scope is for — and the scope is stopped and
   its state verified (see the section above). A launcher **without** the
-  session API has no such handle: there the group of the processes is the
-  only handle there is, the limit is a limit and not a promise, and the e2e
-  measures it instead of hiding it. A group that outlives the forced kill is
-  reported as `orphaned` — the cleanup is not confirmed.
+  session API has no such handle: the run of an agent-controlled program is
+  **refused**, and the group of the processes is the only handle there is in
+  the explicit mode of a developer (`TEN_X_CHAT_AGENT_ACCOUNT_LIFECYCLE=group`),
+  which says so out loud and says it in the result of every run
+  (`lifecycleLevel: 'group'`). The limit is a limit and not a promise, and the
+  e2e measures it instead of hiding it. A group that outlives the forced kill
+  is reported as `orphaned` — the cleanup is not confirmed.
 - **The hash around a run is a detection, not a pinning.** The guarantee of the
   file is the one of the shared toolchain (see below).
 - **The launcher is not trusted blindly** — the trust check is detection, and

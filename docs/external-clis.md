@@ -133,18 +133,38 @@ The scope of the session holds the whole tree of the invocation, so the stop of 
 run reaches a descendant that left the group of the processes — the group does not
 reach it. The state after the stop is verified, and `unknown` is never a confirmed
 cleanup. Whether the launcher answers the API is **measured** (`sessionApi` in the
-probe and in the doctor), never assumed: without it the group of the processes is the
-only handle there is, and the limit is named and measured by the e2e.
+probe and in the doctor), never assumed.
+
+The absence of the API is therefore a **refusal**, not a fallback: an agent-controlled
+run (the programs of a model) on a machine whose launcher has no session API is
+**refused before it starts**, because the lifecycle of the run could not be bound to a
+concrete session and the group of the processes is not an equivalent handle — a
+descendant that called `setsid()` outlives it. The group is available as an **explicit
+development mode** (`TEN_X_CHAT_AGENT_ACCOUNT_LIFECYCLE=group`): it is loud, it is
+reported in the result (`lifecycleLevel: 'group'`), and it is a **different axis** from
+the isolation (`uid-only` is the isolation, the lifecycle is the handle) — the two are
+never mixed. The fixed commands of the operator (the maintenance mode) are the one
+exemption: they run under the account without a session and are warned about.
+
+The id of the session is a **protocol obligation** of the launcher: a run that
+receives no valid id is a **protocol violation** — the adapter refuses to continue and
+never falls back to the group.
 
 The stop of a scope is **graceful**: systemd stops a unit by signalling it and by
 waiting for the unit's own timeout (`DefaultTimeoutStopUSec`) before the kernel
 kills what is left, and the launcher has no verb that shortens the window. The
-escalation of 10x-chat is therefore the hard stop: the SIGKILL kills the **group**
-of the invocation through the account (`agent-account run -- /bin/kill -KILL -<pgid>`),
-which reaches the program of the agent and empties the scope, so the graceful stop
-that is on its way finds nothing left. The two diagnostics of the launcher — the id
-of the session among them — are published on the **stderr** of the run, so the stderr
-of the program is in that stream and not the whole of it.
+escalation of 10x-chat kills the **group** of the invocation through the account
+(`agent-account run -- /bin/kill -KILL -<pgid>`), and **only** the group: it reaches
+the program of the agent (the group of the invocation holds the whole chain of the
+launch — measured: `systemd-run --user --scope` keeps the process group of its caller,
+and bubblewrap only calls `setsid()` behind `--new-session`, which the launcher does
+not ask for), but it does **not** reach a descendant that left the group. 10x-chat
+therefore claims no more than it does: the SIGKILL is the hard stop of the **group**,
+and the **hard stop of a scope is the launcher's business**. A scope that is still
+`running` or `unknown` after the stop is reported as an **unconfirmed cleanup**
+(`cleanupError` and `orphaned`), never as a success. The two diagnostics of the launcher
+— the id of the session among them — are published on the **stderr** of the run, so the
+stderr of the program is in that stream and not the whole of it.
 
 The **probe of the launcher** asks the kernel about a grant with `test -w`, and the
 image of the CI runner answers with the Rust coreutils (`coreutils-from-uutils`):
@@ -181,6 +201,33 @@ developer and the run drops it on purpose.
 The contract of the boundary is in
 [docs/agent-account-runner.md](agent-account-runner.md).
 
+### What the launcher owes us (upstream)
+
+Two things the launcher does not offer yet, and 10x-chat does not work around.
+
+1. **A versioned machine protocol.** The answers of the launcher are human-readable
+   text: the id of the session arrives on the **stderr** of the run (the first line
+   of the shape `agent-account: session: <id>`), the identity of the account is read
+   by a regex, and the reasons of a refusal are the `FAIL` lines of the launcher. A
+   shared stderr is a channel of a program, not a channel of a protocol: the id of
+   the session and the output of the program are interleaved on it, and a program of
+   the agent may write a line of that shape itself. The contract we ask for is a
+   **versioned machine protocol** — JSON with explicit fields and **stable error
+   codes**, on a channel of its own (a separate pipe, not the stderr of the
+   program) — so that the id of the session is a value and not a parsed line. This is
+   an **upstream** contract: 10x-chat does not build a protocol on top of a
+   human-readable one, and the regexes it reads today are **not** improved in this
+   repository — a better parser of a worse contract is not a fix.
+2. **A hard stop of the scope.** The launcher stops a scope as a unit
+   (`systemctl --user stop`), and systemd waits for the timeout of the unit before
+   the kernel kills what is left (`DefaultTimeoutStopUSec`: 45 s on the machine of
+   the developer, 90 s by default). A descendant that ignores the SIGTERM keeps the
+   run pending for that whole window, and the escalation of 10x-chat — the SIGKILL
+   of the **group** — does not reach it. The launcher should be able to say "kill it
+   now" as well as "stop it": a verb that ends the scope without the window of the
+   unit. Until it exists, a scope that is still `running` or `unknown` after the
+   stop is an **unconfirmed cleanup** that 10x-chat reports (`cleanupError` and
+   `orphaned`) instead of hiding.
 ## What each CLI can actually do
 
 The inventory was taken from the CLIs themselves, not from their documentation.

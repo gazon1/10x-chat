@@ -71,7 +71,9 @@ A provider is a **name** and a **backend**:
   user can act on; `printFailureHint()` prints it in every command
 - **The subprocess boundary**: `src/backend/process-runner.ts` is the only place that starts a
   process — no shell, a bounded capture (8 MiB per stream, `truncated?`) and a redacted stderr
-- **The account of the agent** (`src/backend/agent-account-runner.ts`): a program that an
+- **The account of the agent** (`src/backend/agent-account-runner.ts`, with the client of the
+  launcher in `src/backend/launcher-client.ts` and the policy of a project in
+  `src/backend/project-context.ts`): a program that an
   agent controls runs under the **account of the agent**, never as the developer — the
   CLIs of the providers (`chatgpt-use`, `notebooklm`) go through `defaultProcessRunner()`,
   and the launcher `agent-account run -- <argv>` starts them. The rule is **fail closed**:
@@ -112,12 +114,24 @@ A provider is a **name** and a **backend**:
   timeout before the kernel kills what is left, so a program that ignores the SIGTERM
   would keep the run pending for that whole timeout; the escalation therefore kills the
   **group** of the invocation through the account
-  (`agent-account run -- /bin/kill -<SIG> -<pgid>`), and the tree of the scope goes
-  down with it. The grace period between the two signals is armed **before** the first
-  stop is awaited: a stop that takes long must not delay the signal that follows it.
-  Whether the launcher answers the session API is **measured**
-  (`sessionApi`), never assumed; without it the group of the processes is the only handle
-  there is, and the limit is measured by the e2e instead of being hidden. **Nothing of
+  (`agent-account run -- /bin/kill -<SIG> -<pgid>`) — and **only the group**: a
+  descendant that left it is in the scope of the session, and a signal to the group does
+  not reach it. The hard stop of a scope is the business of the launcher (agent-isolation),
+  never a claim of this adapter. The grace period between the two signals is armed
+  **before** the first stop is awaited: a stop that takes long must not delay the signal
+  that follows it. Whether the launcher answers the session API is **measured**
+  (`sessionApi`), never assumed, and the **lifecycle of a run is its own axis**:
+  `session` (the default) binds the run to the scope of the session, and a launcher
+  **without** the session API **refuses** the run of an agent-controlled program — the
+  group of the processes is not a substitute for the scope, because a descendant that
+  left the group outlives the stop of it. `TEN_X_CHAT_AGENT_ACCOUNT_LIFECYCLE=group` is
+  the explicit mode of a developer whose launcher predates the API: it is loud, it is
+  **not** the UID-only mode (the isolation says what the agent may reach, the lifecycle
+  says what the stop of a run reaches), and every run says which lifecycle it had
+  (`lifecycleLevel: 'group' | 'session'`). A launcher that has the API but publishes no
+  session id is a **protocol violation**: the run is not a success and it never falls
+  back to the group. A cleanup that could not be confirmed — a scope that is still
+  `running` or `unknown` — is reported as `cleanupError` **and** `orphaned`. **Nothing of
   the stop is taken from the output of a program under the account** — a controlled program
   cannot forge the stop, and it does not depend on the directory of the invocation. The
   capabilities of the launcher are **measured** (`probeAgentAccount()`), never declared: the

@@ -1914,3 +1914,58 @@ measures the limit here.
   the probes of the backend ask the CLIs under the account without a directory — but it
   was **not** run against a real `chatgpt-use` on this machine: the CLI is not installed
   here, and the doctor of a machine without it reports `missing`.
+
+## 40. Round 8 — the eighth review of the account of the agent
+
+The eighth review of pull request #164 asked for seven things: three that had to be
+fixed before the merge (P1-1…P1-3) and four that were answered in the same pass
+(P2-1…P2-4). The theme of the three P1s is one thing: the **lifecycle** of a run was
+claimed, but the code bound it to the group of the processes while the scope of the
+session — the only handle that reaches a descendant that left the group — was not
+required, not bound and not verified.
+
+| Item of the review | State | Notes |
+|---|---|---|
+| P1-1 — a launcher without the session API is allowed to run, and the cleanup falls back to the group | **done** | the lifecycle became an **axis of its own**, next to the isolation: `AgentAccountLifecycle = 'session' \| 'group'`, the default `session`, and the opt-out is explicit and loud (`TEN_X_CHAT_AGENT_ACCOUNT_LIFECYCLE=group`). Under `session` a launcher **without** the session API is a **refusal to launch** — the agent-controlled isolations (`project`, `uid-only`) never start a run whose lifecycle cannot be bound to a concrete session, and the group is **not** an equivalent handle (a descendant that called `setsid()` outlives it). The group mode is a **separate, explicit** mode: a loud one-time warning ("the stop of a run reaches the group of the processes only — a descendant that left the group outlives it") and a **separate field** of the result (`lifecycleLevel: 'group' \| 'session'` on `ProcessResult`). It is **not** uid-only and is never mixed with it: uid-only is the *isolation* (the policy of a project), the lifecycle is the *handle* of the stop. The fixed commands of the operator (the maintenance mode) are the one exemption — they run under the account without a session and are warned about |
+| P1-2 — the SIGKILL is not a hard stop of the whole scope | **done** | the escalation kills the **group** (`agent-account run -- /bin/kill -KILL -<pgid>`) and **only** the group — the claim of a hard stop of the scope is removed from the code, from `AGENTS.md` and from the documentation. A scope that is still `running` or `unknown` after the stop is an **unconfirmed cleanup**: the result carries `cleanupError` **and** `orphaned: true`, and never reports success. The **hard stop of a scope is the launcher's business** — it is now an explicit upstream request (see `docs/external-clis.md`, "What the launcher owes us") |
+| P1-3 — a launcher with the session API that publishes no session id lets the run continue | **done** | a run that receives no valid id is a **protocol violation**: the runner throws ("The launcher of the agent account published no session id …") when the run otherwise succeeded, and a run that had already failed (a timeout, a cancellation) keeps its result with the protocol note in `cleanupError`, `orphaned: true` and `sessionState: 'unknown'`. The group is **never** used as a fallback. The id is still taken from the stderr of the launch — the launcher should publish it on a machine channel of its own |
+| P2-1 — the protocol of the launcher is human-readable text | **answered, the standing decision** | the fix belongs to **agent-isolation**: a **versioned machine protocol** (JSON, explicit fields, stable error codes, on a channel of its own — not the stderr of the program). 10x-chat does **not** build a protocol on top of a human-readable one, and the regexes it reads today are **not** improved here: a better parser of a worse contract is not a fix. The request is written down in `docs/external-clis.md` |
+| P2-2 — `agent-account-runner.ts` grew into a security subsystem of its own | **done** | the file is split into three modules with one responsibility each: `src/backend/launcher-client.ts` (the trust check, the resolution of the launcher, the calls and the parsing of the answers), `src/backend/project-context.ts` (the manifest of the project and the project context) and `src/backend/agent-account-runner.ts` (the run, the arguments, the lifecycle and the modes). No new service, manager, factory or abstraction was added to split the file, and **no** systemd, cgroup or session management moved into TypeScript — that stays the launcher's |
+| P2-3 — no combined e2e for the most dangerous cleanup | **done** | one **mandatory** scenario was added to the Linux job: the program of the agent spawns a descendant, the descendant calls `setsid()` **and** ignores the SIGTERM, the run is cut by a timeout, and the scenario checks that the descendant is absent after the cleanup and asks the state of the scope. The scenario asserts the honest report — the descendant survives, the scope is not `stopped`, and the run carries `cleanupError` and `orphaned` — because the hard stop of the scope is upstream's. It is not skipped and not local-only: the job fails when the launcher has no session API |
+| P2-4 — `maintenance` looks like an ordinary `uid-only` | **answered** | `ProcessResult.isolationLevel` is **not** extended: the three reasons are told apart in the **doctor** and in the documentation — the policy of a project (the default of the programs of a model), the explicit UID-only opt-out (`TEN_X_CHAT_AGENT_ACCOUNT_ISOLATION=uid-only`, loud) and the **fixed maintenance commands** of the operator (no directory, no policy, a project that is forced to `none`). The lifecycle of a run is a fourth, separate axis and is reported on its own field |
+
+The check set of the round (one run, `build/diagnostics/round8-checks-final.log`):
+
+| Check | Result |
+|---|---|
+| `bun run typecheck` | passed |
+| `bun run lint` | passed — 0 errors, 49 warnings and 6 infos, **all of them pre-existing**: this round adds no new diagnostic (the two of the new files are gone, and two of the old ones became template literals) |
+| `bun run knip` | passed — no unused file, export or dependency |
+| `bun run test` | passed — 71 files, 1572 tests |
+| `bun run test:e2e` | passed — 49 tests, 19 skipped (the live provider round trips) |
+| `bun run build` | passed |
+
+The e2e of the account of the agent runs 24 scenarios here, 9 of them skipped: the local
+launcher of this machine is an agent-isolation without the verb of the session, so the
+strong property of the scope is asserted by the CI job and the local branch of the suite
+measures the limit.
+
+**Not covered:**
+
+- The **session API** is still not exercised on **this** machine: the launcher installed here
+  is an agent-isolation without the verb, so the local e2e measures the limit of the group
+  kill and the strong property is asserted by the **CI job** `agent-account`, which installs
+  the audited commit that carries the verb. The same job is the authority for the new fact
+  `has the session API of the launcher`.
+- The **hard stop of a scope** does not exist upstream: the launcher stops a scope as a unit
+  and systemd waits for the timeout of the unit before the kernel kills what is left. The
+  combined scenario (a descendant that called `setsid()` **and** ignores the SIGTERM)
+  therefore asserts the **honest report** — the descendant survives, the scope is not
+  `stopped`, and the run carries `cleanupError` and `orphaned` — and the verb that ends a
+  scope at once is an upstream request (`docs/external-clis.md`, "What the launcher owes
+  us").
+- The **machine protocol of the launcher** is still human-readable: the id of the session is
+  read from the stderr of the launch, the identity of the account by a regex, the reasons of
+  a refusal by the `FAIL` lines. This round did not improve those parsers — the fix is the
+  versioned protocol of `agent-isolation`, and a better parser of a worse contract is not a
+  fix.
