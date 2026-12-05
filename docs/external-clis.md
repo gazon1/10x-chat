@@ -72,6 +72,15 @@ account**, because that state lives in the home of the account — while
 `chrome-use` and the connection to Chrome stay with the developer: the browser
 is the one of the developer.
 
+Those fixed commands — the version of a CLI, the help of a flag, the token, the
+setup of the login, the cancel of a request of ours — compose **no model**: their
+arguments are ours. They therefore run under the account of the agent **without
+the policy of a project**: they need no directory of the developer and no
+approved worktree, and the launcher is told nothing about a project. The
+programs of a model keep the fail-closed default, where the policy of the
+project of the request is mandatory. See
+[docs/agent-account-runner.md](agent-account-runner.md).
+
 The launcher of the account publishes **no version**: there is nothing to
 compare a number against, so its contract is **what it does** — and it is
 **measured**, not declared. `10x-chat doctor` asks the launcher alone (no

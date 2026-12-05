@@ -82,7 +82,13 @@ A provider is a **name** and a **backend**:
   an **absolute path only** (`TEN_X_CHAT_AGENT_ACCOUNT_BIN` → `/usr/local/bin/agent-account`
   → `/usr/bin/agent-account`), never from the `PATH` of the project, and it must pass a
   trust check (root or the developer owns it, no group/other write, the whole chain of its
-  directories). The trusted host-side programs — the git and the `gh` of the developer,
+  directories). The **fixed commands of the operator** — the setup of the token of a provider, the
+  version and the flags of a CLI, the status and the cancel of a request of ours — compose no
+  model: they run under the account of the agent through `maintenanceProcessRunner()`, **without
+  the policy of a project** and without a directory (the fail-closed mode refuses a run without
+  one). That mode is not reachable from the environment and is not the loud UID-only opt-out; the
+  programs of the model keep the fail-closed default and the directory of the request. The trusted
+  host-side programs — the git and the `gh` of the developer,
   the probes of the doctor that touch the machine of the developer (`chrome-use` and the
   connection to Chrome), the status of the login, the orchestration of the worktrees —
   run through `hostProcessRunner` as the developer. The doctor and the login are

@@ -1870,3 +1870,47 @@ the results of an earlier commit.
   launcher does: the stderr of the program is *in* the stream, and the stdout of
   the run is exactly the stdout of the program (the launcher writes nothing
   there).
+## 39. Round 7 — the seventh review of the account of the agent
+
+The seventh review of pull request #164 asked for six things: two that had to be
+fixed before the merge (P1-1…P1-2) and four that were answered in the same pass
+(P2-3…P2-6). Two of them were already done by round 6 and are named here with
+their state, so that the state of every item of the review is in one place.
+
+| Item of the review | State | Notes |
+|---|---|---|
+| P1-1 — the stop through the process group does not reach a descendant that left the group | **done (round 6), strengthened here** | the lifecycle of a run is bound to the **scope of the session** of the launcher, not to the group of the processes: the id of the session is taken from the first line of the shape `agent-account: session: <id>` (the line of the launcher, before the program of the agent starts), the stop is `agent-account session <id> --stop`, and the state **after** the stop is asked again — `stopped` is a confirmed cleanup, `running` and `unknown` are not, and a run whose cleanup could not be confirmed never reports success. What this round adds is the **e2e**: the scenario `stops the whole tree of the run` asserted the property only in the branch that has the session API, and the review was right that a test may not assert a known incompleteness as an expected behaviour. In the **mandatory** job the scenario now asserts the property — the descendant that called `setsid()` is gone with the scope — and the job **fails** when the launcher has no session API (a new fact of the machine: `has the session API of the launcher`). The weak branch (the descendant survives, the test stops it through the account) is left for a local machine without the verb, and it measures the limit instead of the property |
+| P1-2 — the login and the doctor do not pass a directory to the runner | **done** | the defect was real and it was wider than the review named it: `createAgentAccountRunner()` refuses a run without a `cwd` under the policy of a project, and the fixed commands of the operator pass no directory — the setup of the token (`src/cli/login.ts`), the version, the flags, the token and the login of `notebooklm` (`src/core/doctor.ts`), the knowledge provider (`src/knowledge/notebooklm.ts`) and the **probes of the ChatGPT backend** (`--version`, the help of a flag, the status and the cancel of a request in `src/backend/chatgpt-use.ts`). Under the default `defaultProcessRunner()` every one of them was refused, so the login and the doctor reported a launch failure instead of their verdict. The fix is not a `process.cwd()` in the blind (the review is right: it guarantees neither a manifest nor an approved worktree) and not a weaker default (the agent-controlled programs keep the fail-closed default). The two kinds of run are told apart **at the runner**: the programs of a model keep `defaultProcessRunner()` (the policy of the project and the directory of the request are mandatory), and the **fixed commands of the operator** run through the new `maintenanceProcessRunner()` — under the account of the agent, without the policy of a project, without a directory and without an approved worktree. The mode is not reachable from the environment (`TEN_X_CHAT_AGENT_ACCOUNT_ISOLATION` still honours `uid-only` only), it is not the loud opt-out of a developer, and the result of such a run says `uid-only`: the account holds, the policy of a project does not |
+| P2-3 — the probe of the token may accept an invalid token | **done (round 6)** | the probe of the doctor parses the **structure** of the file in the account of the agent (`json.loads`, a `token` that is a non-empty string) and answers with an **exit code** only: `{"token":""}`, a token that is not a string, a file that is not JSON and a file that is not there are all exit code 1, a launcher that refuses the probe is 2 and a missing interpreter is 3 — both `unreachable`, never `ok`. The token is never printed, never logged and never in the report. The CLI of the backend has no verb of its own for the authorization, so the probe stays a small helper in the account of the agent |
+| P2-4 — the adapter became a security subsystem of its own | **answered, the standing decision** | the file stays an **adapter over the contract of the launcher**: it asks the launcher (`check`, `run --project`) and reports its verdicts. The policy of the project, the cgroup, systemd and the sessions stay the launcher's — 10x-chat writes no manifest, resolves no policy, manages no scope and starts no second process manager. This round did not add a subsystem: the maintenance mode is a branch in the runner (a project that is forced to `none`), not a new layer |
+| P2-5 — the trust check of the program is a detection, not a pinning | **answered, the standing decision** | the window between the check and the `execve` stays open, and the hash around a run is a detection, not a pinning. It is documented as a limit in `docs/agent-account-runner.md` and in `AGENTS.md`, and **no** hand-written check was added on top of it: a guarantee of the executed inode belongs to the launcher (an immutable snapshot, a sealed `memfd`), not to a second layer of checks in this repository |
+| P2-6 — the e2e asserts a known incompleteness as an expected behaviour | **done** | see P1-1: the mandatory job asserts the strong property and fails without the session API; the weak branch is left for the local machine that has no verb |
+
+The check set of the round (one run, `build/diagnostics/round7-checks.log`):
+
+| Check | Result |
+|---|---|
+| `bun run typecheck` | passed |
+| `bun run lint` | passed — 0 errors, 49 warnings and 7 infos, **all of them pre-existing**: this round adds no new diagnostic (the two of the new test file are gone) |
+| `bun run knip` | passed — no unused file, export or dependency |
+| `bun run test` | passed — 71 files, 1565 tests |
+| `bun run test:e2e` | passed — 48 tests, 19 skipped (the live provider round trips) |
+| `bun run build` | passed |
+
+The e2e of the account of the agent runs 23 scenarios here, 9 of them skipped: the
+local launcher of this machine is an agent-isolation without the verb of the session,
+so the strong property of the scope is asserted by the CI job and the weak branch
+measures the limit here.
+
+**Not covered:**
+
+- The **session API** is still not exercised on **this** machine: the launcher installed
+  here is an agent-isolation without the verb, so the local e2e measures the limit of the
+  group kill and the strong property is asserted by the **CI job** `agent-account`, which
+  installs the audited commit that carries the verb. The same job is the authority for the
+  new fact `has the session API of the launcher`.
+- The **maintenance mode** is covered by the unit tests with the **real** runner and a
+  real launcher (`tests/agent-account-maintenance.test.ts`) — the login, the doctor and
+  the probes of the backend ask the CLIs under the account without a directory — but it
+  was **not** run against a real `chatgpt-use` on this machine: the CLI is not installed
+  here, and the doctor of a machine without it reports `missing`.

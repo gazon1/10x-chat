@@ -21,6 +21,34 @@ The agent-controlled ones are the CLIs of the providers (`chatgpt-use`,
 `notebooklm`) and every program a model can start. They go through
 `defaultProcessRunner()`, which is the runner of the account.
 
+### The fixed commands of the operator
+
+Some programs of the account compose **no** model: the setup of the token of
+`chatgpt-use`, the version of a CLI, the help of a flag, the status and the
+cancel of a request of ours, the login of `notebooklm`. Their arguments are
+ours — an id of a request, a subcommand, a flag — and no prompt ever reaches
+them. They run through `maintenanceProcessRunner()`: under the **account of
+the agent** (the token of the provider lives in the home of that account), but
+**without the policy of a project**:
+
+- they need **no directory** — the fail-closed default refuses a run without
+  one, and these commands have no tree of their own;
+- they name **no project** to the launcher, so no manifest and no approved
+  worktree is required of them;
+- they are **not** the UID-only opt-out: the mode is not reachable from the
+  environment (`TEN_X_CHAT_AGENT_ACCOUNT_ISOLATION` still honours `uid-only`
+  only), and it is not loud — the loud warning belongs to the opt-out of a
+  developer. The result of the run says `uid-only`: the account holds, the
+  policy of a project does not.
+
+The split is at the **runner**, not at the call: the agent-controlled backend
+keeps the fail-closed default (`defaultProcessRunner()` — the policy of the
+project and the directory of the request are mandatory), and the fixed
+commands of the operator and of the adapter run through the maintenance
+runner. The ChatGPT backend holds the two of them: the ask and the resume are
+the programs of the model, the version, the help, the status and the cancel
+are not.
+
 ## Which programs stay host-side
 
 These run as the developer, on purpose — no model decides their arguments, and
@@ -92,8 +120,10 @@ guarantees, and they are told apart everywhere — in the probe, in the doctor
   without the policy of its project runs everywhere the account may reach.
   The explicit UID-only mode is `TEN_X_CHAT_AGENT_ACCOUNT_ISOLATION=uid-only`
   (`isolation: 'uid-only'` in the runner): it warns loudly, and the result of
-  the run says `uid-only`. There is no third mode and no fallback — a machine
-  that cannot apply the policy refuses the run.
+  the run says `uid-only`. There is no fallback — a machine that cannot apply
+  the policy refuses the run. The **maintenance** mode of the fixed commands
+  of the operator is a third mode, but it is not an opt-out and it is not
+  reachable from the environment: see the section above.
 - The **chat path carries the project**: the request of the backend names the
   directory of the run (`cwd`), because the fail-closed default refuses a run
   without a project.
@@ -286,6 +316,11 @@ checks.
 - `tests/login-cli.test.ts` — the split of the login: the setup of the token
   runs under the account of the agent, the status of the login as the
   developer.
+- `tests/agent-account-maintenance.test.ts` — the **real** runner with a real
+  launcher: a maintenance command runs without a directory and names no
+  project, the fail-closed mode refuses a run without a directory, and the
+  login and the doctor ask the CLIs under the account without one. A fake
+  that ignores the directory of a run would hide exactly that.
 - `tests/e2e/agent-account.e2e.ts` — the **real launcher** of the machine:
   the program runs as the account and not as the developer, the argv, the
   stdin, the stderr and the exit status survive, the directory of the run is
@@ -297,9 +332,13 @@ checks.
   needs no policy of a project, and a launcher that cannot apply one cannot
   show the other — and the scenarios of the project run through the
   fail-closed runner, where they are **skipped** unless a real run of the
-  launcher confirmed the policy of the project. The descendant that left the
-  group is measured too: the scenario sees it survive the stop of the
-  invocation and stops it through the account.
+  launcher confirmed the policy of the project. The **scope of the session** is the handle of the
+  lifecycle: the descendant that left the group of the processes is gone with
+  the scope, and the mandatory job asserts that property — a launcher without
+  the session API **fails** the mandatory job instead of passing it on a
+  weaker one. A local machine without the API measures the limit instead:
+  the scenario sees the descendant survive the stop of the invocation and
+  stops it through the account.
 
 The integration tests need the launcher of the machine, so they **skip**
 themselves where there is none. A CI job that is meant to check the isolation
