@@ -139,6 +139,17 @@ probe of the launcher sees the GNU one. The launcher is not changed by this, and
 the defect is upstream's: a verdict that depends on the implementation of `test`
 is a verdict about the image of the runner, not about the isolation.
 
+The **sudo of the image** is the second fact of the machine that the job has to fix.
+The image of the runner answers `sudo` with **sudo-rs** (the Rust reimplementation),
+and the refusal of the agent has a shape of its own (`sudo: Sorry, user agent may not
+run sudo on <host>.`) that the boundary check of the launcher does not recognise: it
+reads the shapes of the GNU sudo. The launcher asks for its inner probe by the path
+(`/usr/bin/sudo`), so the job installs the GNU sudo of the archive and makes it the
+one that answers (`update-alternatives --set sudo /usr/bin/sudo.ws`) — a wrapper in
+another directory would never be asked. The launcher is not changed by this, and the
+defect stays upstream's: a refusal of a shape the launcher does not know is a
+refusal, but the reason it names ("an unrecognised reason") is not the reason.
+
 The contract of the boundary is in
 [docs/agent-account-runner.md](agent-account-runner.md).
 

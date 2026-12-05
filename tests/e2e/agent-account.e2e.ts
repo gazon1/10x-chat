@@ -124,6 +124,22 @@ const runner =
 const projectRunner =
   launcher === undefined ? undefined : createAgentAccountRunner({ command: launcher });
 
+/**
+ * The launcher asked through root — the verdict of the operator.
+ *
+ * The launcher certifies its invariants only for a caller that may read the
+ * sudo rules of the agent, and that needs root: an unprivileged check cannot
+ * examine that boundary and answers "could not be verified" (the exit code
+ * 3). The operator of the machine has the rights already, and the machine is
+ * asked the way the operator asks it — the launcher says so itself: "Run
+ * through sudo to get a 0". The password is never asked for: `--non-interactive`
+ * makes a machine that cannot answer say so instead of waiting.
+ */
+const asRoot: ProcessRunner = {
+  run: (command, args, options) =>
+    nodeProcessRunner.run('/usr/bin/sudo', ['--non-interactive', command, ...args], options),
+};
+
 /** A process of the machine that the suite can see. */
 interface Process {
   /** The pid of the process. */
@@ -308,7 +324,9 @@ describe('the machine of the isolation', () => {
   );
 
   it.skipIf(!required || process.platform !== 'linux')('has an approved worktree', async () => {
-    const verdict = await diagnoseWorktree(project, { command: launcher });
+    // The verdict of the operator: the launcher reads the sudo rules of the
+    // agent only for a caller that may read them, and that caller is root.
+    const verdict = await diagnoseWorktree(project, { command: launcher, runner: asRoot });
 
     expect(verdict.approved, verdict.failures.join('; ')).toBe(true);
   });

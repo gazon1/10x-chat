@@ -1773,6 +1773,28 @@ build — all pass.
   unchanged, and the defect stays upstream: a verdict that depends on a program of the
   PATH is a verdict about the image of the runner, not about the isolation. The launcher
   has to ask the kernel itself (`os.access`), not a program it inherits.
+
+- The **sudo of the image** is the second fact of the machine, and the second defect
+  that is upstream's. The image of the runner answers `sudo` with **sudo-rs** (the Rust
+  reimplementation, `0.2.13-0ubuntu1.2`), and the refusal of the agent has a shape of
+  its own: `sudo: Sorry, user agent may not run sudo on <host>.` The boundary check of
+  the launcher reads only two shapes — the listing of the GNU sudo (`User <agent> is not
+  allowed to run sudo on <host>.`) and the refusal of the GNU sudo (`sudo: a password is
+  required`, together with the locked password of the agent) — so the third shape is a
+  boundary it could not examine, and `agent-account run` refuses (the exit code 2, "the
+  policy listing failed for an unrecognised reason"). The launcher asks for the inner
+  probe by its path (`/usr/bin/sudo`), so the job installs the GNU sudo of the archive
+  and makes it the one that answers (`update-alternatives --set sudo /usr/bin/sudo.ws`,
+  1.9.17p2): the refusal becomes the shape the launcher knows, and the isolation is
+  what is checked. The gap itself is upstream's — the launcher has to recognise the
+  refusal of sudo-rs or to ask the kernel. Refusing a boundary it could not read is
+  right; naming it "an unrecognised reason" is not the reason.
+- The **verdict of the worktree** in the e2e is asked through root (`sudo
+  --non-interactive`), because the launcher certifies its invariants only for a caller
+  that may read the sudo rules of the agent — the launcher says so itself: "Run
+  through sudo to get a 0". An unprivileged check cannot examine that boundary and
+  answers with the exit code 3 (a boundary that could not be verified), so the e2e had
+  asked a question that no healthy machine answers with 0.
 - The `leftBehind` change and the scope of the session are covered by the unit tests
   of the seam and of the adapter, but **not** against a real `chatgpt-use`: the backend
   passes `keepGroup: true`, and no CLI of the backend ran here.

@@ -77,6 +77,40 @@ jobs:
         # getfacl.
         run: sudo apt-get update && sudo apt-get install -y bubblewrap acl
 
+      - name: The sudo of the image is the GNU one
+        # The image of the runner answers `sudo` with sudo-rs, the Rust
+        # reimplementation. Its refusal of the agent has a shape of its own
+        # — "Sorry, user agent may not run sudo on <host>" — and the boundary
+        # check of the launcher reads only the shapes of the GNU sudo
+        # ("a password is required"). The launcher therefore refuses a machine
+        # that holds no boundary at all, and the refusal is about the READING
+        # of the reading, not about the isolation. The job installs the GNU
+        # sudo of the archive and makes it the one that answers: the inner
+        # probe of the launcher asks for /usr/bin/sudo by its path, so the
+        # alternative itself has to be switched — a wrapper in another
+        # directory would not be asked.
+        #
+        # The facts are printed: the sudo that answered before and the one
+        # that answers now. The job FAILS when the archive has no GNU sudo
+        # for this image: the boundary check of the launcher could not read
+        # the machine, and the isolation would not be checked at all.
+        run: |
+          echo "--- the sudo of the image"
+          /usr/bin/sudo --version | head -1
+          sudo apt-get update -qq
+          sudo apt-get install -y sudo
+          gnu_sudo=""
+          for candidate in /usr/bin/sudo.ws /usr/bin/sudo.gnu; do
+            if [ -x "$candidate" ]; then gnu_sudo="$candidate"; break; fi
+          done
+          if [ -z "$gnu_sudo" ]; then
+            echo "the archive of this image has no GNU sudo: the boundary check of the launcher cannot read the machine"
+            exit 1
+          fi
+          sudo update-alternatives --set sudo "$gnu_sudo"
+          echo "--- the sudo that answers now"
+          /usr/bin/sudo --version | head -1
+
       - name: Install the launcher of the agent account
         env:
           # The version of the launcher this integration is written against.
