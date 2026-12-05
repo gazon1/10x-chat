@@ -265,6 +265,30 @@ jobs:
         run: cd /workspace/10x-chat && bun install --frozen-lockfile
 
       - name: End-to-end (the account of the agent)
-        run: cd /workspace/10x-chat && bun run test:e2e tests/e2e/agent-account.e2e.ts
-        env:
-          TEN_X_CHAT_AGENT_ACCOUNT_E2E: "1"
+        # The launcher adds the developer to the group of the agent AFTER
+        # the session of the job started, and the supplementary groups of a
+        # session are read when the session starts: the session of the job
+        # is stale, so the unprivileged half of the launcher cannot
+        # traverse the base of the shared pool (its mode 2750 needs the
+        # group) and refuses every run with the code 2. Upstream says it
+        # plainly: the membership applies at the NEXT login.
+        #
+        # The step therefore runs in a session that carries the membership:
+        # sudo reads the groups of the user it runs as, so the run is a
+        # fresh session of the same user. The environment is passed
+        # explicitly, because sudo resets it: the PATH of the toolchain
+        # (the absolute path of bun, the shims of mise are not on the PATH
+        # of sudo) and the flag of the suite.
+        run: |
+          bun_bin="$(mise which bun)"
+          node_bin="$(mise which node)"
+          echo "--- the groups of the session of the job"
+          id -G
+          echo "--- the groups of the session of the step"
+          /usr/bin/sudo --non-interactive --user="$(id -un)" -- /usr/bin/id -G
+          cd /workspace/10x-chat
+          exec /usr/bin/sudo --non-interactive --user="$(id -un)" -- \
+            /usr/bin/env TEN_X_CHAT_AGENT_ACCOUNT_E2E=1 \
+              HOME="$HOME" \
+              PATH="$(dirname "$bun_bin"):$(dirname "$node_bin"):/usr/local/bin:/usr/local/sbin:/usr/bin:/usr/sbin:/bin:/sbin" \
+              "$bun_bin" run test:e2e tests/e2e/agent-account.e2e.ts

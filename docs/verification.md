@@ -1798,3 +1798,21 @@ build — all pass.
 - The `leftBehind` change and the scope of the session are covered by the unit tests
   of the seam and of the adapter, but **not** against a real `chatgpt-use`: the backend
   passes `keepGroup: true`, and no CLI of the backend ran here.
+
+- The **membership of the group is read at the start of a session** — the third fact of
+  the machine, and the third upstream matter this round located. `agent-account apply`
+  adds the developer to the group of the agent (`usermod --append`), but the
+  supplementary groups of a session are read when the session starts: the session of the
+  job was already running, so it carried the groups of the user from before the apply.
+  The unprivileged half of the launcher inspects the shared pool, whose base directory is
+  `2750 root:agent-dev`, and the stale session cannot traverse it — the launcher refuses
+  with `cannot inspect the shared heavy pool` (the exit code 2) and every run of the
+  suite fails. Upstream says the remedy itself: the membership applies at the NEXT login
+  ("log out and in again", or `sg {group}`). The job runs the scenarios in a session
+  that carries the membership — `sudo --user=<the same user>` reads the groups of the
+  user it runs as, so the run is a fresh session of the same developer — and the
+  environment is passed explicitly, because sudo resets the PATH of the toolchain. The
+  defect stays upstream: the launcher knows that the membership applies at the next
+  login, and it still refuses with a message about the pool, which names a directory
+  and not the session that is stale. The refusal of a stale session is a fact about the
+  session of the developer, and the launcher has to say so.
