@@ -1,5 +1,10 @@
 import { describe, expect, it } from 'vitest';
-import { stateOfSession, stopSession } from '../src/backend/launcher-client.js';
+import {
+  hardStopIn,
+  killSession,
+  stateOfSession,
+  stopSession,
+} from '../src/backend/launcher-client.js';
 import type { ProcessResult, ProcessRunner } from '../src/backend/process-runner.js';
 
 /** The program of the launcher — the path is only used for its directory. */
@@ -17,13 +22,13 @@ function result(overrides: Partial<ProcessResult> = {}): ProcessResult {
  * A runner that answers with the answers of the map.
  *
  * The key is the verb of the launcher: `session` asks the state of a scope,
- * `session --stop` stops it. An answer that is an error is a run that could
- * not be started at all.
+ * `session --stop` stops it, `session --kill` kills it. An answer that is an
+ * error is a run that could not be started at all.
  */
 function runnerOf(answers: Record<string, ProcessResult | Error>): ProcessRunner {
   return {
     run: async (_command, args) => {
-      const key = args.includes('--stop') ? 'stop' : 'state';
+      const key = args.includes('--kill') ? 'kill' : args.includes('--stop') ? 'stop' : 'state';
       const answer = answers[key];
       if (answer === undefined) throw new Error('the launcher was not asked that');
       if (answer instanceof Error) throw answer;
@@ -146,5 +151,79 @@ describe('the stop of a session', () => {
     });
 
     expect(await stopSession(runner, PROGRAM, SESSION)).toBe('running');
+  });
+});
+
+describe('the hard stop of a scope', () => {
+  it('sees the flag of the launcher', () => {
+    // The launcher advertises the hard stop of a scope in its own help:
+    // that help is the contract the launcher offers.
+    expect(hardStopIn('Usage: agent-account session <id> [--stop] [--kill]')).toBe(true);
+  });
+
+  it('sees nothing in a launcher that offers no hard stop', () => {
+    expect(hardStopIn('Usage: agent-account session <id> [--stop]')).toBe(false);
+  });
+
+  it('sees nothing in a word that only looks like the flag', () => {
+    // The flag is a flag: a longer word that holds it is not the flag.
+    expect(hardStopIn('agent-account session <id> [--killall]')).toBe(false);
+  });
+
+  it('sees nothing in a text that only names the killing', () => {
+    expect(hardStopIn('kills the scope of the session')).toBe(false);
+  });
+});
+
+describe('the kill of a session', () => {
+  it('asks the launcher to kill the scope', async () => {
+    const asked: string[][] = [];
+    const runner: ProcessRunner = {
+      run: async (_command, args) => {
+        asked.push(args);
+        if (args.includes('--kill')) return result({ code: 0 });
+        return result({ stdout: 'stopped' });
+      },
+    };
+
+    expect(await killSession(runner, PROGRAM, SESSION)).toBe('stopped');
+    expect(asked[0]).toEqual(['session', SESSION, '--kill']);
+  });
+
+  it('trusts the state of the scope and not the exit code of the kill', async () => {
+    // The launcher exits 3 when the scope is not stopped: that is a verdict,
+    // not an answer. The state that is asked afterwards is the evidence.
+    const runner = runnerOf({
+      kill: result({ code: 3 }),
+      state: result({ stdout: 'stopped' }),
+    });
+
+    expect(await killSession(runner, PROGRAM, SESSION)).toBe('stopped');
+  });
+
+  it('confirms nothing when the kill did not end', async () => {
+    // The launcher may still be killing the scope: the state asked now
+    // would be the state of a kill in flight.
+    const runner = runnerOf({
+      kill: result({ timedOut: true }),
+      state: result({ stdout: 'stopped' }),
+    });
+
+    expect(await killSession(runner, PROGRAM, SESSION)).toBe('unknown');
+  });
+
+  it('confirms nothing when the launcher could not be started', async () => {
+    const runner = runnerOf({ kill: new Error('ENOENT') });
+
+    expect(await killSession(runner, PROGRAM, SESSION)).toBe('unknown');
+  });
+
+  it('reports a scope that is still running', async () => {
+    const runner = runnerOf({
+      kill: result({ code: 0 }),
+      state: result({ stdout: 'running' }),
+    });
+
+    expect(await killSession(runner, PROGRAM, SESSION)).toBe('running');
   });
 });

@@ -3,7 +3,12 @@ import os from 'node:os';
 import path from 'node:path';
 import { afterAll, describe, expect, it } from 'vitest';
 import { createAgentAccountRunner } from '../../src/backend/agent-account-runner.js';
-import { diagnoseWorktree, probeAgentAccount } from '../../src/backend/launcher-client.js';
+import { createChatgptUseBackend } from '../../src/backend/chatgpt-use.js';
+import {
+  diagnoseWorktree,
+  hardStopIn,
+  probeAgentAccount,
+} from '../../src/backend/launcher-client.js';
 import {
   MAX_CAPTURE_BYTES,
   nodeProcessRunner,
@@ -50,6 +55,29 @@ const sessionApi = await (async (): Promise<boolean> => {
  * checked at all when the launcher is not there.
  */
 const required = (process.env.TEN_X_CHAT_AGENT_ACCOUNT_E2E ?? '') === '1';
+
+/**
+ * Whether the launcher of the account offers the HARD stop of a scope.
+ *
+ * The graceful stop of a scope waits for the own timeout of the unit
+ * before the kernel kills what is left, so a descendant that ignores
+ * the SIGTERM outlives it: the hard stop of a scope is the business of
+ * the launcher (agent-isolation). Without that verb the guarantee of the
+ * lifecycle of a run is NOT met, and the suite measures the limit
+ * instead of claiming the property.
+ */
+const hardStop = await (async (): Promise<boolean> => {
+  if (launcher === undefined) return false;
+  try {
+    const result = await nodeProcessRunner.run(launcher, ['session', '--help'], {
+      timeoutMs: 15_000,
+    });
+    // The help of the verb is the contract the launcher offers.
+    return result.code === 0 && hardStopIn(result.stdout + String.fromCharCode(10) + result.stderr);
+  } catch {
+    return false;
+  }
+})();
 
 /**
  * The lifecycle of the runs of the suite.
@@ -599,20 +627,59 @@ describe.skipIf(process.platform !== 'linux' || (runner === undefined && !requir
       }
     }, 60_000);
 
-    it.skipIf(process.platform !== 'linux' || launcher === undefined)(
-      'does not claim a cleanup that the scope of the session did not confirm',
+    it.skipIf(process.platform !== 'linux' || launcher === undefined || !hardStop)(
+      'the scope of the session ends the descendant that left the group',
+      async () => {
+        // The strong property of the lifecycle of a run: the scope of the
+        // session owns the whole tree, so a descendant that called setsid()
+        // and ignores the SIGTERM goes with the scope — and the state AFTER
+        // the kill is the evidence of the cleanup.
+        //
+        // The scenario needs the hard stop of a scope from the launcher
+        // (agent-isolation): without that verb the property is not
+        // reachable, and the scenario below measures the limit instead.
+        const marker = '10x-chat-stubborn-setsid-marker';
+        // The quotes of the inner shell are the double ones: the outer
+        // shell gives the script to the inner one as a single word, and
+        // the inner one reads the empty action of the trap.
+        const stubborn = "trap '' TERM; while :; do sleep 1; done";
+        const script = [
+          `/usr/bin/setsid /bin/sh -c "${stubborn}" ${marker} >/dev/null 2>&1 &`,
+          'sleep 30',
+        ].join('\n');
+        const result = await run('/bin/sh', ['-c', script], { timeoutMs: 2_000 });
+
+        expect(result.timedOut).toBe(true);
+        // The scope was force-killed by the launcher: the whole tree of the
+        // run is gone with it, the descendant that left the group of the
+        // processes included, and nothing is left unconfirmed.
+        expect(result.sessionState).toBe('stopped');
+        expect(result.cleanupError).toBeUndefined();
+        expect(result.orphaned).toBeUndefined();
+
+        const alive = await waitForProcesses(marker, 5_000);
+        expect(alive).toEqual([]);
+      },
+      90_000,
+    );
+
+    it.skipIf(process.platform !== 'linux' || launcher === undefined || hardStop)(
+      'measures the limit of a launcher that has no hard stop of a scope',
       async () => {
         // The most dangerous cleanup of the runner, in one scenario: a
         // descendant that LEFT the group of the processes and ignores
         // the SIGTERM.
         //
         // The group of the processes does not hold that descendant, and
-        // the graceful stop of the scope waits for the unit's own timeout
-        // before the kernel kills what is left — so the cleanup of the run
-        // cannot be confirmed. The run must SAY so: a run that claims a
+        // the graceful stop of the scope waits for the own timeout of the
+        // unit before the kernel kills what is left — so the cleanup of the
+        // run cannot be confirmed. The run must SAY so: a run that claims a
         // confirmed cleanup it does not have is the defect this scenario
         // is about. The hard stop of a scope is the business of the
-        // launcher (agent-isolation), not of this adapter.
+        // launcher (agent-isolation), not of this adapter: a launcher that
+        // has no such verb leaves the guarantee of the lifecycle of a run
+        // UNMET, and the scenario measures that limit instead of pretending
+        // the property holds.
         const marker = '10x-chat-stubborn-setsid-marker';
         // The quotes of the inner shell are the double ones: the outer
         // shell gives the script to the inner one as a single word, and
@@ -627,7 +694,7 @@ describe.skipIf(process.platform !== 'linux' || (runner === undefined && !requir
         expect(result.timedOut).toBe(true);
         if (sessionApi) {
           // The scope of the session is still there: the graceful stop of
-          // it waits for the unit's own timeout, and the run does not
+          // it waits for the own timeout of the unit, and the run does not
           // count that as a cleanup.
           expect(result.sessionState).not.toBe('stopped');
           expect(result.cleanupError).toBeDefined();
@@ -672,3 +739,51 @@ describe.skipIf(process.platform !== 'linux' || (runner === undefined && !requir
     }, 60_000);
   },
 );
+
+/**
+ * The trust of the CLI of the backend.
+ *
+ * The CLI of the backend runs under the account of the agent, and the home
+ * of that account holds the token of the ChatGPT account: a program that
+ * the account itself owns is not a program to run — the account may
+ * replace it between the check of the trust and the run of the program.
+ *
+ * The scenario needs the account of the agent and the rights of the
+ * operator: it is the job of the isolation that has them.
+ */
+describe('the trust of the CLI of the backend', () => {
+  it.skipIf(!required || process.platform !== 'linux')(
+    'refuses a CLI that the account of the agent owns',
+    async () => {
+      const file = path.join(fixtures, 'chatgpt-use');
+      await writeFile(file, '#!/bin/sh\nexit 0\n', { mode: 0o755 });
+      // The file belongs to the account of the agent: it is the third party
+      // the check of the trust is about.
+      const owned = await asRoot.run('/usr/bin/chown', ['agent:agent', file]);
+
+      expect(owned.code).toBe(0);
+
+      const calls: string[][] = [];
+      const runner: ProcessRunner = {
+        run: async (_command, args) => {
+          calls.push(args);
+          return { code: 0, stdout: '', stderr: '', timedOut: false };
+        },
+      };
+      const backend = createChatgptUseBackend({ runner, command: file });
+
+      const outcome = await backend.ask({ requestId: 'req-1', prompt: 'hello' });
+
+      expect(outcome.ok).toBe(false);
+      if (outcome.ok) return;
+      expect(outcome.failure.kind).toBe('unavailable');
+      expect(outcome.failure.submission).toBe('not_submitted');
+      expect(outcome.failure.message).toMatch(/may be replaced/);
+      // Not one call of the CLI: not the request, not the probe of the
+      // version — the trust is settled before the program is asked
+      // anything.
+      expect(calls).toEqual([]);
+    },
+    30_000,
+  );
+});

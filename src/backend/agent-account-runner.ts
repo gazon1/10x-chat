@@ -4,7 +4,9 @@ import {
   checkEnded,
   diagnoseWorktree,
   groupAlive,
+  hardStopIn,
   KILL_SIGNAL,
+  killSession,
   PROBE_TIMEOUT_MS,
   resolveLauncher,
   STOP_TIMEOUT_MS,
@@ -86,6 +88,24 @@ export type AgentAccountIsolation = 'project' | 'uid-only' | 'maintenance';
  *   the stop of a run reaches.
  */
 export type AgentAccountLifecycle = 'session' | 'group';
+
+/**
+ * What the launcher of the session can do — measured, never declared.
+ *
+ * - `api` — the launcher answers the verb of the session: the scope of a
+ *   run can be asked about and stopped.
+ * - `hardStop` — the launcher offers the HARD stop of a scope: the whole
+ *   tree of the run goes with it, the descendants that left the group of
+ *   the processes included. The graceful stop of a scope waits for the
+ *   unit's own timeout, so a program that ignores the SIGTERM keeps the
+ *   scope alive for that whole timeout.
+ */
+export interface SessionCapability {
+  /** The launcher answers the verb of the session. */
+  api: boolean;
+  /** The launcher offers the hard stop of a scope. */
+  hardStop: boolean;
+}
 
 /** The options of the runner of the agent account. */
 export interface AgentAccountRunnerOptions {
@@ -209,16 +229,20 @@ export function createAgentAccountRunner(options: AgentAccountRunnerOptions = {}
    * The answer is a property of the PROGRAM, so it is asked once per
    * launcher and not once per run.
    */
-  let sessions: Promise<boolean> | undefined;
-  const sessionApiOf = (program: string): Promise<boolean> => {
-    sessions ??= (async (): Promise<boolean> => {
+  let sessions: Promise<SessionCapability> | undefined;
+  const sessionCapabilityOf = (program: string): Promise<SessionCapability> => {
+    sessions ??= (async (): Promise<SessionCapability> => {
       try {
         const help = await host.run(program, ['session', '--help'], {
           timeoutMs: PROBE_TIMEOUT_MS,
         });
-        return checkEnded(help) && help.code === 0;
+        if (!checkEnded(help) || help.code !== 0) return { api: false, hardStop: false };
+        // The help of the verb is the contract the launcher offers: the
+        // hard stop of a scope is a flag of it, and a launcher that does
+        // not advertise it has none.
+        return { api: true, hardStop: hardStopIn(`${help.stdout}\n${help.stderr}`) };
       } catch {
-        return false;
+        return { api: false, hardStop: false };
       }
     })();
     return sessions;
@@ -279,8 +303,18 @@ export function createAgentAccountRunner(options: AgentAccountRunnerOptions = {}
         // The lifecycle of the run: the scope of the session of the
         // launcher, or the group of the processes. The two are different
         // guarantees, and the run says which one it had.
-        const sessionApi = lifecycle === 'session' ? await sessionApiOf(program) : false;
+        const capability =
+          lifecycle === 'session'
+            ? await sessionCapabilityOf(program)
+            : { api: false, hardStop: false };
+        const sessionApi = capability.api;
         const scope = sessionApi;
+        // The hard stop of a scope is the business of the launcher: it
+        // kills the tree of the run itself, and 10x-chat never names a
+        // unit of systemd of its own. A launcher that does not offer it
+        // has only the graceful stop — and a descendant that ignores the
+        // SIGTERM outlives it. The limit is measured, never hidden.
+        const hardStop = capability.hardStop;
         if (!scope) {
           if (lifecycle === 'group') {
             // The explicit mode of a developer whose launcher has no session
@@ -444,12 +478,32 @@ export function createAgentAccountRunner(options: AgentAccountRunnerOptions = {}
                 const state = await stopSession(host, program, id);
                 sessionState = state;
                 stopAsked = true;
-                if (state !== 'stopped') {
-                  throw new Error(
-                    `the session ${id} is ${state} — the cleanup of the invocation is not confirmed`,
-                  );
+                if (state === 'stopped') return;
+                if (hardStop) {
+                  // The launcher offers the hard stop of a scope: the
+                  // escalation (the SIGKILL) asks for it, and the whole
+                  // tree of the run goes with the scope — the descendants
+                  // that left the group of the processes included. The
+                  // graceful stop that did not finish is not a failed
+                  // cleanup here: the scope is still there, and the
+                  // launcher is asked to end it.
+                  return;
                 }
-                return;
+                throw new Error(
+                  `the session ${id} is ${state} — the cleanup of the invocation is not confirmed`,
+                );
+              }
+              // The SIGKILL is the hard stop of the scope: the launcher
+              // kills the tree of the run itself — the descendants that
+              // left the group of the processes included. 10x-chat asks
+              // for it and never names a unit of systemd of its own.
+              if (hardStop) {
+                const killed = await killSession(host, program, id);
+                sessionState = killed;
+                if (killed === 'stopped') return;
+                throw new Error(
+                  `the session ${id} is ${killed} — the cleanup of the invocation is not confirmed`,
+                );
               }
               // The escalation is the group of the invocation, and it is
               // only that: a descendant that left the group is in the
@@ -536,6 +590,19 @@ export function createAgentAccountRunner(options: AgentAccountRunnerOptions = {}
               }
             } else if (state !== 'stopped') {
               cleanup = `the session ${id} is ${state} — the cleanup of the invocation is not confirmed`;
+            }
+            // The hard stop of a scope: the launcher kills the tree of the
+            // run itself, so a descendant that left the group of the
+            // processes and ignores the SIGTERM goes with it. The state
+            // AFTER the kill is the evidence — an unknown state is never a
+            // cleanup, and a scope that is still there confirms nothing.
+            if (sessionState !== 'stopped' && hardStop) {
+              const killed = await killSession(host, program, id);
+              sessionState = killed;
+              cleanup =
+                killed === 'stopped'
+                  ? undefined
+                  : `the session ${id} is ${killed} — the cleanup of the invocation is not confirmed`;
             }
           }
         }

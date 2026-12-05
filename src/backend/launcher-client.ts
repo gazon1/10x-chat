@@ -714,3 +714,48 @@ export async function stopSession(
   // is a verdict, not an answer.
   return waitForStoppedSession(runner, program, id);
 }
+
+/**
+ * Whether the launcher advertises the HARD stop of a scope.
+ *
+ * The graceful stop of a scope waits for the unit's own timeout before the
+ * kernel kills what is left, so a program that ignores the SIGTERM keeps
+ * the scope alive for that whole timeout — and a descendant that left the
+ * group of the processes outlives the stop of the group. The hard stop of
+ * a scope is the business of the launcher: 10x-chat asks for it and never
+ * names a unit of systemd of its own.
+ *
+ * The capability is MEASURED, never declared: the help of the verb is the
+ * contract the launcher offers.
+ */
+export function hardStopIn(help: string): boolean {
+  return /(^|[^\w-])--kill([^\w-]|$)/.test(help);
+}
+
+/**
+ * Force the stop of a session of the launcher and report the state AFTER it.
+ *
+ * The launcher kills the scope itself — the whole tree of the run, the
+ * descendants that left the group of the processes included — and the state
+ * after the kill is the evidence: the exit code of the kill is a verdict,
+ * not an answer. `unknown` is never `stopped`.
+ */
+export async function killSession(
+  runner: ProcessRunner,
+  program: string,
+  id: string,
+): Promise<SessionState> {
+  try {
+    const killed = await runner.run(program, ['session', id, '--kill'], {
+      timeoutMs: STOP_TIMEOUT_MS,
+      cwd: path.dirname(program),
+    });
+    // A kill that did not END is not known to have happened: the launcher
+    // may still be killing the scope, and the state asked now would be the
+    // state of a kill in flight.
+    if (!checkEnded(killed)) return 'unknown';
+  } catch {
+    return 'unknown';
+  }
+  return waitForStoppedSession(runner, program, id);
+}

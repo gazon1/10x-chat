@@ -462,7 +462,12 @@ export const nodeProcessRunner: ProcessRunner = {
         if (escalated) return;
         escalated = true;
         cleanupDeadline = Date.now() + CLEANUP_WAIT_MS;
-        if (!invocationAlive()) return;
+        // The scope of a session outlives the group of the processes: a
+        // descendant that left the group is still in the scope, and the
+        // stop of the lifecycle reaches it. A group that is gone is
+        // therefore no reason to skip the stop of the lifecycle — the
+        // scope is the only handle there is.
+        if (!invocationAlive() && !options.lifecycle) return;
         await kill('SIGKILL');
       };
       /**

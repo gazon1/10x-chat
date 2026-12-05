@@ -250,7 +250,18 @@ export async function resolveTrustedToolchainProgram(
 
 /** The options of the backend. */
 export interface ChatgptUseBackendOptions {
-  /** The command of the CLI — the one of the shared toolchain by default. */
+  /**
+   * The command of the CLI — the one of the shared toolchain by default.
+   *
+   * The command names the program the backend runs, and that program must
+   * be **trusted**: the file and every directory of its path must be ones
+   * that neither the account of the agent nor anybody else may replace. The
+   * backend checks that before it runs anything — a name is resolved in the
+   * shared toolchain, a command that carries a path is that path, and a
+   * program that fails the check is never run. The check is the one of the
+   * launcher, so the doctor, the login and the backend never disagree about
+   * the file they run.
+   */
   command?: string;
   /**
    * The directories of the shared toolchain the CLI is looked for in.
@@ -789,6 +800,11 @@ export function createChatgptUseBackend(options: ChatgptUseBackendOptions = {}):
    * A command that resolves to no file is not remembered: the runner reports
    * that the CLI could not be started, and a CLI that is installed later is
    * found then.
+   *
+   * The name is only the way to the program: the program that is resolved
+   * is checked for trust before it runs (see `openProgram`), and a command
+   * that carries a path is that path — the check follows the program, not
+   * the way it was named.
    */
   let resolvedProgram: string | undefined;
   const resolveProgram = async (): Promise<string> => {
@@ -856,6 +872,32 @@ export function createChatgptUseBackend(options: ChatgptUseBackendOptions = {}):
       close: async () => {},
       failure: { kind: 'unavailable', message, submission: 'not_submitted' },
     });
+    // The CLI of the backend runs under the account of the agent, and the
+    // home of that account holds the token of the ChatGPT account: a file
+    // that another user may replace is not a program to run. The check is
+    // the one of the launcher — the same rule the doctor and the login
+    // apply — and it runs **before** the program is opened, so not one
+    // call of the CLI follows a refusal.
+    //
+    // The check follows the program and not the way it was named: a name
+    // is resolved in the shared toolchain, and a command that carries a
+    // path is that path — and it is checked the same way.
+    if (!path.isAbsolute(program)) {
+      return refused(
+        `The program of chatgpt-use ('${program}') is not a file of the shared toolchain — install a supported chatgpt-use 0.1.x release and re-run.`,
+      );
+    }
+    const trust = await inspectTrustedProgram(program);
+    if (!trust.present) {
+      return refused(
+        `The program of chatgpt-use ('${program}') is not there — install a supported chatgpt-use 0.1.x release and re-run.`,
+      );
+    }
+    if (!trust.trusted) {
+      return refused(
+        `The program of chatgpt-use ('${program}') may be replaced — ${trust.problems.join('; ')}.`,
+      );
+    }
     // A platform without `/proc` starts the program by its path: there is no
     // descriptor to hold, and the guarantee is the weaker one — documented in
     // docs/chatgpt-use-backend.md, and the identity is read from the path.

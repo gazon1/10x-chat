@@ -71,6 +71,10 @@ interface FakeLauncher {
   worktreeOut?: string;
   /** The launcher answers the session API. */
   sessionApi?: boolean;
+  /** The launcher advertises the HARD stop of a scope. */
+  hardStop?: boolean;
+  /** The graceful stop of a scope does not finish it. */
+  stopLeavesRunning?: boolean;
   /** The launcher publishes no session id — a broken protocol. */
   noSessionLine?: boolean;
   /** The state the launcher answers for a session. */
@@ -123,13 +127,28 @@ function fakeHost(options: FakeLauncher = {}): { runner: ProcessRunner; calls: H
       // of the scope, and the stop of it answers with the state AFTER the
       // stop. A launcher without the verb refuses the question.
       if (args[0] === 'session' && args[1] === '--help') {
-        return answer({ code: options.sessionApi ? 0 : 2 });
+        // The help of the verb is the contract the launcher offers: the
+        // hard stop of a scope is a flag of it.
+        return answer({
+          code: options.sessionApi ? 0 : 2,
+          stdout: options.sessionApi
+            ? `usage: agent-account session <id> [--stop]${options.hardStop ? ' [--kill]' : ''}`
+            : '',
+        });
       }
       if (args[0] === 'session') {
         const id = args[1] ?? '';
         const known = id === SESSION_ID;
+        if (args.includes('--kill')) {
+          // The hard stop of a scope: the launcher kills the tree of the
+          // run itself, and the scope is stopped with it.
+          if (known) sessionState = 'stopped';
+          return answer({ code: 0, stdout: known ? sessionState : 'unknown' });
+        }
         if (args.includes('--stop')) {
-          if (known && sessionState !== 'unknown') sessionState = 'stopped';
+          if (known && sessionState !== 'unknown' && !options.stopLeavesRunning) {
+            sessionState = 'stopped';
+          }
           return answer({ code: 0, stdout: known ? sessionState : 'unknown' });
         }
         return answer({ stdout: known ? sessionState : 'unknown' });
@@ -1296,5 +1315,119 @@ describe('the default runner of the agent-controlled programs', () => {
 
     expect(agentAccountDisabled()).toBe(true);
     expect(defaultProcessRunner()).toBe(nodeProcessRunner);
+  });
+});
+
+describe('the hard stop of a scope', () => {
+  afterEach(() => {
+    delete process.env[AGENT_ACCOUNT_ENV];
+    vi.restoreAllMocks();
+  });
+
+  it('asks the launcher to kill the scope when the launcher offers it', async () => {
+    // The hard stop of a scope is the business of the launcher: 10x-chat
+    // asks for it and never names a unit of systemd of its own.
+    const host = fakeHost({ sessionApi: true, hardStop: true });
+    const runner = createAgentAccountRunner({
+      command: LAUNCHER,
+      hostRunner: host.runner,
+      isolation: 'uid-only',
+    });
+
+    await runner.run('chatgpt-use', [], { cwd: DIRECTORY });
+    const stop = launchOf(host.calls)?.options?.lifecycle?.stop;
+    await stop?.({ pgid: 4_242, signal: 'SIGKILL' });
+
+    expect(host.calls.map((call) => call.args)).toContainEqual(['session', SESSION_ID, '--kill']);
+    // The group of the processes is not signalled: the scope is the
+    // owner of the tree of the run.
+    expect(host.calls.filter((call) => call.args.includes('/bin/kill'))).toHaveLength(0);
+  });
+
+  it('asks for the hard stop when the graceful stop did not finish the scope', async () => {
+    // A program that ignores the SIGTERM keeps the scope alive for the
+    // whole timeout of the unit: the graceful stop does not finish it,
+    // and the launcher is asked to end it.
+    const host = fakeHost({ sessionApi: true, hardStop: true, stopLeavesRunning: true });
+    const runner = createAgentAccountRunner({
+      command: LAUNCHER,
+      hostRunner: host.runner,
+      isolation: 'uid-only',
+    });
+
+    await runner.run('chatgpt-use', [], { cwd: DIRECTORY });
+    const stop = launchOf(host.calls)?.options?.lifecycle?.stop;
+    await stop?.({ pgid: 4_242, signal: 'SIGTERM' });
+
+    // The graceful stop is not a failed cleanup yet: the scope is still
+    // there, and the launcher can end it.
+    expect(host.calls.map((call) => call.args)).toContainEqual(['session', SESSION_ID, '--stop']);
+    await stop?.({ pgid: 4_242, signal: 'SIGKILL' });
+    expect(host.calls.map((call) => call.args)).toContainEqual(['session', SESSION_ID, '--kill']);
+  });
+
+  it('keeps the limit of a launcher that has no hard stop', async () => {
+    // A launcher that offers no hard stop has only the graceful stop, and
+    // a scope that is still there confirms nothing: the cleanup is not
+    // confirmed, and the run says so.
+    const host = fakeHost({ sessionApi: true, stopLeavesRunning: true });
+    const runner = createAgentAccountRunner({
+      command: LAUNCHER,
+      hostRunner: host.runner,
+      isolation: 'uid-only',
+    });
+
+    await runner.run('chatgpt-use', [], { cwd: DIRECTORY });
+    const stop = launchOf(host.calls)?.options?.lifecycle?.stop;
+
+    await expect(stop?.({ pgid: 4_242, signal: 'SIGTERM' })).rejects.toThrow(/not confirmed/);
+    expect(host.calls.map((call) => call.args)).not.toContainEqual([
+      'session',
+      SESSION_ID,
+      '--kill',
+    ]);
+  }, 20_000);
+
+  it('escalates the cleanup of a run that ended on its own to the hard stop', async () => {
+    // A run that ended on its own leaves its scope behind: the scope is
+    // stopped, and the hard stop is asked when the graceful stop does
+    // not finish it.
+    const host = fakeHost({ sessionApi: true, hardStop: true, stopLeavesRunning: true });
+    const runner = createAgentAccountRunner({
+      command: LAUNCHER,
+      hostRunner: host.runner,
+      isolation: 'uid-only',
+    });
+
+    const result = await runner.run('chatgpt-use', [], { cwd: DIRECTORY });
+
+    expect(host.calls.map((call) => call.args)).toContainEqual(['session', SESSION_ID, '--kill']);
+    expect(result.sessionState).toBe('stopped');
+    expect(result.cleanupError).toBeUndefined();
+    expect(result.orphaned).toBeUndefined();
+  });
+
+  it('never counts a scope that is still there as a cleanup', async () => {
+    // The launcher advertises the hard stop, but the kill does not end
+    // the scope: nothing is confirmed, and the run says so.
+    const host = fakeHost({ sessionApi: true, hardStop: true, stopLeavesRunning: true });
+    const runner = createAgentAccountRunner({
+      command: LAUNCHER,
+      hostRunner: host.runner,
+      isolation: 'uid-only',
+    });
+    const run = host.runner.run;
+    host.runner.run = async (command, args, options) => {
+      // The kill of the scope hangs: the scope may still be there.
+      if (args.includes('--kill')) {
+        return { code: 0, stdout: '', stderr: '', timedOut: true, ...options };
+      }
+      return run(command, args, options);
+    };
+
+    const result = await runner.run('chatgpt-use', [], { cwd: DIRECTORY });
+
+    expect(result.sessionState).not.toBe('stopped');
+    expect(result.cleanupError).toMatch(/not confirmed/);
   });
 });
