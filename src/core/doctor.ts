@@ -1,19 +1,23 @@
 import {
-  AGENT_ACCOUNT_BIN_ENV,
   AGENT_ACCOUNT_ENV,
+  AGENT_ACCOUNT_ISOLATION_ENV,
   agentAccountDisabled,
-  diagnoseWorktree,
-  inspectTrustedProgram,
+  isolationFromEnv,
   maintenanceProcessRunner,
-  probeAgentAccount,
-  resolveProjectIsolation,
 } from '../backend/agent-account-runner.js';
 import { resolveToolchainProgram, toolchainDirsFromEnv } from '../backend/chatgpt-use.js';
+import {
+  AGENT_ACCOUNT_BIN_ENV,
+  diagnoseWorktree,
+  inspectTrustedProgram,
+  probeAgentAccount,
+} from '../backend/launcher-client.js';
 import {
   hostProcessRunner,
   type ProcessResult,
   type ProcessRunner,
 } from '../backend/process-runner.js';
+import { resolveProjectIsolation } from '../backend/project-context.js';
 import { inspectProjectSkills } from '../skills.js';
 
 /**
@@ -809,6 +813,26 @@ async function agentAccountChecks(
     ];
   }
   const account = probe.account;
+  // The lifecycle is told apart from the isolation: the isolation says what
+  // the agent may reach, the lifecycle says what the stop of a run reaches.
+  // A launcher without the session API has no scope to stop, and the group
+  // of the processes is not a substitute for one — the agent-controlled
+  // runs of such a machine are refused.
+  const lifecycle =
+    'the lifecycle of a run is the ' +
+    (probe.sessionApi
+      ? 'scope of the session of the launcher, stopped through the account.'
+      : 'process group of the invocation only — the launcher has no session API, so a descendant that left the group outlives the stop, and the agent-controlled runs are refused.');
+  // The three reasons a run is not under the policy of a project are told
+  // apart: the policy of the project (the default), the explicit opt-out
+  // of a developer, and the fixed commands of the operator — the login of a
+  // provider, the version of a CLI, the token of the provider. Only the
+  // first one is a run of a program that an agent controls.
+  const reasons =
+    'The three reasons a run is not under the policy of a project are told apart: ' +
+    'the policy of the project (the default), the explicit opt-out of a developer (' +
+    AGENT_ACCOUNT_ISOLATION_ENV +
+    '=uid-only), and the fixed commands of the operator (the login of a provider, the version of a CLI, the token of the provider) — those run under the account alone, without a project.';
   const measured =
     'The launcher at ' +
     probe.path +
@@ -816,10 +840,10 @@ async function agentAccountChecks(
     (account?.uid ?? '?') +
     ', gid ' +
     (account?.gid ?? '?') +
-    '); the cleanup of a run is the ' +
-    (probe.sessionApi
-      ? 'scope of the session of the launcher, stopped through the account.'
-      : 'process group of the invocation, stopped through the account — the launcher has no session API, so a descendant that left the group outlives the stop.');
+    '); ' +
+    lifecycle +
+    ' ' +
+    reasons;
   if (!probe.trusted) {
     return [
       {
@@ -923,11 +947,17 @@ async function agentAccountChecks(
   // what the launcher thinks of the tree. It is never a check of 10x-chat
   // that could give a guarantee, and an unknown verdict is never 'ok'.
   const verdict = await diagnoseWorktree(options.cwd, { runner: host });
+  // The reason of a UID-only run is named: the manifest of the project is
+  // missing, or a developer asked for it in so many words. The two are not
+  // the same thing, and the fixed commands of the operator are a third one.
+  const optOut = isolationFromEnv() === 'uid-only';
   const level =
     project.state === 'active'
       ? 'the manifest of the project decides what the agent may run'
       : project.state === 'none'
-        ? 'the project holds no manifest — the runs of this machine are UID-only: the agent is not limited to the tree of a project'
+        ? optOut
+          ? `the runs of this machine are UID-only by the explicit opt-out (${AGENT_ACCOUNT_ISOLATION_ENV}=uid-only) — the agent is not limited to the tree of a project`
+          : 'the project holds no manifest — the runs of this machine are UID-only: the agent is not limited to the tree of a project'
         : `the policy of the project is NOT in force — ${project.reason}`;
   if (project.state === 'unavailable') {
     return [

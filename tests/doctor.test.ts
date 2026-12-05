@@ -2,7 +2,7 @@ import { chmod, mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import { AGENT_ACCOUNT_BIN_ENV } from '../src/backend/agent-account-runner.js';
+import { AGENT_ACCOUNT_BIN_ENV } from '../src/backend/launcher-client.js';
 import type { ProcessRunner } from '../src/backend/process-runner.js';
 import { type DoctorCheck, isVersionSupported, runDoctor } from '../src/core/doctor.js';
 
@@ -322,7 +322,7 @@ describe('the doctor of 10x-chat', () => {
     expect(check.detail).toContain(`uid ${AGENT_UID}`);
     // No launcher exposes a lifecycle of its own: the unit of a cleanup is
     // the group of the invocation.
-    expect(check.detail).toContain('the process group of the invocation');
+    expect(check.detail).toContain('the process group of the invocation only');
   });
 
   it('tells the account of the agent and the policy of the project apart', async () => {

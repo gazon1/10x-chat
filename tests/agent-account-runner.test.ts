@@ -4,19 +4,23 @@ import path from 'node:path';
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 import {
   AGENT_ACCOUNT_ENV,
+  AGENT_ACCOUNT_LIFECYCLE_ENV,
   agentAccountDisabled,
   createAgentAccountRunner,
   defaultProcessRunner,
+  lifecycleFromEnv,
+} from '../src/backend/agent-account-runner.js';
+import {
   diagnoseWorktree,
   inspectTrustedProgram,
   probeAgentAccount,
-  resolveProjectIsolation,
-} from '../src/backend/agent-account-runner.js';
+} from '../src/backend/launcher-client.js';
 import {
   nodeProcessRunner,
   type ProcessResult,
   type ProcessRunner,
 } from '../src/backend/process-runner.js';
+import { resolveProjectIsolation } from '../src/backend/project-context.js';
 
 /**
  * The uid and the gid the fake account of the agent answers with.
@@ -67,6 +71,8 @@ interface FakeLauncher {
   worktreeOut?: string;
   /** The launcher answers the session API. */
   sessionApi?: boolean;
+  /** The launcher publishes no session id — a broken protocol. */
+  noSessionLine?: boolean;
   /** The state the launcher answers for a session. */
   sessionState?: 'running' | 'stopped' | 'unknown';
 }
@@ -127,7 +133,9 @@ function fakeHost(options: FakeLauncher = {}): { runner: ProcessRunner; calls: H
       // starts. A program may write a line of the same shape later — that
       // one is data, never the session of the run.
       if (args[0] === 'run' && args[1] !== '--help') {
-        runOptions?.stderrObserver?.(`agent-account: session: ${SESSION_ID}\n`);
+        if (!options.noSessionLine) {
+          runOptions?.stderrObserver?.(`agent-account: session: ${SESSION_ID}\n`);
+        }
         if (options.runStderr !== undefined) runOptions?.stderrObserver?.(options.runStderr);
       }
       if (args[0] === 'check') {
@@ -248,6 +256,7 @@ describe('the runner of the agent account', () => {
       command: LAUNCHER,
       hostRunner: host.runner,
       isolation: 'uid-only',
+      lifecycle: 'group',
     });
 
     const result = await runner.run('chatgpt-use', ['ask', '--json'], {});
@@ -264,6 +273,7 @@ describe('the runner of the agent account', () => {
       command: LAUNCHER,
       hostRunner: host.runner,
       isolation: 'uid-only',
+      lifecycle: 'group',
     });
 
     await runner.run('chatgpt-use', [], { cwd: DIRECTORY });
@@ -277,6 +287,7 @@ describe('the runner of the agent account', () => {
       command: LAUNCHER,
       hostRunner: host.runner,
       isolation: 'uid-only',
+      lifecycle: 'group',
     });
     const controller = new AbortController();
 
@@ -297,6 +308,7 @@ describe('the runner of the agent account', () => {
     const runner = createAgentAccountRunner({
       command: path.join(DIRECTORY, 'agent-account-that-is-not-there'),
       hostRunner: host.runner,
+      lifecycle: 'group',
     });
 
     await expect(runner.run('chatgpt-use', [], {})).rejects.toThrow(/not usable/);
@@ -313,7 +325,11 @@ describe('the runner of the agent account', () => {
     await chmod(launcher, 0o755);
     const host = fakeHost();
 
-    const runner = createAgentAccountRunner({ command: launcher, hostRunner: host.runner });
+    const runner = createAgentAccountRunner({
+      command: launcher,
+      hostRunner: host.runner,
+      lifecycle: 'group',
+    });
 
     await expect(runner.run('chatgpt-use', [], {})).rejects.toThrow(/not usable/);
     expect(host.calls).toHaveLength(0);
@@ -325,6 +341,7 @@ describe('the runner of the agent account', () => {
       command: LAUNCHER,
       hostRunner: host.runner,
       isolation: 'uid-only',
+      lifecycle: 'group',
     });
 
     await runner.run('chatgpt-use', [], { cwd: DIRECTORY });
@@ -347,6 +364,7 @@ describe('the runner of the agent account', () => {
       command: LAUNCHER,
       hostRunner: host.runner,
       isolation: 'uid-only',
+      lifecycle: 'group',
     });
     const tree = path.join(DIRECTORY, 'tree-of-the-run');
     await mkdir(tree, { recursive: true });
@@ -368,6 +386,7 @@ describe('the runner of the agent account', () => {
       command: LAUNCHER,
       hostRunner: host.runner,
       isolation: 'uid-only',
+      lifecycle: 'group',
     });
 
     await runner.run('chatgpt-use', [], {});
@@ -387,6 +406,7 @@ describe('the runner of the agent account', () => {
       command: LAUNCHER,
       hostRunner: host.runner,
       isolation: 'uid-only',
+      lifecycle: 'group',
     });
 
     await runner.run('chatgpt-use', [], {});
@@ -407,6 +427,7 @@ describe('the runner of the agent account', () => {
       command: LAUNCHER,
       hostRunner: host.runner,
       isolation: 'uid-only',
+      lifecycle: 'group',
     });
 
     await runner.run('chatgpt-use', [], {});
@@ -429,6 +450,7 @@ describe('the runner of the agent account', () => {
       command: LAUNCHER,
       hostRunner: host.runner,
       isolation: 'uid-only',
+      lifecycle: 'group',
     });
 
     await runner.run('chatgpt-use', [], {});
@@ -457,7 +479,11 @@ describe('the runner of the agent account', () => {
     const project = path.join(DIRECTORY, 'project');
     await mkdir(project, { recursive: true });
     await writeFile(path.join(project, '.agent-isolation.yaml'), 'capabilities: []\n');
-    const runner = createAgentAccountRunner({ command: LAUNCHER, hostRunner: host.runner });
+    const runner = createAgentAccountRunner({
+      command: LAUNCHER,
+      hostRunner: host.runner,
+      lifecycle: 'group',
+    });
 
     const result = await runner.run('chatgpt-use', [], { cwd: project });
 
@@ -482,6 +508,7 @@ describe('the runner of the agent account', () => {
       command: LAUNCHER,
       hostRunner: host.runner,
       isolation: 'uid-only',
+      lifecycle: 'group',
     });
 
     const result = await runner.run('chatgpt-use', [], { cwd: project });
@@ -498,7 +525,11 @@ describe('the runner of the agent account', () => {
     const project = path.join(DIRECTORY, 'project');
     await mkdir(project, { recursive: true });
     await writeFile(path.join(project, '.agent-isolation.yaml'), 'capabilities: []\n');
-    const runner = createAgentAccountRunner({ command: LAUNCHER, hostRunner: host.runner });
+    const runner = createAgentAccountRunner({
+      command: LAUNCHER,
+      hostRunner: host.runner,
+      lifecycle: 'group',
+    });
 
     await expect(runner.run('chatgpt-use', [], { cwd: project })).rejects.toThrow(
       /policy of the project is not in force/,
@@ -515,6 +546,7 @@ describe('the runner of the agent account', () => {
       command: LAUNCHER,
       hostRunner: host.runner,
       isolation: 'uid-only',
+      lifecycle: 'group',
     });
 
     await runner.run('chatgpt-use', [], { cwd: project });
@@ -526,7 +558,11 @@ describe('the runner of the agent account', () => {
     // The default is the fail-closed mode: a project without a manifest has
     // no policy, and a run without the policy of its project is refused.
     const host = fakeHost({ help: 'usage: agent-account run [--project DIR] [--] PROGRAM' });
-    const runner = createAgentAccountRunner({ command: LAUNCHER, hostRunner: host.runner });
+    const runner = createAgentAccountRunner({
+      command: LAUNCHER,
+      hostRunner: host.runner,
+      lifecycle: 'group',
+    });
 
     await expect(runner.run('chatgpt-use', [], { cwd: DIRECTORY })).rejects.toThrow(
       /policy of the project is not in force/,
@@ -539,6 +575,7 @@ describe('the runner of the agent account', () => {
       command: LAUNCHER,
       hostRunner: host.runner,
       isolation: 'uid-only',
+      lifecycle: 'group',
     });
 
     const result = await runner.run('chatgpt-use', [], { cwd: DIRECTORY });
@@ -552,7 +589,11 @@ describe('the runner of the agent account', () => {
     // The policy of a project needs a project: a run without a directory
     // cannot have one.
     const host = fakeHost();
-    const runner = createAgentAccountRunner({ command: LAUNCHER, hostRunner: host.runner });
+    const runner = createAgentAccountRunner({
+      command: LAUNCHER,
+      hostRunner: host.runner,
+      lifecycle: 'group',
+    });
 
     await expect(runner.run('chatgpt-use', [], {})).rejects.toThrow(/no directory/);
   });
@@ -562,7 +603,11 @@ describe('the runner of the agent account', () => {
     const project = path.join(DIRECTORY, 'project');
     await mkdir(project, { recursive: true });
     await writeFile(path.join(project, '.agent-isolation.yaml'), 'capabilities: []\n');
-    const runner = createAgentAccountRunner({ command: LAUNCHER, hostRunner: host.runner });
+    const runner = createAgentAccountRunner({
+      command: LAUNCHER,
+      hostRunner: host.runner,
+      lifecycle: 'group',
+    });
 
     await expect(runner.run('chatgpt-use', [], { cwd: project })).rejects.toThrow(/not approved/);
   });
@@ -578,7 +623,11 @@ describe('the runner of the agent account', () => {
       path.join(project, 'nothing-here.yaml'),
       path.join(project, '.agent-isolation.yaml'),
     );
-    const runner = createAgentAccountRunner({ command: LAUNCHER, hostRunner: host.runner });
+    const runner = createAgentAccountRunner({
+      command: LAUNCHER,
+      hostRunner: host.runner,
+      lifecycle: 'group',
+    });
 
     await expect(runner.run('chatgpt-use', [], { cwd: project })).rejects.toThrow(
       /policy of the project is not in force/,
@@ -592,7 +641,11 @@ describe('the runner of the agent account', () => {
     const project = path.join(DIRECTORY, 'remeasured');
     await mkdir(project, { recursive: true });
     const manifest = path.join(project, '.agent-isolation.yaml');
-    const runner = createAgentAccountRunner({ command: LAUNCHER, hostRunner: host.runner });
+    const runner = createAgentAccountRunner({
+      command: LAUNCHER,
+      hostRunner: host.runner,
+      lifecycle: 'group',
+    });
 
     await expect(runner.run('chatgpt-use', [], { cwd: project })).rejects.toThrow(
       /policy of the project is not in force/,
@@ -607,7 +660,11 @@ describe('the runner of the agent account', () => {
   });
 
   it('does not start a program through its descriptor', () => {
-    const runner = createAgentAccountRunner({ command: LAUNCHER, hostRunner: fakeHost().runner });
+    const runner = createAgentAccountRunner({
+      command: LAUNCHER,
+      hostRunner: fakeHost().runner,
+      lifecycle: 'group',
+    });
 
     // The descriptor does not survive the handover to the account.
     expect(runner.descriptorExecution).toBe(false);
@@ -732,6 +789,7 @@ describe('the session that owns a run', () => {
       command: LAUNCHER,
       hostRunner: host.runner,
       isolation: 'uid-only',
+      lifecycle: 'group',
     });
 
     const result = await runner.run('chatgpt-use', [], { cwd: DIRECTORY });
@@ -774,6 +832,105 @@ describe('the session that owns a run', () => {
   });
 });
 
+describe('the lifecycle of a run', () => {
+  afterEach(() => {
+    delete process.env[AGENT_ACCOUNT_ENV];
+    delete process.env[AGENT_ACCOUNT_LIFECYCLE_ENV];
+    vi.restoreAllMocks();
+  });
+
+  it('refuses a run whose launcher has no session API', async () => {
+    // The group of the processes is not a substitute for the scope of a
+    // session: a descendant that left the group outlives the stop of it.
+    // The run is refused — there is no silent fallback.
+    const host = fakeHost();
+    const runner = createAgentAccountRunner({
+      command: LAUNCHER,
+      hostRunner: host.runner,
+      isolation: 'uid-only',
+    });
+
+    await expect(runner.run('chatgpt-use', [], {})).rejects.toThrow(/no session API/);
+    // The program was never started: its lifecycle could not be bound.
+    expect(host.calls.filter((call) => call.args.includes('chatgpt-use'))).toHaveLength(0);
+  });
+
+  it('runs with the group of the processes when the developer asks for it', async () => {
+    // The explicit mode of a developer whose launcher predates the session
+    // API: it is loud, and it is a mode of its own — it is NOT the uid-only
+    // mode, which says what the agent may reach.
+    const warning = vi.spyOn(console, 'error').mockImplementation(() => {});
+    const host = fakeHost();
+    const runner = createAgentAccountRunner({
+      command: LAUNCHER,
+      hostRunner: host.runner,
+      isolation: 'uid-only',
+      lifecycle: 'group',
+    });
+
+    const result = await runner.run('chatgpt-use', [], {});
+
+    expect(result.code).toBe(0);
+    // The run says which lifecycle it really had.
+    expect(result.lifecycleLevel).toBe('group');
+    expect(result.sessionId).toBeUndefined();
+    expect(warning.mock.calls.flat().join(' ')).toMatch(/group of the processes only/);
+  });
+
+  it('binds the run to the scope of the session when the launcher has the API', async () => {
+    const host = fakeHost({ sessionApi: true });
+    const runner = createAgentAccountRunner({
+      command: LAUNCHER,
+      hostRunner: host.runner,
+      isolation: 'uid-only',
+    });
+
+    const result = await runner.run('chatgpt-use', [], { cwd: DIRECTORY });
+
+    expect(result.lifecycleLevel).toBe('session');
+    expect(result.sessionId).toBe(SESSION_ID);
+  });
+
+  it('fails the run whose launcher published no session id', async () => {
+    // The launcher has the verb of the session, but it published no id:
+    // the protocol of the launcher is broken, and the lifecycle of the run
+    // cannot be bound to a scope. The run is not a success.
+    const host = fakeHost({ sessionApi: true, noSessionLine: true });
+    const runner = createAgentAccountRunner({
+      command: LAUNCHER,
+      hostRunner: host.runner,
+      isolation: 'uid-only',
+    });
+
+    await expect(runner.run('chatgpt-use', [], { cwd: DIRECTORY })).rejects.toThrow(
+      /published no session id/,
+    );
+  });
+
+  it('never falls back to the group when the launcher published no session id', async () => {
+    const host = fakeHost({ sessionApi: true, noSessionLine: true });
+    const runner = createAgentAccountRunner({
+      command: LAUNCHER,
+      hostRunner: host.runner,
+      isolation: 'uid-only',
+    });
+
+    await expect(runner.run('chatgpt-use', [], { cwd: DIRECTORY })).rejects.toThrow();
+
+    // The group of the processes is not a substitute for the scope of a
+    // session: the stop of the group does not reach a descendant that left
+    // it, so it is never used as a fallback.
+    expect(host.calls.filter((call) => call.args.includes('/bin/kill'))).toHaveLength(0);
+  });
+
+  it('reads the lifecycle from the environment', () => {
+    expect(lifecycleFromEnv()).toBe('session');
+
+    process.env[AGENT_ACCOUNT_LIFECYCLE_ENV] = 'group';
+
+    expect(lifecycleFromEnv()).toBe('group');
+  });
+});
 describe('the probe of the launcher', () => {
   it('names what the launcher can do', async () => {
     const host = fakeHost();

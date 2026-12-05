@@ -12,6 +12,19 @@ import { StringDecoder } from 'node:string_decoder';
 export type IsolationLevel = 'uid-only' | 'project';
 
 /**
+ * The lifecycle a run really had.
+ *
+ * `session` — the run was bound to the scope of the session of the
+ * launcher: the scope holds the whole tree of the run, so the stop of it
+ * reaches a descendant that left the group of the processes.
+ * `group` — the stop of the run reaches the group of the processes only: a
+ * descendant that left the group outlives it. The group is NOT the scope,
+ * and a run that says `group` says that its cleanup is not the cleanup of
+ * a scope.
+ */
+export type LifecycleLevel = 'session' | 'group';
+
+/**
  * The state of the session that owns an invocation.
  *
  * The session is the unit that holds the whole tree of a run — a scope
@@ -44,10 +57,12 @@ export interface ProcessResult {
   /** The stderr was cut off: the process wrote more than the limit. */
   stderrTruncated?: boolean;
   /**
-   * The process group was still alive when the run ended.
+   * The tree of the invocation is not confirmed gone.
    *
-   * The cleanup of the invocation is not confirmed: a subprocess of it may
-   * still be running, even though the SIGKILL was sent to the group.
+   * The group of the processes was still alive when the run ended, or the
+   * scope of the session was not confirmed stopped: either way the cleanup
+   * of the invocation is not confirmed, and a subprocess of it may still be
+   * running — even though the SIGKILL was sent to the group.
    */
   orphaned?: boolean;
   /**
@@ -83,6 +98,14 @@ export interface ProcessResult {
    * program ran behind.
    */
   isolationLevel?: IsolationLevel;
+  /**
+   * The lifecycle the run really had.
+   *
+   * The isolation says what the agent may reach; the lifecycle says what
+   * the stop of the run reaches. A run that reached only the group of the
+   * processes says so: the group is not the scope of a session.
+   */
+  lifecycleLevel?: LifecycleLevel;
   /**
    * The stop of the invocation did not go through.
    *
@@ -441,6 +464,12 @@ export const nodeProcessRunner: ProcessRunner = {
         // The escalation follows the group, not the leader: the leader may
         // exit while a descendant of the group is still running, and the
         // descendant must not outlive the invocation.
+        //
+        // The escalation is the hard stop of the GROUP and of nothing
+        // else: a descendant that left the group is in the scope of the
+        // session of the launcher, and a signal to the group does not
+        // reach it. The hard stop of a scope is the business of the
+        // launcher — the adapter never claims it.
         //
         // The grace period is armed BEFORE the first stop is awaited: a
         // stop that takes long — the graceful stop of a scope waits for

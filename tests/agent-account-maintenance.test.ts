@@ -3,11 +3,11 @@ import os from 'node:os';
 import path from 'node:path';
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 import {
-  AGENT_ACCOUNT_BIN_ENV,
   AGENT_ACCOUNT_ENV,
   createAgentAccountRunner,
   maintenanceProcessRunner,
 } from '../src/backend/agent-account-runner.js';
+import { AGENT_ACCOUNT_BIN_ENV } from '../src/backend/launcher-client.js';
 import { createLoginCommand } from '../src/cli/login.js';
 import { runDoctor } from '../src/core/doctor.js';
 
@@ -51,6 +51,7 @@ beforeAll(async () => {
       '{ printf "ARGV"; for a in "$@"; do printf " %s" "$a"; done; printf "\\n"; } >> "' +
         LOG +
         '"',
+      'if [ "$1" = session ]; then exit 2; fi',
       'exit 0',
       '',
     ].join('\n'),
@@ -116,7 +117,10 @@ describe('the runner of the account, with a real launcher', () => {
   });
 
   it('refuses a run without a directory under the policy of a project', async () => {
-    const runner = createAgentAccountRunner({ command: LAUNCHER });
+    // The lifecycle is the explicit one: the launcher of the test has no
+    // session API, and the policy of the project is what this scenario is
+    // about.
+    const runner = createAgentAccountRunner({ command: LAUNCHER, lifecycle: 'group' });
 
     await expect(runner.run('/bin/echo', ['hello'])).rejects.toThrow(/no directory/);
     // The program was never started.
@@ -124,13 +128,24 @@ describe('the runner of the account, with a real launcher', () => {
   });
 
   it('names the policy of the project when the run has a directory', async () => {
-    const runner = createAgentAccountRunner({ command: LAUNCHER });
+    const runner = createAgentAccountRunner({ command: LAUNCHER, lifecycle: 'group' });
 
     // The directory is a tree without a manifest: the refusal is the policy
     // of the project, not the missing directory.
     await expect(runner.run('/bin/echo', ['hello'], { cwd: EMPTY })).rejects.toThrow(
       /policy of the project is not in force/,
     );
+  });
+
+  it('refuses a run whose launcher has no session API', async () => {
+    // The launcher of the test answers no session verb: the lifecycle of a
+    // run cannot be bound to a scope of it, and the group of the processes
+    // is not a substitute for one.
+    const runner = createAgentAccountRunner({ command: LAUNCHER, isolation: 'uid-only' });
+
+    await expect(runner.run('/bin/echo', ['hello'])).rejects.toThrow(/no session API/);
+    // The program was never started.
+    expect(await calls()).not.toContain('run -- /bin/echo hello');
   });
 });
 
