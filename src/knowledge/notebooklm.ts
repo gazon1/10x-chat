@@ -1,4 +1,4 @@
-import { defaultProcessRunner } from '../backend/agent-account-runner.js';
+import { maintenanceProcessRunner } from '../backend/agent-account-runner.js';
 import type { ProcessResult, ProcessRunner } from '../backend/process-runner.js';
 import type {
   KnowledgeAnswer,
@@ -140,9 +140,12 @@ function isSpawnFailure(error: unknown): boolean {
  */
 export function createNotebookLmProvider(options: NotebookLmOptions = {}): KnowledgeProvider {
   const command = options.command ?? NOTEBOOKLM_PROVIDER_NAME;
-  // The CLI is an agent-controlled program: it runs under the account of
-  // the agent, never as the developer.
-  const runner = options.runner ?? defaultProcessRunner();
+  // The CLI runs under the account of the agent, never as the developer.
+  // Its commands are the fixed commands of the operator — the questions
+  // are values of an argument, never a command line of a model — so they
+  // run in the mode of the maintenance commands: no policy of a project,
+  // no directory and no approved worktree.
+  const runner = options.runner ?? maintenanceProcessRunner();
   const profile = options.profile;
   const cwd = options.cwd;
   const timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;

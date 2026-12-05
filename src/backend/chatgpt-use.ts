@@ -3,7 +3,7 @@ import { constants, existsSync } from 'node:fs';
 import { access, type FileHandle, open, readFile, stat } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
-import { defaultProcessRunner } from './agent-account-runner.js';
+import { defaultProcessRunner, maintenanceProcessRunner } from './agent-account-runner.js';
 import type {
   AiBackend,
   BackendCapabilities,
@@ -238,6 +238,18 @@ export interface ChatgptUseBackendOptions {
   toolchainDirs?: readonly string[];
   /** The runner of the processes — the real one by default. */
   runner?: ProcessRunner;
+  /**
+   * The runner of the fixed commands of the adapter.
+   *
+   * The version of the CLI, the help of a flag, the status of a request
+   * and the cancel of a request of ours are not programs that a model
+   * composes: they run under the account of the agent, without the policy
+   * of a project. The ask and the resume are the programs of the model —
+   * they keep the policy of the project of the request.
+   *
+   * A test that injects a runner gets that runner for both.
+   */
+  maintenanceRunner?: ProcessRunner;
   /** The `projects.json` of `chatgpt-use` — the name → id map. */
   projectsPath?: string;
   /**
@@ -489,6 +501,12 @@ export function createChatgptUseBackend(options: ChatgptUseBackendOptions = {}):
   // The CLI is an agent-controlled program: it runs under the account of the
   // agent, never as the developer.
   const runner = options.runner ?? defaultProcessRunner();
+  // The fixed commands of the adapter — the version of the CLI, the help of
+  // a flag, the status and the cancel of a request of ours — compose no
+  // model: they run under the account of the agent, without the policy of
+  // a project, so they need neither a directory nor an approved worktree.
+  const maintenanceRunner =
+    options.maintenanceRunner ?? options.runner ?? maintenanceProcessRunner();
   // The check of the contents of the program that runs. The real one reads the
   // file again; a test injects its own to make the check fail.
   const checkProgram =
@@ -559,6 +577,10 @@ export function createChatgptUseBackend(options: ChatgptUseBackendOptions = {}):
               timeoutMs: CHATGPT_CANCEL_TIMEOUT_MS,
               ...(request.cwd ? { cwd: request.cwd } : {}),
             },
+            // The cancel is a fixed command of ours: the id is ours, and
+            // no model composes it. It has to work even when the request
+            // carries no directory of its own.
+            maintenanceRunner,
           ).catch(() => undefined);
           // The cancellation is best-effort, but it is not silent: a cancel
           // that did not run, or whose program was changed while it answered,
@@ -602,6 +624,9 @@ export function createChatgptUseBackend(options: ChatgptUseBackendOptions = {}):
       /** The directory the CLI runs in — the project context of the request. */
       cwd?: string;
     } = {},
+    // The runner of the command: the programs of the model run under the
+    // policy of the project, the fixed commands of the adapter do not.
+    runWith: ProcessRunner = runner,
   ): Promise<{
     stdout: string;
     stderr: string;
@@ -653,7 +678,7 @@ export function createChatgptUseBackend(options: ChatgptUseBackendOptions = {}):
       // inspected are one program. The descriptor of the file is passed to
       // the runner, so the child starts the file it holds and not the name
       // that points at it.
-      started = await runner.run(program.path, args, {
+      started = await runWith.run(program.path, args, {
         ...(options.timeoutMs ? { timeoutMs: options.timeoutMs } : {}),
         ...(options.input !== undefined ? { input: options.input } : {}),
         ...(options.signal ? { signal: options.signal } : {}),
@@ -936,7 +961,10 @@ export function createChatgptUseBackend(options: ChatgptUseBackendOptions = {}):
     const cached = versionCache.get(identity);
     if (cached) return cached;
     const pending = (async () => {
-      const result = await run(program, ['--version'], { timeoutMs: 15_000 });
+      // The version of the CLI is a fixed command of the adapter: it
+      // composes no model, so it needs neither a directory nor the policy
+      // of a project.
+      const result = await run(program, ['--version'], { timeoutMs: 15_000 }, maintenanceRunner);
       if (!inspected(result)) return null;
       const text = `${result.stdout}\n${result.stderr}`.trim();
       return text === '' ? null : text;
@@ -1002,7 +1030,12 @@ export function createChatgptUseBackend(options: ChatgptUseBackendOptions = {}):
     const cached = helpCache.get(key);
     if (cached) return cached;
     const pending = (async () => {
-      const result = await run(program, [subcommand, '--help'], { timeoutMs: 15_000 });
+      const result = await run(
+        program,
+        [subcommand, '--help'],
+        { timeoutMs: 15_000 },
+        maintenanceRunner,
+      );
       if (!inspected(result)) return null;
       const text = `${result.stdout}\n${result.stderr}`;
       return text.trim() === '' ? null : text;
@@ -1826,9 +1859,12 @@ export function createChatgptUseBackend(options: ChatgptUseBackendOptions = {}):
         if (!program.opened) return { failure: program.failure, result: undefined };
         const compat = await ensureSupportedVersion(program, 'status');
         if (compat) return { failure: compat, result: undefined };
-        const result = await run(program, ['status', id], {
-          timeoutMs: CHATGPT_STATUS_TIMEOUT_MS,
-        });
+        const result = await run(
+          program,
+          ['status', id],
+          { timeoutMs: CHATGPT_STATUS_TIMEOUT_MS },
+          maintenanceRunner,
+        );
         return { failure: undefined, result };
       });
       if (checked.failure) return { requestId, submission: 'unknown' };

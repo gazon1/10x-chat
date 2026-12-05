@@ -62,8 +62,19 @@ export const AGENT_ACCOUNT_BIN_ENV = 'TEN_X_CHAT_AGENT_ACCOUNT_BIN';
  */
 export const AGENT_ACCOUNT_ISOLATION_ENV = 'TEN_X_CHAT_AGENT_ACCOUNT_ISOLATION';
 
-/** The isolation a run must have. */
-export type AgentAccountIsolation = 'project' | 'uid-only';
+/**
+ * The isolation a run must have.
+ *
+ * - `project` — a program that an agent controls: the policy of the project
+ *   of the run is in force, and the run needs the directory of that project.
+ * - `uid-only` — the explicit opt-out of a developer: the account holds and
+ *   nothing else does. It is loud.
+ * - `maintenance` — a fixed command that no model composes: the login of a
+ *   provider, the version of a CLI, the help of a flag, the cancel of a
+ *   request of ours. It runs under the account of the agent, but without the
+ *   policy of a project: it needs no directory and no approved worktree.
+ */
+export type AgentAccountIsolation = 'project' | 'uid-only' | 'maintenance';
 
 export const DEFAULT_LAUNCHER_PATHS: readonly string[] = [
   '/usr/local/bin/agent-account',
@@ -831,6 +842,13 @@ export interface AgentAccountRunnerOptions {
    * `uid-only` is the explicit mode without the policy of a project: the
    * account holds, the agent is not limited to the tree of a project, and
    * every run says so out loud.
+   *
+   * `maintenance` is the mode of a fixed command that no model composes —
+   * the login of a provider, the version of a CLI, the help of a flag, the
+   * cancel of a request of ours. It runs under the account of the agent, but
+   * without the policy of a project: it needs no directory and no worktree
+   * that the launcher approves, and it is not an opt-out of the boundary —
+   * it is a boundary of its own, documented in docs/agent-account-runner.md.
    */
   isolation?: AgentAccountIsolation;
 }
@@ -865,6 +883,8 @@ export function createAgentAccountRunner(options: AgentAccountRunnerOptions = {}
   let launcher: string | undefined;
   /** The isolation every run of this runner must have. */
   const isolation = options.isolation ?? 'project';
+  /** Whether the runs of this runner are the fixed commands of the operator. */
+  const maintenance = isolation === 'maintenance';
   /** The projects whose warning was already printed. */
   const warned = new Set<string>();
 
@@ -981,7 +1001,14 @@ export function createAgentAccountRunner(options: AgentAccountRunnerOptions = {}
     run(command, args, runOptions = {}) {
       return (async () => {
         const program = await resolveLauncherPath();
-        const project = await projectOf(program, runOptions.cwd);
+        // A maintenance command belongs to no project: it has no directory
+        // and no worktree, and the launcher is told nothing about one.
+        const project = maintenance
+          ? {
+              state: 'none' as const,
+              reason: 'a maintenance command runs without the policy of a project',
+            }
+          : await projectOf(program, runOptions.cwd);
         // The session of the run: the launcher mints it and publishes it
         // from inside the scope it created. The stop of the invocation
         // uses it when the launcher has the API — the scope holds the
@@ -1037,9 +1064,11 @@ export function createAgentAccountRunner(options: AgentAccountRunnerOptions = {}
                 `The run is refused: the operator approves the worktree with 'agent-account apply ${runOptions.cwd}'.`,
             );
           }
-        } else if (project.state !== 'active') {
+        } else if (isolation === 'uid-only' && project.state !== 'active') {
           // The explicit mode without the policy of a project: the account
-          // holds, and the run says out loud that nothing else does.
+          // holds, and the run says out loud that nothing else does. The
+          // maintenance mode is not that: it is the documented mode of the
+          // fixed commands, and it is not a warning.
           warnAboutProject(project);
         }
         // The project of the run, when there is one: the launch of the
@@ -1121,7 +1150,13 @@ export function createAgentAccountRunner(options: AgentAccountRunnerOptions = {}
           ...(runOptions.timeoutMs !== undefined ? { timeoutMs: runOptions.timeoutMs } : {}),
           ...(runOptions.input !== undefined ? { input: runOptions.input } : {}),
           ...(runOptions.signal ? { signal: runOptions.signal } : {}),
-          ...(runOptions.cwd ? { cwd: runOptions.cwd } : {}),
+          // A maintenance command runs in the directory of the program: it is
+          // a command of the toolchain, not of the tree of the developer.
+          ...(runOptions.cwd
+            ? { cwd: runOptions.cwd }
+            : maintenance
+              ? { cwd: path.dirname(program) }
+              : {}),
           ...(runOptions.keepGroup ? { keepGroup: true } : {}),
           ...(sessionApi ? { stderrObserver: observer } : {}),
           lifecycle,
@@ -1208,6 +1243,27 @@ export function defaultProcessRunner(): ProcessRunner {
     return nodeProcessRunner;
   }
   return createAgentAccountRunner({ isolation: isolationFromEnv() });
+}
+
+/**
+ * The runner of the maintenance commands of the operator.
+ *
+ * A maintenance command is a fixed command that no model composes: the login
+ * of a provider, the version of a CLI, the help of a flag, the cancel of a
+ * request of ours. It runs under the account of the agent — the token belongs
+ * to the home of that account — but without the policy of a project: it needs
+ * no directory of the project and no worktree that the launcher approves.
+ *
+ * The boundary of the agent-controlled programs is not touched by it: those
+ * run through `defaultProcessRunner()`, where the policy of the project is
+ * mandatory.
+ */
+export function maintenanceProcessRunner(): ProcessRunner {
+  if (agentAccountDisabled()) {
+    warnAboutDisabledAccount();
+    return nodeProcessRunner;
+  }
+  return createAgentAccountRunner({ isolation: 'maintenance' });
 }
 
 /**

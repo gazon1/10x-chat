@@ -5755,3 +5755,44 @@ describe('the program of the shared toolchain', () => {
     }
   });
 });
+
+describe('the two kinds of run of the ChatGPT backend', () => {
+  afterEach(() => {
+    resetSharedRequestQueues();
+  });
+
+  it('runs the fixed commands of the adapter without a directory', async () => {
+    const schemaPath = await writeTempSchema({ type: 'object' });
+    const agentCalls: string[][] = [];
+    const maintenanceCalls: string[][] = [];
+    // The programs of the model run under the policy of the project of the
+    // request: their runner is the one of the agent-controlled programs.
+    const agent: ProcessRunner = {
+      run: async (_command, args) => {
+        agentCalls.push(args);
+        return { code: 0, stdout: completedValue({ ok: true }), stderr: '', timedOut: false };
+      },
+    };
+    // The fixed commands of the adapter — the version of the CLI, the help of
+    // a flag — compose no model: they run under the account of the agent,
+    // without the policy of a project and without a directory.
+    const maintenance: ProcessRunner = {
+      run: async (_command, args) => {
+        maintenanceCalls.push(args);
+        return probeAnswer(args);
+      },
+    };
+    const backend = createChatgptUseBackend({
+      runner: agent,
+      maintenanceRunner: maintenance,
+      command: await programFile(),
+    });
+
+    await backend.ask({ ...request, chatgptSession: 's1', outputSchemaPath: schemaPath });
+
+    // The probes went through the maintenance runner.
+    expect(maintenanceCalls.map((args) => args[0]).sort()).toEqual(['--version', 'ask']);
+    // The request of the model went through the runner of the project.
+    expect(agentCalls.map((args) => args[0])).toEqual(['ask']);
+  });
+});

@@ -2,9 +2,9 @@ import {
   AGENT_ACCOUNT_BIN_ENV,
   AGENT_ACCOUNT_ENV,
   agentAccountDisabled,
-  defaultProcessRunner,
   diagnoseWorktree,
   inspectTrustedProgram,
+  maintenanceProcessRunner,
   probeAgentAccount,
   resolveProjectIsolation,
 } from '../backend/agent-account-runner.js';
@@ -413,7 +413,12 @@ export async function runDoctor(options: DoctorOptions = {}): Promise<DoctorRepo
   // backend in the environment of the developer answers a question about a
   // program that never answers.
   const host = options.runner ?? hostProcessRunner;
-  const agent = options.agentRunner ?? options.runner ?? defaultProcessRunner();
+  // The checks of the side of the agent are the fixed commands of the
+  // doctor: the version of a CLI, the help of a flag, the token of the
+  // provider. No model composes them, so they run in the mode of the
+  // maintenance commands — under the account of the agent, without the
+  // policy of a project.
+  const agent = options.agentRunner ?? options.runner ?? maintenanceProcessRunner();
   const toolchainDirs = options.toolchainDirs ?? [...toolchainDirsFromEnv()];
   const timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
   const checks: DoctorCheck[] = [];

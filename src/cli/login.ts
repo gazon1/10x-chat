@@ -1,6 +1,6 @@
 import chalk from 'chalk';
 import { Command } from 'commander';
-import { defaultProcessRunner } from '../backend/agent-account-runner.js';
+import { maintenanceProcessRunner } from '../backend/agent-account-runner.js';
 import { resolveToolchainProgram } from '../backend/chatgpt-use.js';
 import { hostProcessRunner, type ProcessRunner } from '../backend/process-runner.js';
 import { isValidProvider, listProviders } from '../provider-name.js';
@@ -92,8 +92,12 @@ export function createLoginCommand(
       // Two sides, told apart: the browser of the developer belongs to the
       // host, and the token of the CLI belongs to the account of the agent —
       // the CLI runs as the agent, and it reads the token of its own home.
+      // The setup of the token is a fixed command of the operator: it takes
+      // no argument of a model, so it runs in the mode of the maintenance
+      // commands — under the account of the agent, without the policy of a
+      // project.
       const host = options.runner ?? hostProcessRunner;
-      const agent = options.agentRunner ?? options.runner ?? defaultProcessRunner();
+      const agent = options.agentRunner ?? options.runner ?? maintenanceProcessRunner();
 
       if (opts?.status) {
         await checkLoginStatus(host);
