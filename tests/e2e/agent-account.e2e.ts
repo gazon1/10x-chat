@@ -2,18 +2,15 @@ import { chmod, mkdtemp, readdir, readFile, rm, stat, symlink, writeFile } from 
 import os from 'node:os';
 import path from 'node:path';
 import { afterAll, describe, expect, it } from 'vitest';
-import {
-  createAgentAccountRunner,
-  diagnoseWorktree,
-  probeAgentAccount,
-  resolveProjectIsolation,
-} from '../../src/backend/agent-account-runner.js';
+import { createAgentAccountRunner } from '../../src/backend/agent-account-runner.js';
+import { diagnoseWorktree, probeAgentAccount } from '../../src/backend/launcher-client.js';
 import {
   MAX_CAPTURE_BYTES,
   nodeProcessRunner,
   type ProcessResult,
   type ProcessRunner,
 } from '../../src/backend/process-runner.js';
+import { resolveProjectIsolation } from '../../src/backend/project-context.js';
 
 /**
  * The launcher of the account, when the machine has one.
@@ -53,6 +50,16 @@ const sessionApi = await (async (): Promise<boolean> => {
  * checked at all when the launcher is not there.
  */
 const required = (process.env.TEN_X_CHAT_AGENT_ACCOUNT_E2E ?? '') === '1';
+
+/**
+ * The lifecycle of the runs of the suite.
+ *
+ * The scope of the session of the launcher owns the whole tree of a run;
+ * the group of the processes does not. The suite picks the lifecycle it
+ * can measure: the scope when the launcher has the API, the group — with
+ * its warning — when it has not.
+ */
+const lifecycle = sessionApi ? 'session' : 'group';
 
 /**
  * The project of the run.
@@ -111,7 +118,11 @@ afterAll(async () => {
 const runner =
   launcher === undefined
     ? undefined
-    : createAgentAccountRunner({ command: launcher, isolation: 'uid-only' });
+    : createAgentAccountRunner({
+        command: launcher,
+        isolation: 'uid-only',
+        lifecycle,
+      });
 
 /**
  * The runner of the project-level scenarios — when there is a launcher.
@@ -122,7 +133,7 @@ const runner =
  * refusal is what the scenarios of the project measure.
  */
 const projectRunner =
-  launcher === undefined ? undefined : createAgentAccountRunner({ command: launcher });
+  launcher === undefined ? undefined : createAgentAccountRunner({ command: launcher, lifecycle });
 
 /**
  * The launcher asked through root — the verdict of the operator.
@@ -545,7 +556,7 @@ describe.skipIf(process.platform !== 'linux' || (runner === undefined && !requir
       // holds the pipe of the run keeps the run waiting for an answer
       // that never comes, and that is a limit of the capture.
       const script = [
-        "/usr/bin/setsid /bin/sh -c 'while :; do sleep 1; done' " + marker + ' >/dev/null 2>&1 &',
+        `/usr/bin/setsid /bin/sh -c 'while :; do sleep 1; done' ${marker} >/dev/null 2>&1 &`,
         'sleep 0.5',
       ].join('\n');
       const result = await run('/bin/sh', ['-c', script]);
@@ -583,6 +594,60 @@ describe.skipIf(process.platform !== 'linux' || (runner === undefined && !requir
       }
     }, 60_000);
 
+    it.skipIf(process.platform !== 'linux' || launcher === undefined)(
+      'does not claim a cleanup that the scope of the session did not confirm',
+      async () => {
+        // The most dangerous cleanup of the runner, in one scenario: a
+        // descendant that LEFT the group of the processes and ignores
+        // the SIGTERM.
+        //
+        // The group of the processes does not hold that descendant, and
+        // the graceful stop of the scope waits for the unit's own timeout
+        // before the kernel kills what is left — so the cleanup of the run
+        // cannot be confirmed. The run must SAY so: a run that claims a
+        // confirmed cleanup it does not have is the defect this scenario
+        // is about. The hard stop of a scope is the business of the
+        // launcher (agent-isolation), not of this adapter.
+        const marker = '10x-chat-stubborn-setsid-marker';
+        // The quotes of the inner shell are the double ones: the outer
+        // shell gives the script to the inner one as a single word, and
+        // the inner one reads the empty action of the trap.
+        const stubborn = "trap '' TERM; while :; do sleep 1; done";
+        const script = [
+          `/usr/bin/setsid /bin/sh -c "${stubborn}" ${marker} >/dev/null 2>&1 &`,
+          'sleep 30',
+        ].join('\n');
+        const result = await run('/bin/sh', ['-c', script], { timeoutMs: 2_000 });
+
+        expect(result.timedOut).toBe(true);
+        if (sessionApi) {
+          // The scope of the session is still there: the graceful stop of
+          // it waits for the unit's own timeout, and the run does not
+          // count that as a cleanup.
+          expect(result.sessionState).not.toBe('stopped');
+          expect(result.cleanupError).toBeDefined();
+          expect(result.orphaned).toBe(true);
+        } else {
+          // The group of the processes is not the scope: the run says
+          // which lifecycle it had, and it is not the one that reaches the
+          // whole tree.
+          expect(result.lifecycleLevel).toBe('group');
+        }
+
+        // The descendant is measured, not promised: it left the group and
+        // it ignores the SIGTERM, so the stop of the run does not reach
+        // it.
+        const alive = await waitForProcesses(marker, 0);
+        expect(alive.length).toBeGreaterThan(0);
+
+        // The developer may not signal a process of the account: the
+        // descendant is stopped through the account.
+        for (const process of alive) {
+          await run('/bin/kill', ['-KILL', String(process.pid)]);
+        }
+      },
+      90_000,
+    );
     it('asks the launcher about the worktree of the run', async () => {
       // The verdict of the launcher is a diagnostic: it says whether the
       // account may reach the tree, and 10x-chat reports it as it is.
