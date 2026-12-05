@@ -197,9 +197,12 @@ stop of a run reaches. They are two axes, and they are told apart everywhere.
 - The **fixed commands of the operator** (`maintenanceProcessRunner()`) are not
   agent-controlled: they compose no model, so a launcher without the session API does
   not refuse them — they run with the group of the processes, and they say so out loud.
-- A launcher that **has** the session API and publishes **no id** breaks its protocol:
-  the lifecycle of the run cannot be bound to a scope, so the run **fails** and never
-  falls back to the group.
+- A launcher that **has** the session API and publishes **no id** on a run that
+  **succeeded** breaks its protocol: the lifecycle of the run cannot be bound to a
+  scope, so the run **fails** and never falls back to the group. A run that **failed**
+  keeps its failure — a program that could not be started never reaches the scope, and
+  the launcher publishes no id for it ("a launch that never reached the scope leaves
+  it none") — and its cleanup is reported as not confirmed.
 
 ### What the launcher owes us (upstream)
 

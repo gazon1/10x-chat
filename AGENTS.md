@@ -129,8 +129,10 @@ A provider is a **name** and a **backend**:
   **not** the UID-only mode (the isolation says what the agent may reach, the lifecycle
   says what the stop of a run reaches), and every run says which lifecycle it had
   (`lifecycleLevel: 'group' | 'session'`). A launcher that has the API but publishes no
-  session id is a **protocol violation**: the run is not a success and it never falls
-  back to the group. A cleanup that could not be confirmed — a scope that is still
+  session id on a run that **succeeded** is a **protocol violation**: the run is not a
+  success and it never falls back to the group. A run that **failed** keeps its failure —
+  a program that could not be started never reaches the scope, and the launcher
+  publishes no id for it. A cleanup that could not be confirmed — a scope that is still
   `running` or `unknown` — is reported as `cleanupError` **and** `orphaned`. **Nothing of
   the stop is taken from the output of a program under the account** — a controlled program
   cannot forge the stop, and it does not depend on the directory of the invocation. The

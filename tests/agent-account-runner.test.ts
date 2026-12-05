@@ -907,6 +907,29 @@ describe('the lifecycle of a run', () => {
     );
   });
 
+  it('keeps the failure of a run whose launcher reached no scope', async () => {
+    // A program that cannot be started never reaches the scope, and the
+    // launcher publishes no id for it — that is a failed run, not a broken
+    // protocol (the launcher says so itself: a launch that never reached
+    // the scope leaves it none). The failure is kept, the cleanup of the
+    // invocation is reported as not confirmed, and the group of the
+    // processes is never used as a fallback.
+    const host = fakeHost({ sessionApi: true, noSessionLine: true, runCode: 3 });
+    const runner = createAgentAccountRunner({
+      command: LAUNCHER,
+      hostRunner: host.runner,
+      isolation: 'uid-only',
+    });
+
+    const result = await runner.run('chatgpt-use', [], { cwd: DIRECTORY });
+
+    expect(result.code).toBe(3);
+    expect(result.sessionState).toBe('unknown');
+    expect(result.cleanupError).toBeDefined();
+    expect(result.orphaned).toBe(true);
+    expect(host.calls.filter((call) => call.args.includes('/bin/kill'))).toHaveLength(0);
+  });
+
   it('never falls back to the group when the launcher published no session id', async () => {
     const host = fakeHost({ sessionApi: true, noSessionLine: true });
     const runner = createAgentAccountRunner({

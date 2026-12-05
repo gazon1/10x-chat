@@ -147,8 +147,10 @@ never mixed. The fixed commands of the operator (the maintenance mode) are the o
 exemption: they run under the account without a session and are warned about.
 
 The id of the session is a **protocol obligation** of the launcher: a run that
-receives no valid id is a **protocol violation** — the adapter refuses to continue and
-never falls back to the group.
+succeeded and received no valid id is a **protocol violation** — the adapter refuses to
+continue and never falls back to the group. A run that **failed** keeps its failure: a
+program that could not be started never reaches the scope, and the launcher publishes
+no id for it ("a launch that never reached the scope leaves it none").
 
 The stop of a scope is **graceful**: systemd stops a unit by signalling it and by
 waiting for the unit's own timeout (`DefaultTimeoutStopUSec`) before the kernel

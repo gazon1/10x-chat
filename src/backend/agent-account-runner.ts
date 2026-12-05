@@ -501,7 +501,7 @@ export function createAgentAccountRunner(options: AgentAccountRunnerOptions = {}
             // processes either.
             sessionState = 'unknown';
             cleanup =
-              'the launcher published no session id — the lifecycle of the run could not be bound to a scope of the launcher';
+              'the launcher published no session id — the launch never reached a scope of the launcher, so the cleanup of the invocation is not confirmed';
           } else {
             const state = await stateOfSession(host, program, id);
             sessionState = state;
@@ -517,12 +517,19 @@ export function createAgentAccountRunner(options: AgentAccountRunnerOptions = {}
           }
         }
         // The protocol of the launcher is broken: it has the verb of the
-        // session, but it published no id. The lifecycle of the run was
-        // never bound to a scope, and the group of the processes is NOT a
-        // substitute for one — so the run is not a success. A run that
-        // already failed (a timeout, a cancellation) keeps its result: the
-        // failure of the cleanup is already in it.
-        if (scope && id === undefined && result.cleanupError === undefined) {
+        // session, but it published no id on a run that otherwise
+        // succeeded. The lifecycle of the run was never bound to a scope,
+        // and the group of the processes is NOT a substitute for one — so
+        // the run is not a success.
+        //
+        // A run that FAILED is another case, and the launcher is right
+        // about it: a program that could not be started never reaches the
+        // scope, and no id is published for it ("a launch that never
+        // reached the scope leaves it none"). Such a run keeps its
+        // failure — the group is never used as a fallback — and the
+        // cleanup is reported as not confirmed.
+        const succeeded = result.code === 0 && !result.timedOut && result.cancelled !== true;
+        if (scope && id === undefined && succeeded && result.cleanupError === undefined) {
           throw new Error(
             'The launcher of the agent account published no session id — the protocol of the launcher is broken, ' +
               'and the lifecycle of the run could not be bound to a scope of the launcher. ' +
