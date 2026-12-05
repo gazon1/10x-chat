@@ -46,6 +46,48 @@ const child = spawn(process.execPath, [
 setInterval(() => {}, 1000);
 `;
 
+/**
+ * The script of an invocation whose leader ends on its own while a
+ * descendant keeps running: the invocation is over, and the group of it is
+ * not — the processes that outlive the leader are reported, not hidden.
+ */
+const LEFT_BEHIND_TREE_SCRIPT = `
+const { spawn } = require('child_process');
+const { existsSync } = require('fs');
+const child = spawn(process.execPath, [
+  '-e',
+  "const { writeFileSync } = require('fs'); writeFileSync(process.argv[1], String(process.pid)); setInterval(() => {}, 1000);",
+  process.argv[1],
+], { stdio: 'ignore' });
+// The leader waits for the descendant to exist: the group outlives the
+// leader only once the descendant is there.
+const timer = setInterval(() => {
+  if (!existsSync(process.argv[1])) return;
+  clearInterval(timer);
+  // The leader ends on its own: it does not wait for the descendant.
+  child.unref();
+}, 10);
+`;
+
+/**
+ * A signal that was aborted before the runner could listen to it.
+ *
+ * The signal of the platform dispatches its event when it is aborted, and
+ * this one does not: it only says that it is aborted, which is the state
+ * the runner has to read again after it registered its listener.
+ */
+function abortedBeforeTheListener(): AbortSignal {
+  let reads = 0;
+  return {
+    get aborted(): boolean {
+      reads += 1;
+      return reads > 1;
+    },
+    addEventListener: () => {},
+    removeEventListener: () => {},
+  } as unknown as AbortSignal;
+}
+
 /** Wait until the predicate is true — the child processes work on their own. */
 async function waitFor(predicate: () => Promise<boolean>, timeoutMs = 10_000): Promise<void> {
   const deadline = Date.now() + timeoutMs;
@@ -253,6 +295,38 @@ describe('the runner of the processes', () => {
     expect(result.cancelled).toBe(true);
   });
 
+  it('stops a process that was cancelled before it had spawned', async () => {
+    // The event of the abort may reach the runner before the process has
+    // spawned: the stop waits for the pid, and the process does not outlive
+    // the run.
+    const controller = new AbortController();
+    const running = nodeProcessRunner.run(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], {
+      timeoutMs: 30_000,
+      signal: controller.signal,
+    });
+    controller.abort();
+
+    const result = await running;
+
+    expect(result.cancelled).toBe(true);
+    expect(result.timedOut).toBe(false);
+  });
+
+  it('does not lose a cancellation that came before the listener was registered', async () => {
+    // The runner reads the signal before it starts the process and
+    // registers its listener after that. A signal that is aborted in
+    // between must not be lost: the flag of the signal is what says that
+    // it is aborted, and the runner has to read it again.
+    const result = await nodeProcessRunner.run(
+      process.execPath,
+      ['-e', 'setInterval(() => {}, 1000)'],
+      { timeoutMs: 2_000, signal: abortedBeforeTheListener() },
+    );
+
+    expect(result.cancelled).toBe(true);
+    expect(result.timedOut).toBe(false);
+  });
+
   it('kills the subprocesses the process spawned before the timeout', async () => {
     // The invocation of a turn owns the subprocesses it spawns: the CLI of
     // ChatGPT spawns the browser of a session, and a timeout has to take the
@@ -348,6 +422,194 @@ describe('the runner of the processes', () => {
 
     expect(result.stdout).toBe('HELLO!');
   });
+});
+
+describe('the stop of the invocation', () => {
+  it('awaits the stop of the invocation before it reports the run', async () => {
+    // The account that owns the processes is the one that may stop them: the
+    // runner hands the stop over and waits for the answer of the account.
+    let stopped = false;
+    const result = await nodeProcessRunner.run(
+      process.execPath,
+      ['-e', 'setInterval(() => {}, 1000)'],
+      {
+        timeoutMs: 100,
+        lifecycle: {
+          stop: async (invocation) => {
+            await new Promise((resolve) => setTimeout(resolve, 200));
+            // The account owns the group: it is the one that stops it.
+            try {
+              process.kill(-invocation.pgid, 'SIGKILL');
+            } catch {
+              // The group may be gone already.
+            }
+            stopped = true;
+          },
+        },
+      },
+    );
+
+    // The report is written only after the stop is over: a report that
+    // claims a confirmed cleanup while the stop is on its way is wrong.
+    expect(stopped).toBe(true);
+    expect(result.timedOut).toBe(true);
+  });
+
+  it('reports the failure of the stop instead of losing it', async () => {
+    const result = await nodeProcessRunner.run(
+      process.execPath,
+      ['-e', 'setInterval(() => {}, 1000)'],
+      {
+        timeoutMs: 100,
+        lifecycle: {
+          stop: async (invocation) => {
+            // The account stops the group and reports the failure of it.
+            try {
+              process.kill(-invocation.pgid, 'SIGKILL');
+            } catch {
+              // The group may be gone already.
+            }
+            throw new Error('the scope did not stop');
+          },
+        },
+      },
+    );
+
+    expect(result.cleanupError).toContain('the scope did not stop');
+  });
+
+  it('escalates to the SIGKILL when the SIGTERM is ignored', async () => {
+    // A process that ignores the SIGTERM is the reason the escalation
+    // exists: the second signal is a stop of its own, not a repetition.
+    const signals: string[] = [];
+    const result = await nodeProcessRunner.run(
+      process.execPath,
+      ['-e', "process.on('SIGTERM', () => {}); setInterval(() => {}, 1000);"],
+      {
+        // The child needs the time to start and to install its handler: a
+        // SIGTERM that arrives before the handler is there kills it, and the
+        // escalation would have nothing to escalate.
+        timeoutMs: 1_000,
+        lifecycle: {
+          stop: async (invocation) => {
+            signals.push(invocation.signal);
+            try {
+              process.kill(-invocation.pgid, invocation.signal);
+            } catch {
+              // The group may be gone already.
+            }
+          },
+        },
+      },
+    );
+
+    expect(signals[0]).toBe('SIGTERM');
+    // The process ignores the first one: the escalation reaches it.
+    expect(signals).toContain('SIGKILL');
+    expect(result.timedOut).toBe(true);
+    expect(result.orphaned).toBeUndefined();
+  }, 20_000);
+
+  it('escalates while the first stop is still on its way', async () => {
+    // The stop of an account may take long — the graceful stop of a scope
+    // waits for the unit's own timeout — and the escalation must not wait
+    // for it: a program that ignores the first signal does not keep the
+    // run pending.
+    const signals: string[] = [];
+    let firstStopEnded = false;
+    let escalatedWhilePending = false;
+    const result = await nodeProcessRunner.run(
+      process.execPath,
+      ['-e', "process.on('SIGTERM', () => {}); setInterval(() => {}, 1000);"],
+      {
+        timeoutMs: 100,
+        lifecycle: {
+          stop: async (invocation) => {
+            signals.push(invocation.signal);
+            if (invocation.signal === 'SIGTERM') {
+              // The first stop is slow: it waits for the account.
+              await new Promise((resolve) => setTimeout(resolve, 4_000));
+              firstStopEnded = true;
+              return;
+            }
+            escalatedWhilePending = !firstStopEnded;
+            try {
+              process.kill(-invocation.pgid, 'SIGKILL');
+            } catch {
+              // The group may be gone already.
+            }
+          },
+        },
+      },
+    );
+
+    expect(signals).toEqual(['SIGTERM', 'SIGKILL']);
+    // The escalation happened while the first stop was still on its way.
+    expect(escalatedWhilePending).toBe(true);
+    expect(result.timedOut).toBe(true);
+    expect(result.orphaned).toBeUndefined();
+  }, 20_000);
+
+  it('stops the group that outlives the leader that ended on its own', async () => {
+    // The invocation ends on its own and leaves a descendant behind: a
+    // descendant of an agent-controlled program that keeps running after the
+    // program is gone is a process nobody asked for, so the run stops it.
+    const dir = await mkdtemp(path.join(os.tmpdir(), 'ten-x-chat-process-'));
+    const pidFile = path.join(dir, 'child.pid');
+    const result = await nodeProcessRunner.run(
+      process.execPath,
+      ['-e', LEFT_BEHIND_TREE_SCRIPT, pidFile],
+      { timeoutMs: 30_000 },
+    );
+
+    // The run ended on its own: it is not a run that was killed.
+    expect(result.timedOut).toBe(false);
+    expect(result.cancelled).toBeUndefined();
+    // The group came down: nothing was left behind and nothing was orphaned.
+    expect(result.orphaned).toBeUndefined();
+    expect(result.leftBehind).toBeUndefined();
+    const childPid = await waitForPidFile(pidFile);
+    await waitFor(() => isGone(childPid));
+    await rm(dir, { recursive: true, force: true });
+  }, 20_000);
+
+  it('reports the group it was told to keep', async () => {
+    // The exception is named: a run of a CLI that owns a session of its own
+    // says so, and the group of that run is left to the CLI - but the run
+    // says that it left it, instead of claiming a cleanup it did not do.
+    const dir = await mkdtemp(path.join(os.tmpdir(), 'ten-x-chat-process-'));
+    const pidFile = path.join(dir, 'child.pid');
+    const result = await nodeProcessRunner.run(
+      process.execPath,
+      ['-e', LEFT_BEHIND_TREE_SCRIPT, pidFile],
+      { timeoutMs: 30_000, keepGroup: true },
+    );
+
+    expect(result.leftBehind).toBe(true);
+    // The run ended on its own: it is not a run that was killed.
+    expect(result.timedOut).toBe(false);
+    expect(result.cancelled).toBeUndefined();
+    // A group that outlives its leader is not an orphan of a cleanup that
+    // did not happen: the two are told apart.
+    expect(result.orphaned).toBeUndefined();
+    const childPid = await waitForPidFile(pidFile);
+    expect(await isAlive(childPid)).toBe(true);
+    process.kill(childPid, 'SIGKILL');
+    await waitFor(() => isGone(childPid));
+    await rm(dir, { recursive: true, force: true });
+  }, 20_000);
+
+  it('kills a process that ignores the SIGTERM when no account owns it', async () => {
+    const result = await nodeProcessRunner.run(
+      process.execPath,
+      ['-e', "process.on('SIGTERM', () => {}); setInterval(() => {}, 1000);"],
+      { timeoutMs: 1_000 },
+    );
+
+    // The group is gone: the escalation really killed the process.
+    expect(result.timedOut).toBe(true);
+    expect(result.orphaned).toBeUndefined();
+  }, 20_000);
 });
 
 describe('the program of a descriptor', () => {

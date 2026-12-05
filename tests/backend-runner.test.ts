@@ -3,6 +3,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createChatgptUseBackend, type ProcessRunner } from '../src/backend/chatgpt-use.js';
+import { fixtureProgram, removeFixtureDirs } from './trusted-fixtures.js';
 
 const { fakeBackendAsk, loadConfigMock, buildBundleMock, resolveAttachPathsMock } = vi.hoisted(
   () => ({
@@ -26,17 +27,6 @@ vi.mock('../src/session/index.js', () => ({
 }));
 
 import { runBackendChat } from '../src/core/backend-runner.js';
-
-/**
- * A program file for the backend to open — the traffic of the test is answered
- * by the fake runner, and only the file has to be there.
- */
-async function programFile(): Promise<string> {
-  const dir = await mkdtemp(path.join(os.tmpdir(), 'ten-x-chat-runner-'));
-  const file = path.join(dir, 'chatgpt-use');
-  await writeFile(file, '#!/bin/sh\necho "chatgpt-use 0.1.0"\n');
-  return file;
-}
 
 function fakeRunner(stdout: string): { runner: ProcessRunner; calls: string[][] } {
   const calls: string[][] = [];
@@ -78,6 +68,7 @@ describe('runBackendChat chatgptProject', () => {
 
   afterEach(async () => {
     process.env = originalEnv;
+    await removeFixtureDirs();
   });
 
   it('rejects a configured chatgptProject for a backend that cannot file into projects', async () => {
@@ -133,7 +124,7 @@ describe('runBackendChat chatgptProject', () => {
       // command has to name a real file even when a fake runner answers the
       // traffic of the request: installing the real CLI is not a precondition
       // of a unit test.
-      command: await programFile(),
+      command: await fixtureProgram(),
     });
 
     const result = await runBackendChat({ prompt: 'hello', provider: 'chatgpt' }, backend);

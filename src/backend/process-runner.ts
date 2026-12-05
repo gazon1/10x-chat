@@ -1,6 +1,39 @@
 import { spawn } from 'node:child_process';
 import { StringDecoder } from 'node:string_decoder';
 
+/**
+ * The isolation a run really had.
+ *
+ * `uid-only` is the account of the agent and nothing else: the program runs
+ * as the account, but nothing limits it to the tree of a project.
+ * `project` is the account plus the policy of the manifest of the project —
+ * the launcher enforces it, and the program may run only what it allows.
+ */
+export type IsolationLevel = 'uid-only' | 'project';
+
+/**
+ * The lifecycle a run really had.
+ *
+ * `session` — the run was bound to the scope of the session of the
+ * launcher: the scope holds the whole tree of the run, so the stop of it
+ * reaches a descendant that left the group of the processes.
+ * `group` — the stop of the run reaches the group of the processes only: a
+ * descendant that left the group outlives it. The group is NOT the scope,
+ * and a run that says `group` says that its cleanup is not the cleanup of
+ * a scope.
+ */
+export type LifecycleLevel = 'session' | 'group';
+
+/**
+ * The state of the session that owns an invocation.
+ *
+ * The session is the unit that holds the whole tree of a run — a scope
+ * of the manager of the account of the agent. `stopped` is a confirmed
+ * cleanup; `unknown` is NOT one: the manager could not be asked, and a
+ * cleanup that could not be confirmed is not a cleanup.
+ */
+export type SessionState = 'running' | 'stopped' | 'unknown';
+
 /** The result of a process of the runner. */
 export interface ProcessResult {
   /** The exit code of the process — `null` when it was killed. */
@@ -24,16 +57,107 @@ export interface ProcessResult {
   /** The stderr was cut off: the process wrote more than the limit. */
   stderrTruncated?: boolean;
   /**
-   * The process group was still alive when the run ended.
+   * The tree of the invocation is not confirmed gone.
    *
-   * The cleanup of the invocation is not confirmed: a subprocess of it may
-   * still be running, even though the SIGKILL was sent to the group.
+   * The group of the processes was still alive when the run ended, or the
+   * scope of the session was not confirmed stopped: either way the cleanup
+   * of the invocation is not confirmed, and a subprocess of it may still be
+   * running — even though the SIGKILL was sent to the group.
    */
   orphaned?: boolean;
+  /**
+   * The group of the invocation outlived it.
+   *
+   * The processes that were left behind are reported, not hidden. Either
+   * the run asked for it (a CLI that owns a session of its own says
+   * `keepGroup`), or the stop of the group did not bring it down. The
+   * cleanup of the invocation is not confirmed by this run, and it does not
+   * claim to be.
+   */
+  leftBehind?: boolean;
+  /**
+   * The session of the launcher that owns the invocation.
+   *
+   * The session is the handle the stop of the invocation uses: it holds
+   * the whole tree of the run, and a group of processes does not hold a
+   * descendant that left it.
+   */
+  sessionId?: string;
+  /**
+   * The state of that session after the run.
+   *
+   * `stopped` is a confirmed cleanup. `unknown` is not one, and a run
+   * that reports it says that the cleanup is not confirmed.
+   */
+  sessionState?: SessionState;
+  /**
+   * The isolation the run really had.
+   *
+   * The runner of the host does not know it: only the runner that hands
+   * the program over to the account of the agent knows which boundary the
+   * program ran behind.
+   */
+  isolationLevel?: IsolationLevel;
+  /**
+   * The lifecycle the run really had.
+   *
+   * The isolation says what the agent may reach; the lifecycle says what
+   * the stop of the run reaches. A run that reached only the group of the
+   * processes says so: the group is not the scope of a session.
+   */
+  lifecycleLevel?: LifecycleLevel;
+  /**
+   * The stop of the invocation did not go through.
+   *
+   * The message of the failure of the operation that was supposed to stop
+   * the run — the one that owns the processes. The run is over either way;
+   * this says that the cleanup of it is not confirmed.
+   */
+  cleanupError?: string;
+}
+
+/**
+ * The lifecycle of an invocation — how it is stopped.
+ *
+ * The runner that starts a process owns its timeout and its cancellation.
+ * The STOP of the invocation is a separate seam: a runner whose processes
+ * belong to another account cannot signal them itself — the account that owns
+ * the group is the one that may stop it.
+ *
+ * It is one extension point, not a callback per signal and per diagnostic:
+ * the launcher of the account owns the stop, and the runner of the host
+ * awaits it.
+ */
+export interface ProcessLifecycle {
+  /**
+   * Stop the invocation.
+   *
+   * The runner AWAITS the operation: the report of the run may not say that
+   * the cleanup is confirmed while the stop is still on its way. A failure
+   * is not swallowed — it is reported as the `cleanupError` of the run.
+   *
+   * The signals are transitions of the lifecycle, not repetitions of one
+   * operation: a SIGTERM and the SIGKILL that follows it are two stops, and
+   * the lifecycle decides what each of them means.
+   */
+  stop(invocation: {
+    /** The group of the invocation — the leader of it. */
+    pgid: number;
+    /** The signal that was asked for. */
+    signal: NodeJS.Signals;
+  }): Promise<void>;
 }
 
 /** How the adapter starts a process — the seam the unit tests replace. */
 export interface ProcessRunner {
+  /**
+   * Whether a program can be started through the descriptor of its open file.
+   *
+   * A runner that hands the program over to another account cannot: the
+   * descriptor does not survive the handover, so the program is started by
+   * its path there — the weaker guarantee, and the caller has to know it.
+   */
+  readonly descriptorExecution?: boolean;
   run(
     command: string,
     args: string[],
@@ -41,6 +165,22 @@ export interface ProcessRunner {
       timeoutMs?: number;
       input?: string;
       signal?: AbortSignal;
+      /**
+       * The directory the process runs in.
+       *
+       * It is the project context of the invocation: the working directory
+       * of a run is the worktree of its Issue, not the directory the shell
+       * of the developer happens to be in.
+       */
+      cwd?: string;
+      /**
+       * The lifecycle of the invocation — how it is stopped.
+       *
+       * The default signals the group of the child directly. A runner whose
+       * processes belong to another account hands the stop over to that
+       * account: the account that owns the group is the one that may stop it.
+       */
+      lifecycle?: ProcessLifecycle;
       /**
        * A descriptor of the program to start.
        *
@@ -52,6 +192,26 @@ export interface ProcessRunner {
        * The runner starts the program by its path when no descriptor is given.
        */
       execFd?: number;
+      /**
+       * The group of the invocation may outlive it.
+       *
+       * A program that ends on its own leaves its group behind by default -
+       * the runner stops it, because a descendant of an agent-controlled
+       * program that keeps running is a process nobody asked for. The
+       * exception is named: a run of a CLI that owns a session of its own
+       * (the browser of chatgpt-use) says so, and the group of that run is
+       * left to the CLI.
+       */
+      keepGroup?: boolean;
+      /**
+       * A caller that watches the stderr of the run while it is alive.
+       *
+       * The chunks arrive as they are written. A runner that has to stop
+       * a run needs to know something the run itself publishes — the id
+       * of the session that owns it — and the answer of a finished run
+       * comes too late for a stop.
+       */
+      stderrObserver?: (chunk: string) => void;
     },
   ): Promise<ProcessResult>;
 }
@@ -171,6 +331,9 @@ export const nodeProcessRunner: ProcessRunner = {
       const child = spawn(throughDescriptor ? '/proc/self/fd/3' : command, args, {
         stdio,
         detached,
+        // The working directory of the invocation is the project context of
+        // the run: the caller names it, the runner does not guess it.
+        ...(options.cwd ? { cwd: options.cwd } : {}),
       });
       let stdout: Capture = { text: '', bytes: 0 };
       let stderr: Capture = { text: '', bytes: 0 };
@@ -180,6 +343,17 @@ export const nodeProcessRunner: ProcessRunner = {
       const stderrDecoder = new StringDecoder('utf8');
       let timedOut = false;
       let cancelled = false;
+      /**
+       * The cancellation was asked for, but the child had no pid yet.
+       *
+       * The event of the abort can reach the runner before the process has
+       * spawned: a stop of a child without a pid is a stop of nothing, and
+       * the child would keep running. The request is kept, and the stop
+       * happens when the process is there.
+       */
+      let abortRequested = false;
+      /** The process has spawned: it has a pid, and it may be stopped. */
+      let spawned = false;
       let stdoutTruncated = false;
       let stderrTruncated = false;
       // The bytes the process wrote, counted on the wire: the decoder holds
@@ -194,6 +368,21 @@ export const nodeProcessRunner: ProcessRunner = {
       let cleanupDeadline = 0;
       /** The run failed: nothing waits for the group any more. */
       let failed = false;
+      /**
+       * The failure of the stop of the invocation, when it failed.
+       *
+       * It is kept, not swallowed: the report of the run says that the
+       * cleanup is not confirmed, and why.
+       */
+      let cleanupError: string | undefined;
+      /**
+       * The stops of the invocation that are on their way.
+       *
+       * The report of the run is written only after every one of them is
+       * over: a report that claims a confirmed cleanup while the stop is
+       * still on its way is a wrong report.
+       */
+      const pendingStops: Promise<void>[] = [];
       /**
        * Whether the invocation is still alive.
        *
@@ -214,15 +403,39 @@ export const nodeProcessRunner: ProcessRunner = {
         }
       };
       /**
-       * Signal the whole tree of the invocation.
+       * Stop the whole tree of the invocation.
        *
-       * The child leads a group of its own, so signalling the group takes down
+       * The child leads a group of its own, so stopping the group takes down
        * every subprocess the CLI spawned (the browser of a session) with it —
        * and no one else.
+       *
+       * The runner AWAITS the operation: a report that claims the cleanup is
+       * confirmed while the stop is still on its way is a wrong report.
        */
-      const kill = (signal: NodeJS.Signals): void => {
+      const kill = async (signal: NodeJS.Signals): Promise<void> => {
         const pid = child.pid;
         if (pid === undefined) return;
+        // The account that owns the group is the one that may stop it: a
+        // runner that hands its processes over hands the stop over too.
+        const lifecycle = options.lifecycle;
+        if (lifecycle) {
+          // The operation of the stop is kept, so the report of the run is
+          // not written before the stop is over: a report that claims a
+          // confirmed cleanup while the stop is on its way is a wrong report.
+          const stop = (async (): Promise<void> => {
+            try {
+              // The stop does not carry the directory of the invocation:
+              // the tree may be gone by the time the cleanup runs, and a
+              // cleanup that depends on it fails exactly when it is needed.
+              await lifecycle.stop({ pgid: pid, signal });
+            } catch (error) {
+              cleanupError ??= error instanceof Error ? error.message : String(error);
+            }
+          })();
+          pendingStops.push(stop);
+          await stop;
+          return;
+        }
         if (detached) {
           // The group of the child is the invocation: it holds every descendant
           // the CLI spawned and no one else, so it is the unit of the cleanup.
@@ -245,12 +458,17 @@ export const nodeProcessRunner: ProcessRunner = {
        * It is sent once — a group that is still there after it is a group the
        * kernel has not cleaned up yet.
        */
-      const escalate = (): void => {
+      const escalate = async (): Promise<void> => {
         if (escalated) return;
         escalated = true;
         cleanupDeadline = Date.now() + CLEANUP_WAIT_MS;
-        if (!invocationAlive()) return;
-        kill('SIGKILL');
+        // The scope of a session outlives the group of the processes: a
+        // descendant that left the group is still in the scope, and the
+        // stop of the lifecycle reaches it. A group that is gone is
+        // therefore no reason to skip the stop of the lifecycle — the
+        // scope is the only handle there is.
+        if (!invocationAlive() && !options.lifecycle) return;
+        await kill('SIGKILL');
       };
       /**
        * Signal the whole tree of the invocation, then escalate to SIGKILL.
@@ -258,22 +476,50 @@ export const nodeProcessRunner: ProcessRunner = {
        * The grace period between the two signals is kept: a process that
        * ignores the first one must not keep the run pending.
        */
-      const killTree = (signal: NodeJS.Signals): void => {
-        kill(signal);
+      const killTree = async (signal: NodeJS.Signals): Promise<void> => {
         // The escalation follows the group, not the leader: the leader may
         // exit while a descendant of the group is still running, and the
         // descendant must not outlive the invocation.
+        //
+        // The escalation is the hard stop of the GROUP and of nothing
+        // else: a descendant that left the group is in the scope of the
+        // session of the launcher, and a signal to the group does not
+        // reach it. The hard stop of a scope is the business of the
+        // launcher — the adapter never claims it.
+        //
+        // The grace period is armed BEFORE the first stop is awaited: a
+        // stop that takes long — the graceful stop of a scope waits for
+        // the unit's own timeout — must not delay the signal that follows
+        // it. A process that ignores the first signal does not keep the
+        // run pending, and a run that waits for it is a run that hangs.
         killTimer ??= setTimeout(() => {
-          escalate();
+          void escalate();
         }, KILL_GRACE_MS);
+        await kill(signal);
       };
       const onAbort = (): void => {
         cancelled = true;
-        killTree('SIGTERM');
+        abortRequested = true;
+        // A cancellation that arrives before the process has spawned is not
+        // lost: the stop waits for the pid.
+        if (!spawned) return;
+        void killTree('SIGTERM');
       };
       if (options.signal) {
         options.signal.addEventListener('abort', onAbort, { once: true });
+        // The signal may have been aborted between the check at the top of
+        // the run and the registration of the listener: the event was
+        // already dispatched, and a listener that comes later never sees
+        // it. The flag of the signal is sticky — the cancellation is not
+        // lost, and the stop follows the spawn.
+        if (options.signal.aborted) onAbort();
       }
+      // The process is spawned: it has a pid, and a cancellation that was
+      // asked for before this moment is answered now.
+      child.on('spawn', () => {
+        spawned = true;
+        if (abortRequested) void killTree('SIGTERM');
+      });
       if (options.input !== undefined) {
         // The stdin of the process is closed after the input: the CLI reads it
         // until the end and then it has the whole of it. A process that dies
@@ -285,7 +531,7 @@ export const nodeProcessRunner: ProcessRunner = {
       const timer = options.timeoutMs
         ? setTimeout(() => {
             timedOut = true;
-            killTree('SIGTERM');
+            void killTree('SIGTERM');
           }, options.timeoutMs)
         : undefined;
       child.stdout?.on('data', (chunk: Buffer) => {
@@ -300,8 +546,51 @@ export const nodeProcessRunner: ProcessRunner = {
       child.stderr?.on('data', (chunk: Buffer) => {
         stderrBytes += chunk.length;
         if (stderrBytes > MAX_CAPTURE_BYTES) stderrTruncated = true;
-        stderr = append(stderr, stderrDecoder.write(chunk));
+        const written = stderrDecoder.write(chunk);
+        stderr = append(stderr, written);
+        // The caller that watches the run sees the text as it is written:
+        // a stop may need a fact the run publishes while it is alive.
+        options.stderrObserver?.(written);
       });
+      /**
+       * The result of the run, with the state of the cleanup in it.
+       *
+       * The failure of the stop is part of the answer: a run whose cleanup
+       * did not go through says so, and does not look clean.
+       */
+      const finish = (
+        result: ProcessResult,
+        extra: Partial<ProcessResult> = {},
+      ): ProcessResult => ({
+        ...result,
+        ...extra,
+        ...(cleanupError ? { cleanupError } : {}),
+      });
+      /**
+       * Settle the run — after every stop of it is over.
+       *
+       * The stops that are still on their way are awaited first: the report
+       * of the run says whether the cleanup of the invocation is confirmed,
+       * and the failure of a stop belongs in that report.
+       */
+      const settle = async (
+        result: ProcessResult,
+        extra: Partial<ProcessResult> = {},
+      ): Promise<void> => {
+        // The escalation that is still pending is dropped: the report is
+        // written now, and a stop that starts after it cannot be waited for.
+        if (killTimer) {
+          clearTimeout(killTimer);
+          killTimer = undefined;
+        }
+        let settled = 0;
+        while (settled < pendingStops.length) {
+          const rest = pendingStops.slice(settled);
+          settled = pendingStops.length;
+          await Promise.all(rest);
+        }
+        resolve(finish(result, extra));
+      };
       child.on('error', (error) => {
         if (timer) clearTimeout(timer);
         if (options.signal) options.signal.removeEventListener('abort', onAbort);
@@ -335,13 +624,23 @@ export const nodeProcessRunner: ProcessRunner = {
             clearTimeout(killTimer);
             killTimer = undefined;
           }
-          resolve(result);
+          void settle(result);
           return;
         }
-        // A process that ended on its own leaves its group behind on purpose
-        // (the browser of a session, for instance): the invocation is over.
+
+        // The invocation ended on its own. Its group does NOT outlive it:
+        // a descendant of an agent-controlled program that keeps running
+        // after the program is gone is a process of the agent that nobody
+        // asked for, and the run stops it. The exception is named - a run
+        // of a CLI that owns a session of its own says keepGroup - and it
+        // is never the default.
         if (!timedOut && !cancelled) {
-          resolve(result);
+          if (options.keepGroup) {
+            void settle(result, { leftBehind: true });
+            return;
+          }
+          void killTree('SIGTERM');
+          waitForGroupGone(result, { leftBehind: true });
           return;
         }
         waitForGroupGone(result);
@@ -355,11 +654,14 @@ export const nodeProcessRunner: ProcessRunner = {
        * is reported as such — the run is over, but its cleanup is not
        * confirmed.
        */
-      const waitForGroupGone = (result: ProcessResult): void => {
+      const waitForGroupGone = (
+        result: ProcessResult,
+        extra: Partial<ProcessResult> = {},
+      ): void => {
         const poll = (): void => {
           if (failed) return;
           if (!invocationAlive()) {
-            resolve(result);
+            void settle(result);
             return;
           }
           if (!escalated) {
@@ -369,10 +671,10 @@ export const nodeProcessRunner: ProcessRunner = {
               return;
             }
             // The group was never signalled: it is signalled now.
-            escalate();
+            void escalate();
           }
           if (Date.now() > cleanupDeadline) {
-            resolve({ ...result, orphaned: true });
+            void settle(result, { orphaned: true, ...extra });
             return;
           }
           setTimeout(poll, GROUP_POLL_MS);
@@ -382,3 +684,14 @@ export const nodeProcessRunner: ProcessRunner = {
     });
   },
 };
+
+/**
+ * The runner of the trusted host-side programs.
+ *
+ * A program that the developer starts on purpose — the login of the CLI, the
+ * probes of the doctor, the orchestration of the worktrees — is not controlled
+ * by an agent: it runs as the developer, with the account and the state of the
+ * developer. The programs that an agent controls run through the account of
+ * the agent (`defaultProcessRunner()`): the model reaches nothing else.
+ */
+export const hostProcessRunner: ProcessRunner = nodeProcessRunner;

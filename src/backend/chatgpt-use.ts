@@ -3,6 +3,7 @@ import { constants, existsSync } from 'node:fs';
 import { access, type FileHandle, open, readFile, stat } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
+import { defaultProcessRunner, maintenanceProcessRunner } from './agent-account-runner.js';
 import type {
   AiBackend,
   BackendCapabilities,
@@ -14,6 +15,7 @@ import type {
   BackendStatus,
   BackendSubmission,
 } from './contract.js';
+import { inspectTrustedProgram, type TrustedProgram } from './launcher-client.js';
 import { nodeProcessRunner, type ProcessResult, type ProcessRunner } from './process-runner.js';
 import { getSharedRequestQueue, type RequestQueue } from './queue.js';
 
@@ -163,12 +165,126 @@ export interface ResolvedChatgptProject {
   id: string;
 }
 
+/**
+ * The directories of the shared toolchain of the host.
+ *
+ * The program runs under the account of the agent, in the environment of
+ * that account: the PATH of the developer is not the PATH of that run, and
+ * the home of the developer is not even reachable by it. The executable is
+ * therefore looked for where the account may run it — the shared
+ * toolchain of the host — and never in the PATH of the developer.
+ */
+export const SHARED_TOOLCHAIN_DIRS: readonly string[] = ['/usr/local/bin', '/usr/bin', '/bin'];
+
+/**
+ * The environment variable that names the directories of the shared toolchain.
+ *
+ * The installation of the host names them — the default is the toolchain of
+ * the host. The variable is a seam of the tests and of an installation that
+ * keeps its CLIs elsewhere; the doctor names the directories it used, and
+ * the trust of the program that is found there is a check of its own.
+ */
+export const TOOLCHAIN_DIRS_ENV = 'TEN_X_CHAT_TOOLCHAIN_DIRS';
+
+/**
+ * The directories of the shared toolchain — the ones of the environment.
+ *
+ * The directories of the environment **are** the toolchain: a named
+ * toolchain replaces the default one, and the PATH of the developer is
+ * never searched.
+ */
+export function toolchainDirsFromEnv(): readonly string[] {
+  const named = (process.env[TOOLCHAIN_DIRS_ENV] ?? '')
+    .split(':')
+    .map((dir) => dir.trim())
+    .filter((dir) => dir !== '');
+  return named.length > 0 ? named : SHARED_TOOLCHAIN_DIRS;
+}
+
+/**
+ * The absolute path of a program of the shared toolchain.
+ *
+ * The first directory of the toolchain that holds the program is the one
+ * that answers: a program that is installed twice is the one of the
+ * toolchain of the host, and the doctor checks the same file that the
+ * backend runs.
+ */
+export async function resolveToolchainProgram(
+  name: string,
+  dirs: readonly string[] = toolchainDirsFromEnv(),
+): Promise<string | undefined> {
+  for (const dir of dirs) {
+    const candidate = path.join(dir, name);
+    try {
+      const info = await stat(candidate);
+      if (info.isFile()) return candidate;
+    } catch {
+      // The next directory of the toolchain may hold the program.
+    }
+  }
+  return undefined;
+}
+
+/**
+ * The program of the shared toolchain, with the verdict of its trust.
+ *
+ * The account of the agent is a third party: a file that another user may
+ * replace is not a boundary, and the programs that run under that account
+ * (the CLI of the backend, the setup of its token) must not be one. The
+ * rule is the one of the launcher (`inspectTrustedProgram`) — the same check
+ * the doctor applies, so the login and the doctor never disagree about the
+ * file they run.
+ *
+ * `undefined` is the answer when the toolchain does not hold the program at
+ * all; a program that is there but not trusted is returned with the
+ * problems that say why.
+ */
+export async function resolveTrustedToolchainProgram(
+  name: string,
+  dirs: readonly string[] = toolchainDirsFromEnv(),
+): Promise<TrustedProgram | undefined> {
+  const program = await resolveToolchainProgram(name, dirs);
+  if (program === undefined) return undefined;
+  return inspectTrustedProgram(program);
+}
+
 /** The options of the backend. */
 export interface ChatgptUseBackendOptions {
-  /** The command of the CLI — the one on the PATH by default. */
+  /**
+   * The command of the CLI — the one of the shared toolchain by default.
+   *
+   * The command names the program the backend runs, and that program must
+   * be **trusted**: the file and every directory of its path must be ones
+   * that neither the account of the agent nor anybody else may replace. The
+   * backend checks that before it runs anything — a name is resolved in the
+   * shared toolchain, a command that carries a path is that path, and a
+   * program that fails the check is never run. The check is the one of the
+   * launcher, so the doctor, the login and the backend never disagree about
+   * the file they run.
+   */
   command?: string;
+  /**
+   * The directories of the shared toolchain the CLI is looked for in.
+   *
+   * The PATH of the developer is not the PATH of the account of the agent,
+   * so the program is looked for where that account may run it. A test
+   * points the directories at a directory of its own.
+   */
+  toolchainDirs?: readonly string[];
   /** The runner of the processes — the real one by default. */
   runner?: ProcessRunner;
+  /**
+   * The runner of the fixed commands of the adapter.
+   *
+   * The version of the CLI, the help of a flag, the status of a request
+   * and the cancel of a request of ours are not programs that a model
+   * composes: they run under the account of the agent, without the policy
+   * of a project. The ask and the resume are the programs of the model —
+   * they keep the policy of the project of the request.
+   *
+   * A test that injects a runner gets that runner for both.
+   */
+  maintenanceRunner?: ProcessRunner;
   /** The `projects.json` of `chatgpt-use` — the name → id map. */
   projectsPath?: string;
   /**
@@ -416,12 +532,24 @@ const supportsFdExec = process.platform === 'linux' && existsSync('/proc/self/fd
  */
 export function createChatgptUseBackend(options: ChatgptUseBackendOptions = {}): AiBackend {
   const command = options.command ?? CHATGPT_USE_BACKEND_NAME;
-  const runner = options.runner ?? nodeProcessRunner;
+  const toolchainDirs = options.toolchainDirs ?? toolchainDirsFromEnv();
+  // The CLI is an agent-controlled program: it runs under the account of the
+  // agent, never as the developer.
+  const runner = options.runner ?? defaultProcessRunner();
+  // The fixed commands of the adapter — the version of the CLI, the help of
+  // a flag, the status and the cancel of a request of ours — compose no
+  // model: they run under the account of the agent, without the policy of
+  // a project, so they need neither a directory nor an approved worktree.
+  const maintenanceRunner =
+    options.maintenanceRunner ?? options.runner ?? maintenanceProcessRunner();
   // The check of the contents of the program that runs. The real one reads the
   // file again; a test injects its own to make the check fail.
   const checkProgram =
     options.checkProgram ?? ((program: OpenedProgram): Promise<boolean> => program.unchanged());
-  const descriptorExecution = options.descriptorExecution ?? supportsFdExec;
+  // A runner that hands the program over to another account cannot start
+  // it through its descriptor: the descriptor does not survive the handover.
+  const descriptorExecution =
+    options.descriptorExecution ?? runner.descriptorExecution ?? supportsFdExec;
   const projectsPath = options.projectsPath ?? chatgptUseProjectsPath();
   const capacity = CHATGPT_USE_CAPABILITIES.maxConcurrentRequests ?? 1;
   // Session boundary: the ChatGPT account, not the command. The account runs
@@ -480,7 +608,14 @@ export function createChatgptUseBackend(options: ChatgptUseBackendOptions = {}):
               'wait',
               ...(session ? ['--session', session] : []),
             ],
-            { timeoutMs: CHATGPT_CANCEL_TIMEOUT_MS },
+            {
+              timeoutMs: CHATGPT_CANCEL_TIMEOUT_MS,
+              ...(request.cwd ? { cwd: request.cwd } : {}),
+            },
+            // The cancel is a fixed command of ours: the id is ours, and
+            // no model composes it. It has to work even when the request
+            // carries no directory of its own.
+            maintenanceRunner,
           ).catch(() => undefined);
           // The cancellation is best-effort, but it is not silent: a cancel
           // that did not run, or whose program was changed while it answered,
@@ -521,7 +656,12 @@ export function createChatgptUseBackend(options: ChatgptUseBackendOptions = {}):
       timeoutMs?: number;
       input?: string;
       signal?: AbortSignal;
+      /** The directory the CLI runs in — the project context of the request. */
+      cwd?: string;
     } = {},
+    // The runner of the command: the programs of the model run under the
+    // policy of the project, the fixed commands of the adapter do not.
+    runWith: ProcessRunner = runner,
   ): Promise<{
     stdout: string;
     stderr: string;
@@ -573,11 +713,17 @@ export function createChatgptUseBackend(options: ChatgptUseBackendOptions = {}):
       // inspected are one program. The descriptor of the file is passed to
       // the runner, so the child starts the file it holds and not the name
       // that points at it.
-      started = await runner.run(program.path, args, {
+      started = await runWith.run(program.path, args, {
         ...(options.timeoutMs ? { timeoutMs: options.timeoutMs } : {}),
         ...(options.input !== undefined ? { input: options.input } : {}),
         ...(options.signal ? { signal: options.signal } : {}),
+        ...(options.cwd ? { cwd: options.cwd } : {}),
         ...(program.fd !== undefined ? { execFd: program.fd } : {}),
+        // The CLI owns the browser of its session: the processes it leaves
+        // behind are the session it drives, and the run does not stop them.
+        // This is the named exception - every other agent-controlled
+        // program leaves nothing behind.
+        keepGroup: true,
       });
     } catch (error) {
       return {
@@ -654,6 +800,11 @@ export function createChatgptUseBackend(options: ChatgptUseBackendOptions = {}):
    * A command that resolves to no file is not remembered: the runner reports
    * that the CLI could not be started, and a CLI that is installed later is
    * found then.
+   *
+   * The name is only the way to the program: the program that is resolved
+   * is checked for trust before it runs (see `openProgram`), and a command
+   * that carries a path is that path — the check follows the program, not
+   * the way it was named.
    */
   let resolvedProgram: string | undefined;
   const resolveProgram = async (): Promise<string> => {
@@ -662,18 +813,14 @@ export function createChatgptUseBackend(options: ChatgptUseBackendOptions = {}):
       resolvedProgram = path.resolve(command);
       return resolvedProgram;
     }
-    for (const dir of (process.env.PATH ?? '').split(path.delimiter)) {
-      if (dir === '') continue;
-      const candidate = path.join(dir, command);
-      try {
-        const info = await stat(candidate);
-        if (info.isFile()) {
-          resolvedProgram = candidate;
-          return candidate;
-        }
-      } catch {
-        // The next directory of `PATH` may hold the program.
-      }
+    // The program is looked for in the shared toolchain: the PATH of the
+    // developer is the PATH of a program that runs as the developer, and
+    // the program that runs under the account of the agent is the one of
+    // the toolchain of the host.
+    const inToolchain = await resolveToolchainProgram(command, toolchainDirs);
+    if (inToolchain !== undefined) {
+      resolvedProgram = inToolchain;
+      return inToolchain;
     }
     return command;
   };
@@ -725,6 +872,32 @@ export function createChatgptUseBackend(options: ChatgptUseBackendOptions = {}):
       close: async () => {},
       failure: { kind: 'unavailable', message, submission: 'not_submitted' },
     });
+    // The CLI of the backend runs under the account of the agent, and the
+    // home of that account holds the token of the ChatGPT account: a file
+    // that another user may replace is not a program to run. The check is
+    // the one of the launcher — the same rule the doctor and the login
+    // apply — and it runs **before** the program is opened, so not one
+    // call of the CLI follows a refusal.
+    //
+    // The check follows the program and not the way it was named: a name
+    // is resolved in the shared toolchain, and a command that carries a
+    // path is that path — and it is checked the same way.
+    if (!path.isAbsolute(program)) {
+      return refused(
+        `The program of chatgpt-use ('${program}') is not a file of the shared toolchain — install a supported chatgpt-use 0.1.x release and re-run.`,
+      );
+    }
+    const trust = await inspectTrustedProgram(program);
+    if (!trust.present) {
+      return refused(
+        `The program of chatgpt-use ('${program}') is not there — install a supported chatgpt-use 0.1.x release and re-run.`,
+      );
+    }
+    if (!trust.trusted) {
+      return refused(
+        `The program of chatgpt-use ('${program}') may be replaced — ${trust.problems.join('; ')}.`,
+      );
+    }
     // A platform without `/proc` starts the program by its path: there is no
     // descriptor to hold, and the guarantee is the weaker one — documented in
     // docs/chatgpt-use-backend.md, and the identity is read from the path.
@@ -854,7 +1027,10 @@ export function createChatgptUseBackend(options: ChatgptUseBackendOptions = {}):
     const cached = versionCache.get(identity);
     if (cached) return cached;
     const pending = (async () => {
-      const result = await run(program, ['--version'], { timeoutMs: 15_000 });
+      // The version of the CLI is a fixed command of the adapter: it
+      // composes no model, so it needs neither a directory nor the policy
+      // of a project.
+      const result = await run(program, ['--version'], { timeoutMs: 15_000 }, maintenanceRunner);
       if (!inspected(result)) return null;
       const text = `${result.stdout}\n${result.stderr}`.trim();
       return text === '' ? null : text;
@@ -920,7 +1096,12 @@ export function createChatgptUseBackend(options: ChatgptUseBackendOptions = {}):
     const cached = helpCache.get(key);
     if (cached) return cached;
     const pending = (async () => {
-      const result = await run(program, [subcommand, '--help'], { timeoutMs: 15_000 });
+      const result = await run(
+        program,
+        [subcommand, '--help'],
+        { timeoutMs: 15_000 },
+        maintenanceRunner,
+      );
       if (!inspected(result)) return null;
       const text = `${result.stdout}\n${result.stderr}`;
       return text.trim() === '' ? null : text;
@@ -1519,6 +1700,7 @@ export function createChatgptUseBackend(options: ChatgptUseBackendOptions = {}):
       timeoutMs: turnTimeout(request.timeoutMs),
       ...(throughStdin ? { input: request.prompt } : {}),
       ...(request.signal ? { signal: request.signal } : {}),
+      ...(request.cwd ? { cwd: request.cwd } : {}),
     });
     if (result.mutated) return mutatedFailure(result.started);
     if (!result.started) {
@@ -1654,6 +1836,7 @@ export function createChatgptUseBackend(options: ChatgptUseBackendOptions = {}):
       {
         timeoutMs: turnTimeout(request.timeoutMs),
         ...(request.signal ? { signal: request.signal } : {}),
+        ...(request.cwd ? { cwd: request.cwd } : {}),
       },
     );
     // A resume is a read of a reply the model already produced: a program that
@@ -1742,9 +1925,12 @@ export function createChatgptUseBackend(options: ChatgptUseBackendOptions = {}):
         if (!program.opened) return { failure: program.failure, result: undefined };
         const compat = await ensureSupportedVersion(program, 'status');
         if (compat) return { failure: compat, result: undefined };
-        const result = await run(program, ['status', id], {
-          timeoutMs: CHATGPT_STATUS_TIMEOUT_MS,
-        });
+        const result = await run(
+          program,
+          ['status', id],
+          { timeoutMs: CHATGPT_STATUS_TIMEOUT_MS },
+          maintenanceRunner,
+        );
         return { failure: undefined, result };
       });
       if (checked.failure) return { requestId, submission: 'unknown' };

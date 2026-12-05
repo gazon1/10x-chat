@@ -1585,3 +1585,620 @@ e2e (34 CLI scenarios, 10 live scenarios skipped) and build — all pass.
 **Not covered:** the compatibility of the emitted JSON Schema with the installed
 `chatgpt-use` is not checked here — it needs the CLI itself, and the live
 scenarios of the e2e suite are the opt-in place for it.
+
+## 36. The account of the agent (#153)
+
+Issue [#153](https://github.com/gazon1/10x-chat/issues/153) puts every program that an
+**agent** controls behind the account of the agent: a program whose arguments come from a
+model runs as the account, never as the developer. The contract of the boundary is in
+[docs/agent-account-runner.md](agent-account-runner.md).
+
+| Item of the issue | State | Notes |
+|---|---|---|
+| A runner of the account over the existing seam | **done** | `src/backend/agent-account-runner.ts` implements `ProcessRunner` — the seam (`src/backend/process-runner.ts`) stays the only place that starts a process; there is no second supervisor |
+| The project context of a run | **done** | `cwd` on the options of the runner and on the request of the backend; the three stages of a review carry the worktree of their Issue. The project of the run is named to the launcher (`--project <resolved absolute path>`) only where a **real run** of the launcher confirmed that it applies the manifest of the project — the help text of a launcher names a flag, only a run shows the policy behind it |
+| The CLIs of the providers run under the account | **done** | `chatgpt-use` and `notebooklm` go through `defaultProcessRunner()` |
+| The sandbox of #161 | **not in this PR** | the hand-rolled `SandboxBackendProtocolV2` adapter was dropped: #161 pins the version of DeepAgents and subclasses the official `BaseSandbox` (its file operations, its deadlines, its cancellation) — a second protocol in this PR would only be replaced by it |
+| The properties of the process survive | **done** | the argv, the stdin, the stdout, the stderr, the exit status, the bound of the output (8 MiB), the timeout and the cancellation — verified against the real launcher |
+| Failing closed | **done** | a launcher that is not there, that is not trusted or that does not run **fails the run**, never a fallback to the host runner; `TEN_X_CHAT_AGENT_ACCOUNT=off` is the explicit opt-out of a developer, and it is loud (a warning at the start of the CLI, a warning at the first run, `unsupported` in the doctor) |
+| The launcher is not taken from the `PATH` of the project | **done** | the launcher is resolved from an absolute path only (`TEN_X_CHAT_AGENT_ACCOUNT_BIN` → `/usr/local/bin/agent-account` → `/usr/bin/agent-account`) and must pass a trust check: a regular file owned by root or by the developer, not writable by the group or by others, with the whole chain of its directories held the same way. A shim of a repository cannot replace the boundary |
+| The lifecycle of a run has one owner | **done** | the seam owns the timeout, the cancellation, the escalation and the wait for the group; the stop is a **fixed argv** built by 10x-chat and executed through the account (`agent-account run -- /bin/kill -<SIG> -<pgid>`), it is **awaited**, and its failure is reported as `cleanupError`. Nothing of the stop is taken from the output of a program under the account: a controlled program cannot forge the stop |
+| fd 3 and the integrity of the executable | **done (degraded, documented)** | the handover drops the descriptor, so the program runs **by its path** under the account; the hash of the file around the run stays (a program that was written in place is refused, an answer of a program that changed is not trusted) as a **diagnostic**, and the guarantee of the file is the one of the shared toolchain |
+| The cleanup and the report of an orphan | **done** | SIGTERM and then SIGKILL, each signal once, both through the account; a group that outlives the forced kill is reported as `orphaned` — the cleanup is not confirmed |
+| The compatibility of the launcher | **done (measured)** | the launcher publishes no version, so its contract is **what it does**: `probeAgentAccount()` asks the launcher alone and measures whether it is installed, trusted, runnable, whether the account is really enforced (the uid of a trivial run, compared with the identity the launcher names itself — root and the uid of the developer are ruled out), and whether the invariants of the isolation hold. A check counts **only when it ended normally**: a verdict that timed out, was cancelled, left a process behind, failed its cleanup or was cut off is a check that could not be made, and the doctor says `unreachable` instead of `ok` |
+| The two levels of the isolation | **done** | the **account of the agent** (a separate uid) and the **policy of the project** (the manifest, applied by the launcher) are told apart everywhere — in the probe, in the doctor (`agent-account` and `agent-account:project`), in the result of a run (`isolationLevel`) and in the tests. A manifest that is there and cannot be applied is `unavailable`, never a silent "no project" |
+| The policy of the project is required | **done** | a run whose project policy is not in force is **refused** — a program of an agent that runs without the policy of its project runs everywhere the account may reach. `TEN_X_CHAT_AGENT_ACCOUNT_ISOLATION=uid-only` is the explicit UID-only mode: it warns loudly and the result of the run says `uid-only` |
+| The verdict on the worktree | **done (diagnostic)** | `diagnoseWorktree()` asks the launcher about the tree (`agent-account check <tree>`) and reports what it says. The approval of a tree is the state of the launcher — the operator grants it with `agent-account apply` — and 10x-chat never grants it: an unknown verdict is `unreachable`, never `ok` |
+| The report of the processes that outlive a run | **done** | a program that ends **on its own** and leaves a live group behind is reported as `leftBehind` — the run is over and the processes that outlive it are named. A group that outlives the forced kill of a timed-out run stays `orphaned`: the cleanup of it is not confirmed |
+| The stop does not depend on the directory | **done** | the stop of the invocation carries the pgid and the signal, and nothing else: the tree may be gone by the time the cleanup runs, and a cleanup that needs the directory of the invocation fails exactly when it is needed |
+| The isolation is exercised by the CI | **done (job)** | the job `agent-account` of `.github/workflows/ci.yml` installs the launcher of `agent-isolation`, provisions the account, asks the launcher for its verdict and runs the scenarios with `TEN_X_CHAT_AGENT_ACCOUNT_E2E=1` — a missing launcher is a failure of the environment, not a skip |
+| The trusted host-side programs are classified apart | **done** | `hostProcessRunner` names them: the git and the `gh` of the developer, the probes of the doctor, the login, the orchestration of the worktrees |
+| Linux only | **done** | the launcher, the lock of the profiles and the `/proc/self/fd/3` of the host are Linux |
+
+The check set of the change: typecheck, lint (0 errors, 49 warnings of the base), knip,
+test (70 files / **1533 tests**), e2e (**46** scenarios passed, 13 skipped — the live
+provider scenarios and the project isolation of a launcher whose policy could not be
+confirmed) and build — all pass.
+
+**The limits, named as they are:**
+
+- The accounting of the launcher is **what the launcher does**, and the doctor names the
+  level it measured. The launcher installed on this machine (a build without a scope, a
+  without a manifest and without a namespace) accounts **cooperatively and host-wide**:
+  it is neither a cgroup nor a systemd scope, so the `heavy` marking of a program can be
+  bypassed by a program that the account starts.
+- **A separate UID is not a project boundary.** The account may read every path the
+  permissions of the host let it read; it is not limited to one worktree by its own
+  account. The project isolation (a mount namespace, the manifest of the project, the
+  root-owned host policy) is a property of the launcher of the machine — 10x-chat neither
+  writes a manifest nor resolves one.
+- The **unit of the cleanup is the group of the invocation**: the launcher publishes no
+  stop operation of its own, so the stop is a signal to the group, executed through the
+  account because the developer may not signal the processes of the account. A descendant
+  that leaves the group is out of reach.
+- The **trust check of the launcher is a detection, not a guarantee**: the window between
+  the check and the `execve` of the launcher stays open. The installation contract — a
+  root-owned launcher in a root-owned directory — is what closes it.
+- The **descriptor does not survive the handover** — the launcher sanitizes the
+  environment and the `sudo` of the account passes no extra descriptor on, so
+  `/proc/self/fd/3` is not there and a program started through it fails with 127. The
+  hash of the file is a **detection**, not a pinning: the window between the hash and the
+  `execve` stays open.
+- The **state of the account is its own**: the profile of Chrome, the token of
+  `chatgpt-use`, the login of `notebooklm` and the config of 10x-chat live under the
+  HOME of the account (`/home/agent`). A deployment has to provision them there, and the
+  CLIs have to live in a toolchain the account can read (a private directory of the
+  developer, `~/.local` with the mode `0700`, is invisible to it).
+- The **CLI scenarios of the suites run with the account off** (`TEN_X_CHAT_AGENT_ACCOUNT=off`):
+  they drive the stub CLIs of the developer, which the account cannot reach. The
+  isolation has a scenario of its own (`tests/e2e/agent-account.e2e.ts`), and it runs
+  the real launcher of the machine — the program runs as the agent (the concrete uid of
+  the account, not merely a uid that differs), the argv, the stdin, the stderr and the
+  exit status survive, the directory of the run is the one that was named, a cancelled
+  run leaves no process behind, the escalation kills a program that ignores the SIGTERM,
+  the account cannot read the file of another developer, and the scenarios of the
+  **project isolation** — a symlink out of the tree of the project, whose target is
+  outside it and readable (`0644`), so the block can only come from the policy of the
+  launcher — run where a **real run** confirmed that the launcher applies the manifest of
+  the project. The root of the fixtures is the first one the account can really read, and
+  the suite skips itself on a machine without the launcher — `TEN_X_CHAT_AGENT_ACCOUNT_E2E=1`
+  turns the missing launcher into a **failure** of the environment, for a CI job that is
+  meant to check the isolation.
+- The **worktree of the run has to be approved by the launcher** (`agent-account check
+  <tree>`): a tree whose invariants do not hold is reported by the doctor and warned
+  about by the runner — the isolation still holds, the agent simply cannot reach the tree.
+  The verdict is a **diagnostic**: the approval is the state of the launcher, and 10x-chat
+  never grants it nor refuses a run on it.
+- The **policy of the project is not in force on this machine**: the launcher installed here
+  is a build without `--project`, without a scope and without a namespace. A run of a
+  project that holds a manifest is therefore **refused** by the runner (the policy cannot
+  be confirmed), and the scenarios of the project isolation are skipped — the capability is
+  confirmed by a real run, and this machine has none. The **CI job** `agent-account` is the
+  place where the launcher with the manifest is exercised.
+
+## 37. Round 5 — the fifth review of the account of the agent
+
+The fifth review of pull request #164 asked for ten things: five that had to be
+fixed before the merge (P1-1…P1-5) and five that had to be fixed in the same
+pass (P2-6…P2-10), plus an architecture table that says which part of the
+implementation belongs to `agent-isolation` and which part belongs here.
+
+| Item of the review | State | Notes |
+|---|---|---|
+| P1-1 — the lifecycle of a run must come from the session API of `agent-isolation` | **upstream-blocked, documented** | the contract of the session (`agent-account session <id>`, `agent-account session <id> --stop`, the states `running`/`stopped`/`unknown` over a systemd scope) is defined in [agent-isolation#66](https://github.com/gazon1/agent-isolation/issues/66) and implemented in [agent-isolation#69](https://github.com/gazon1/agent-isolation/pull/69). Neither is released: the upstream verbs are `apply`, `check`, `plan`, `run`, `heavy` and `rollback`, and upstream main holds no `setsid` code. 10x-chat therefore keeps the **interim**: the stop of a run is a fixed argv (`agent-account run -- /bin/kill -<SIG> -<pgid>`), built here, awaited here and never parsed out of the output of a program under the account. The dependency on #66/#69 is named in `docs/agent-account-runner.md`, and the e2e measures the limit the interim has (a descendant that called `setsid()` leaves the group and outlives the stop) instead of promising its absence |
+| P1-2 — a missing manifest must not open the UID-only path | **done** | the isolation of a run is named, not inferred: `TEN_X_CHAT_AGENT_ACCOUNT_ISOLATION` is `project` (the default) or `uid-only` (the explicit opt-out). In the default the run is **refused** unless it has a directory, the manifest of that project is in force behind the launcher and the worktree is one the launcher approves. A manifest that is absent, a broken link, a link to something that is not a regular file and a manifest that cannot be read are **not** the same answer: the first is `none`, the other three are `unavailable`, and only `active` lets a run start. `uid-only` warns loudly and the result of the run says `isolationLevel: 'uid-only'` |
+| P1-3 — an unapproved worktree must block the run | **done** | `diagnoseWorktree()` is no longer a warning: in the default the run is refused when the launcher does not approve the tree, and the message names the command that approves it (`agent-account apply <tree>`). The verdict of the launcher is the state of the launcher — 10x-chat never grants it |
+| P1-4 — the doctor and the login must look at the HOME of the agent | **done** | the two sides are told apart. `chatgpt-use init`, `notebooklm auth check`, the version and the flags of the CLI of the backend and the token of ChatGPT run **under the account** (`defaultProcessRunner()`); `chrome-use`, the connection to Chrome and the status of the login stay on the **host** (`hostProcessRunner`). A doctor that answers about the HOME of the developer while the backend runs under another HOME is a doctor that can report an authorization the backend does not have |
+| P1-5 — the CI must not skip the security scenarios | **done** | the scenarios of the isolation are split into the ones of the **account** (the explicit `uid-only` mode) and the ones of the **project** (the fail-closed default). In the mandatory mode (`TEN_X_CHAT_AGENT_ACCOUNT_E2E=1`) the suite **requires** an installed and working launcher, a reachable fixture root, the policy of the project in force and an approved worktree — the block `the machine of the isolation` fails when one of them does not hold, and the scenarios of the project are not skipped there |
+| P2-6 — a broken link is not an absent manifest, and a security decision is not cached | **done** | the manifest is read with `lstat`: an absent manifest, a regular file, a broken link, a link to something that is not a regular file and an unreadable manifest are five different answers, and the last four refuse the run. The caches of the projects and of the verdicts are **gone**: the state of the project and the verdict of the worktree are measured for **every** run, so a manifest that appears, disappears or is replaced while the runner lives cannot decide the next run |
+| P2-7 — the CLI of the backend must not be resolved through the PATH of the developer | **done** | `chatgpt-use` is resolved in the **shared toolchain** of the host (`/usr/local/bin`, `/usr/bin`, `/bin`), never in the PATH of the developer: a `~/.local/bin/chatgpt-use` that is first in the PATH is not the program that runs, and the HOME of the developer is invisible to the account anyway. The directories may be named by the environment (`TEN_X_CHAT_TOOLCHAIN_DIRS`, colon-separated) — the named directories **replace** the default toolchain, and the seam is the same in the backend, in the doctor and in the login command. The doctor checks the very program that runs and reports **who may replace it** (`chatgpt-use:toolchain`) |
+| P2-8 — the checks of the launcher and of the manifest must not duplicate the responsibility of upstream | **partly done, the rest upstream-blocked** | what could be removed was removed: the caches of the security decisions are gone, the manifest is read without a cache, and the doctor measures the launcher instead of parsing its help. What cannot be removed here is the **machine-readable contract**: upstream publishes the plan of a project as JSON (`agent-account plan --project <dir>`) but no JSON verdict of `check` and no session API, so the verdict of the worktree is still read out of the text of `check`. This is the same dependency as P1-1: the stable contract belongs in `agent-isolation`, and 10x-chat must receive the result of the check as **data**, not interpret human-readable lines |
+| P2-9 — `leftBehind` must not only report a leak | **done** | the leftover group of a run that ends **on its own** is now **stopped** (SIGTERM, then SIGKILL, each once, both through the account and awaited). The named exception is `keepGroup: true`, which the backend of ChatGPT uses — the CLI of the backend owns the session of the browser, and its tree is not a leak of the run. A group that outlives the forced kill stays `orphaned` (the cleanup is not confirmed) and a group that was kept or that could not be stopped is reported as `leftBehind` |
+| P2-10 — the tests must prove the real contract | **done** | the toolchain is tested as the contract, not as a name: a program of the shared toolchain that the account may read runs under the account, and the ownership of the program the backend picked is checked by the doctor (`chatgpt-use:toolchain`) — the reading of `/usr/bin/base64` alone proves nothing about the program that runs. The cancellation is tested against a descendant that called `setsid()`: the test **measures** that the stop of the invocation does not reach it and kills it through the account afterwards, because the session API that reaches it is not released yet |
+| The chat path must carry the project | **done** | the request of the backend carries the directory of the run (`cwd`), so the fail-closed default has a project to apply the policy of. Without it every chat of the CLI would be refused |
+
+The check set of the round: typecheck, lint (0 errors, 49 warnings of the base, 7
+infos), knip, test (70 files / **1545 tests**, 2 of them the known flakes of a
+saturated machine — `cli-entry` and `workflow-cli` — which pass when they run on
+their own), e2e (**47** scenarios passed, 17 skipped: the live provider scenarios
+and the project isolation of a launcher whose policy cannot be confirmed on this
+machine) and build — all pass.
+
+**Not covered:**
+
+- The **session API** of the launcher is not exercised: it is not released. The
+  lifecycle of a run is the interim of P1-1, and the e2e measures its limit.
+- The **machine-readable verdict** of `check` does not exist upstream, so the
+  verdict of the worktree is still read out of text (P2-8).
+- The `leftBehind` change (the group is now stopped when the program ends on its
+  own) is covered by the unit tests of the seam, but **not** against a real
+  `chatgpt-use`: the backend passes `keepGroup: true`, and no CLI of the backend
+  ran here.
+- The two invariants of the launcher that fail in the **CI job** `agent-account`
+  are an upstream matter: the launcher's own `check` reports that the account
+  cannot write or traverse the worktree and cannot open the slot files of the
+  heavy pool, although the modes and the ACLs say so. The job now prints **the
+  facts of the machine** (the group, the uid of the account, the group set the
+  kernel gives it, the ACL, the modes and the probes of the kernel) before the
+  verdict of the launcher, so the failure can be read against them. **The cause was
+  found in round 6**: the verdict of the launcher depends on the implementation of
+  `test` the image answers with — see [§38](#38-round-6--the-sixth-review-of-the-account-of-the-agent).
+
+## 38. Round 6 — the sixth review of the account of the agent
+
+The sixth review of pull request #164 asked for seven things: three that had to be
+fixed before the merge (P1-1…P1-3) and four that had to be fixed in the same pass
+(P2-4…P2-7). This round also took the toolchain of the repository into one file.
+
+| Item of the review | State | Notes |
+|---|---|---|
+| P1-1 — the process group does not stop the whole tree of the run | **done** | the lifecycle of a run is bound to the **scope of the session** of the launcher, not to the group of the processes: the launcher mints the id of the session and publishes it from inside the scope (`agent-account: session: <id>`, on a line of its own, **before** the program of the agent starts), and 10x-chat takes the **first** line of that shape — a line that a program writes later is data and is never taken. The stop of the scope (`agent-account session <id> --stop`) is **verified**: the state is asked again after the stop, and only the state after the stop counts. `unknown` is never `stopped` — a cleanup that could not be confirmed is reported as `cleanupError` and the run says `sessionState: 'unknown'`. The scope of a run that ended on its own is stopped too, and `keepGroup` (the ChatGPT backend, which owns the session of the browser) is the named exception. The group kill stays only as the fallback for a launcher without the verb, and that limit is measured by the e2e, not hidden |
+| P1-2 — the CI must not use an unpinned security boundary | **done** | the job `agent-account` fetches the **audited commit** `0ee13eef8b49857a9d43f51897a6254290a46c67` of [agent-isolation](https://github.com/gazon1/agent-isolation) (the commit of the pull request [#69](https://github.com/gazon1/agent-isolation/pull/69) that carries the session API), fetched **by its own name** — the commit does not move, the head of the pull request does — and asserts that the tree it checked out is that commit (`test "$(git rev-parse HEAD)" = "$AGENT_ISOLATION_SHA"`) and installs **that** tree with root rights. A floating `main` is a boundary that changes under the job: two runs of a pull request would check two different isolations. The job also asks `agent-account session --help` — a launcher without the verb is a launcher the job cannot check the isolation with, and the job says so instead of skipping |
+| P1-3 — the CI of the pull request must not be skipped | **done, the standing instruction was overridden** | the commit of this round carries **no** `[skip ci]`, and the mandatory checks ran on the head of the branch. This deviates from the standing instruction of the session ("skip every CI/pre-commit/pre-push check") and it is deliberate: a change of the boundary of the security cannot be proven by the results of an earlier commit |
+| P2-4 — the check of the token of ChatGPT must not allow a false success | **done** | the probe of the doctor parses the **structure** of the file in the account of the agent (`json.loads`, a `token` that is a non-empty string) and answers with an **exit code** only — the token is never printed and never leaves the account. `{"token":""}` no longer passes: the empty token, a token that is not a string, a file that is not JSON and a file that is not there are all exit code 1 (no token), a launcher that refuses the probe is 2 and a missing interpreter is 3 — both are `unreachable`, never `ok`. The CLI of the backend has no verb of its own for the authorization, so the probe is a small helper in the account of the agent |
+| P2-5 — the mandatory e2e must fail instead of skipping | **done** | the block `the machine of the isolation` asks for the facts the job needs — the launcher, the runner, the reachability of the project, the policy of the project and the approval of the worktree — and **fails** the job when one of them does not hold. `skipIf` is left only for the platform (`process.platform !== 'linux'`) and for the scenarios of a machine that is not the job |
+| P2-6 — the two levels of the isolation must stay apart | **verified, no change** | `active` / `none` / `unavailable` and the real result of the run stay distinguishable: the level of the run is in `isolationLevel`, the doctor has `agent-account` and `agent-account:project`, and the UID-only mode is an explicit opt-out that warns loudly. No boolean was introduced |
+| P2-7 — no caching of the decisions of the security | **verified, no change** | the state of the project and the verdict of the worktree are measured **for every run**: a manifest that appears, disappears or is replaced while the runner lives cannot decide the next run. The only thing that is remembered is the capability of the session API — a property of the **program**, asked once per launcher |
+| The toolchain of the repository in one file | **done** | `.mise.toml` pins node, bun and uv; the developer and the CI install them with the same file (`mise install` in CI, through `jdx/mise-action`), so the checks run the versions the repository names |
+
+The check set of the round: typecheck, lint (0 errors, 49 warnings of the base, 7
+infos), knip, test (70 files / **1559 tests**, 2 of them the known flakes of a
+saturated machine — `cli-entry` and `workflow-cli` — which pass when they run on
+their own), e2e (**48** scenarios passed, 18 skipped: the live provider scenarios
+and the scenarios of a launcher whose policy cannot be confirmed on this machine) and
+build — all pass.
+
+The **mandatory checks ran on the head of the branch** and both were green: the job
+`ci` (typecheck, lint, knip, 70 files / 1559 tests, the e2e of the CLI flows, build)
+and the job `agent-account` (the launcher of the audited commit, the facts of the
+machine, the verdict of the launcher and the **21** scenarios of the isolation — the
+one of the stubborn program included, in 5.3 s, where it timed out at 30 s before).
+The round is the sixth one that asked for the checks of the head (P1-3), and the
+standing instruction of the session ("skip every CI/pre-commit/pre-push check") was
+overridden on purpose: a change of the boundary of the security cannot be proven by
+the results of an earlier commit.
+
+**Not covered:**
+
+- The **session API** is not exercised on **this** machine: the launcher installed here
+  is an agent-isolation without the verb, so the e2e measured the limit of the group
+  kill (the descendant that called `setsid()` outlived the stop) instead of the scope.
+  The behaviour of the scope is covered by the unit tests (the id of the session is
+  taken from the line of the launcher, the stop of the scope, the state after the stop,
+  the `unknown` that is never a cleanup, the forged line of a program) and by the **CI
+  job**: it installs the audited commit that carries the verb, so there the scenario
+  `stops the whole tree of the run` asserts the state after the stop (`stopped`) and
+  that the descendant which left the group is gone with the scope.
+- The **verdict of the launcher** depends on the implementation of `test` — an upstream
+  matter (round 5) that this round located. The launcher asks the kernel about a grant
+  with `test -w`, and the image of the runner answers with the Rust coreutils
+  (`coreutils-from-uutils`): its `test` weighs the **mode bits** of the path against
+  the caller and never looks at the POSIX ACLs, so it says "no" for a grant the kernel
+  really grants. The facts of the machine said so in the job: the kernel answered
+  `w_ok true` to python's `os.access`, `touch` and `mkdir` under the account succeeded,
+  and the builtin `test` of `dash` said yes. The job now puts the **GNU** `test` — the
+  reference implementation of that probe, which asks the kernel (`faccessat` with
+  `AT_EACCESS`, so an ACL counts) — into `/usr/local/bin`, the first directory of the
+  PATH of the probe, and the verdict is asked against it. The launcher itself is
+  unchanged, and the defect stays upstream: a verdict that depends on a program of the
+  PATH is a verdict about the image of the runner, not about the isolation. The launcher
+  has to ask the kernel itself (`os.access`), not a program it inherits.
+
+- The **sudo of the image** is the second fact of the machine, and the second defect
+  that is upstream's. The image of the runner answers `sudo` with **sudo-rs** (the Rust
+  reimplementation, `0.2.13-0ubuntu1.2`), and the refusal of the agent has a shape of
+  its own: `sudo: Sorry, user agent may not run sudo on <host>.` The boundary check of
+  the launcher reads only two shapes — the listing of the GNU sudo (`User <agent> is not
+  allowed to run sudo on <host>.`) and the refusal of the GNU sudo (`sudo: a password is
+  required`, together with the locked password of the agent) — so the third shape is a
+  boundary it could not examine, and `agent-account run` refuses (the exit code 2, "the
+  policy listing failed for an unrecognised reason"). The launcher asks for the inner
+  probe by its path (`/usr/bin/sudo`), so the job installs the GNU sudo of the archive
+  and makes it the one that answers (`update-alternatives --set sudo /usr/bin/sudo.ws`,
+  1.9.17p2): the refusal becomes the shape the launcher knows, and the isolation is
+  what is checked. The gap itself is upstream's — the launcher has to recognise the
+  refusal of sudo-rs or to ask the kernel. Refusing a boundary it could not read is
+  right; naming it "an unrecognised reason" is not the reason.
+- The **verdict of the worktree** in the e2e is asked through root (`sudo
+  --non-interactive`), because the launcher certifies its invariants only for a caller
+  that may read the sudo rules of the agent — the launcher says so itself: "Run
+  through sudo to get a 0". An unprivileged check cannot examine that boundary and
+  answers with the exit code 3 (a boundary that could not be verified), so the e2e had
+  asked a question that no healthy machine answers with 0.
+- The `leftBehind` change and the scope of the session are covered by the unit tests
+  of the seam and of the adapter, but **not** against a real `chatgpt-use`: the backend
+  passes `keepGroup: true`, and no CLI of the backend ran here.
+
+- The **membership of the group is read at the start of a session** — the third fact of
+  the machine, and the third upstream matter this round located. `agent-account apply`
+  adds the developer to the group of the agent (`usermod --append`), but the
+  supplementary groups of a session are read when the session starts: the session of the
+  job was already running, so it carried the groups of the user from before the apply.
+  The unprivileged half of the launcher inspects the shared pool, whose base directory is
+  `2750 root:agent-dev`, and the stale session cannot traverse it — the launcher refuses
+  with `cannot inspect the shared heavy pool` (the exit code 2) and every run of the
+  suite fails. Upstream says the remedy itself: the membership applies at the NEXT login
+  ("log out and in again", or `sg {group}`). The job runs the scenarios in a session
+  that carries the membership — `sudo --user=<the same user>` reads the groups of the
+  user it runs as, so the run is a fresh session of the same developer — and the
+  environment is passed explicitly, because sudo resets the PATH of the toolchain. The
+  defect stays upstream: the launcher knows that the membership applies at the next
+  login, and it still refuses with a message about the pool, which names a directory
+  and not the session that is stale. The refusal of a stale session is a fact about the
+  session of the developer, and the launcher has to say so.
+
+- The **shared pool needs a `heavy` the agent can run** — the fourth fact of the machine.
+  The launcher counts every heavy BUILD the agent runs against the shared pool at
+  `/var/lib/agent-account/heavy/default`, and it **refuses** a host that has such a
+  pool and no `heavy` the agent can execute: none of the builds of the agent could
+  take a slot, so the budget would count nothing (the exit code 2, and every scenario
+  of the suite fails). The tool is [heavy](https://github.com/mokevnin/heavy) — the
+  version upstream measured (`v0.1.2`, the flags `--dir`, `--pool`, `--slots` and
+  `--no-skip-ci` are the ones the launcher hands it) — and the job installs it from
+  its pinned release into `/usr/local/bin`, the shared toolchain the agent may
+  execute, with the checksum of the archive verified. A shim of mise is not a binary
+  the agent can run: the launcher skips the shims by name, because a shim needs the
+  environment of the developer and the run drops it on purpose.
+
+- The **stop of a scope is graceful, and its window is systemd's** — the fifth fact
+  of the machine. `agent-account session <id> --stop` stops the scope as a unit
+  (`systemctl --user stop`), and systemd stops a unit by signalling it and by
+  **waiting for the unit's own timeout** (`DefaultTimeoutStopUSec`: 45 s on the
+  machine of the developer, 90 s by default) before the kernel kills what is left.
+  A program that ignores the SIGTERM therefore keeps the run pending for that whole
+  window, and the launcher has **no verb that shortens it** (there is no "kill the
+  scope now"). Two things follow, and both are in 10x-chat:
+  the **grace period between the two signals is armed before the first stop is
+  awaited** (the seam armed it *after*, so a slow stop delayed the escalation that
+  was supposed to end it — a real bug of the seam, not a limit of the machine), and
+  the **escalation is the hard stop**: the SIGKILL kills the **group** of the
+  invocation through the account (`agent-account run -- /bin/kill -KILL -<pgid>`),
+  which reaches the program of the agent — the group of the invocation holds the
+  whole chain of the launch (measured: `systemd-run --user --scope` keeps the
+  process group of its caller, and bubblewrap only calls `setsid()` behind
+  `--new-session`, which the launcher does not ask for) — and empties the scope,
+  so the graceful stop that is on its way finds nothing left. The window itself
+  stays upstream's: a launcher that owns the scope should be able to say "kill it
+  now" as well as "stop it".
+
+- The **stderr of the run is the stderr of the launch**, not only of the program.
+  The launcher publishes its own facts on it — the id of the session
+  (`agent-account: session: <id>`, which the adapter reads from there), the
+  filesystem isolation, the shared pool and the scope — and the program writes on
+  the same stream. The e2e asserted that the stderr of the run was exactly the
+  stderr of the program; that was wrong, and the assertion now says what the
+  launcher does: the stderr of the program is *in* the stream, and the stdout of
+  the run is exactly the stdout of the program (the launcher writes nothing
+  there).
+## 39. Round 7 — the seventh review of the account of the agent
+
+The seventh review of pull request #164 asked for six things: two that had to be
+fixed before the merge (P1-1…P1-2) and four that were answered in the same pass
+(P2-3…P2-6). Two of them were already done by round 6 and are named here with
+their state, so that the state of every item of the review is in one place.
+
+| Item of the review | State | Notes |
+|---|---|---|
+| P1-1 — the stop through the process group does not reach a descendant that left the group | **done (round 6), strengthened here** | the lifecycle of a run is bound to the **scope of the session** of the launcher, not to the group of the processes: the id of the session is taken from the first line of the shape `agent-account: session: <id>` (the line of the launcher, before the program of the agent starts), the stop is `agent-account session <id> --stop`, and the state **after** the stop is asked again — `stopped` is a confirmed cleanup, `running` and `unknown` are not, and a run whose cleanup could not be confirmed never reports success. What this round adds is the **e2e**: the scenario `stops the whole tree of the run` asserted the property only in the branch that has the session API, and the review was right that a test may not assert a known incompleteness as an expected behaviour. In the **mandatory** job the scenario now asserts the property — the descendant that called `setsid()` is gone with the scope — and the job **fails** when the launcher has no session API (a new fact of the machine: `has the session API of the launcher`). The weak branch (the descendant survives, the test stops it through the account) is left for a local machine without the verb, and it measures the limit instead of the property |
+| P1-2 — the login and the doctor do not pass a directory to the runner | **done** | the defect was real and it was wider than the review named it: `createAgentAccountRunner()` refuses a run without a `cwd` under the policy of a project, and the fixed commands of the operator pass no directory — the setup of the token (`src/cli/login.ts`), the version, the flags, the token and the login of `notebooklm` (`src/core/doctor.ts`), the knowledge provider (`src/knowledge/notebooklm.ts`) and the **probes of the ChatGPT backend** (`--version`, the help of a flag, the status and the cancel of a request in `src/backend/chatgpt-use.ts`). Under the default `defaultProcessRunner()` every one of them was refused, so the login and the doctor reported a launch failure instead of their verdict. The fix is not a `process.cwd()` in the blind (the review is right: it guarantees neither a manifest nor an approved worktree) and not a weaker default (the agent-controlled programs keep the fail-closed default). The two kinds of run are told apart **at the runner**: the programs of a model keep `defaultProcessRunner()` (the policy of the project and the directory of the request are mandatory), and the **fixed commands of the operator** run through the new `maintenanceProcessRunner()` — under the account of the agent, without the policy of a project, without a directory and without an approved worktree. The mode is not reachable from the environment (`TEN_X_CHAT_AGENT_ACCOUNT_ISOLATION` still honours `uid-only` only), it is not the loud opt-out of a developer, and the result of such a run says `uid-only`: the account holds, the policy of a project does not |
+| P2-3 — the probe of the token may accept an invalid token | **done (round 6)** | the probe of the doctor parses the **structure** of the file in the account of the agent (`json.loads`, a `token` that is a non-empty string) and answers with an **exit code** only: `{"token":""}`, a token that is not a string, a file that is not JSON and a file that is not there are all exit code 1, a launcher that refuses the probe is 2 and a missing interpreter is 3 — both `unreachable`, never `ok`. The token is never printed, never logged and never in the report. The CLI of the backend has no verb of its own for the authorization, so the probe stays a small helper in the account of the agent |
+| P2-4 — the adapter became a security subsystem of its own | **answered, the standing decision** | the file stays an **adapter over the contract of the launcher**: it asks the launcher (`check`, `run --project`) and reports its verdicts. The policy of the project, the cgroup, systemd and the sessions stay the launcher's — 10x-chat writes no manifest, resolves no policy, manages no scope and starts no second process manager. This round did not add a subsystem: the maintenance mode is a branch in the runner (a project that is forced to `none`), not a new layer |
+| P2-5 — the trust check of the program is a detection, not a pinning | **answered, the standing decision** | the window between the check and the `execve` stays open, and the hash around a run is a detection, not a pinning. It is documented as a limit in `docs/agent-account-runner.md` and in `AGENTS.md`, and **no** hand-written check was added on top of it: a guarantee of the executed inode belongs to the launcher (an immutable snapshot, a sealed `memfd`), not to a second layer of checks in this repository |
+| P2-6 — the e2e asserts a known incompleteness as an expected behaviour | **done** | see P1-1: the mandatory job asserts the strong property and fails without the session API; the weak branch is left for the local machine that has no verb |
+
+The check set of the round (one run, `build/diagnostics/round7-checks.log`):
+
+| Check | Result |
+|---|---|
+| `bun run typecheck` | passed |
+| `bun run lint` | passed — 0 errors, 49 warnings and 7 infos, **all of them pre-existing**: this round adds no new diagnostic (the two of the new test file are gone) |
+| `bun run knip` | passed — no unused file, export or dependency |
+| `bun run test` | passed — 71 files, 1565 tests |
+| `bun run test:e2e` | passed — 48 tests, 19 skipped (the live provider round trips) |
+| `bun run build` | passed |
+
+The e2e of the account of the agent runs 23 scenarios here, 9 of them skipped: the
+local launcher of this machine is an agent-isolation without the verb of the session,
+so the strong property of the scope is asserted by the CI job and the weak branch
+measures the limit here.
+
+**Not covered:**
+
+- The **session API** is still not exercised on **this** machine: the launcher installed
+  here is an agent-isolation without the verb, so the local e2e measures the limit of the
+  group kill and the strong property is asserted by the **CI job** `agent-account`, which
+  installs the audited commit that carries the verb. The same job is the authority for the
+  new fact `has the session API of the launcher`.
+- The **maintenance mode** is covered by the unit tests with the **real** runner and a
+  real launcher (`tests/agent-account-maintenance.test.ts`) — the login, the doctor and
+  the probes of the backend ask the CLIs under the account without a directory — but it
+  was **not** run against a real `chatgpt-use` on this machine: the CLI is not installed
+  here, and the doctor of a machine without it reports `missing`.
+
+## 40. Round 8 — the eighth review of the account of the agent
+
+The eighth review of pull request #164 asked for seven things: three that had to be
+fixed before the merge (P1-1…P1-3) and four that were answered in the same pass
+(P2-1…P2-4). The theme of the three P1s is one thing: the **lifecycle** of a run was
+claimed, but the code bound it to the group of the processes while the scope of the
+session — the only handle that reaches a descendant that left the group — was not
+required, not bound and not verified.
+
+| Item of the review | State | Notes |
+|---|---|---|
+| P1-1 — a launcher without the session API is allowed to run, and the cleanup falls back to the group | **done** | the lifecycle became an **axis of its own**, next to the isolation: `AgentAccountLifecycle = 'session' \| 'group'`, the default `session`, and the opt-out is explicit and loud (`TEN_X_CHAT_AGENT_ACCOUNT_LIFECYCLE=group`). Under `session` a launcher **without** the session API is a **refusal to launch** — the agent-controlled isolations (`project`, `uid-only`) never start a run whose lifecycle cannot be bound to a concrete session, and the group is **not** an equivalent handle (a descendant that called `setsid()` outlives it). The group mode is a **separate, explicit** mode: a loud one-time warning ("the stop of a run reaches the group of the processes only — a descendant that left the group outlives it") and a **separate field** of the result (`lifecycleLevel: 'group' \| 'session'` on `ProcessResult`). It is **not** uid-only and is never mixed with it: uid-only is the *isolation* (the policy of a project), the lifecycle is the *handle* of the stop. The fixed commands of the operator (the maintenance mode) are the one exemption — they run under the account without a session and are warned about |
+| P1-2 — the SIGKILL is not a hard stop of the whole scope | **done** | the escalation kills the **group** (`agent-account run -- /bin/kill -KILL -<pgid>`) and **only** the group — the claim of a hard stop of the scope is removed from the code, from `AGENTS.md` and from the documentation. A scope that is still `running` or `unknown` after the stop is an **unconfirmed cleanup**: the result carries `cleanupError` **and** `orphaned: true`, and never reports success. The **hard stop of a scope is the launcher's business** — it is now an explicit upstream request (see `docs/external-clis.md`, "What the launcher owes us"). The **scope is the evidence of the cleanup**: a scope that is `stopped` holds no tree of the run, so the cleanup is confirmed whatever the intermediate kill of the group answered — the group holds the launcher of the run itself, a process of the **developer**, which the account may not signal |
+| P1-3 — a launcher with the session API that publishes no session id lets the run continue | **done** | a run that **succeeded** and received no valid id is a **protocol violation**: the runner throws ("The launcher of the agent account published no session id …"), and a run that had already failed keeps its result with the protocol note in `cleanupError`, `orphaned: true` and `sessionState: 'unknown'`. The group is **never** used as a fallback. The rule was **refined by the CI**: a program that cannot be started never reaches the scope, and the launcher publishes no id for it ("a launch that never reached the scope leaves it none") — such a run is a failed launch, not a broken protocol, and it keeps its failure. The id is still taken from the stderr of the launch — the launcher should publish it on a machine channel of its own |
+| P2-1 — the protocol of the launcher is human-readable text | **answered, the standing decision** | the fix belongs to **agent-isolation**: a **versioned machine protocol** (JSON, explicit fields, stable error codes, on a channel of its own — not the stderr of the program). 10x-chat does **not** build a protocol on top of a human-readable one, and the regexes it reads today are **not** improved here: a better parser of a worse contract is not a fix. The request is written down in `docs/external-clis.md` |
+| P2-2 — `agent-account-runner.ts` grew into a security subsystem of its own | **done** | the file is split into three modules with one responsibility each: `src/backend/launcher-client.ts` (the trust check, the resolution of the launcher, the calls and the parsing of the answers), `src/backend/project-context.ts` (the manifest of the project and the project context) and `src/backend/agent-account-runner.ts` (the run, the arguments, the lifecycle and the modes). No new service, manager, factory or abstraction was added to split the file, and **no** systemd, cgroup or session management moved into TypeScript — that stays the launcher's |
+| P2-3 — no combined e2e for the most dangerous cleanup | **done** | one **mandatory** scenario was added to the Linux job: the program of the agent spawns a descendant, the descendant calls `setsid()` **and** ignores the SIGTERM, the run is cut by a timeout, and the scenario checks that the descendant is absent after the cleanup and asks the state of the scope. The scenario asserts the honest report — the descendant survives, the scope is not `stopped`, and the run carries `cleanupError` and `orphaned` — because the hard stop of the scope is upstream's. It is not skipped and not local-only: the job fails when the launcher has no session API |
+| P2-4 — `maintenance` looks like an ordinary `uid-only` | **answered** | `ProcessResult.isolationLevel` is **not** extended: the three reasons are told apart in the **doctor** and in the documentation — the policy of a project (the default of the programs of a model), the explicit UID-only opt-out (`TEN_X_CHAT_AGENT_ACCOUNT_ISOLATION=uid-only`, loud) and the **fixed maintenance commands** of the operator (no directory, no policy, a project that is forced to `none`). The lifecycle of a run is a fourth, separate axis and is reported on its own field |
+
+The check set of the round (one run, `build/diagnostics/round8-checks-3.log`, taken after the fix of
+the CI below):
+
+| Check | Result |
+|---|---|
+| `bun run typecheck` | passed |
+| `bun run lint` | passed — 0 errors, 49 warnings and 6 infos, **all of them pre-existing**: this round adds no new diagnostic (the two of the new files are gone, and two of the old ones became template literals) |
+| `bun run knip` | passed — no unused file, export or dependency |
+| `bun run test` | passed — 71 files, 1575 tests |
+| `bun run test:e2e` | passed — 49 tests, 19 skipped (the live provider round trips) |
+| `bun run build` | passed |
+
+The first CI of the round **failed**, and the failure was a real one: run `47519256496` — the job `ci`
+passed, the job `agent-account` failed in the scenario `does not run a program through its descriptor`
+with "The launcher of the agent account published no session id …". The rule of P1-3 was **too strict**:
+the upstream launcher publishes the id **inside** the scope, and a program that cannot be started is
+refused **before** the transition — such a launch never reaches a scope and gets no id at all ("a launch
+that never reached the scope leaves it none"). The rule now tells the two cases apart: a run that
+**succeeded** and received no id is a protocol violation (the runner throws), a run that **failed** keeps
+its failure with the cleanup reported as not confirmed (`cleanupError`, `orphaned: true`,
+`sessionState: 'unknown'`). The group is never used as a fallback in either case.
+The second CI of the round was **green on the head of the branch** (`5f197e7`): the run
+[47520183739](https://github.com/gazon1/10x-chat/actions/runs/47520183739) — the job `ci` and the job
+`agent-account`, whose mandatory e2e runs **24** scenarios with **23** of them passing (the one that is
+skipped is the scenario of a machine *without* the launcher — not one of the facts the job has to have),
+among them the new combined one (`does not claim a cleanup that the scope of the session did not
+confirm`).
+
+The third CI of the round **failed** as well, and the failure was a **race** and not a
+regression: run `47520728403` — the job `ci` passed, the job `agent-account` failed in the
+scenario `kills a program that ignores the SIGTERM` with "the group of the invocation did
+not take the signal KILL (the launcher answered 1)". Only the documentation changed
+between the green run and this one, so the race was already in the code of the round. The
+reason: the group of the invocation holds the **launcher of the run itself** — a process of
+the **developer**, which the account may not signal — so the `/bin/kill` of the escalation
+answers 1 even when it took the whole tree down, and that answer was the verdict of the
+cleanup. The **scope is the evidence of the cleanup** now: a scope that is `stopped` holds
+no tree of the run, so the cleanup is confirmed whatever the intermediate kill of the group
+answered, and a scope that is still `running` — or that could not be asked at all — keeps
+the failure of the group as the failure of the cleanup (`cleanupError` and `orphaned`). The
+message of a failed kill carries the answer of the launcher, so the reason is visible
+instead of a bare exit code.
+
+The fourth CI of the round is **green on the head of the code** (`9a18d15`): the run
+[47522993516](https://github.com/gazon1/10x-chat/actions/runs/47522993516) — the job `ci` (1575 unit tests, the
+CLI flows) and the job `agent-account`, whose mandatory e2e runs **24** scenarios with **23** of
+them passing (the one that is skipped is the scenario of a machine *without* the launcher — not
+one of the facts the job has to have). The stubborn program of the scenario `kills a program
+that ignores the SIGTERM` is stopped in ~5 s and the scope confirms it (`sessionState`:
+`stopped`).
+
+The e2e of the account of the agent runs 24 scenarios here, 9 of them skipped: the local
+launcher of this machine is an agent-isolation without the verb of the session, so the
+strong property of the scope is asserted by the CI job and the local branch of the suite
+measures the limit.
+
+**Not covered:**
+
+- The **session API** is still not exercised on **this** machine: the launcher installed here
+  is an agent-isolation without the verb, so the local e2e measures the limit of the group
+  kill and the strong property is asserted by the **CI job** `agent-account`, which installs
+  the audited commit that carries the verb. The same job is the authority for the new fact
+  `has the session API of the launcher`.
+- The **hard stop of a scope** does not exist upstream: the launcher stops a scope as a unit
+  and systemd waits for the timeout of the unit before the kernel kills what is left. The
+  combined scenario (a descendant that called `setsid()` **and** ignores the SIGTERM)
+  therefore asserts the **honest report** — the descendant survives, the scope is not
+  `stopped`, and the run carries `cleanupError` and `orphaned` — and the verb that ends a
+  scope at once is an upstream request (`docs/external-clis.md`, "What the launcher owes
+  us").
+- The **machine protocol of the launcher** is still human-readable: the id of the session is
+  read from the stderr of the launch, the identity of the account by a regex, the reasons of
+  a refusal by the `FAIL` lines. This round did not improve those parsers — the fix is the
+  versioned protocol of `agent-isolation`, and a better parser of a worse contract is not a
+  fix.
+## 41. Round 9 — the ninth review of the account of the agent
+
+The ninth review of the issue #153 brought six findings. Four of them are ours and are
+closed in this round; two of them belong to the launcher (`agent-isolation`) and are
+recorded as upstream requests, not as work.
+
+| Finding | Kind | Verdict |
+|---|---|---|
+| P1-1 — `stateOfSession()` may confirm a cleanup it never saw | ours | **fixed** — the state of a scope is an answer only when the answer ended |
+| P1-2 — the whole scope is not guaranteed to stop within the timeout | upstream | **open** — an upstream request; recorded as an accepted limitation |
+| P2-1 — `uid-only` is not always uid-only | ours | **fixed** — the UID-only mode names no project at all |
+| P2-2 — a race on cancel in `nodeProcessRunner` | ours | **fixed** — a cancellation is never lost |
+| P2-3 — the session id still comes from the shared stderr | upstream | **open** — an upstream request (a versioned machine protocol) |
+| P2-4 — the login bypasses the shared-toolchain trust check | ours | **fixed** — the login and the doctor use the one shared check |
+
+**P1-1 — the state of a scope is an answer only when the answer ended.** The state of a
+session was read as a word, and a launcher that answered a non-zero code, that timed out,
+that was cancelled, that answered a truncated text or that was not there at all could be
+read as `stopped`. That was a false confirmation of a cleanup: the run reported a clean
+stop on the strength of an answer nobody read. The state is now an answer only when the
+answer **ended** (`checkEnded(state) && state.code === 0`) **and** the trimmed stdout is
+exactly the word `running` or `stopped`; everything else is `unknown`, and `unknown` is
+never `stopped`. The same rule reached the stop: `stopSession()` returns `unknown` when
+the `--stop` call itself did not end normally, and otherwise asks the state **after** the
+stop — the exit code of the stop is a verdict about the stop, not an answer about the
+scope. `tests/launcher-client.test.ts` (15 tests, new) covers every branch: a non-zero
+code, a timeout, a cancellation, a truncated answer, an `orphaned` run, a `cleanupError`,
+a launcher that could not be started, a text that is not exactly the word, and the three
+answers of a stop.
+
+**P2-1 — `uid-only` is really uid-only.** The UID-only mode is the explicit opt-out of a
+developer who does not want the policy of the project, but the runner kept looking for a
+manifest and kept passing `--project` whenever it found one — so the mode was only
+uid-only on the machines without a project. In the UID-only mode the runner now never
+calls `projectOf()` and never passes `--project`; the project state is `{ state: 'none',
+reason: 'the run is UID-only by the explicit choice of the operator' }`, the warning of
+the mode is emitted, and the result carries `isolationLevel: 'uid-only'`. The test *names
+no project in the UID-only mode, even when the project has one* asserts that no call of
+the host contains `--project` — it fails without the fix (the runner was stashed: 1 failed
+/ 63 passed).
+
+**P2-2 — a cancellation is never lost.** `nodeProcessRunner` registered its abort listener
+after the spawn and returned early when the child had no pid yet. A cancellation that
+arrived in that window — or before the listener was registered — was dropped and the
+program kept running. The runner remembers the abort (`abortRequested`), re-checks
+`options.signal.aborted` right after the listener is registered, and the stop follows the
+`spawn` event of the child (`child.on('spawn', …)`), so the signal that was asked for is
+the signal that is delivered. Two tests guard it (a signal whose `aborted` getter answers
+`false` on the first read and `true` afterwards); they fail without the fix (1 failed / 26
+passed with the runner stashed).
+
+**P2-4 — the login checks the trust of the toolchain program.** `10x-chat login` ran
+`chatgpt-use init` from the shared toolchain without asking who may replace that program,
+so the login was the one path that ran an unverified program of the account. The check of
+the doctor (`inspectTrustedProgram()`) is now reachable from the login through the one
+shared helper `resolveTrustedToolchainProgram()`, which the doctor uses as well — there is
+no second and weaker check. The login **refuses** a program that anybody else may replace
+(`'chatgpt-use' may be replaced — <problems>`) and no run of the account is started. The
+test *refuses a CLI that anybody else may replace* asserts the refusal and that the agent
+runner recorded no call; it fails without the fix (1 failed / 13 passed with the login
+stashed).
+
+**P1-2 and P2-3 — the upstream requests.** The launcher stops a scope as a unit and
+systemd waits for the timeout of the unit before the kernel kills what is left, and the
+scope belongs to the **user manager of the account** — the developer cannot `systemctl
+kill` it. The verb that ends a scope at once does not exist: the pinned commit
+`0ee13eef8b49857a9d43f51897a6254290a46c67` defines `agent-account session ID [--stop]`
+and nothing else. The request to the launcher is therefore concrete: `agent-account
+session <id> --kill` (`systemctl --user kill --signal=SIGKILL --kill-whom=all` of
+`agent-session-<id>.scope` of the user manager of the account), and the state of the scope
+verified afterwards. Until that verb exists, an escaped descendant may outlive the
+timeout: that is an **accepted security limitation**, named in `AGENTS.md` and in
+`docs/agent-account-runner.md`, not a closed item. The same holds for the id of the
+session: it still travels on the stderr of the launch, and the fix is a versioned machine
+protocol of the launcher — a better parser of a worse contract is not a fix, so 10x-chat
+adds no second parser.
+
+**The check set of the round is green**: typecheck ✅ · lint ✅ (0 errors, 49 warnings, 6
+infos — all of them pre-existing) · knip ✅ · unit ✅ **72 files / 1594 tests** (the round
+added 19: 15 in the new `tests/launcher-client.test.ts`, 1 for the UID-only mode, 2 for
+the cancellation and 1 for the login) · e2e ✅ 49 passed / 19 skipped · build ✅. The log
+of the run is `build/diagnostics/round9-checks-2.log`; the first attempt of the set
+(`round9-checks.log`) failed on one **formatting** error of Biome in `src/cli/login.ts`
+only — `bunx biome check --write .` fixed that one file and the set was run again.
+
+The CI of the round is **green on the head of the branch** (`8f311ca`): the run
+[47526378738](https://github.com/gazon1/10x-chat/actions/runs/47526378738) — the job `ci` (72 files, 1594 unit
+tests, the CLI flows) and the job `agent-account`, whose mandatory e2e runs **24** scenarios with **23** of them
+passing (the one that is skipped is the scenario of a machine *without* the launcher — not one of the facts the job
+has to have). The run before it ([47523566728](https://github.com/gazon1/10x-chat/actions/runs/47523566728)) is the
+green one of the eighth round.
+
+**Not covered:**
+
+- The **hard stop of a scope** does not exist upstream (P1-2): the escaped descendant may
+  outlive the timeout of the unit — an upstream request and an accepted limitation.
+- The **machine protocol of the launcher** is still human-readable (P2-3): the id of the
+  session travels on the stderr of the launch, the identity of the account by a regex, the
+  reasons of a refusal by the `FAIL` lines.
+- The **session API** is still not exercised on **this** machine: the launcher installed
+  here is an agent-isolation without the verb of the session, so the local e2e measures
+  the limit and the strong property is asserted by the **CI job** `agent-account`, which
+  installs the audited commit that carries the verb.
+## 42. Round 10 — the tenth review of the account of the agent
+
+The tenth review of pull request #164 asked for four things: two P1s about the
+boundary itself and two P2s about the protocol and about the CI. The theme of the
+first P1 is one thing again: a guarantee was **claimed** where the code only
+**measured** it — the backend ran a program of the shared toolchain without asking
+who may replace it, and the hard stop of a scope was promised while the only handle
+was the group of the processes.
+
+| Item of the review | State | Notes |
+|---|---|---|
+| P1-1 — the backend does not apply the trust check to `chatgpt-use` | **done** | the trust check sits in the **launch path of the backend itself** (`openProgram()`), before the file is opened and before the version and the help of the CLI are probed. The program has to be an absolute path, and the file and **every directory of its path** have to be ones the account of the agent may not replace. A program that fails the check is **never started** (`unavailable`, `not_submitted`): not a single call of the CLI is made. The backend fails closed **on its own** — the doctor is not its guarantee, and a hash never proved that a file was *trusted* |
+| P1-2 — the SIGKILL still does not stop the whole scope | **the client half is done, the guarantee stays an open upstream requirement** | 10x-chat asks the launcher to kill the scope (`agent-account session <id> --kill`) — but only of a launcher that **advertises** the verb: the help of the verb is the contract (`hardStopIn()`), and the capability is **measured**, never declared. The state after the kill is the evidence, as after the graceful stop. What 10x-chat does **not** do is name a unit of systemd of its own or write a cgroup supervisor. The verb does not exist in the pinned commit, so with that launcher the guarantee is **not met** — the requirement stays **open** |
+| P2-1 — the session id still travels on the shared stderr | **answered, the standing decision** | a versioned machine protocol (JSON, explicit fields, stable error codes) on a channel of its own is the business of **agent-isolation**; 10x-chat adds no second parser — a better parser of a worse contract is not a fix. The nuance of the review is written down: the id is published **before** the program of the agent starts and only the first line of that shape is taken, so the naive forging of the id does not apply. The dependency is **pinned**: the CI job installs the audited commit by its own name and asserts the tree it checked out is that commit |
+| P2-2 — the CI pins the upstream commit but not the GitHub Actions | **done** | every action of the three workflows is pinned to the commit of its release: `actions/checkout` v4.4.0, `actions/setup-node` v4.4.0, `jdx/mise-action` v2.4.4, `oven-sh/setup-bun` v2.2.0, `softprops/action-gh-release` v2.6.2. A major tag is a moving target, and the CI of a security boundary must not change under the run that checks it — the rule the job already applied to the launcher itself |
+
+**P1-1 — the backend checks the trust of the CLI itself.** `resolveProgram()` used
+`resolveToolchainProgram()` — the lookup of the shared toolchain — and not
+`resolveTrustedToolchainProgram()`, the trust check that the doctor and the login
+share. A hash proves that a file did not change between two checks; it never proves
+that the file was **trusted**, and a `command` that carries a path separator bypassed
+the lookup of the toolchain altogether: the doctor could report `chatgpt-use` as
+replaceable while the backend ran that very file. The check now sits in
+`openProgram()` — **before** the file is opened, so before the probes of the version
+and of the help and before any request — and every operation goes through it
+(`ask`, `resume`, `status`, `cancel`). The three refusals of the unit suite — a CLI
+in a directory that others may write, an absolute `command` that names a file nobody
+may replace, a resume from an untrusted program — assert that **not a single call of
+the CLI was made**, and a fourth test asserts that a trusted CLI of the shared
+toolchain keeps working. They fail without the fix (3 failed / 207 passed with the
+backend stashed). The case that needs the account of the agent — a CLI **owned by
+the agent** — is in the e2e of the job `agent-account`.
+
+**P1-2 — the hard stop is asked for, and the limit is still measured.** The
+escalation of the SIGKILL now asks the launcher to kill the scope, and the cleanup
+of a run that ended on its own escalates to it as well; the state after the kill is
+the evidence, exactly as after the graceful stop. The capability is measured, never
+declared: `hardStopIn()` reads the help of the verb of the launcher, so a launcher
+that does not advertise `--kill` is asked nothing it cannot answer. The e2e says
+**which** of the two it measured, and exactly one of the two scenarios runs:
+`the scope of the session ends the descendant that left the group` asserts the
+**strong** property (the scope is force-killed, the descendant is really gone, the
+state of the scope is `stopped`, the run carries neither `cleanupError` nor
+`orphaned`), and `measures the limit of a launcher that has no hard stop of a scope`
+asserts the honest limit. The guarantee of the lifecycle of a run is therefore never
+counted as met by the limit — with the pinned launcher it is **not met**, and the
+requirement stays open.
+
+**P2-2 — the actions are pinned to their commits.** The SHAs were taken from the
+upstream repositories (the commit every major tag points at today, each with its
+release tag), not guessed: `actions/checkout` `11d5960` (v4.4.0),
+`actions/setup-node` `49933ea` (v4.4.0), `jdx/mise-action` `c37c932` (v2.4.4),
+`oven-sh/setup-bun` `0c5077e` (v2.2.0), `softprops/action-gh-release` `3bb1273`
+(v2.6.2). The version is named at the end of every line, and the policy is written
+down once per workflow.
+
+**The check set of the round is green**: typecheck ✅ · lint ✅ (0 errors, 49 warnings,
+6 infos — all of them pre-existing) · knip ✅ · unit ✅ **72 files / 1612 tests** (the
+round added 18: 4 for the trust of the CLI, 9 for the hard stop of a scope and 5 for
+the escalation that carries it) · e2e ✅ 49 passed / 21 skipped · build ✅. The log of
+the run is `build/diagnostics/round10-checks.log`.
+
+**The CI of the round is green on the head of the code** (`33494db`): the run
+[47539568168](https://github.com/gazon1/10x-chat/actions/runs/47539568168) — the job `ci` (72 files, 1612 unit
+tests, the CLI flows) and the job `agent-account` (the e2e under the account of the agent).
+
+The first run of the head of the docs ([47535103291](https://github.com/gazon1/10x-chat/actions/runs/47535103291))
+was **red** in the job `ci`, and the reason was the fix of P1-1 itself: the new trust check refuses a
+program whose path anybody may replace, and the fake `chatgpt-use` of the unit and of the e2e suite lived
+in `/tmp` — the runner of the CI has no `TMPDIR`. The check did its job; the **tests** were wrong: a
+program that impersonates the CLI has to live in a directory the account of the agent may not replace. The
+stubs now live in the trusted fixtures of the repository (`build/`), the home of the tests stays in `/tmp`
+(a home is a directory of data, not the path of a program), and the e2e installs its fake toolchain in a
+directory of its own with a `package.json` of its own, so a CommonJS stub stays CommonJS under the module
+root of the repository. The fix is `33494db`, and the set was run again without a `TMPDIR`
+(`build/diagnostics/round10-ci-fix.log`: unit 72 files / 1612 tests, e2e 49 passed / 21 skipped) — the
+local runs of the earlier rounds had only been green because the shell of the machine exported a `TMPDIR`.
+
+**Not covered:**
+
+- The **hard stop of a scope** does not exist upstream (P1-2): with the pinned
+  launcher the escaped descendant may outlive the timeout of the unit — the client
+  half is in place, the guarantee is **not met**, and the requirement stays open.
+- The **machine protocol of the launcher** is still human-readable (P2-1): the id of
+  the session travels on the stderr of the launch, the identity of the account by a
+  regex, the reasons of a refusal by the `FAIL` lines.
+- The **strong property** of the lifecycle is not exercised on **this** machine: the
+  launcher installed here has no `--kill`, so the local e2e measures the limit, and
+  the strong scenario runs in the CI job `agent-account` when the launcher offers
+  the verb.

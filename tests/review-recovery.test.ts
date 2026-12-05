@@ -8,6 +8,7 @@ import { recoveryRequestOf } from '../src/pipeline/recovery.js';
 import { persistRun, runReviewPipeline } from '../src/pipeline/review.js';
 import { resetSchemaPathCache, schemaHashOf, schemaPathFor } from '../src/pipeline/schemas.js';
 import type { ReviewContext, ReviewRun } from '../src/pipeline/types.js';
+import { fixtureDir, removeFixtureDirs } from './trusted-fixtures.js';
 
 /** The help of the CLI double: it advertises the flags the adapter needs. */
 function helpFor(subcommand: string, flags: string[]): string {
@@ -59,7 +60,8 @@ describe('the recovery of a review run', () => {
     process.env.TEN_X_CHAT_HOME = home;
   });
 
-  afterEach(() => {
+  afterEach(async () => {
+    await removeFixtureDirs();
     resetSharedRequestQueues();
     if (before === undefined) delete process.env.TEN_X_CHAT_HOME;
     else process.env.TEN_X_CHAT_HOME = before;
@@ -116,7 +118,7 @@ describe('the recovery of a review run', () => {
     };
     // The program of the CLI is opened and its identity is read, so the command
     // has to name a real file even when the fake runner answers the traffic.
-    const programDir = await mkdtemp(path.join(os.tmpdir(), 'ten-x-chat-recovery-cli-'));
+    const programDir = await fixtureDir('ten-x-chat-recovery-cli-');
     const program = path.join(programDir, 'chatgpt-use');
     await writeFile(program, '#!/bin/sh\necho "chatgpt-use 0.1.0"\n');
     const backend = createChatgptUseBackend({ runner, command: program });

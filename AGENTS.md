@@ -70,7 +70,129 @@ A provider is a **name** and a **backend**:
   `unknown_submission` / `rejected` — `backendFailureHint()` turns them into a message the
   user can act on; `printFailureHint()` prints it in every command
 - **The subprocess boundary**: `src/backend/process-runner.ts` is the only place that starts a
-  process — no shell, a bounded capture (8 MiB per stream, `truncated?`) and a redacted stderr
+  process — no shell, a bounded capture (8 MiB per stream, `truncated?`) and a redacted stderr.
+  A **cancellation is never lost**: the signal is read again after the listener is registered,
+  and a cancellation that came before the process had spawned waits for the pid — a run that
+  was cancelled does not leave its process running
+- **The account of the agent** (`src/backend/agent-account-runner.ts`, with the client of the
+  launcher in `src/backend/launcher-client.ts` and the policy of a project in
+  `src/backend/project-context.ts`): a program that an
+  agent controls runs under the **account of the agent**, never as the developer — the
+  CLIs of the providers (`chatgpt-use`, `notebooklm`) go through `defaultProcessRunner()`,
+  and the launcher `agent-account run -- <argv>` starts them. The rule is **fail closed**:
+  a launcher that is not there, that is not trusted or that does not run fails the run, it
+  is never a silent fallback to the host runner; `TEN_X_CHAT_AGENT_ACCOUNT=off` is the
+  explicit opt-out of a developer, and it is **loud** (a warning at the start of the CLI,
+  a warning at the first run, `unsupported` in the doctor). The launcher is resolved from
+  an **absolute path only** (`TEN_X_CHAT_AGENT_ACCOUNT_BIN` → `/usr/local/bin/agent-account`
+  → `/usr/bin/agent-account`), never from the `PATH` of the project, and it must pass a
+  trust check (root or the developer owns it, no group/other write, the whole chain of its
+  directories). The **fixed commands of the operator** — the setup of the token of a provider, the
+  version and the flags of a CLI, the status and the cancel of a request of ours — compose no
+  model: they run under the account of the agent through `maintenanceProcessRunner()`, **without
+  the policy of a project** and without a directory (the fail-closed mode refuses a run without
+  one). That mode is not reachable from the environment and is not the loud UID-only opt-out; the
+  programs of the model keep the fail-closed default and the directory of the request. The trusted
+  host-side programs — the git and the `gh` of the developer,
+  the probes of the doctor that touch the machine of the developer (`chrome-use` and the
+  connection to Chrome), the status of the login, the orchestration of the worktrees —
+  run through `hostProcessRunner` as the developer. The doctor and the login are
+  **split**: the version, the flags and the token of `chatgpt-use` and the login of
+  `notebooklm` are asked **under the account**, because that state lives in the home
+  of the account. The **lifecycle of a run has one owner**: the seam
+  (`src/backend/process-runner.ts`) escalates from SIGTERM to SIGKILL (each signal once) and
+  **awaits** the stop; a failed stop is reported as
+  `cleanupError` and a group that outlives the forced kill as `orphaned`; a program that ends
+  on its own and leaves a live group behind is reported as `leftBehind` — the group is
+  stopped on a normal exit too, and `keepGroup` is the named exception (the ChatGPT
+  backend keeps the group, because the CLI owns the session of the browser). The **scope
+  of the session** of the launcher owns the whole tree of the invocation: the id of the
+  session is published by the launcher itself (`agent-account: session: <id>`, before the
+  program of the agent starts — the first line of that shape is taken, a line that a
+  program writes later is never taken), and the stop of the scope
+  (`agent-account session <id> --stop`) is verified by the state AFTER it: `unknown` is
+  never a confirmed cleanup. The **two signals are two different stops**: the SIGTERM
+  is the graceful one (it stops the scope, which owns the whole tree of the run), and
+  the SIGKILL is the hard one — systemd stops a scope by waiting for the unit's own
+  timeout before the kernel kills what is left, so a program that ignores the SIGTERM
+  would keep the run pending for that whole timeout; the escalation therefore asks the
+  **launcher** to kill the scope — the verb `agent-account session <id> --kill`, of a
+  launcher that advertises it (the help of the verb is the contract, `hardStopIn()`: the
+  capability is measured, never declared): the launcher kills the tree of the run itself,
+  the descendants that left the group of the processes included. A launcher that does not
+  advertise the verb has only the **group** of the invocation to kill, through the account
+  (`agent-account run -- /bin/kill -<SIG> -<pgid>`) — and **only the group**: a
+  descendant that left it is in the scope of the session, and a signal to the group does
+  not reach it. The hard stop of a scope is the business of the launcher (agent-isolation),
+  never a claim of this adapter — and until the launcher offers it (the verb we ask for is
+  `agent-account session <id> --kill`), an escaped descendant that ignores the SIGTERM may
+  outlive the timeout of the run: an **accepted security limitation**, reported
+  (`cleanupError`, `orphaned`) and written down as an upstream request
+  (`docs/external-clis.md`, "What the launcher owes us"). The grace period between the two signals is armed
+  **before** the first stop is awaited: a stop that takes long must not delay the signal
+  that follows it. Whether the launcher answers the session API is **measured**
+  (`sessionApi`), never assumed, and the **lifecycle of a run is its own axis**:
+  `session` (the default) binds the run to the scope of the session, and a launcher
+  **without** the session API **refuses** the run of an agent-controlled program — the
+  group of the processes is not a substitute for the scope, because a descendant that
+  left the group outlives the stop of it. `TEN_X_CHAT_AGENT_ACCOUNT_LIFECYCLE=group` is
+  the explicit mode of a developer whose launcher predates the API: it is loud, it is
+  **not** the UID-only mode (the isolation says what the agent may reach, the lifecycle
+  says what the stop of a run reaches), and every run says which lifecycle it had
+  (`lifecycleLevel: 'group' | 'session'`). A launcher that has the API but publishes no
+  session id on a run that **succeeded** is a **protocol violation**: the run is not a
+  success and it never falls back to the group. A run that **failed** keeps its failure —
+  a program that could not be started never reaches the scope, and the launcher
+  publishes no id for it. A cleanup that could not be confirmed — a scope that is still
+  `running` or `unknown` — is reported as `cleanupError` **and** `orphaned`. The **state of
+  a scope is an answer only when the answer ended**: the verb has to exit normally, with
+  the code 0, and to print exactly `running` or `stopped` — a launcher that hung, that was
+  cancelled, that left a process behind, whose answer was cut off or that failed reports
+  `unknown`, and `unknown` is never `stopped`. The exit code of the `--stop` is a
+  **verdict**, not an answer: the state asked after the stop is the evidence. The **scope is
+  the evidence of the cleanup**: a scope that is `stopped` holds no tree of the run, so the
+  cleanup is confirmed whatever the intermediate kill of the group answered — the group
+  holds the launcher of the run itself, a process of the **developer**, which the account
+  may not signal, so the kill of the group answers with a failure even when it took the
+  whole tree down. **Nothing of
+  the stop is taken from the output of a program under the account** — a controlled program
+  cannot forge the stop, and it does not depend on the directory of the invocation. The
+  capabilities of the launcher are **measured** (`probeAgentAccount()`), never declared: the
+  doctor names the path, the trust verdict and the level of the isolation, and never reports
+  `ok` for a guarantee it could not verify — a check that did not end normally (a timeout, a
+  cancellation, a cut answer) is **not** a check that passed. The **two levels** of the
+  isolation are told apart everywhere: the **account of the agent** (a separate uid) and the
+  **policy of the project** (the manifest of the project, applied by the launcher). The
+  capability of `--project` is confirmed by a **real run** of the launcher, never by its
+  help text; a manifest that is there and cannot be applied is `unavailable`, not "no
+  project". The policy of the project is **required by default** — a run whose project policy
+  is not in force is refused — and `TEN_X_CHAT_AGENT_ACCOUNT_ISOLATION=uid-only` is the
+  explicit UID-only mode: it warns loudly and the result of the run says
+  `isolationLevel: 'uid-only'`. It is a **real opt-out**: the policy of a project is not
+  looked for and not passed — the launcher is never asked about one, and the run carries
+  no `--project`. The chat path carries the project: the request of the
+  backend names the directory of the run. A
+  separate UID is **not** a project boundary — the project isolation is the launcher’s.
+  The descriptor of the program does **not** survive the handover, so the program runs by
+  its path under the account and the guarantee of the file is the one of the shared
+  toolchain — the hash of the file around the run stays a diagnostic. The CLI of the
+  backend is resolved in the **shared toolchain** (`/usr/local/bin`, `/usr/bin`,
+  `/bin`), never in the `PATH` of the developer, and the doctor checks that
+  **nobody may replace it** (`chatgpt-use:toolchain`) with the same rule as the
+  launcher. The **login** applies the same check before it runs `chatgpt-use init`
+  under the account of the agent — one shared mechanism
+  (`resolveTrustedToolchainProgram()`), so the login and the doctor never disagree
+  about the file they run, and there is no second, weaker check for the login.
+  The **backend itself** applies the trust check to the CLI in its own launch path
+  (`openProgram()`), before the file is opened and before the version and the help of the
+  CLI are probed: the program has to be an **absolute path**, and the file and every
+  directory of its path have to be ones the account of the agent may not replace. A
+  program that fails the check is **never started** (`unavailable`, `not_submitted`), and
+  not a single call of the CLI is made — the backend fails closed on its own, and the
+  doctor is not its guarantee. A hash proves that a file did not change between two
+  checks, never that it was **trusted**. Linux only. See
+  `docs/agent-account-runner.md` and
+  `docs/chatgpt-use-backend.md`
 - **Secrets**: credentials live in the secrets store — the system keyring (the Secret Service of the
   desktop session) or, as a fallback, `~/.10x-chat/secrets.json` (`0600` on Unix), a map of names
   to values. The names are free (`proxy.username` of a previous version is still decoded, so an old

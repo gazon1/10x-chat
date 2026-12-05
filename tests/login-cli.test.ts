@@ -1,3 +1,5 @@
+import { chmod, mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import path from 'node:path';
 import { describe, expect, it, vi } from 'vitest';
 import type { ProcessRunner } from '../src/backend/process-runner.js';
 import { createLoginCommand } from '../src/cli/login.js';
@@ -79,6 +81,17 @@ function fakeRunner(options: FakeOptions = {}): ProcessRunner {
       throw new Error(`unexpected call: ${command} ${args.join(' ')}`);
     },
   };
+}
+
+/**
+ * A directory of the shared toolchain that the trust check accepts.
+ *
+ * It lives in the repository, not in `/tmp`: the trust check refuses a
+ * directory that anybody may write, and `/tmp` is such a directory.
+ */
+async function toolchainDir(): Promise<string> {
+  await mkdir(path.join(process.cwd(), 'build'), { recursive: true });
+  return mkdtemp(path.join(process.cwd(), 'build', 'login-toolchain-'));
 }
 
 /** Run the login status and return what it printed. */
@@ -281,5 +294,89 @@ describe('the status of the login', () => {
 
     expect(output).toContain('no Chrome profile is signed in');
     expect(output).not.toContain('could not be established');
+  });
+});
+describe('the setup of the token', () => {
+  it('runs the CLI of the toolchain under the account of the agent', async () => {
+    // The token belongs to the home of the account of the agent: the CLI
+    // that writes it runs as the agent, and the browser of the developer
+    // stays on the host.
+    //
+    // The toolchain lives in the repository, not in `/tmp`: the trust check
+    // refuses a directory that anybody may write, and `/tmp` is such a
+    // directory.
+    const toolchain = await toolchainDir();
+    const program = path.join(toolchain, 'chatgpt-use');
+    await writeFile(program, '#!/bin/sh\nexit 0\n');
+    const host: string[] = [];
+    const agent: string[] = [];
+    const runner = (calls: string[]): ProcessRunner => ({
+      run: async (command, args) => {
+        calls.push(`${command} ${args.join(' ')}`);
+        return { code: 0, stdout: '', stderr: '', timedOut: false };
+      },
+    });
+    const log = vi.spyOn(console, 'log').mockImplementation(() => undefined);
+
+    try {
+      await createLoginCommand({
+        runner: runner(host),
+        agentRunner: runner(agent),
+        toolchainDirs: [toolchain],
+      }).parseAsync(['node', '10x-chat']);
+    } finally {
+      log.mockRestore();
+      await rm(toolchain, { recursive: true, force: true });
+    }
+
+    expect(agent).toEqual([`${program} init`]);
+    expect(host).toEqual([]);
+  });
+
+  it('refuses a CLI that anybody else may replace', async () => {
+    // The CLI runs under the account of the agent: a third party. A file
+    // that another user may replace is not a boundary, and the login must
+    // not run it — the same rule the doctor applies to the same file.
+    const toolchain = await toolchainDir();
+    await chmod(toolchain, 0o777);
+    const program = path.join(toolchain, 'chatgpt-use');
+    await writeFile(program, '#!/bin/sh\nexit 0\n');
+    const agent: string[] = [];
+    const runner: ProcessRunner = {
+      run: async (command, args) => {
+        agent.push(`${command} ${args.join(' ')}`);
+        return { code: 0, stdout: '', stderr: '', timedOut: false };
+      },
+    };
+    const lines: string[] = [];
+    const log = vi.spyOn(console, 'log').mockImplementation(() => undefined);
+    const error = vi.spyOn(console, 'error').mockImplementation((...args: unknown[]) => {
+      lines.push(args.map((arg) => String(arg)).join(' '));
+    });
+    let exitCode: number | undefined;
+    const exit = vi.spyOn(process, 'exit').mockImplementation(((code?: number) => {
+      exitCode = code ?? 0;
+      throw new Error('the login refused to go on');
+    }) as never);
+
+    try {
+      await createLoginCommand({
+        agentRunner: runner,
+        toolchainDirs: [toolchain],
+      }).parseAsync(['node', '10x-chat']);
+    } catch {
+      // The login refused to go on: that is what this test looks for.
+    } finally {
+      log.mockRestore();
+      error.mockRestore();
+      exit.mockRestore();
+      await rm(toolchain, { recursive: true, force: true });
+    }
+
+    expect(exitCode).toBe(1);
+    expect(lines.join(' ')).toMatch(/may be replaced/);
+    // The CLI is never started: a program that anybody may replace is not
+    // run under the account of the agent.
+    expect(agent).toEqual([]);
   });
 });

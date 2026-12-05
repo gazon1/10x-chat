@@ -1,0 +1,752 @@
+import path from 'node:path';
+import {
+  AGENT_ACCOUNT_BIN_ENV,
+  checkEnded,
+  diagnoseWorktree,
+  groupAlive,
+  hardStopIn,
+  KILL_SIGNAL,
+  killSession,
+  PROBE_TIMEOUT_MS,
+  resolveLauncher,
+  STOP_TIMEOUT_MS,
+  sessionIdIn,
+  stateOfSession,
+  stopSession,
+  waitForStoppedSession,
+} from './launcher-client.js';
+import {
+  nodeProcessRunner,
+  type ProcessLifecycle,
+  type ProcessRunner,
+  type SessionState,
+} from './process-runner.js';
+import { type ProjectIsolation, projectIsolationOf } from './project-context.js';
+
+/**
+ * The environment variable that turns the agent account off.
+ *
+ * It is the explicit opt-out of a developer who runs the CLI outside of
+ * the isolation. There is no silent fallback: a launcher that is missing is a
+ * failure of the run, not a run of the program as the developer.
+ *
+ * It is inherited by the children of the shell that exports it — never set
+ * it in a service environment.
+ */
+export const AGENT_ACCOUNT_ENV = 'TEN_X_CHAT_AGENT_ACCOUNT';
+
+/** The value of the variable that turns the agent account off. */
+const OFF = 'off';
+
+/**
+ * The environment variable that names the isolation a run must have.
+ *
+ * `project` (the default) is the fail-closed mode: the run needs the
+ * manifest of its project, the policy of that manifest in force and a
+ * worktree the launcher approves. `uid-only` is the explicit mode
+ * without the policy of a project: the account holds, the agent is not
+ * limited to the tree of a project, and every run says so out loud.
+ */
+export const AGENT_ACCOUNT_ISOLATION_ENV = 'TEN_X_CHAT_AGENT_ACCOUNT_ISOLATION';
+
+/**
+ * The environment variable that names the lifecycle a run must have.
+ *
+ * `session` (the default) binds the run to the scope of the session of the
+ * launcher: the stop of the run reaches the whole tree of it, and a
+ * descendant that left the group of the processes is in that scope.
+ * `group` is the explicit mode of a developer whose launcher predates the
+ * session API: the stop of the run reaches the group of the processes
+ * only. It is loud, and every run says which lifecycle it had.
+ */
+export const AGENT_ACCOUNT_LIFECYCLE_ENV = 'TEN_X_CHAT_AGENT_ACCOUNT_LIFECYCLE';
+
+/**
+ * The isolation a run must have.
+ *
+ * - `project` — a program that an agent controls: the policy of the project
+ *   of the run is in force, and the run needs the directory of that project.
+ * - `uid-only` — the explicit opt-out of a developer: the account holds and
+ *   nothing else does. It is loud.
+ * - `maintenance` — a fixed command that no model composes: the login of a
+ *   provider, the version of a CLI, the help of a flag, the cancel of a
+ *   request of ours. It runs under the account of the agent, but without the
+ *   policy of a project: it needs no directory and no approved worktree.
+ */
+export type AgentAccountIsolation = 'project' | 'uid-only' | 'maintenance';
+
+/**
+ * The lifecycle a run must have.
+ *
+ * - `session` — the run is bound to the scope of the session of the
+ *   launcher. The scope holds the whole tree of the run, so the stop of
+ *   the run reaches a descendant that left the group of the processes.
+ * - `group` — the stop of the run reaches the group of the processes
+ *   only. It is the explicit mode of a developer whose launcher has no
+ *   session API, it is loud, and it is NOT the same thing as `uid-only`:
+ *   the isolation says what the agent may reach, the lifecycle says what
+ *   the stop of a run reaches.
+ */
+export type AgentAccountLifecycle = 'session' | 'group';
+
+/**
+ * What the launcher of the session can do — measured, never declared.
+ *
+ * - `api` — the launcher answers the verb of the session: the scope of a
+ *   run can be asked about and stopped.
+ * - `hardStop` — the launcher offers the HARD stop of a scope: the whole
+ *   tree of the run goes with it, the descendants that left the group of
+ *   the processes included. The graceful stop of a scope waits for the
+ *   unit's own timeout, so a program that ignores the SIGTERM keeps the
+ *   scope alive for that whole timeout.
+ */
+export interface SessionCapability {
+  /** The launcher answers the verb of the session. */
+  api: boolean;
+  /** The launcher offers the hard stop of a scope. */
+  hardStop: boolean;
+}
+
+/** The options of the runner of the agent account. */
+export interface AgentAccountRunnerOptions {
+  /**
+   * The absolute path of the launcher of the account.
+   *
+   * A name is refused: the launcher is the boundary, and the boundary is
+   * not looked up in the PATH of the project.
+   */
+  command?: string;
+  /**
+   * The runner that starts the launcher — the native one by default.
+   *
+   * The launcher is the boundary itself and runs as the developer: it is
+   * trusted host-side. The program it starts runs as the agent.
+   */
+  hostRunner?: ProcessRunner;
+  /**
+   * The isolation the run must have.
+   *
+   * `project` (the default) is fail-closed: the run needs a directory,
+   * the manifest of that project, the policy of the manifest in force and a
+   * worktree the launcher approves. A run that cannot have one of them is
+   * refused — a program of an agent that runs without the policy of its
+   * project runs everywhere the account may reach.
+   *
+   * `uid-only` is the explicit mode without the policy of a project: the
+   * account holds, the agent is not limited to the tree of a project, and
+   * every run says so out loud.
+   *
+   * `maintenance` is the mode of a fixed command that no model composes —
+   * the login of a provider, the version of a CLI, the help of a flag, the
+   * cancel of a request of ours. It runs under the account of the agent, but
+   * without the policy of a project: it needs no directory and no worktree
+   * that the launcher approves, and it is not an opt-out of the boundary —
+   * it is a boundary of its own, documented in docs/agent-account-runner.md.
+   */
+  isolation?: AgentAccountIsolation;
+  /**
+   * The lifecycle the run must have.
+   *
+   * `session` (the default) binds the run to the scope of the session of
+   * the launcher. A launcher that has no session API cannot bind a run to
+   * a scope, and the run is REFUSED: the group of the processes is not a
+   * substitute for the scope, because a descendant that left the group
+   * outlives the stop of the group.
+   *
+   * `group` is the explicit mode of a developer whose launcher predates
+   * the session API. It is loud, it is a mode of its own, and every run
+   * says which lifecycle it had.
+   */
+  lifecycle?: AgentAccountLifecycle;
+}
+
+/**
+ * The runner of the agent-controlled processes.
+ *
+ * Every program runs under the account of the agent:
+ *
+ * - the launcher is named by an absolute path and is checked before it is
+ *   run — a launcher of the PATH of a project may be a program of a
+ *   repository, and the boundary may not be that;
+ * - the lifecycle of the run belongs to the launcher: the stop of the
+ *   invocation goes through the account, because the developer may not
+ *   signal the processes of the account;
+ * - a launcher that is not there is a failure — the program is never
+ *   started as the developer.
+ *
+ * Nothing of the stop is taken from the output of the program that runs
+ * under the account: a program that an agent controls may write anything to
+ * its stderr, and a command that 10x-chat would run on the word of such a
+ * program is a command of that program.
+ *
+ * The descriptor of a program does not survive the handover to the account,
+ * so a program is started by its path there: the guarantee of the file that
+ * answers is the one of the shared toolchain, and the caller checks the
+ * contents of the file around the run.
+ */
+export function createAgentAccountRunner(options: AgentAccountRunnerOptions = {}): ProcessRunner {
+  const host = options.hostRunner ?? nodeProcessRunner;
+  /** The launcher that was resolved and checked — the program that opens the account. */
+  let launcher: string | undefined;
+  /** The isolation every run of this runner must have. */
+  const isolation = options.isolation ?? 'project';
+  /** Whether the runs of this runner are the fixed commands of the operator. */
+  const maintenance = isolation === 'maintenance';
+  /** The lifecycle every run of this runner must have. */
+  const lifecycle = options.lifecycle ?? lifecycleFromEnv();
+  /** The warnings that were already printed. */
+  const warned = new Set<string>();
+
+  /**
+   * The launcher of the account, resolved and checked once.
+   *
+   * A launcher that is not there — or that may not be run — is a failure of
+   * the run: the process is not started at all, so nothing runs as the
+   * developer by accident.
+   */
+  const resolveLauncherPath = async (): Promise<string> => {
+    if (launcher !== undefined) return launcher;
+    const trust = await resolveLauncher(options.command);
+    if (!trust.trusted) {
+      throw new Error(
+        `The launcher of the agent account is not usable — ${trust.problems.join('; ')}. ` +
+          `Install it (or point ${AGENT_ACCOUNT_BIN_ENV} at it), or set ${AGENT_ACCOUNT_ENV}=${OFF} to run the agent-controlled programs as the developer.`,
+      );
+    }
+    launcher = trust.path;
+    return launcher;
+  };
+
+  /**
+   * Whether the launcher answers the session API.
+   *
+   * The session API is the lifecycle of the scope that owns a run: the
+   * scope holds the whole tree of the invocation, and the group of the
+   * processes does not hold a descendant that left it. A launcher
+   * without the verb has no scope to stop, and the group is the only
+   * handle there is — the limit is measured, never hidden.
+   *
+   * The answer is a property of the PROGRAM, so it is asked once per
+   * launcher and not once per run.
+   */
+  let sessions: Promise<SessionCapability> | undefined;
+  const sessionCapabilityOf = (program: string): Promise<SessionCapability> => {
+    sessions ??= (async (): Promise<SessionCapability> => {
+      try {
+        const help = await host.run(program, ['session', '--help'], {
+          timeoutMs: PROBE_TIMEOUT_MS,
+        });
+        if (!checkEnded(help) || help.code !== 0) return { api: false, hardStop: false };
+        // The help of the verb is the contract the launcher offers: the
+        // hard stop of a scope is a flag of it, and a launcher that does
+        // not advertise it has none.
+        return { api: true, hardStop: hardStopIn(`${help.stdout}\n${help.stderr}`) };
+      } catch {
+        return { api: false, hardStop: false };
+      }
+    })();
+    return sessions;
+  };
+
+  /**
+   * The state of the project isolation of a run — measured for every run.
+   *
+   * The state is not cached: a manifest that appears, disappears or is
+   * replaced while the runner lives must not decide the next run, and a
+   * security decision of an earlier run is not a decision about this one.
+   */
+  const projectOf = async (program: string, cwd: string | undefined): Promise<ProjectIsolation> => {
+    if (cwd === undefined) return { state: 'none', reason: 'the run has no directory' };
+    return projectIsolationOf(program, cwd, host);
+  };
+
+  /**
+   * Say it out loud: the run is under the account alone.
+   *
+   * The policy of the project is not in force, and the agent is not limited
+   * to the tree of the project. A run that says nothing about it would
+   * promise a boundary that is not there.
+   */
+  const warnAboutProject = (project: ProjectIsolation): void => {
+    const key = project.project ?? 'the run';
+    if (warned.has(key)) return;
+    warned.add(key);
+    console.error(
+      `WARNING: the run is UID-only — ${project.reason} The agent is not limited to the tree of the project.`,
+    );
+  };
+
+  /**
+   * Say it out loud: the stop of the run reaches the group of the processes.
+   *
+   * The group of the processes does not hold a descendant that left it, so
+   * the stop of the run does not reach the whole tree of it. A run that
+   * says nothing about it would promise a cleanup that is not there.
+   */
+  const warnAboutLifecycle = (reason: string): void => {
+    if (warned.has('lifecycle')) return;
+    warned.add('lifecycle');
+    console.error(
+      'WARNING: the stop of a run reaches the group of the processes only — ' +
+        'a descendant that left the group outlives it. ' +
+        reason,
+    );
+  };
+
+  return {
+    // The descriptor of the program does not survive the handover: the
+    // program is started by its path under the account.
+    descriptorExecution: false,
+    run(command, args, runOptions = {}) {
+      return (async () => {
+        const program = await resolveLauncherPath();
+        // The lifecycle of the run: the scope of the session of the
+        // launcher, or the group of the processes. The two are different
+        // guarantees, and the run says which one it had.
+        const capability =
+          lifecycle === 'session'
+            ? await sessionCapabilityOf(program)
+            : { api: false, hardStop: false };
+        const sessionApi = capability.api;
+        const scope = sessionApi;
+        // The hard stop of a scope is the business of the launcher: it
+        // kills the tree of the run itself, and 10x-chat never names a
+        // unit of systemd of its own. A launcher that does not offer it
+        // has only the graceful stop — and a descendant that ignores the
+        // SIGTERM outlives it. The limit is measured, never hidden.
+        const hardStop = capability.hardStop;
+        if (!scope) {
+          if (lifecycle === 'group') {
+            // The explicit mode of a developer whose launcher has no session
+            // API. It is loud, and it is a mode of its own.
+            warnAboutLifecycle(
+              `The lifecycle of the run is set to 'group' by ${AGENT_ACCOUNT_LIFECYCLE_ENV}.`,
+            );
+          } else if (maintenance) {
+            // A fixed command of the operator is not agent-controlled: it
+            // takes no argument of a model, and it needs no scope of its
+            // own to be stopped. It says out loud that its stop reaches the
+            // group of the processes.
+            warnAboutLifecycle('The launcher of the agent account has no session API.');
+          } else {
+            // The fail-closed mode: a run of an agent-controlled program
+            // whose lifecycle cannot be bound to a scope is refused. The
+            // group of the processes is NOT a substitute for the scope — a
+            // descendant that left the group outlives the stop of it, and a
+            // run that hid that behind a silent fallback would promise a
+            // cleanup it does not have.
+            throw new Error(
+              'The launcher of the agent account has no session API — the lifecycle of a run cannot be bound to a scope of the launcher. ' +
+                'The run is refused: the group of the processes does not hold a descendant that left it, so the stop of the run would not reach the whole tree of it. ' +
+                `Install a launcher of the agent isolation that has the session API, or set ${AGENT_ACCOUNT_LIFECYCLE_ENV}=group to run with the group of the processes only — it says so out loud, and every run says which lifecycle it had.`,
+            );
+          }
+        }
+        // A maintenance command belongs to no project: it has no directory
+        // and no worktree, and the launcher is told nothing about one.
+        //
+        // The UID-only mode is an opt-OUT of the policy of a project: it
+        // does not look for one and it does not pass one. A run that was
+        // told "uid-only" and that runs with the policy of a project is a
+        // run whose configuration says something else than what it does.
+        const project = maintenance
+          ? {
+              state: 'none' as const,
+              reason: 'a maintenance command runs without the policy of a project',
+            }
+          : isolation === 'uid-only'
+            ? {
+                state: 'none' as const,
+                reason: 'the run is UID-only by the explicit choice of the operator',
+              }
+            : await projectOf(program, runOptions.cwd);
+        // The session of the run: the launcher mints it and publishes it
+        // from inside the scope it created. The stop of the invocation
+        // uses it — the scope holds the whole tree of the run, the group of
+        // the processes does not.
+        let sessionId: string | undefined;
+        let sessionState: SessionState | undefined;
+        // Whether a stop of the scope was already asked for: a second one
+        // waits for the whole timeout of the unit again, and a cleanup that
+        // did not work does not work twice.
+        let stopAsked = false;
+        const sessionIdOf = (): string | undefined => sessionId;
+        // The lines of the stderr that are not a whole line yet: the id
+        // of the session is published on a line of its own, and a chunk
+        // of a stream may cut it in half.
+        let pending = '';
+        const observer = (chunk: string): void => {
+          if (sessionId !== undefined) return;
+          pending += chunk;
+          const lines = pending.split('\n');
+          pending = lines.pop() ?? '';
+          for (const line of lines) {
+            const id = sessionIdIn(line);
+            if (id !== undefined) {
+              sessionId = id;
+              return;
+            }
+          }
+        };
+        if (isolation === 'project') {
+          // The fail-closed mode: the run needs the policy of its project,
+          // and every part of it is checked before the program is started.
+          if (runOptions.cwd === undefined) {
+            throw new Error(
+              'The run has no directory — the policy of a project cannot be in force. ' +
+                'The run is refused: a program of an agent runs under the policy of its project.',
+            );
+          }
+          if (project.state !== 'active') {
+            throw new Error(
+              `The policy of the project is not in force — ${project.reason}. ` +
+                `The run is refused: a program of an agent does not run without the policy of its project.`,
+            );
+          }
+          // The worktree of the run has to be one the launcher approves: an
+          // agent that cannot reach the tree of the project cannot work in
+          // it, and a tree the launcher does not approve is a tree nobody
+          // prepared for the account.
+          const verdict = await diagnoseWorktree(runOptions.cwd, {
+            ...(options.command ? { command: options.command } : {}),
+            runner: host,
+          });
+          if (!verdict.approved) {
+            throw new Error(
+              `The worktree ${runOptions.cwd} is not approved — ${verdict.failures.join('; ')}. ` +
+                `The run is refused: the operator approves the worktree with 'agent-account apply ${runOptions.cwd}'.`,
+            );
+          }
+        } else if (isolation === 'uid-only') {
+          // The explicit mode without the policy of a project: the account
+          // holds, and the run says out loud that nothing else does. The
+          // policy of a project is NOT looked for and NOT passed — the
+          // choice of the operator is the choice of the run. The
+          // maintenance mode is not that: it is the documented mode of the
+          // fixed commands, and it is not a warning.
+          warnAboutProject(project);
+        }
+        // The project of the run, when there is one: the launch of the
+        // program and the launch that stops it are the same kind of
+        // launch, and a stop that goes outside the policy of the project
+        // is a launch outside it.
+        const projectArgs: string[] =
+          project.state === 'active' && project.project !== undefined
+            ? ['--project', project.project]
+            : [];
+        const launchArgs = ['run', ...projectArgs];
+        // The argv of the agent program is handed over as it is: the
+        // launcher runs it without a shell, so a prompt or a path is never
+        // interpolated into a command line.
+        launchArgs.push('--', command, ...args);
+
+        // The signals that were sent to the invocation: a signal is sent
+        // once, and a different signal is a different transition of the
+        // lifecycle — the SIGKILL that follows the SIGTERM is a stop of its
+        // own, not a repetition of the first one.
+        const sent = new Set<string>();
+        const lifecycleHook: ProcessLifecycle = {
+          stop: async (invocation): Promise<void> => {
+            const name = KILL_SIGNAL[invocation.signal];
+            if (name === undefined) {
+              throw new Error(`the signal ${invocation.signal} is not one the account can send.`);
+            }
+            if (sent.has(name)) return;
+            sent.add(name);
+            if (scope) {
+              // The scope of the session owns the whole tree of the
+              // invocation: the stop goes through it, and the state AFTER
+              // the stop is the evidence — `unknown` is never a cleanup.
+              const id = sessionIdOf();
+              if (id === undefined) {
+                // The protocol of the launcher is broken: it has the verb
+                // of the session, but it published no id. The lifecycle of
+                // the run cannot be bound to a scope, and the group of the
+                // processes is not a substitute for one — the stop of the
+                // group does not reach a descendant that left it.
+                throw new Error(
+                  'the launcher published no session id — the lifecycle of the run cannot be bound to a scope of the launcher, and the group of the processes is not a substitute for it',
+                );
+              }
+              if (name === 'TERM') {
+                // The SIGTERM is the graceful stop of the scope. The stop of
+                // a scope waits for the unit's own timeout before the
+                // kernel kills what is left, so a program that ignores the
+                // SIGTERM keeps the scope alive for that whole timeout —
+                // and the hard stop of a scope is the business of the
+                // launcher, not of this adapter.
+                const state = await stopSession(host, program, id);
+                sessionState = state;
+                stopAsked = true;
+                if (state === 'stopped') return;
+                if (hardStop) {
+                  // The launcher offers the hard stop of a scope: the
+                  // escalation (the SIGKILL) asks for it, and the whole
+                  // tree of the run goes with the scope — the descendants
+                  // that left the group of the processes included. The
+                  // graceful stop that did not finish is not a failed
+                  // cleanup here: the scope is still there, and the
+                  // launcher is asked to end it.
+                  return;
+                }
+                throw new Error(
+                  `the session ${id} is ${state} — the cleanup of the invocation is not confirmed`,
+                );
+              }
+              // The SIGKILL is the hard stop of the scope: the launcher
+              // kills the tree of the run itself — the descendants that
+              // left the group of the processes included. 10x-chat asks
+              // for it and never names a unit of systemd of its own.
+              if (hardStop) {
+                const killed = await killSession(host, program, id);
+                sessionState = killed;
+                if (killed === 'stopped') return;
+                throw new Error(
+                  `the session ${id} is ${killed} — the cleanup of the invocation is not confirmed`,
+                );
+              }
+              // The escalation is the group of the invocation, and it is
+              // only that: a descendant that left the group is in the
+              // scope, and the scope is not killed by a signal to the
+              // group. The scope is the launcher's business.
+            }
+            // The stop of the invocation goes through the account: the
+            // developer may not signal the processes of the account. The
+            // argv is built here — the program under the account never names
+            // a command that 10x-chat runs.
+            //
+            // The stop does not depend on the directory of the invocation:
+            // the tree may be gone by the time the cleanup runs, and a
+            // cleanup that needs it fails exactly when it is needed.
+            const killed = await host.run(
+              program,
+              ['run', ...projectArgs, '--', '/bin/kill', `-${name}`, `-${invocation.pgid}`],
+              {
+                timeoutMs: STOP_TIMEOUT_MS,
+                cwd: path.dirname(program),
+              },
+            );
+            if (killed.code === 0) return;
+            // A group that is gone is not a failure of the cleanup: the stop
+            // of a group that is not there any more is a stop that is done.
+            if (!groupAlive(invocation.pgid)) return;
+            // The answer of the launcher is in the message: a kill that
+            // failed has a reason, and the reason is the only thing that
+            // tells a failed cleanup from a refused one.
+            const said = killed.stderr.trim().split('\n')[0] ?? '';
+            throw new Error(
+              `the group of the invocation did not take the signal ${name} (the launcher answered ${killed.code}${said ? `: ${said}` : ''})`,
+            );
+          },
+        };
+        const result = await host.run(program, launchArgs, {
+          ...(runOptions.timeoutMs !== undefined ? { timeoutMs: runOptions.timeoutMs } : {}),
+          ...(runOptions.input !== undefined ? { input: runOptions.input } : {}),
+          ...(runOptions.signal ? { signal: runOptions.signal } : {}),
+          // A maintenance command runs in the directory of the program: it is
+          // a command of the toolchain, not of the tree of the developer.
+          ...(runOptions.cwd
+            ? { cwd: runOptions.cwd }
+            : maintenance
+              ? { cwd: path.dirname(program) }
+              : {}),
+          ...(runOptions.keepGroup ? { keepGroup: true } : {}),
+          ...(scope ? { stderrObserver: observer } : {}),
+          lifecycle: lifecycleHook,
+        });
+        // The scope of the session owns the whole tree of the run, and the
+        // group of the processes of the launcher does not: a run that
+        // ended on its own leaves its scope behind — a descendant that
+        // left the group of the processes is still in it — so the scope
+        // is stopped here, and the state after the stop is the evidence.
+        // A run that asked to keep its group keeps its scope: the CLI of
+        // the backend owns the session of the browser.
+        let cleanup: string | undefined;
+        const id = sessionIdOf();
+        if (scope && !runOptions.keepGroup) {
+          if (id === undefined) {
+            // The launcher has the verb of the session but published no id:
+            // the protocol of the launcher is broken, and the lifecycle of
+            // the run was never bound to a scope. The cleanup is not
+            // confirmed — and it is not confirmed to the group of the
+            // processes either.
+            sessionState = 'unknown';
+            cleanup =
+              'the launcher published no session id — the launch never reached a scope of the launcher, so the cleanup of the invocation is not confirmed';
+          } else {
+            // A scope that was stopped is deactivating for a moment: it
+            // is waited for, because a scope that is reported as running
+            // right after the stop is a scope that has not finished
+            // stopping — not one that never stops.
+            const state = stopAsked
+              ? await waitForStoppedSession(host, program, id)
+              : await stateOfSession(host, program, id);
+            sessionState = state;
+            if (state !== 'stopped' && !stopAsked) {
+              const stopped = await stopSession(host, program, id);
+              sessionState = stopped;
+              if (stopped !== 'stopped') {
+                cleanup = `the session ${id} is ${stopped} — the cleanup of the invocation is not confirmed`;
+              }
+            } else if (state !== 'stopped') {
+              cleanup = `the session ${id} is ${state} — the cleanup of the invocation is not confirmed`;
+            }
+            // The hard stop of a scope: the launcher kills the tree of the
+            // run itself, so a descendant that left the group of the
+            // processes and ignores the SIGTERM goes with it. The state
+            // AFTER the kill is the evidence — an unknown state is never a
+            // cleanup, and a scope that is still there confirms nothing.
+            if (sessionState !== 'stopped' && hardStop) {
+              const killed = await killSession(host, program, id);
+              sessionState = killed;
+              cleanup =
+                killed === 'stopped'
+                  ? undefined
+                  : `the session ${id} is ${killed} — the cleanup of the invocation is not confirmed`;
+            }
+          }
+        }
+        // The protocol of the launcher is broken: it has the verb of the
+        // session, but it published no id on a run that otherwise
+        // succeeded. The lifecycle of the run was never bound to a scope,
+        // and the group of the processes is NOT a substitute for one — so
+        // the run is not a success.
+        //
+        // A run that FAILED is another case, and the launcher is right
+        // about it: a program that could not be started never reaches the
+        // scope, and no id is published for it ("a launch that never
+        // reached the scope leaves it none"). Such a run keeps its
+        // failure — the group is never used as a fallback — and the
+        // cleanup is reported as not confirmed.
+        const succeeded = result.code === 0 && !result.timedOut && result.cancelled !== true;
+        if (scope && id === undefined && succeeded && result.cleanupError === undefined) {
+          throw new Error(
+            'The launcher of the agent account published no session id — the protocol of the launcher is broken, ' +
+              'and the lifecycle of the run could not be bound to a scope of the launcher. ' +
+              'The group of the processes is not a substitute for that scope: a descendant that left the group outlives the stop of it.',
+          );
+        }
+        // The SCOPE is the evidence of the cleanup. A scope that is stopped
+        // holds no tree of the run, so the cleanup is confirmed — whatever
+        // the intermediate stops of the group said: a group holds the
+        // launcher of the run itself, a process of the DEVELOPER, which
+        // the account may not signal, so the kill of the group answers
+        // with a failure even when it took the whole tree down. A scope
+        // that is still there — or that could not be asked — confirms
+        // nothing.
+        const confirmed = scope && sessionState === 'stopped';
+        const cleanupError = confirmed ? undefined : (result.cleanupError ?? cleanup);
+        // A cleanup that could not be confirmed leaves the tree of the run
+        // unconfirmed: the caller is told that a process of it may still
+        // be there.
+        const orphaned = !confirmed && (cleanup !== undefined || result.orphaned === true);
+        const { cleanupError: _groupError, orphaned: _groupOrphaned, ...rest } = result;
+        return {
+          ...rest,
+          // The level of the isolation the run really had — never a promise
+          // that the policy of the project is in force when it is not.
+          isolationLevel: project.state === 'active' ? ('project' as const) : ('uid-only' as const),
+          // The lifecycle the run really had: the scope of the session of
+          // the launcher, or the group of the processes. A run that reached
+          // only the group says so — the group is not the scope.
+          lifecycleLevel: scope ? ('session' as const) : ('group' as const),
+          // The session that owned the run and the state it was left in:
+          // the cleanup of a run is confirmed by the scope, not by the
+          // group of the processes.
+          ...(id !== undefined ? { sessionId: id } : {}),
+          ...(sessionState !== undefined ? { sessionState } : {}),
+          ...(cleanupError !== undefined ? { cleanupError } : {}),
+          ...(orphaned ? { orphaned: true } : {}),
+        };
+      })();
+    },
+  };
+}
+
+/** Whether the agent account is turned off — the explicit opt-out. */
+export function agentAccountDisabled(): boolean {
+  return (process.env[AGENT_ACCOUNT_ENV] ?? '').trim().toLowerCase() === OFF;
+}
+
+/** Whether the warning about the disabled account was already printed. */
+let accountWarningPrinted = false;
+
+/**
+ * Say it out loud: the agent-controlled programs run as the developer.
+ *
+ * The opt-out changes the boundary of the whole process, and it is
+ * inherited by every child of the shell that exports it — a warning that
+ * nobody reads is not a warning.
+ */
+export function warnAboutDisabledAccount(): void {
+  if (accountWarningPrinted) return;
+  accountWarningPrinted = true;
+  console.error(
+    `WARNING: the account of the agent is off (${AGENT_ACCOUNT_ENV}=${OFF}) — the agent-controlled programs run as the developer.`,
+  );
+}
+
+/**
+ * The runner of the agent-controlled programs.
+ *
+ * The agent account is the default: a program that an agent controls runs as
+ * the account, never as the developer. `${AGENT_ACCOUNT_ENV}=${OFF}` is the
+ * explicit opt-out of a developer — a launcher that is missing is a failure
+ * of the run, not a silent fallback to the host runner.
+ */
+export function defaultProcessRunner(): ProcessRunner {
+  if (agentAccountDisabled()) {
+    warnAboutDisabledAccount();
+    return nodeProcessRunner;
+  }
+  return createAgentAccountRunner({ isolation: isolationFromEnv() });
+}
+
+/**
+ * The runner of the maintenance commands of the operator.
+ *
+ * A maintenance command is a fixed command that no model composes: the login
+ * of a provider, the version of a CLI, the help of a flag, the cancel of a
+ * request of ours. It runs under the account of the agent — the token belongs
+ * to the home of that account — but without the policy of a project: it needs
+ * no directory of the project and no worktree that the launcher approves.
+ *
+ * The boundary of the agent-controlled programs is not touched by it: those
+ * run through `defaultProcessRunner()`, where the policy of the project is
+ * mandatory and the lifecycle of the run is bound to a scope of the
+ * launcher.
+ */
+export function maintenanceProcessRunner(): ProcessRunner {
+  if (agentAccountDisabled()) {
+    warnAboutDisabledAccount();
+    return nodeProcessRunner;
+  }
+  return createAgentAccountRunner({ isolation: 'maintenance' });
+}
+
+/**
+ * The isolation a run must have — the environment names it.
+ *
+ * The default is the fail-closed mode: a program of an agent runs under
+ * the policy of its project, and a run that cannot have it is refused.
+ * `uid-only` is the explicit opt-out of that policy, and it is loud: the
+ * runner warns about every run that has no project policy.
+ */
+export function isolationFromEnv(): AgentAccountIsolation {
+  const named = (process.env[AGENT_ACCOUNT_ISOLATION_ENV] ?? '').trim().toLowerCase();
+  return named === 'uid-only' ? 'uid-only' : 'project';
+}
+
+/**
+ * The lifecycle a run must have — the environment names it.
+ *
+ * The default binds the run to the scope of the session of the launcher: a
+ * launcher without the session API refuses the run. `group` is the explicit
+ * opt-out of a developer whose launcher predates the session API, and it is
+ * loud: the runner warns about it, and every run says which lifecycle it
+ * had.
+ */
+export function lifecycleFromEnv(): AgentAccountLifecycle {
+  const named = (process.env[AGENT_ACCOUNT_LIFECYCLE_ENV] ?? '').trim().toLowerCase();
+  return named === 'group' ? 'group' : 'session';
+}
