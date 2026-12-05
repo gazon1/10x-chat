@@ -51,6 +51,30 @@ setInterval(() => {}, 1000);
  * descendant keeps running: the invocation is over, and the group of it is
  * not — the processes that outlive the leader are reported, not hidden.
  */
+/**
+ * The script of an invocation whose descendant left the group of the
+ * invocation and whose leader ends on its own.
+ *
+ * The descendant is in the scope of the session of the launcher — the
+ * group of the processes does not hold it — and the group of the
+ * invocation is gone with the leader: the two units of the cleanup are
+ * apart.
+ */
+const SCOPE_TREE_SCRIPT = `
+const { spawn } = require('child_process');
+// The descendant leaves the group of the invocation: it leads a session
+// of its own.
+const child = spawn(process.execPath, [
+  '-e',
+  "const { writeFileSync } = require('fs'); writeFileSync(process.argv[1], String(process.pid)); setInterval(() => {}, 1000);",
+  process.argv[1],
+], { detached: true, stdio: 'ignore' });
+child.unref();
+// The leader ends on its own: the group of the invocation is gone with
+// it, and the scope of the session is not.
+process.exit(0);
+`;
+
 const LEFT_BEHIND_TREE_SCRIPT = `
 const { spawn } = require('child_process');
 const { existsSync } = require('fs');
@@ -595,6 +619,64 @@ describe('the stop of the invocation', () => {
     const childPid = await waitForPidFile(pidFile);
     expect(await isAlive(childPid)).toBe(true);
     process.kill(childPid, 'SIGKILL');
+    await waitFor(() => isGone(childPid));
+    await rm(dir, { recursive: true, force: true });
+  }, 20_000);
+
+  it('keeps the escalation of the stop when the group is gone and a scope owns the run', async () => {
+    // The group of the invocation and the scope of the session are two
+    // different units of the cleanup. The group died with its leader and
+    // the scope is still there — a descendant that left the group is in
+    // it — so the death of the group must not cancel the escalation, and
+    // the report of the run must wait for the hard stop of the scope.
+    const dir = await mkdtemp(path.join(os.tmpdir(), 'ten-x-chat-process-'));
+    const pidFile = path.join(dir, 'child.pid');
+    const signals: string[] = [];
+    const result = await nodeProcessRunner.run(
+      process.execPath,
+      ['-e', SCOPE_TREE_SCRIPT, pidFile],
+      {
+        timeoutMs: 30_000,
+        lifecycle: {
+          stop: async (invocation) => {
+            signals.push(invocation.signal);
+          },
+        },
+      },
+    );
+
+    // The scope was asked to stop, and the hard stop followed it: the
+    // death of the group did not cancel the escalation.
+    expect(signals).toEqual(['SIGTERM', 'SIGKILL']);
+    expect(result.cleanupError).toBeUndefined();
+    // The descendant is in the scope, not in the group: the runner of the
+    // host cannot end it, and the test does it itself.
+    const childPid = await waitForPidFile(pidFile);
+    process.kill(childPid, 'SIGKILL');
+    await waitFor(() => isGone(childPid));
+    await rm(dir, { recursive: true, force: true });
+  }, 20_000);
+
+  it('does not wait for the escalation when the group of the run is gone', async () => {
+    // Without a lifecycle the group IS the unit of the cleanup: a group
+    // that is gone is a cleanup that is done, and the run does not wait
+    // for the grace period of an escalation that is not owed.
+    const dir = await mkdtemp(path.join(os.tmpdir(), 'ten-x-chat-process-'));
+    const pidFile = path.join(dir, 'child.pid');
+    const started = Date.now();
+    const result = await nodeProcessRunner.run(
+      process.execPath,
+      ['-e', LEFT_BEHIND_TREE_SCRIPT, pidFile],
+      { timeoutMs: 30_000 },
+    );
+    const elapsed = Date.now() - started;
+
+    expect(result.timedOut).toBe(false);
+    expect(result.orphaned).toBeUndefined();
+    // The grace period is two seconds: a run that waited for it would
+    // take longer than that.
+    expect(elapsed).toBeLessThan(1_800);
+    const childPid = await waitForPidFile(pidFile);
     await waitFor(() => isGone(childPid));
     await rm(dir, { recursive: true, force: true });
   }, 20_000);

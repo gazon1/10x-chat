@@ -107,6 +107,28 @@ export interface SessionCapability {
   hardStop: boolean;
 }
 
+/**
+ * The state of the scope of the session — the lifecycle of a run.
+ *
+ * It is a state machine, and the transitions are the lifecycle of a run:
+ *
+ * - `starting` — the launcher has not published the id of the scope yet,
+ *   and there is no scope to name.
+ * - `running` — the scope is alive and holds the tree of the run, and
+ *   no stop was asked for it.
+ * - `stopping` — a stop was asked for and the scope is still there: the
+ *   state after the stop is not known yet.
+ * - `stopped` — the scope is stopped, and the state AFTER the stop says
+ *   so. The state is final: a scope that was stopped stays stopped.
+ * - `unknown` — the scope could not be asked, and nothing is confirmed.
+ *
+ * The rule the states exist for: the scope is the unit of the cleanup and
+ * the group of the processes is not. A descendant that left the group is
+ * still in the scope, so the death of the group moves this machine not at
+ * all.
+ */
+export type ScopeState = 'starting' | 'running' | 'stopping' | 'stopped' | 'unknown';
+
 /** The options of the runner of the agent account. */
 export interface AgentAccountRunnerOptions {
   /**
@@ -365,11 +387,77 @@ export function createAgentAccountRunner(options: AgentAccountRunnerOptions = {}
         // uses it — the scope holds the whole tree of the run, the group of
         // the processes does not.
         let sessionId: string | undefined;
-        let sessionState: SessionState | undefined;
-        // Whether a stop of the scope was already asked for: a second one
-        // waits for the whole timeout of the unit again, and a cleanup that
-        // did not work does not work twice.
-        let stopAsked = false;
+        // The lifecycle of the run — the scope of the session of the
+        // launcher. It is a state machine, and the rule that matters is
+        // one: the scope is the unit of the cleanup, and the group of the
+        // processes is not. The death of the group moves this machine not
+        // at all.
+        let scopeState: ScopeState = 'starting';
+        /**
+         * Record the state the launcher answered with.
+         *
+         * The scope is the evidence of the cleanup: `stopped` is a cleanup,
+         * and `running` and `unknown` are not. The transition is one way —
+         * a scope that was stopped stays stopped, and a stop that is late
+         * cannot un-stop a scope that another stop already stopped.
+         */
+        const scopeIs = (state: SessionState): void => {
+          // A scope that was stopped stays stopped: the cleanup is
+          // confirmed, and no later answer takes it away.
+          if (scopeState === 'stopped') return;
+          if (state === 'stopped') {
+            scopeState = 'stopped';
+            return;
+          }
+          if (state === 'unknown') {
+            scopeState = 'unknown';
+            return;
+          }
+          // A scope that is being stopped and is still there is still being
+          // stopped: the stop is on its way, and the state of the scope is
+          // the only evidence of the cleanup.
+          if (scopeState !== 'stopping') scopeState = 'running';
+        };
+        /**
+         * The scope exists: the launcher published its id.
+         *
+         * A scope that is being stopped stays in that state: the id of a
+         * scope that is on its way out is not the beginning of a new
+         * lifecycle.
+         */
+        const scopeStarted = (): void => {
+          if (scopeState === 'stopped' || scopeState === 'stopping') return;
+          scopeState = 'running';
+        };
+        /**
+         * A stop of the scope was asked for.
+         *
+         * The state after it is not known yet: a scope that is being
+         * stopped is not a scope that is stopped. A scope that was
+         * stopped stays stopped — a stop that is late cannot un-stop a
+         * scope that another stop already stopped.
+         */
+        const scopeStopping = (): void => {
+          if (scopeState === 'stopped') return;
+          scopeState = 'stopping';
+        };
+        /**
+         * The state the report of the run carries.
+         *
+         * A scope that is being stopped is not a scope that is stopped:
+         * only the state AFTER a stop is the evidence of the cleanup.
+         */
+        const publicState = (): SessionState =>
+          scopeState === 'stopped' ? 'stopped' : scopeState === 'unknown' ? 'unknown' : 'running';
+        /**
+         * The state of the scope as it is NOW.
+         *
+         * The read goes through a function: the state is written by the
+         * hooks of the lifecycle, and a read that the compiler could
+         * narrow would believe a state that the hooks have already
+         * moved on from.
+         */
+        const currentScope = (): ScopeState => scopeState;
         const sessionIdOf = (): string | undefined => sessionId;
         // The lines of the stderr that are not a whole line yet: the id
         // of the session is published on a line of its own, and a chunk
@@ -384,6 +472,8 @@ export function createAgentAccountRunner(options: AgentAccountRunnerOptions = {}
             const id = sessionIdIn(line);
             if (id !== undefined) {
               sessionId = id;
+              // The scope exists: the lifecycle of the run is bound to it.
+              scopeStarted();
               return;
             }
           }
@@ -475,10 +565,16 @@ export function createAgentAccountRunner(options: AgentAccountRunnerOptions = {}
                 // SIGTERM keeps the scope alive for that whole timeout —
                 // and the hard stop of a scope is the business of the
                 // launcher, not of this adapter.
+                //
+                // The state of the scope moves to 'stopping': a stop was
+                // asked for, and the state AFTER it is not known yet. A
+                // scope that was stopped stays stopped — a late answer
+                // cannot un-stop a scope that another stop already
+                // stopped.
+                scopeStopping();
                 const state = await stopSession(host, program, id);
-                sessionState = state;
-                stopAsked = true;
-                if (state === 'stopped') return;
+                scopeIs(state);
+                if (currentScope() === 'stopped') return;
                 if (hardStop) {
                   // The launcher offers the hard stop of a scope: the
                   // escalation (the SIGKILL) asks for it, and the whole
@@ -498,11 +594,16 @@ export function createAgentAccountRunner(options: AgentAccountRunnerOptions = {}
               // left the group of the processes included. 10x-chat asks
               // for it and never names a unit of systemd of its own.
               if (hardStop) {
+                scopeStopping();
                 const killed = await killSession(host, program, id);
-                sessionState = killed;
-                if (killed === 'stopped') return;
+                scopeIs(killed);
+                // A scope that was stopped before this kill is gone: the
+                // kill of it confirms nothing, but it fails nothing
+                // either — the cleanup is already confirmed, and the
+                // 'stopped' of a scope is final.
+                if (currentScope() === 'stopped') return;
                 throw new Error(
-                  `the session ${id} is ${killed} — the cleanup of the invocation is not confirmed`,
+                  `the session ${id} is ${publicState()} — the cleanup of the invocation is not confirmed`,
                 );
               }
               // The escalation is the group of the invocation, and it is
@@ -570,7 +671,7 @@ export function createAgentAccountRunner(options: AgentAccountRunnerOptions = {}
             // the run was never bound to a scope. The cleanup is not
             // confirmed — and it is not confirmed to the group of the
             // processes either.
-            sessionState = 'unknown';
+            scopeIs('unknown');
             cleanup =
               'the launcher published no session id — the launch never reached a scope of the launcher, so the cleanup of the invocation is not confirmed';
           } else {
@@ -578,31 +679,38 @@ export function createAgentAccountRunner(options: AgentAccountRunnerOptions = {}
             // is waited for, because a scope that is reported as running
             // right after the stop is a scope that has not finished
             // stopping — not one that never stops.
-            const state = stopAsked
-              ? await waitForStoppedSession(host, program, id)
-              : await stateOfSession(host, program, id);
-            sessionState = state;
-            if (state !== 'stopped' && !stopAsked) {
-              const stopped = await stopSession(host, program, id);
-              sessionState = stopped;
-              if (stopped !== 'stopped') {
-                cleanup = `the session ${id} is ${stopped} — the cleanup of the invocation is not confirmed`;
+            //
+            // The state of the scope says what is owed: a scope that is
+            // being stopped has a stop on its way, and a scope that is
+            // running was never stopped at all.
+            if (currentScope() !== 'stopped') {
+              const stopping = currentScope() === 'stopping';
+              const state = stopping
+                ? await waitForStoppedSession(host, program, id)
+                : await stateOfSession(host, program, id);
+              scopeIs(state);
+              if (currentScope() !== 'stopped' && !stopping) {
+                // The scope was never stopped: it is stopped now, and the
+                // state after the stop is the evidence.
+                scopeStopping();
+                const stopped = await stopSession(host, program, id);
+                scopeIs(stopped);
               }
-            } else if (state !== 'stopped') {
-              cleanup = `the session ${id} is ${state} — the cleanup of the invocation is not confirmed`;
+              if (currentScope() !== 'stopped') {
+                cleanup = `the session ${id} is ${publicState()} — the cleanup of the invocation is not confirmed`;
+              }
             }
             // The hard stop of a scope: the launcher kills the tree of the
             // run itself, so a descendant that left the group of the
             // processes and ignores the SIGTERM goes with it. The state
             // AFTER the kill is the evidence — an unknown state is never a
             // cleanup, and a scope that is still there confirms nothing.
-            if (sessionState !== 'stopped' && hardStop) {
+            if (currentScope() !== 'stopped' && hardStop) {
               const killed = await killSession(host, program, id);
-              sessionState = killed;
-              cleanup =
-                killed === 'stopped'
-                  ? undefined
-                  : `the session ${id} is ${killed} — the cleanup of the invocation is not confirmed`;
+              scopeIs(killed);
+              if (currentScope() !== 'stopped') {
+                cleanup = `the session ${id} is ${publicState()} — the cleanup of the invocation is not confirmed`;
+              }
             }
           }
         }
@@ -634,7 +742,7 @@ export function createAgentAccountRunner(options: AgentAccountRunnerOptions = {}
         // with a failure even when it took the whole tree down. A scope
         // that is still there — or that could not be asked — confirms
         // nothing.
-        const confirmed = scope && sessionState === 'stopped';
+        const confirmed = scope && currentScope() === 'stopped';
         const cleanupError = confirmed ? undefined : (result.cleanupError ?? cleanup);
         // A cleanup that could not be confirmed leaves the tree of the run
         // unconfirmed: the caller is told that a process of it may still
@@ -654,7 +762,7 @@ export function createAgentAccountRunner(options: AgentAccountRunnerOptions = {}
           // the cleanup of a run is confirmed by the scope, not by the
           // group of the processes.
           ...(id !== undefined ? { sessionId: id } : {}),
-          ...(sessionState !== undefined ? { sessionState } : {}),
+          ...(scope ? { sessionState: publicState() } : {}),
           ...(cleanupError !== undefined ? { cleanupError } : {}),
           ...(orphaned ? { orphaned: true } : {}),
         };

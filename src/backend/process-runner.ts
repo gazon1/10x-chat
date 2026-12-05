@@ -362,6 +362,18 @@ export const nodeProcessRunner: ProcessRunner = {
       let stdoutBytes = 0;
       let stderrBytes = 0;
       let killTimer: NodeJS.Timeout | undefined;
+      /**
+       * The escalation of the stop — the SIGKILL that follows the SIGTERM.
+       *
+       * It is a promise and not only a timer: the report of the run is
+       * written only after the cleanup of the invocation is over, and the
+       * hard stop of the scope is part of it.
+       */
+      let escalation: Promise<void> | undefined;
+      /** The end of the escalation — it resolves the promise of it. */
+      let endEscalation: (() => void) | undefined;
+      /** A stop of the invocation was asked for. */
+      let stopAsked = false;
       /** The SIGKILL of the group was sent — the group is on its way down. */
       let escalated = false;
       /** When the wait for the group ends, if it is still there. */
@@ -453,6 +465,36 @@ export const nodeProcessRunner: ProcessRunner = {
         }
       };
       /**
+       * The end of the escalation — the promise of it is resolved.
+       *
+       * The escalation is over when it has been carried out, and also when
+       * it has been dropped: the unit of the cleanup is gone and nothing
+       * is left to escalate.
+       */
+      const endEscalationNow = (): void => {
+        const end = endEscalation;
+        endEscalation = undefined;
+        end?.();
+      };
+      /**
+       * Drop the escalation that is still pending.
+       *
+       * The escalation is dropped when the unit of the cleanup is gone —
+       * and the unit is the group of the processes ONLY when there is no
+       * lifecycle. A scope of a session outlives the group: a descendant
+       * that left the group is still in it, and the death of the group is
+       * no reason to drop the hard stop of the scope.
+       */
+      const dropEscalation = (): void => {
+        if (killTimer) {
+          clearTimeout(killTimer);
+          killTimer = undefined;
+        }
+        // An escalation that is already on its way is not dropped: it is
+        // over when it is over.
+        if (!escalated) endEscalationNow();
+      };
+      /**
        * The last signal of the group: the SIGKILL.
        *
        * It is sent once — a group that is still there after it is a group the
@@ -467,8 +509,15 @@ export const nodeProcessRunner: ProcessRunner = {
         // stop of the lifecycle reaches it. A group that is gone is
         // therefore no reason to skip the stop of the lifecycle — the
         // scope is the only handle there is.
-        if (!invocationAlive() && !options.lifecycle) return;
-        await kill('SIGKILL');
+        if (!invocationAlive() && !options.lifecycle) {
+          endEscalationNow();
+          return;
+        }
+        try {
+          await kill('SIGKILL');
+        } finally {
+          endEscalationNow();
+        }
       };
       /**
        * Signal the whole tree of the invocation, then escalate to SIGKILL.
@@ -492,6 +541,13 @@ export const nodeProcessRunner: ProcessRunner = {
         // the unit's own timeout — must not delay the signal that follows
         // it. A process that ignores the first signal does not keep the
         // run pending, and a run that waits for it is a run that hangs.
+        stopAsked = true;
+        // The escalation is a promise and not only a timer: the report of
+        // the run is written only after the cleanup of the invocation is
+        // over, and the hard stop of the scope is part of it.
+        escalation ??= new Promise<void>((resolve) => {
+          endEscalation = resolve;
+        });
         killTimer ??= setTimeout(() => {
           void escalate();
         }, KILL_GRACE_MS);
@@ -577,12 +633,12 @@ export const nodeProcessRunner: ProcessRunner = {
         result: ProcessResult,
         extra: Partial<ProcessResult> = {},
       ): Promise<void> => {
-        // The escalation that is still pending is dropped: the report is
-        // written now, and a stop that starts after it cannot be waited for.
-        if (killTimer) {
-          clearTimeout(killTimer);
-          killTimer = undefined;
-        }
+        // The escalation that is still pending is NOT dropped here: the
+        // report of the run is written only after the cleanup of the
+        // invocation is over, and the hard stop of the scope is part of it.
+        // The escalation is dropped by the death of the GROUP — when the
+        // group is the unit of the cleanup.
+        if (escalation) await escalation;
         let settled = 0;
         while (settled < pendingStops.length) {
           const rest = pendingStops.slice(settled);
@@ -619,10 +675,30 @@ export const nodeProcessRunner: ProcessRunner = {
         // signal is still running when the leader is gone. The invocation is
         // over only when the group is gone — the caller must not start
         // another invocation while a subprocess of this one is alive.
+        // The group of the processes and the scope of the session are two
+        // different units of the cleanup. Without a lifecycle the group IS
+        // the unit: a group that is gone is a cleanup that is done. With a
+        // lifecycle the scope is the unit — a descendant that left the
+        // group is still in the scope — and the death of the group says
+        // NOTHING about it: the escalation of the stop is not dropped, and
+        // the scope is stopped even when the group is already gone.
         if (!invocationAlive()) {
-          if (killTimer) {
-            clearTimeout(killTimer);
-            killTimer = undefined;
+          // The group is left to the CLI of the backend: the run ended on
+          // its own, and the CLI owns the session of its group.
+          if (options.keepGroup && !timedOut && !cancelled) {
+            dropEscalation();
+            void settle(result);
+            return;
+          }
+          if (!options.lifecycle) {
+            dropEscalation();
+            void settle(result);
+            return;
+          }
+          if (!stopAsked) {
+            // The run ended on its own and left its scope behind: the scope
+            // is stopped, and the state after the stop is the evidence.
+            void killTree('SIGTERM');
           }
           void settle(result);
           return;
@@ -661,6 +737,11 @@ export const nodeProcessRunner: ProcessRunner = {
         const poll = (): void => {
           if (failed) return;
           if (!invocationAlive()) {
+            // The group is gone: without a lifecycle it is the unit of the
+            // cleanup and the escalation is dropped. With a lifecycle the
+            // scope is the unit, and the hard stop of the scope is still
+            // owed — the death of the group does not end it.
+            if (!options.lifecycle) dropEscalation();
             void settle(result);
             return;
           }

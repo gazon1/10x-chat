@@ -1431,3 +1431,66 @@ describe('the hard stop of a scope', () => {
     expect(result.cleanupError).toMatch(/not confirmed/);
   });
 });
+
+describe('the state of the scope of a session', () => {
+  afterEach(() => {
+    delete process.env[AGENT_ACCOUNT_ENV];
+    vi.restoreAllMocks();
+  });
+
+  it('keeps a scope that was stopped stopped when the kill cannot be confirmed', async () => {
+    // The state of a scope is one way: a scope that was stopped stays
+    // stopped, and a kill that cannot be confirmed takes the cleanup away
+    // from nobody — the cleanup was confirmed already, and the launcher
+    // is still asked to end the scope.
+    const host = fakeHost({ sessionApi: true, hardStop: true });
+    const runner = createAgentAccountRunner({
+      command: LAUNCHER,
+      hostRunner: host.runner,
+      isolation: 'uid-only',
+    });
+    const run = host.runner.run;
+    let killAsked = false;
+    host.runner.run = async (command, args, options) => {
+      if (args[0] !== 'session') return run(command, args, options);
+      if (args.includes('--kill')) {
+        killAsked = true;
+        host.calls.push({ command, args, options });
+        // The kill of the scope cannot be confirmed: the launcher answers
+        // that the scope is still there.
+        return { code: 0, stdout: 'running', stderr: '', timedOut: false };
+      }
+      // The state asked after the kill says the same: the kill confirmed
+      // nothing.
+      if (killAsked) {
+        host.calls.push({ command, args, options });
+        return { code: 0, stdout: 'unknown', stderr: '', timedOut: false };
+      }
+      return run(command, args, options);
+    };
+
+    await runner.run('chatgpt-use', [], { cwd: DIRECTORY });
+    const stop = launchOf(host.calls)?.options?.lifecycle?.stop;
+
+    await expect(stop?.({ pgid: 4_242, signal: 'SIGKILL' })).resolves.toBeUndefined();
+    expect(host.calls.map((call) => call.args)).toContainEqual(['session', SESSION_ID, '--kill']);
+  });
+
+  it('never reports a scope that is being stopped as stopped', async () => {
+    // A scope that is still there after the graceful stop is a scope that
+    // is being stopped: the state AFTER a stop is the evidence of the
+    // cleanup, and a scope that is stopping is not a scope that stopped.
+    const host = fakeHost({ sessionApi: true, stopLeavesRunning: true });
+    const runner = createAgentAccountRunner({
+      command: LAUNCHER,
+      hostRunner: host.runner,
+      isolation: 'uid-only',
+    });
+
+    const result = await runner.run('chatgpt-use', [], { cwd: DIRECTORY });
+
+    expect(result.sessionState).toBe('running');
+    expect(result.cleanupError).toMatch(/not confirmed/);
+    expect(result.orphaned).toBe(true);
+  }, 20_000);
+});

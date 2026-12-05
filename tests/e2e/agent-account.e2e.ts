@@ -299,6 +299,56 @@ const projectReachable = runner === undefined ? false : await projectIsReachable
 const projectPolicy = runner === undefined ? false : await projectPolicyOf();
 
 /**
+ * A duration of systemd, in milliseconds.
+ *
+ * The answer of the manager of the machine is in the words of systemd
+ * (`1min 30s`), and the words are parsed here: the bound the cleanup of
+ * a scope has to stay under is worth a measurement.
+ */
+function durationInMs(text: string): number | undefined {
+  const units: Record<string, number> = {
+    us: 0.001,
+    ms: 1,
+    s: 1_000,
+    min: 60_000,
+    h: 3_600_000,
+  };
+  let total = 0;
+  let found = false;
+  for (const match of text.matchAll(/(\d+)(us|ms|s|min|h)/g)) {
+    found = true;
+    total += Number(match[1]) * (units[match[2]] ?? 0);
+  }
+  return found ? total : undefined;
+}
+
+/**
+ * The stop timeout of a unit — the time a scope lives after the graceful
+ * stop of it.
+ *
+ * It is the timeout of the manager of the machine (`DefaultTimeoutStopUSec`,
+ * 90 s by default), and it is the bound the cleanup of a scope has to
+ * stay under: a scope that waited for it was let go, not ended.
+ */
+const unitStopTimeoutMs = await (async (): Promise<number> => {
+  try {
+    const result = await nodeProcessRunner.run(
+      '/usr/bin/systemctl',
+      ['show', '--property=DefaultTimeoutStopUSec'],
+      { timeoutMs: 10_000 },
+    );
+    if (result.code === 0) {
+      const measured = durationInMs(result.stdout.trim());
+      if (measured !== undefined && measured > 0) return measured;
+    }
+  } catch {
+    // The manager of the machine is not there: the default of systemd is
+    // the bound.
+  }
+  return 90_000;
+})();
+
+/**
  * A program that keeps running, with the marker in its own arguments.
  *
  * The shell keeps the marker as its \$0, so the command line of the process
@@ -626,6 +676,80 @@ describe.skipIf(process.platform !== 'linux' || (runner === undefined && !requir
         }
       }
     }, 60_000);
+
+    it.skipIf(process.platform !== 'linux' || launcher === undefined)(
+      'the scope of the session outlives the group of the invocation',
+      async () => {
+        // The scenario of the defect: the leader of the run ends quickly,
+        // the group of the processes is gone with it, and the scope is
+        // still there — a descendant that called setsid() and ignores the
+        // SIGTERM is in the scope, not in the group.
+        //
+        // The group and the scope are two units of the cleanup: the death
+        // of the group must neither cancel the escalation nor end the
+        // lifecycle of the run.
+        const marker = '10x-chat-scope-outlives-marker';
+        // The quotes of the inner shell are the double ones: the outer
+        // shell gives the script to the inner one as a single word, and
+        // the inner one reads the empty action of the trap.
+        const stubborn = "trap '' TERM; while :; do sleep 1; done";
+        const script = [
+          `/usr/bin/setsid /bin/sh -c "${stubborn}" ${marker} >/dev/null 2>&1 &`,
+          'sleep 0.5',
+        ].join('\n');
+        const started = Date.now();
+        const result = await run('/bin/sh', ['-c', script], { timeoutMs: 60_000 });
+
+        // The run ended on its own: the leader of it is gone, and the
+        // group of the invocation with it.
+        expect(result.timedOut).toBe(false);
+        expect(result.code).toBe(0);
+
+        if (sessionApi && hardStop) {
+          // The strong property: the scope is the unit of the cleanup, and
+          // the death of the group did not end it. The hard stop of the
+          // scope reached the descendant that left the group of the
+          // processes, and the state AFTER it is the evidence.
+          expect(result.sessionState).toBe('stopped');
+          expect(result.cleanupError).toBeUndefined();
+          expect(result.orphaned).toBeUndefined();
+          const alive = await waitForProcesses(marker, 5_000);
+          expect(alive).toEqual([]);
+          // The cleanup happened BEFORE the own stop timeout of the unit:
+          // the scope did not wait for the natural end of the graceful
+          // stop, the hard stop ended it.
+          expect(Date.now() - started).toBeLessThan(unitStopTimeoutMs);
+        } else if (sessionApi) {
+          // The limit of a launcher that has no hard stop of a scope: the
+          // graceful stop of the scope waits for the own timeout of the
+          // unit, so the descendant that left the group is still there and
+          // the run says that the cleanup of it is not confirmed. The
+          // guarantee of the lifecycle of a run is NOT met here, and the
+          // scenario measures it instead of claiming it.
+          expect(result.sessionState).not.toBe('stopped');
+          expect(result.cleanupError).toBeDefined();
+          expect(result.orphaned).toBe(true);
+          const alive = await waitForProcesses(marker, 0);
+          expect(alive.length).toBeGreaterThan(0);
+          // The developer may not signal a process of the account: the
+          // descendant is stopped through the account.
+          for (const process of alive) {
+            await run('/bin/kill', ['-KILL', String(process.pid)]);
+          }
+        } else {
+          // The launcher has no session API: the stop of the run reaches
+          // the group of the processes only, and the descendant that left
+          // it outlives the run.
+          expect(result.lifecycleLevel).toBe('group');
+          const alive = await waitForProcesses(marker, 0);
+          expect(alive.length).toBeGreaterThan(0);
+          for (const process of alive) {
+            await run('/bin/kill', ['-KILL', String(process.pid)]);
+          }
+        }
+      },
+      180_000,
+    );
 
     it.skipIf(process.platform !== 'linux' || launcher === undefined || !hardStop)(
       'the scope of the session ends the descendant that left the group',
