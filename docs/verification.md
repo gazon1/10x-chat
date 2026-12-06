@@ -2513,4 +2513,92 @@ runner, not a proof that a scope is stopped.
   in the pinned commit nor on the current `main` of agent-isolation.
 - The **machine protocol of the launcher** is still human-readable (P2-1 of the
   eleventh round): the id of the session travels on the stderr of the launch.
+## 46. Round 14 — the hard stop of a scope is upstream: the pin, the mandatory e2e and the docs
+
+**The upstream delivery.** The pull request #78 of agent-isolation
+("Give the session a hard stop that kills the whole scope at once") was
+merged on 2026-12-06 as `be286f923372c1dbd47d6ea4b03c47abf48a92b2`. It
+adds the verb `agent-account session <id> --kill` to the session API of #69 —
+the request that was open since the eleventh round as P1-2 ("the hard stop of
+a scope does not exist upstream"). The commit of the pin in the job
+`agent-account` is now that one: the job fetches the commit **by its own
+name**, asserts that `git rev-parse HEAD` is it and installs it — a new
+commit is a new version, and a new version has to be audited before it runs
+with root rights.
+
+**No source change was needed.** The adapter already spoke the verb: the
+client half (`killSession()` in `src/backend/launcher-client.ts`, the help
+probe `hardStopIn()`) and the runner half (the escalation of the scope asks
+for the hard stop when the group is gone) were in place since the twelfth
+round — they were waiting for a launcher that offers the verb. The diff of
+the round is therefore the smallest one that closes the requirement: the pin,
+the assertion of the job and the docs.
+
+**The upstream contract is quoted, not re-implemented.** The verb kills
+every process of the scope with `SIGKILL` (a cgroup kill of the unit of the
+session, the descendants that left the group of the processes included), it
+asks the scope **before** the kill, the state **after** the operation decides
+whether the stop reached `stopped`, and it is bounded: 5 s for the kill and
+2 s for the settling of the state, with the bound given inside the
+transition into the account of the agent. `unknown` is never `stopped`.
+10x-chat asks for the verb and never names a systemd unit of its own.
+
+**The requirement is now chosen the other way.** The twelfth review
+demanded an explicit choice between the two requirements; the first one —
+"a cleanup that ends in the bound of the runner" — is now implementable,
+because the launcher can end the whole scope at once. `docs/threat-model.md`
+carries the section "The bounded cleanup of a run is a criterion — with the
+pinned launcher" instead of the former "Bounded cleanup is not a criterion
+of this pull request".
+
+**The strong e2e is MANDATORY in CI.** The job `agent-account` got a new
+step, "The launcher offers the hard stop of the scope":
+`agent-account session --help | grep -q -- '--kill'`. The job **FAILS**
+when the launcher of the pin does not advertise the verb. A job that quietly
+measured the limit instead of the guarantee would report a boundary it
+never checked; with the pin, the strong scenario
+(`the scope of the session ends the descendant that left the group`) is the
+one that runs.
+
+**The local machine measures the limit, the job is the authority.** The
+launcher installed on this host (`/usr/local/sbin/agent-account` →
+`/usr/local/lib/agent-isolation/`) is old: `agent-account session --help`
+answers `No such command 'session'` — it has no session API at all, so the
+local e2e takes the limit branch (the run reports `cleanupError` and
+`orphaned`, `sessionState` is not `stopped`) and the hard stop is exercised
+only in the CI job, with the pinned launcher.
+
+**The check set of the round**: typecheck ✅ · lint ✅ (0 errors, 49 warnings,
+6 infos — all of them pre-existing) · knip ✅ · unit ✅ **72 files / 1623
+tests** (the round added none) · e2e ✅ 50 passed / 21 skipped · build ✅.
+The log of the run is `build/diagnostics/round14-checks.log`.
+
+**The docs follow the delivery**: `AGENTS.md` (the verb **is** upstream, the
+job pins it and fails without it), `docs/threat-model.md` (the criterion),
+`docs/external-clis.md` (the pin, the session API block, the item "A hard
+stop of the scope" is marked DELIVERED with the upstream contract) and
+`docs/agent-account-runner.md` ("What the launcher owes us": the third gap
+is closed, the two others stay open).
+
+**Not covered:**
+
+- The **window between the fork and the `setsid()`** of the child is not
+  closed: a signal to the group in that window is lost, and the leader is
+  signalled instead. The group of the invocation is the unit of the cleanup,
+  and the group is a unit of the kernel.
+- The **machine protocol of the launcher** is still human-readable (P2-1 of
+  the eleventh round): the id of the session travels on the stderr of the
+  launch. There is no upstream pull request for it — 10x-chat adds no second
+  parser of a worse contract.
+- The **versioned contract of the capabilities** of the launcher (P2-2) is
+  still an upstream request: there is no upstream pull request for it either.
+- The **bound of the upstream kill** (5 s + 2 s) is the assumption of
+  upstream: a transition that costs more than the 2 s of the reservation
+  breaks the guarantee of the verb. 10x-chat does not re-implement the bound,
+  and its own reservation of 10 s for the answer of the verb is larger than
+  the 7 s of the upstream operation.
+- 10x-chat never claims that the scope ends within the two seconds of the
+  grace of the runner with a launcher that has no verb: that launcher keeps
+  the limit, and the run reports it honestly.
+
 
