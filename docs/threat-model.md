@@ -98,33 +98,37 @@ that the coordination of the adapter is right. The proof that the scope really
 ends is the e2e against the real launcher of the machine, and the two levels are
 kept apart on purpose: neither replaces the other.
 
-### Bounded cleanup is not a criterion of this pull request
+### The bounded cleanup of a run is a criterion — with the pinned launcher
 
-The review asks for one of two requirements to be chosen **explicitly**. The one
-that is implemented here is the second:
+The review asks for one of two requirements to be chosen **explicitly**. The
+first one is the one that is implemented here now:
 
-- **A cleanup that ends in the bound of the runner is NOT a criterion of this
-  pull request.** With the launcher of the pinned commit the scope of a session
-  ends when systemd ends it — the unit's own stop timeout, 45 to 90 seconds on a
-  default installation. A descendant that left the group of the processes and
-  ignores the SIGTERM outlives the run.
-- **What is claimed instead:** the cleanup is **reported** as it is — the scope
-  that is still there is `sessionState: 'running'` (or `unknown`), the run
-  carries `cleanupError` and `orphaned`, and the e2e asserts that honest report
-  instead of a cleanup that did not happen. Nothing in the documentation or in the
-  result claims that the scope always ends within two seconds.
-- **What would close it:** the verb `agent-account session <id> --kill` in
-  [agent-isolation](https://github.com/gazon1/agent-isolation) — the launcher
-  kills the scope through the systemd manager of the account, and the state
-  after the kill is the evidence. The client half is in place already: the
-  escalation asks for the verb as soon as the launcher advertises it. The verb
-  does not exist in the pinned commit **nor on the current `main`**
-  (`ccb6953`), so the requirement is an **open upstream request**, not a gap of
-  this adapter.
-- **When it arrives**, the strong e2e (`the scope of the session ends the
-  descendant that left the group`) becomes **mandatory** instead of conditional,
-  and the pinned commit is updated only after the behaviour was measured with the
-  real launcher.
+- **A cleanup that ends in the bound of the runner IS a criterion of this pull
+  request** — with the launcher that the CI job pins. The launcher of the pinned
+  commit (`be286f92`, the commit of the upstream pull request #78) offers the hard
+  stop of a scope (`agent-account session <id> --kill`): SIGKILL to every process
+  the scope holds, in one operation, through the cgroup — so a descendant that left
+  the group of the processes and ignores the SIGTERM dies with the scope, and the
+  cleanup of the run ends in the bound of the runner instead of waiting for the
+  unit's own stop timeout (45 to 90 seconds).
+- **The state AFTER the kill is the evidence**, read independently: `running` or
+  `unknown` after the kill is a failure (exit 3), never a success, and `unknown`
+  is never `stopped`. The scope is asked before the kill, so a scope that holds
+  nothing is not signalled at all, and the whole operation is bounded (the kill
+  gets 5 s, the state after it what is left of a 2 s settling wait) — a question
+  that ran out of time was not answered, so it is never a state and never a
+  cleanup.
+- **The strong e2e is mandatory**: the CI job FAILS when the launcher of the pin
+  does not offer the verb, and the scenario `the scope of the session ends the
+  descendant that left the group` asserts the property itself — the descendant is
+  gone, the scope is `stopped`, and the run carries neither `cleanupError` nor
+  `orphaned`.
+- **What is still claimed for a launcher without the verb** (the one installed on a
+  machine that is not the CI): the cleanup is **reported** as it is — the scope
+  that is still there is `sessionState: 'running'` (or `unknown`), the run carries
+  `cleanupError` and `orphaned`, and the e2e asserts that honest report instead of
+  a cleanup that did not happen. Nothing in the documentation or in the result
+  claims that the scope always ends within two seconds with such a launcher.
 
 ### The documentation describes the verified guarantees of a version
 

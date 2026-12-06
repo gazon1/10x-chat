@@ -284,9 +284,11 @@ void.
 
 ### What the launcher owes us (upstream)
 
-Three gaps of the protocol of the launcher are **requests to agent-isolation**, not
+Two gaps of the protocol of the launcher are **requests to agent-isolation**, not
 problems of this adapter — 10x-chat does not build a protocol on top of a
-human-readable one, and it does not implement a cgroup supervisor of its own:
+human-readable one, and it does not implement a cgroup supervisor of its own. The
+third gap of the last rounds — the **hard stop of a scope** — is **delivered**
+(upstream pull request #78):
 
 - **A versioned machine protocol.** The id of the session arrives as a line of text on
   the shared stderr of the run (`agent-account: session: <id>`), the identity of the
@@ -323,22 +325,22 @@ human-readable one, and it does not implement a cgroup supervisor of its own:
   the group of the processes included, and the state AFTER the kill is the evidence.
   A launcher that does not advertise the verb is asked nothing it cannot answer.
 
-  The verb does **not** exist in the pinned commit
-  `0ee13eef8b49857a9d43f51897a6254290a46c67`: the CLI of the launcher defines
-  `agent-account session ID [--stop]` and nothing else. Until it exists, an escaped
-  descendant may outlive the timeout of the run: this is an **accepted security
-  limitation** of the adapter, reported and not hidden — the scope is not `stopped`,
-  the run carries `cleanupError` and `orphaned`, and the e2e scenario asserts the
-  honest report instead of a cleanup that did not happen. **The guarantee of the
-  lifecycle of a run is not met with that launcher**, and it is not counted as met.
+  **The verb is DELIVERED** (upstream pull request
+  [#78](https://github.com/gazon1/agent-isolation/pull/78), merged as
+  `be286f923372c1dbd47d6ea4b03c47abf48a92b2`): the launcher kills every process
+  the scope holds in one operation, through the cgroup, and answers with the state
+  AFTER the kill — `running` or `unknown` is a failure (exit 3), never a success.
+  The commit the CI job pins is that commit, and the job **FAILS** when the
+  launcher of the pin does not offer the verb: the strong e2e is **mandatory**
+  there, and the property is asserted, not measured as a limit.
 
-  The verb is missing **upstream as well**: the CLI of the launcher on the
-  current `main` of agent-isolation (`ccb6953be606ce416dbd0da20114a350cb434467`)
-  still defines `session(session_id, stop_it, agent_user)` — `agent-account session
-  ID [--stop]` and nothing else — and a search for `--kill` in that file finds
-  nothing. There is therefore **no commit to pin**: the requirement stays open, and
-  10x-chat never claims that the scope of a run ends within the grace of the runner
-  with that launcher.
+  A launcher **without** the verb (the one on a machine that is not the CI) keeps
+  the limit: an escaped descendant may outlive the timeout of the run. This is an
+  **accepted limitation** of such a launcher, reported and not hidden — the scope
+  is not `stopped`, the run carries `cleanupError` and `orphaned`, and the e2e
+  scenario asserts the honest report instead of a cleanup that did not happen.
+  **The guarantee of the lifecycle of a run is not met with that launcher**, and
+  it is not counted as met.
 
 - **A versioned contract of the capabilities.** The capability of the hard stop is
   measured by the **text of the help** of the verb (`hardStopIn()`) — the help
@@ -349,7 +351,8 @@ human-readable one, and it does not implement a cgroup supervisor of its own:
   text to know what it may ask for. Until that exists, the guarantee itself is
   proven by the **integration test** of the e2e — the scenario that asserts the
   strong property — and the launcher of the CI job is the **pinned commit** that is
-  audited there.
+  audited there. The job **FAILS** when the pin does not offer the verb, so the
+  guarantee is never measured as a limit by mistake.
 
 Until then, 10x-chat **measures** both limits. The e2e scenario `measures the limit
 of a launcher that has no hard stop of a scope` runs them at once (a descendant that
@@ -358,7 +361,8 @@ cleanup as **not** confirmed. A launcher that offers the hard stop runs the othe
 scenario instead — `the scope of the session ends the descendant that left the group` —
 which asserts the **strong** property: the scope is force-killed, the descendant is
 really gone, the state of the scope is `stopped`, and the run carries neither
-`cleanupError` nor `orphaned`.
+`cleanupError` nor `orphaned`. **In the CI job the strong scenario is the one that
+runs**, and the job fails when the launcher of the pin does not offer the verb.
 
 The third scenario measures the **fix of the eleventh review**: `the scope of the
 session outlives the group of the invocation` — the leader of the invocation ends

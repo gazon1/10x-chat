@@ -130,15 +130,15 @@ A provider is a **name** and a **backend**:
   (`agent-account run -- /bin/kill -<SIG> -<pgid>`) — and **only the group**: a
   descendant that left it is in the scope of the session, and a signal to the group does
   not reach it. The hard stop of a scope is the business of the launcher (agent-isolation),
-  never a claim of this adapter — and until the launcher offers it (the verb we ask for is
-  `agent-account session <id> --kill`), an escaped descendant that ignores the SIGTERM may
-  outlive the timeout of the run: an **accepted security limitation**, reported
-  (`cleanupError`, `orphaned`) and written down as an upstream request
-  (`docs/external-clis.md`, "What the launcher owes us"). The verb is missing
-  **upstream** as well — the CLI of the launcher on the current `main` of
-  agent-isolation (`ccb6953`) defines `session ID [--stop]` and nothing else — so
-  the requirement stays **open**, and 10x-chat never claims that the scope ends
-  within the two seconds of the grace of the runner with that launcher. The
+  never a claim of this adapter — and a launcher that does not offer it (the verb we ask
+  for is `agent-account session <id> --kill`) lets an escaped descendant that ignores the
+  SIGTERM outlive the timeout of the run: an **accepted security limitation**, reported
+  (`cleanupError`, `orphaned`) and written down
+  (`docs/external-clis.md`, "What the launcher owes us"). The verb **is** upstream now —
+  the commit of the pull request #78 of agent-isolation (`be286f92`) is the one the CI
+  job pins, and the job FAILS when the launcher of the pin does not offer it, so the
+  strong e2e is mandatory there — but 10x-chat never claims that the scope ends within
+  the two seconds of the grace of the runner with a launcher that has no verb. The
   **group of the processes and the scope of the session are two different units of
   the cleanup**: without a lifecycle the group is the unit (a group that is gone is
   a cleanup that is done), and with a lifecycle the scope is the unit — the death

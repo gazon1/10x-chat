@@ -123,13 +123,14 @@ jobs:
           # rights, so a floating `main` is a boundary that changes under the
           # job: two runs of the PR would check two different isolations, and
           # nobody could say what was checked. The commit is audited — it is
-          # the commit of the upstream pull request #69 that carries the
-          # session API (the lifecycle of the scope that owns a run) which
-          # the released tag does not have yet. The job FAILS when the
+          # the commit of the upstream pull request #78 that carries the HARD
+          # stop of the scope (`agent-account session <id> --kill`) on top of
+          # the session API of #69 (the lifecycle of the scope that owns a
+          # run), which the released tag does not have yet. The job FAILS when the
           # commit cannot be fetched or is not the one that was audited: a
           # new commit is a new version, and a new version has to be audited
           # before it runs with root rights.
-          AGENT_ISOLATION_SHA: 0ee13eef8b49857a9d43f51897a6254290a46c67
+          AGENT_ISOLATION_SHA: be286f923372c1dbd47d6ea4b03c47abf48a92b2
         run: |
           # The image of the runner leaves /usr/local/bin world-writable, and
           # the installer of the launcher refuses a directory a non-root user
@@ -161,6 +162,16 @@ jobs:
         # against, so a launcher without it is a launcher this job cannot
         # check the isolation with — and the job says so instead of skipping.
         run: agent-account session --help
+
+      - name: The launcher offers the hard stop of the scope
+        # The hard stop of a scope (`agent-account session <id> --kill`) is
+        # the verb that ends the whole tree of a run — the descendants that
+        # left the group of the processes included. The strong e2e is
+        # MANDATORY with the pinned commit, so the job FAILS when the
+        # launcher of the pin does not offer the verb: a job that quietly
+        # measured the limit instead of the guarantee would report a boundary
+        # it never checked.
+        run: agent-account session --help | grep -q -- '--kill'
 
       - name: Put the checkout outside the home of the developer
         # The launcher closes the home of the developer to the account of the

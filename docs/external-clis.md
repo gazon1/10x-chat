@@ -111,11 +111,13 @@ others).
 
 The launcher of the account is a **security boundary**, and the version it is
 checked against is **pinned** in the CI: the job fetches the audited commit
-`0ee13eef8b49857a9d43f51897a6254290a46c67` of
+`be286f923372c1dbd47d6ea4b03c47abf48a92b2` of
 [agent-isolation](https://github.com/gazon1/agent-isolation) — the commit of the pull
-request [#69](https://github.com/gazon1/agent-isolation/pull/69) that carries the
-session API below — **by its own name**, asserts that the tree it checked out is
-that commit, and installs **that** tree with root rights. A floating `main` would be
+request [#78](https://github.com/gazon1/agent-isolation/pull/78) that carries the
+**hard stop of a scope** on top of the session API of
+[#69](https://github.com/gazon1/agent-isolation/pull/69) — **by its own name**,
+asserts that the tree it checked out is that commit, and installs **that** tree
+with root rights. A floating `main` would be
 a boundary that changes under the job: two runs of a pull request would check two
 different isolations, and nobody could say what was checked. The commit does not
 move; the head of the pull request does, and it is not what the job installs.
@@ -126,7 +128,8 @@ The **session API** of the launcher is the handle of the lifecycle of a run:
 agent-account run --project DIR -- PROGRAM [ARGS...]
 agent-account: session: <id>        ← published on stderr, before the program starts
 agent-account session <id>           → running | stopped | unknown
-agent-account session <id> --stop    → the state AFTER the stop
+agent-account session <id> --stop    → the state AFTER the graceful stop
+agent-account session <id> --kill    → the state AFTER the hard stop
 ```
 
 The scope of the session holds the whole tree of the invocation, so the stop of a
@@ -248,9 +251,9 @@ Two things the launcher does not offer yet, and 10x-chat does not work around.
    run pending for that whole window, and the escalation of 10x-chat — the SIGKILL
    of the **group** — does not reach it. The launcher should be able to say "kill it
    now" as well as "stop it": a verb that ends the scope without the window of the
-   unit. Until it exists, a scope that is still `running` or `unknown` after the
-   stop is an **unconfirmed cleanup** that 10x-chat reports (`cleanupError` and
-   `orphaned`) instead of hiding.
+   unit. A launcher **without** that verb leaves the limit: a scope that is still
+   `running` or `unknown` after the stop is an **unconfirmed cleanup** that 10x-chat
+   reports (`cleanupError` and `orphaned`) instead of hiding.
 
    The contract we ask for is one more verb of the same family:
 
@@ -264,17 +267,27 @@ Two things the launcher does not offer yet, and 10x-chat does not work around.
    of the scope `agent-session-<id>.scope` of the **user manager of the account**
    — the developer may not signal it, so the launcher is the one that can. The
    launcher has to **verify the state afterwards** and answer `stopped` only when
-   the scope is really gone. The verb does not exist in the pinned commit
-   `0ee13eef8b49857a9d43f51897a6254290a46c67` — and it does not exist
-   **upstream**: on the current `main` of agent-isolation
-   (`ccb6953be606ce416dbd0da20114a350cb434467`) `src/agent_isolation/cli.py`
-   still defines `session(session_id, stop_it, agent_user)` — `agent-account
-   session ID [--stop]` and nothing else, and a search for `--kill` in that file
-   finds nothing. There is therefore **no commit to pin**: the requirement stays
-   open, and 10x-chat does not claim that the scope of a run ends within the
-   grace of the runner with that launcher. The verb
-   answers one word (`running` / `stopped` / `unknown`) with the exit code 3 when
-   the state is `unknown` or when the stop did not reach `stopped`.
+   the scope is really gone. The verb answers one word (`running` / `stopped` /
+   `unknown`) with the exit code 3 when the state is `unknown` or when the stop did
+   not reach `stopped`.
+
+   **The verb is DELIVERED**: the upstream pull request
+   [#78](https://github.com/gazon1/agent-isolation/pull/78) — *Give the session a
+   hard stop that kills the whole scope at once* — is merged, and the commit the
+   CI job pins is its commit (`be286f923372c1dbd47d6ea4b03c47abf48a92b2`). The
+   contract it implements is the one asked for above: SIGKILL to **every** process
+   the scope holds, in one operation, through the cgroup — so a descendant that
+   made a POSIX session of its own (`setsid`) and ignores the SIGTERM dies with
+   it, and nothing outside that scope is touched. The success is decided the way
+   `--stop` decides it: **only by the state AFTER the operation**, read
+   independently — `running` or `unknown` after a kill is a failure (exit 3),
+   never a success. The scope is asked BEFORE the kill, so a scope that holds
+   nothing is not signalled at all — that is what makes a repeated kill safe. The
+   whole operation is **bounded**: the kill itself gets 5 s to be answered and the
+   state after it what is left of the 2 s settling wait, and the bound is given to
+   the command INSIDE the transition into the agent — the process that answers it
+   runs as the agent, and the developer cannot signal it. A question that ran out
+   of time was NOT answered, so it is never a state and never a cleanup.
 
    **The client half of the verb is in place**: 10x-chat asks for it as soon as
    the launcher advertises it — the help of the verb is the contract
@@ -291,7 +304,10 @@ Two things the launcher does not offer yet, and 10x-chat does not work around.
    client does not have to read a help text to know what it may ask for. Until it
    does, the guarantee is proven by the **integration test** of the e2e (the
    scenario that asserts the strong property), and the launcher of the CI job is the
-   pinned commit that is audited there.
+   pinned commit that is audited there. The job now **FAILS** when the launcher of
+   the pin does not offer the verb: the strong e2e is mandatory there, so a job
+   that quietly measured the limit instead of the guarantee would report a
+   boundary it never checked.
 
    **This is an accepted security limitation of 10x-chat, not a closed item:**
    with the pinned commit, until the verb exists, a descendant that left the group
