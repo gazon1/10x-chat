@@ -483,14 +483,25 @@ skipped test.
 **The dangerous case is the CLI that dies.** A scenario that stops the agent
 before it calls the recovery proves less than it looks like: the scope would
 be over before the workflow looks at it. The scenario of the CI therefore
-spawns the CLI as a process of its own (`tests/e2e/the-dead-cli.ts`), lets it
-run a command of the agent and **kills it** — the scope belongs to the
-launcher, and after the death of the CLI the launcher is the only thing that
-can stop the tree of the agent. The recovery is then called with the scope
-really running, the worktree of the scenario is clean (the scenario proves
-the order — stop, confirm, inspect, retry — and not the residue of a turn),
-and the second agent is watched at the moment it is started: the scope is
-already `stopped` there.
+spawns the CLI of the workflow as a process of its own
+(`tests/e2e/the-coordinator.ts`), lets it run the **production workflow** — the
+runtime of DeepAgents, the sandbox, the launcher, the checkpointer of SQLite
+and the workflow itself — and **kills it** — SIGKILL, and not a request to
+stop. The scope of the run is published by the launcher and handed over to the
+workflow, and the **workflow** writes it down in the ledger of its operations:
+the scenario reads that ledger and writes no scope of its own, because a scope
+that the scenario wrote would prove nothing about the handoff of the real one.
+The recovery is then called by **another process** — one that knows nothing of
+the process that died — with the scope really running, the worktree of the
+scenario clean (the scenario proves the order — stop, confirm, inspect, retry —
+and not the residue of a turn), and the second agent is watched at the moment
+it is started: the scope is already `stopped` there.
+
+**A scope that cannot be asked is not a stopped scope.** The other side of the
+same scenario: a launcher that cannot answer about the scope of an interrupted
+turn leaves the workflow `blocked`, and the agent of the retry does not start.
+`unknown` is never `stopped`, and a workflow in doubt does not start a second
+agent in a worktree that another agent may still work in.
 
 **A stopped turn is not a failed turn.** The outcome of a turn that was stopped
 is `stopped`, and it is not `failed`: a workflow that a user stopped on purpose

@@ -3654,3 +3654,76 @@ trade-off that is accepted on purpose: the recovery blocks on them and names
 them, a human removes or commits them, and the workflow never cleans a
 worktree by itself — the data of the developer is worth more than a retry
 that nobody had to touch.
+
+## 63. The seventh review of pull request #166 — the crash-recovery runs the production workflow
+
+The sixth review closed the dangerous case of the CLI that dies, but the
+scenario proved less than it looked like. The child process
+(`tests/e2e/the-dead-cli.ts`) built its own runner of the account, ran ONE
+command through it and scraped the id of the scope from its stderr; the
+scenario then **wrote the record of the workflow itself**, with the scope in
+it, and called the recovery. The contract that the whole round is about —
+`onScope()` → `noteScope()` → the ledger of the operations — was never run:
+the scope of the scenario was a scope the scenario made up, and a handoff that
+is never exercised is a handoff nobody has.
+
+**What the scenario does now.** The child is the **CLI of the workflow**
+(`tests/e2e/the-coordinator.ts`), and it runs the **production workflow**:
+
+1. it opens the workflow of the store of the scenario and runs it — the
+   runtime of DeepAgents, the sandbox, the launcher, the checkpointer of
+   SQLite and the workflow itself (`resumeWorkflow`);
+2. the model of the scenario asks for a command that never ends; the launcher
+   publishes the id of the scope, the runtime hands it over, and the
+   **workflow** writes it down in the ledger of its operations — the scenario
+   writes no scope of its own, it only READS the ledger on the disk;
+3. the scenario kills the CLI with SIGKILL, and the scope of the launcher is
+   still `running` — the tree of the agent outlived the process that started
+   it;
+4. **another process** opens the same workflow of the same store and recovers
+   it: it finds the scope in the ledger, stops it through the launcher, and
+   the state **after** the stop is the evidence;
+5. only then the agent of the retry starts, and the model of the scenario
+   reads the state of the scope at the moment it is called — it reads
+   `stopped`.
+
+The workflow ends `blocked` with the words "the agent changed nothing", and
+the words of the block are the proof that the recovery went **through** the
+gate of the scope: a workflow that could not stop the scope never reaches the
+agent.
+
+**The other side of the same gate.** A second scenario covers the scope that
+cannot be asked about: the launcher of that recovery is not there, the scope is
+`unknown`, the workflow is `blocked`, and the agent of the retry does not
+start — `unknown` is never `stopped`, and a workflow in doubt does not start
+a second agent in a worktree that another agent may still work in.
+
+**The checks of the round**
+
+| # | Command | Result |
+|---|---------|--------|
+| 1 | `bun run typecheck` | PASS |
+| 2 | `bunx biome check . --diagnostic-level=error` | PASS |
+| 3 | `bun run knip` | PASS |
+| 4 | `bunx vitest run` | PASS — 76 files, 1617 tests |
+| 5 | `node ./node_modules/vitest/vitest.mjs run --config vitest.node.config.ts` | PASS — 1 file, 3 tests (the real checkpointer) |
+| 6 | `bun run build` | PASS |
+| 7 | `bun run test:e2e` | PASS locally, except `tests/e2e/agent-account.e2e.ts` — it fails **on this machine only**: the launcher installed here is an old one without the session API, and the same file fails on the commits before too (the launcher of the CI has the API) |
+| 8 | the scenario of the lifecycle, run locally against a **fake launcher** that emulates the session API (the launcher of the machine has none) | PASS — 6 tests, twice in a row: the crash-recovery, the scope that cannot be confirmed, the turn in the sandbox, the reopening of the checkpoint, the second agent and the stop |
+| 9 | the CI of the head | the run of the head is named in the description of the pull request |
+
+**Not covered:** the scenario of the lifecycle is proven by the **job of the
+account of the agent** — the launcher of the machine has no `session`
+subcommand, so the scopes of the runs cannot be asked and the scenario
+refuses to skip itself. The local run of the scenario of this round was made
+against a **fake launcher** that emulates the session API and the hard stop of
+a scope: it proves the protocol of the workflow (the handoff, the ledger, the
+recovery, the order), and it does **not** prove the isolation — the tree of
+the agent was not really the tree of the account of the agent. No **live**
+round trip of the DeepAgents runtime was made: the model of the scenarios is
+a deterministic fake, so no model was asked. The workflow was not run against
+a real Issue of a real repository. The **files that the git ignores** are an
+operational trade-off that is accepted on purpose: the recovery blocks on them
+and names them, a human removes or commits them, and the workflow never cleans
+a worktree by itself — the data of the developer is worth more than a retry
+that nobody had to touch.
