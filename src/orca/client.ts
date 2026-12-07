@@ -1,4 +1,4 @@
-import { nodeProcessRunner, type ProcessRunner } from '../backend/process-runner.js';
+import { hostProcessRunner, type ProcessRunner } from '../backend/process-runner.js';
 
 /**
  * The adapter of the Orca CLI.
@@ -291,7 +291,8 @@ export class OrcaClient implements OrcaApi {
 
   constructor(options: OrcaClientOptions = {}) {
     this.command = options.command ?? 'orca';
-    this.runner = options.runner ?? nodeProcessRunner;
+    // The orchestration of the worktrees is a program of the developer.
+    this.runner = options.runner ?? hostProcessRunner;
     this.timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
   }
 

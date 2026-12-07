@@ -1,7 +1,25 @@
-import { readFile } from 'node:fs/promises';
-import os from 'node:os';
-import path from 'node:path';
-import { nodeProcessRunner, type ProcessRunner } from '../backend/process-runner.js';
+import {
+  AGENT_ACCOUNT_ENV,
+  AGENT_ACCOUNT_ISOLATION_ENV,
+  AGENT_ACCOUNT_LIFECYCLE_ENV,
+  agentAccountDisabled,
+  isolationFromEnv,
+  lifecycleFromEnv,
+  maintenanceProcessRunner,
+} from '../backend/agent-account-runner.js';
+import { resolveTrustedToolchainProgram, toolchainDirsFromEnv } from '../backend/chatgpt-use.js';
+import {
+  AGENT_ACCOUNT_BIN_ENV,
+  diagnoseWorktree,
+  probeAgentAccount,
+  type TrustedProgram,
+} from '../backend/launcher-client.js';
+import {
+  hostProcessRunner,
+  type ProcessResult,
+  type ProcessRunner,
+} from '../backend/process-runner.js';
+import { resolveProjectIsolation } from '../backend/project-context.js';
 import { inspectProjectSkills } from '../skills.js';
 
 /**
@@ -56,8 +74,21 @@ export interface DoctorReport {
 
 /** The options of the doctor. */
 export interface DoctorOptions {
-  /** The runner of the processes — the real one by default. */
+  /** The runner of the host-side processes — the real one by default. */
   runner?: ProcessRunner;
+  /**
+   * The runner of the agent-controlled programs.
+   *
+   * The CLIs that the backend runs — `chatgpt-use` and `notebooklm` —
+   * belong to the account of the agent: they are the CLIs of the
+   * environment the backend really uses, and a check of them in the
+   * environment of the developer answers a question nobody asked.
+   *
+   * It falls back to the host runner when one is given (a caller that
+   * fakes the processes fakes both sides) and to the runner of the
+   * account of the agent otherwise.
+   */
+  agentRunner?: ProcessRunner;
   /** How long one call of a CLI may take. */
   timeoutMs?: number;
   /**
@@ -68,13 +99,15 @@ export interface DoctorOptions {
    */
   skipChrome?: boolean;
   /**
-   * Where the token of `chatgpt-use` is looked for.
+   * The directories of the shared toolchain the CLIs of the account are
+   * looked for in.
    *
-   * The real path is `~/.chatgpt-use/auth.json` — the file that
-   * `chatgpt-use init` writes. A test points it at a file of its own, so the
-   * check does not depend on the machine it runs on.
+   * The CLIs of the backend run under the account of the agent, and the
+   * PATH of the developer is not the PATH of that account: the executable
+   * is the one of the shared toolchain of the host. A test points the
+   * directories at a directory of its own.
    */
-  chatgptTokenPath?: string;
+  toolchainDirs?: string[];
   /**
    * The home of the application — where the review definitions of the user
    * live.
@@ -222,60 +255,153 @@ function lastLine(text: string): string {
   return lines.at(-1)?.trim() ?? '';
 }
 
-/** Where `chatgpt-use` keeps its token — the file that `chatgpt-use init` writes. */
-const CHATGPT_TOKEN_PATH = path.join(os.homedir(), '.chatgpt-use', 'auth.json');
+/**
+ * The probe of the token of `chatgpt-use` under the account of the agent.
+ *
+ * The token lives in the HOME of the account: it is the file that
+ * `chatgpt-use init` writes when it runs as the agent. The probe asks the
+ * account whether that file holds a token, and the answer is an exit code —
+ * the token itself never leaves the account, and the doctor never reads it.
+ *
+ * The answer is about the STRUCTURE of the file, not about a word in it: a
+ * file that holds `{"token": ""}` holds no token, and a probe that looks
+ * for the name of the field would call it a login. The helper parses the
+ * JSON and asks for a non-empty string, and it prints nothing at all —
+ * not the token, not a part of it.
+ *
+ * The exit codes are the answer:
+ *
+ * - 0 — the file holds a token;
+ * - 1 — the file is there and holds no usable token;
+ * - 2 — the launcher refused the run;
+ * - 3 — the account has no interpreter to parse the file with, so the
+ *   check could not be carried out.
+ */
+const AGENT_TOKEN_PROBE =
+  'f="$HOME/.chatgpt-use/auth.json"; ' +
+  'test -s "$f" || exit 1; ' +
+  'p=/usr/bin/python3; ' +
+  '[ -x "$p" ] || p="$(command -v python3)" || exit 3; ' +
+  '"$p" -c \'' +
+  'import json,sys; d=json.loads(open(sys.argv[1]).read()); ' +
+  't=d.get("token") if isinstance(d,dict) else None; ' +
+  'sys.exit(0 if isinstance(t,str) and t.strip() else 1)' +
+  '\' "$f" 2>/dev/null';
 
 /**
- * The check of the token of `chatgpt-use`.
+ * The check that the CLI of the backend may not be replaced.
+ *
+ * The program that the account of the agent runs is a file of the host, and
+ * the account of the agent is a third party: a file that a third party may
+ * write is not the file the doctor checked, and the check of a replaced
+ * program proves nothing about the program that answers. The rule is the one
+ * of the launcher — a regular file, owned by root or by the developer, and
+ * no directory of its path writable by the group or by the others.
+ */
+function toolchainTrustCheck(program: TrustedProgram): DoctorCheck {
+  const title = 'chatgpt-use may not be replaced';
+  if (program.trusted) {
+    return {
+      id: 'chatgpt-use:toolchain',
+      title,
+      status: 'ok',
+      detail: `The program at ${program.realPath} is owned by root or by the developer, and no directory of its path may be written by anybody else.`,
+    };
+  }
+  return {
+    id: 'chatgpt-use:toolchain',
+    title,
+    status: 'unsupported',
+    detail: `The program at ${program.path} may be replaced — ${program.problems.join('; ')}.`,
+    hint:
+      'Install chatgpt-use into the shared toolchain of the host (see docs/external-clis.md) — ' +
+      'the account of the agent may not run a program that another user may replace.',
+  };
+}
+
+/**
+ * The check of the token of `chatgpt-use` — in the environment of the agent.
  *
  * The CLI owns the token: `chatgpt-use init` writes it to
- * `~/.chatgpt-use/auth.json`. Without it every request of the backend fails
- * with a login error, so the doctor has to see it — a CLI that is installed
- * and a Chrome that is connected are not enough.
+ * `~/.chatgpt-use/auth.json`, in the home of whoever runs the CLI. The
+ * backend runs the CLI as the agent, so the token that matters is the one of
+ * the account: a token of the developer is a token the backend never reads,
+ * and a check of it would report a login that does not exist for the program
+ * that answers.
  *
- * The token itself is never read into a message and never printed: the check
- * only knows whether the file holds one.
+ * Without that token every request of the backend fails with a login error,
+ * so the doctor has to see it — a CLI that is installed and a Chrome that is
+ * connected are not enough.
  */
-async function checkChatgptToken(tokenPath: string): Promise<DoctorCheck> {
+async function checkChatgptToken(runner: ProcessRunner): Promise<DoctorCheck> {
   const title = 'chatgpt-use is set up';
-  let raw: string;
+  let result: ProcessResult;
   try {
-    raw = await readFile(tokenPath, 'utf8');
-  } catch {
+    result = await runner.run('/bin/sh', ['-c', AGENT_TOKEN_PROBE], {
+      timeoutMs: DEFAULT_TIMEOUT_MS,
+    });
+  } catch (error) {
     return {
       id: 'chatgpt-use:auth',
       title,
-      status: 'unauthenticated',
-      detail: 'The token of chatgpt-use is not there.',
+      status: 'unreachable',
+      detail: `The token of chatgpt-use could not be asked for: ${
+        error instanceof Error ? error.message : String(error)
+      }`,
       hint: 'Run `10x-chat login` to set the token of chatgpt-use up.',
     };
   }
-  let token: unknown;
-  try {
-    token = (JSON.parse(raw) as { token?: unknown }).token;
-  } catch {
+  if (result.timedOut) {
     return {
       id: 'chatgpt-use:auth',
       title,
-      status: 'malformed',
-      detail: 'The token file of chatgpt-use is not readable as JSON.',
-      hint: 'Run `10x-chat login` to write the token again.',
+      status: 'unreachable',
+      detail: 'The probe of the token of chatgpt-use did not answer in time.',
+      hint: 'Run `10x-chat login` to set the token of chatgpt-use up.',
     };
   }
-  if (typeof token !== 'string' || token.trim() === '') {
+  if (result.code === 0) {
+    return {
+      id: 'chatgpt-use:auth',
+      title,
+      status: 'ok',
+      detail: 'The token of chatgpt-use is there — in the home of the account of the agent.',
+    };
+  }
+  if (result.code === 1) {
     return {
       id: 'chatgpt-use:auth',
       title,
       status: 'unauthenticated',
-      detail: 'The token file of chatgpt-use holds no token.',
+      detail: 'The account of the agent holds no token of chatgpt-use.',
+      hint: 'Run `10x-chat login` to set the token of chatgpt-use up.',
+    };
+  }
+  if (result.code === 3) {
+    return {
+      id: 'chatgpt-use:auth',
+      title,
+      status: 'unreachable',
+      detail:
+        'The token of chatgpt-use could not be read: the account of the agent has no interpreter to parse the file with.',
+      hint: 'Run `10x-chat login` to set the token of chatgpt-use up.',
+    };
+  }
+  if (result.code === 2) {
+    return {
+      id: 'chatgpt-use:auth',
+      title,
+      status: 'unreachable',
+      detail: 'The launcher of the agent account refused the probe of the token.',
       hint: 'Run `10x-chat login` to set the token of chatgpt-use up.',
     };
   }
   return {
     id: 'chatgpt-use:auth',
     title,
-    status: 'ok',
-    detail: 'The token of chatgpt-use is there.',
+    status: 'malformed',
+    detail: `The probe of the token of chatgpt-use answered with the exit code ${result.code}.`,
+    hint: 'Run `10x-chat login` to set the token of chatgpt-use up.',
   };
 }
 
@@ -286,11 +412,23 @@ async function checkChatgptToken(tokenPath: string): Promise<DoctorCheck> {
  * application does — without a shell.
  */
 export async function runDoctor(options: DoctorOptions = {}): Promise<DoctorReport> {
-  const runner = options.runner ?? nodeProcessRunner;
+  // TWO environments, told apart: the host side — the browser of the
+  // developer and the launcher of the account — and the side of the agent,
+  // where the CLIs of the backend really run. A check of a CLI of the
+  // backend in the environment of the developer answers a question about a
+  // program that never answers.
+  const host = options.runner ?? hostProcessRunner;
+  // The checks of the side of the agent are the fixed commands of the
+  // doctor: the version of a CLI, the help of a flag, the token of the
+  // provider. No model composes them, so they run in the mode of the
+  // maintenance commands — under the account of the agent, without the
+  // policy of a project.
+  const agent = options.agentRunner ?? options.runner ?? maintenanceProcessRunner();
+  const toolchainDirs = options.toolchainDirs ?? [...toolchainDirsFromEnv()];
   const timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
   const checks: DoctorCheck[] = [];
 
-  const call = async (command: string, args: string[]): Promise<CliCall> => {
+  const call = async (runner: ProcessRunner, command: string, args: string[]): Promise<CliCall> => {
     try {
       const result = await runner.run(command, args, { timeoutMs });
       return {
@@ -318,15 +456,31 @@ export async function runDoctor(options: DoctorOptions = {}): Promise<DoctorRepo
    *
    * The version is the whole line the CLI prints — a name and a number.
    */
-  const checkVersion = async (id: string, command: string): Promise<string | undefined> => {
-    const result = await call(command, ['--version']);
+  const checkVersion = async (
+    id: string,
+    command: string,
+    runner: ProcessRunner,
+  ): Promise<string | undefined> => {
+    const result = await call(runner, command, ['--version']);
     if (result.missing) {
       checks.push({
         id,
         title: `${id} is installed`,
         status: 'missing',
-        detail: `The command '${command}' is not on the PATH.`,
+        detail: `The command '${command}' is not installed where it is looked for.`,
         hint: `Install '${command}' and try again.`,
+      });
+      return undefined;
+    }
+    if (!result.ok) {
+      // The CLI could not be run at all: the account of the agent may
+      // refuse the run, and the reason is the answer of the doctor.
+      checks.push({
+        id,
+        title: `${id} is installed`,
+        status: 'unreachable',
+        detail: `'${command} --version' could not be run: ${lastLine(result.stderr) || '(nothing)'}`,
+        hint: `Run '${command} --version' by hand and see why it fails.`,
       });
       return undefined;
     }
@@ -393,10 +547,11 @@ export async function runDoctor(options: DoctorOptions = {}): Promise<DoctorRepo
     command: string,
     subcommand: string,
     required: string[],
+    runner: ProcessRunner,
   ): Promise<void> => {
     const checkId = `${id}:${subcommand.replace(/\s+/g, '-')}`;
     const title = `${command} ${subcommand} has the flags of 10x-chat`;
-    const result = await call(command, [...subcommand.split(' '), '--help']);
+    const result = await call(runner, command, [...subcommand.split(' '), '--help']);
     if (!result.ok && result.missing) return; // The missing executable is its own check.
     // The help of a command that failed is not the contract of the command: a
     // CLI that refuses its own help or hangs on it does not work with the
@@ -439,19 +594,43 @@ export async function runDoctor(options: DoctorOptions = {}): Promise<DoctorRepo
     });
   };
 
-  // chatgpt-use: the CLI that owns the ChatGPT browser.
-  const chatgptUse = await checkVersion('chatgpt-use', 'chatgpt-use');
-  if (chatgptUse) {
-    for (const [subcommand, flags] of Object.entries(CHATGPT_USE_FLAGS)) {
-      await checkFlags('chatgpt-use', 'chatgpt-use', subcommand, flags);
+  // chatgpt-use: the CLI that owns the ChatGPT browser. It runs under the
+  // account of the agent, so it is checked THERE — and the executable that
+  // is checked is the one of the shared toolchain, the same file the backend
+  // runs: a check of another copy of the CLI proves nothing about the one
+  // that answers.
+  const chatgptUseProgram = await resolveTrustedToolchainProgram('chatgpt-use', toolchainDirs);
+  if (chatgptUseProgram === undefined) {
+    checks.push({
+      id: 'chatgpt-use',
+      title: 'chatgpt-use is installed',
+      status: 'missing',
+      detail:
+        `There is no chatgpt-use in the shared toolchain of the host (${toolchainDirs.join(', ')}) — ` +
+        'the account of the agent cannot reach the PATH of the developer.',
+      hint: 'Install chatgpt-use into the shared toolchain of the host (see docs/external-clis.md).',
+    });
+  } else {
+    // The program the account of the agent runs must be a program that
+    // nobody else may replace: the account of the agent is a third party,
+    // and a file that a third party may write is not the file the doctor
+    // checked.
+    checks.push(toolchainTrustCheck(chatgptUseProgram));
+    const chatgptUse = await checkVersion('chatgpt-use', chatgptUseProgram.path, agent);
+    if (chatgptUse) {
+      for (const [subcommand, flags] of Object.entries(CHATGPT_USE_FLAGS)) {
+        await checkFlags('chatgpt-use', chatgptUseProgram.path, subcommand, flags, agent);
+      }
+      checks.push(await checkChatgptToken(agent));
     }
-    checks.push(await checkChatgptToken(options.chatgptTokenPath ?? CHATGPT_TOKEN_PATH));
   }
 
-  // chrome-use: the browser that chatgpt-use drives.
-  const chromeUse = await checkVersion('chrome-use', 'chrome-use');
+  // chrome-use: the browser of the developer — the side of the host. It
+  // drives the Chrome profile the user signed in to, and the account of the
+  // agent has no profile of its own.
+  const chromeUse = await checkVersion('chrome-use', 'chrome-use', host);
   if (chromeUse && !options.skipChrome) {
-    const result = await call('chrome-use', ['browsers', '--json']);
+    const result = await call(host, 'chrome-use', ['browsers', '--json']);
     if (result.missing) {
       // The missing executable is its own check already.
     } else if (result.timedOut) {
@@ -501,15 +680,23 @@ export async function runDoctor(options: DoctorOptions = {}): Promise<DoctorRepo
     }
   }
 
-  // notebooklm: the knowledge provider.
-  const notebooklm = await checkVersion('notebooklm', 'notebooklm');
+  // notebooklm: the knowledge provider. It runs under the account of the
+  // agent, so it is checked there — by the name the backend runs it by,
+  // because the PATH of that account is the PATH that resolves it.
+  const notebooklm = await checkVersion('notebooklm', 'notebooklm', agent);
   if (notebooklm) {
     for (const [subcommand, flags] of Object.entries(NOTEBOOKLM_FLAGS)) {
-      await checkFlags('notebooklm', 'notebooklm', subcommand, flags);
+      await checkFlags('notebooklm', 'notebooklm', subcommand, flags, agent);
     }
     // The login is checked through the passive probe of the CLI: it never
     // rotates a cookie and never writes to the disk.
-    const auth = await call('notebooklm', ['auth', 'check', '--test', '--passive', '--json']);
+    const auth = await call(agent, 'notebooklm', [
+      'auth',
+      'check',
+      '--test',
+      '--passive',
+      '--json',
+    ]);
     if (!auth.missing) {
       let state: string | undefined;
       let reason: string | undefined;
@@ -546,6 +733,12 @@ export async function runDoctor(options: DoctorOptions = {}): Promise<DoctorRepo
     }
   }
 
+  // The launcher of the account of the agent: the boundary of every
+  // agent-controlled program of this machine. The two levels of the
+  // isolation are told apart: the account of the agent and the policy of
+  // the project.
+  checks.push(...(await agentAccountChecks(options, host)));
+
   // The catalog of the review definitions and the skills of the repository:
   // the configuration a review of this machine runs on. Both are read, and
   // neither asks a model anything.
@@ -553,6 +746,394 @@ export async function runDoctor(options: DoctorOptions = {}): Promise<DoctorRepo
   checks.push(projectSkillsCheck(options));
 
   return { checks, ok: checks.every((check) => check.status === 'ok') };
+}
+
+/**
+ * The checks of the launcher of the account of the agent.
+ *
+ * The agent-controlled programs run through the launcher, so the machine has
+ * to have one. The launcher publishes no version, so its contract is pinned
+ * by what it does — the checks MEASURE it and never take a guarantee for
+ * granted:
+ *
+ * - the launcher is there, at an absolute path, and it may be run (the
+ *   owner of it and the mode of it);
+ * - it runs a program as the account of the agent, as the uid it names
+ *   itself, and not as root and not as the developer;
+ * - it says that every invariant of the isolation holds.
+ *
+ * The two levels of the isolation are told apart, because they are two
+ * guarantees: the ACCOUNT of the agent (a separate uid) and the POLICY of
+ * the project (the manifest of the project, applied by the launcher). A
+ * check that merges them says `ok` for a boundary it did not verify.
+ *
+ * A launcher that is there but broken is named with the reason: a check
+ * that says `ok` for a guarantee it did not verify is worse than no check.
+ * The lifecycle is the scope of the session of the launcher when it has
+ * the session API, and the group of the invocation otherwise — and the
+ * doctor says which one it is, because a group does not hold a
+ * descendant that left it.
+ */
+async function agentAccountChecks(
+  options: DoctorOptions,
+  host: ProcessRunner,
+): Promise<DoctorCheck[]> {
+  const title = 'The launcher of the account of the agent is the supported one';
+  if (agentAccountDisabled()) {
+    return [
+      {
+        id: 'agent-account',
+        title,
+        status: 'unsupported',
+        detail:
+          'The account of the agent is off (' +
+          AGENT_ACCOUNT_ENV +
+          '=off) — the agent-controlled programs run as the developer.',
+        hint:
+          'Unset ' +
+          AGENT_ACCOUNT_ENV +
+          ': the opt-out is for a developer outside of the isolation, and a service environment must never export it.',
+      },
+    ];
+  }
+  const probe = await probeAgentAccount({ runner: host });
+  if (!probe.installed) {
+    return [
+      {
+        id: 'agent-account',
+        title,
+        status: 'missing',
+        detail: `There is no launcher of the agent account — ${probe.problems.join('; ')}.`,
+        hint:
+          'Install the launcher of the agent isolation, or point ' +
+          AGENT_ACCOUNT_BIN_ENV +
+          ' at it (an absolute path) — or set ' +
+          AGENT_ACCOUNT_ENV +
+          '=off to run the agent-controlled programs as the developer.',
+      },
+    ];
+  }
+  const account = probe.account;
+  // The lifecycle a run really has: the scope of the session of the
+  // launcher, or the group of the processes. The doctor reports the
+  // configuration of the RUNNER, and the runner follows the environment.
+  const lifecycleMode = lifecycleFromEnv();
+  // The lifecycle is told apart from the isolation: the isolation says what
+  // the agent may reach, the lifecycle says what the stop of a run reaches.
+  // A launcher without the session API has no scope to stop, and the group
+  // of the processes is not a substitute for one — the agent-controlled
+  // runs of such a machine are refused. A launcher with the session API
+  // but without the hard stop of a scope cannot end a scope that holds a
+  // descendant that left the group of the processes: the graceful stop
+  // waits for the own timeout of the unit, and the escalation of a stop
+  // reaches the group only — the agent-controlled runs of such a machine
+  // are refused as well.
+  const lifecycle =
+    'the lifecycle of a run is the ' +
+    (lifecycleMode === 'group'
+      ? probe.sessionApi
+        ? 'group of the processes only (' +
+          AGENT_ACCOUNT_LIFECYCLE_ENV +
+          '=group) — the mode was chosen explicitly, and the stop of a run does not reach a descendant that left the group of the processes.'
+        : 'group of the processes only (' +
+          AGENT_ACCOUNT_LIFECYCLE_ENV +
+          '=group) — the launcher has no session API, and the stop of a run does not reach a descendant that left the group of the processes.'
+      : probe.sessionApi
+        ? probe.hardStop
+          ? 'scope of the session of the launcher, stopped through the account.'
+          : 'scope of the session of the launcher, but the launcher cannot kill a scope — the escalation of a stop would reach the group of the processes only, so a descendant that left the group outlives the stop of a run.'
+        : 'process group of the invocation only — the launcher has no session API, so a descendant that left the group outlives the stop of a run.');
+  // The three reasons a run is not under the policy of a project are told
+  // apart: the policy of the project (the default), the explicit opt-out
+  // of a developer, and the fixed commands of the operator — the login of a
+  // provider, the version of a CLI, the token of the provider. Only the
+  // first one is a run of a program that an agent controls.
+  const reasons =
+    'The three reasons a run is not under the policy of a project are told apart: ' +
+    'the policy of the project (the default), the explicit opt-out of a developer (' +
+    AGENT_ACCOUNT_ISOLATION_ENV +
+    '=uid-only), and the fixed commands of the operator (the login of a provider, the version of a CLI, the token of the provider) — those run under the account alone, without a project.';
+  const measured =
+    'The launcher at ' +
+    probe.path +
+    ' is trusted and runs a program as the account of the agent (uid ' +
+    (account?.uid ?? '?') +
+    ', gid ' +
+    (account?.gid ?? '?') +
+    '); ' +
+    lifecycle +
+    ' ' +
+    reasons;
+  if (!probe.trusted) {
+    return [
+      {
+        id: 'agent-account',
+        title,
+        status: 'unsupported',
+        detail: `The launcher at ${probe.path} may not be run — ${probe.problems.join('; ')}.`,
+        hint: 'The launcher is the boundary of every agent-controlled program: it must be a file of root or of the developer that nobody else may replace.',
+      },
+    ];
+  }
+  if (!probe.runnable) {
+    return [
+      {
+        id: 'agent-account',
+        title,
+        status: 'unsupported',
+        detail: `The launcher at ${probe.path} does not answer — ${probe.problems.join('; ')}.`,
+        hint: 'The launcher of the agent isolation is installed but does not work; the agent-controlled programs are not started.',
+      },
+    ];
+  }
+  if (!probe.accountEnforced) {
+    return [
+      {
+        id: 'agent-account',
+        title,
+        status: 'unsupported',
+        detail:
+          'The launcher at ' +
+          probe.path +
+          ' does not enforce the account — ' +
+          probe.problems.join('; ') +
+          '.',
+        hint: 'A program of the account did not run as the account the launcher names: the isolation of this machine is not in place.',
+      },
+    ];
+  }
+  if (probe.invariants === false) {
+    return [
+      {
+        id: 'agent-account',
+        title,
+        status: 'unsupported',
+        detail:
+          measured +
+          ' The launcher says that an invariant of the isolation does not hold — ' +
+          probe.problems.join('; ') +
+          '.',
+        hint: 'Run the launcher of the agent isolation to repair the machine, then run this command again.',
+      },
+    ];
+  }
+  if (probe.invariants !== true) {
+    // Two different things are told apart: a verdict that could not be
+    // made (the check did not end, or a boundary could not be verified) is
+    // a machine that could not answer, and a verdict outside the contract
+    // of the launcher is a launcher that changed.
+    const unverifiable = probe.verdict === undefined || probe.verdict === 3;
+    return [
+      {
+        id: 'agent-account',
+        title,
+        status: unverifiable ? 'unreachable' : 'unsupported',
+        detail:
+          measured +
+          (unverifiable
+            ? ' The launcher could not say that every invariant of the isolation holds — '
+            : ' The launcher answered outside its contract — ') +
+          probe.problems.join('; ') +
+          '.',
+        hint: unverifiable
+          ? 'A verdict that did not end is not a verdict: run the launcher of the agent isolation by hand to see what it cannot verify.'
+          : 'The launcher of the agent isolation changed its contract — 10x-chat expects a verdict of 0, 1 or 3.',
+      },
+    ];
+  }
+  // The account of the agent is in place. The policy of the project is a
+  // second guarantee, and it is told apart: a project without a manifest
+  // has no policy, and a project whose policy could not be confirmed is a
+  // project whose policy is NOT in force.
+  //
+  // The doctor reports the configuration of the RUNNER, not a wish: a
+  // check that says `ok` for a machine whose runs are refused is a check
+  // that hides the refusal.
+  if (!probe.sessionApi && lifecycleMode !== 'group') {
+    // The lifecycle of a run is the scope of the session of the launcher,
+    // and this launcher has no session API: a run that cannot be bound to
+    // a scope is REFUSED, because the group of the processes does not hold
+    // a descendant that left it. The doctor says so instead of saying ok.
+    return [
+      {
+        id: 'agent-account',
+        title,
+        status: 'unsupported',
+        detail:
+          measured +
+          ' The launcher has no session API and the lifecycle of a run is the scope of a session: the agent-controlled runs are refused.',
+        hint:
+          'Install a launcher of the agent isolation that has the session API, or set ' +
+          AGENT_ACCOUNT_LIFECYCLE_ENV +
+          '=group to run with the group of the processes only — it says so out loud, and every run says which lifecycle it had.',
+      },
+    ];
+  }
+  if (probe.sessionApi && !probe.hardStop && lifecycleMode !== 'group') {
+    // The launcher can stop a scope gracefully, and that is not the same
+    // thing as being able to end it: the graceful stop waits for the own
+    // timeout of the unit, and the escalation of a stop reaches the group
+    // of the processes only. A descendant that left the group (a setsid)
+    // and ignores the SIGTERM outlives a cancelled run — and the default
+    // lifecycle REFUSES such a run before the program starts. The doctor
+    // says so instead of saying ok.
+    return [
+      {
+        id: 'agent-account',
+        title,
+        status: 'unsupported',
+        detail:
+          measured +
+          ' The launcher has the session API but not the hard stop of a scope (agent-account session <id> --kill): the graceful stop of a scope waits for the own timeout of the unit and the escalation of a stop reaches the group of the processes only, so a descendant that left the group outlives the stop of a run. The agent-controlled runs are refused.',
+        hint:
+          'Install a launcher of the agent isolation that offers the hard stop of a scope, or set ' +
+          AGENT_ACCOUNT_LIFECYCLE_ENV +
+          '=group to run with the group of the processes only — it says so out loud, and every run says which lifecycle it had.',
+      },
+    ];
+  }
+  const accountCheck: DoctorCheck = {
+    id: 'agent-account',
+    title,
+    status: 'ok',
+    detail: measured,
+    // A healthy configuration needs no advice: the scope of the session
+    // holds the whole tree of a run. The group mode is the one that has
+    // something to say — the way out of it is named.
+    ...(lifecycleMode === 'group'
+      ? {
+          hint:
+            'Unset ' +
+            AGENT_ACCOUNT_LIFECYCLE_ENV +
+            ' to bind the runs to the scope of the session of the launcher — the scope holds the whole tree of a run, and it needs the hard stop of a scope (agent-account session <id> --kill).',
+        }
+      : {}),
+  };
+  const optOut = isolationFromEnv() === 'uid-only';
+  const projectTitle = 'The policy of the project is in force';
+  if (options.cwd === undefined) {
+    return [
+      accountCheck,
+      {
+        id: 'agent-account:project',
+        title: projectTitle,
+        status: 'unreachable',
+        detail:
+          'The working directory of the run is not known — the policy of the project is not measured.',
+        hint: 'Run the doctor in the project of the run.',
+      },
+    ];
+  }
+  if (optOut) {
+    // The explicit opt-out of the policy of a project: the runs of this
+    // machine are UID-only, and the runner does not look for a project at
+    // all. The doctor says so out loud — the opt-out is loud everywhere.
+    return [
+      accountCheck,
+      {
+        id: 'agent-account:project',
+        title: projectTitle,
+        status: 'ok',
+        detail:
+          'the runs of this machine are UID-only by the explicit opt-out (' +
+          AGENT_ACCOUNT_ISOLATION_ENV +
+          '=uid-only) — the agent is not limited to the tree of a project, and the worktree of this project is not asked about.',
+        hint:
+          'Unset ' +
+          AGENT_ACCOUNT_ISOLATION_ENV +
+          ' to run under the policy of the project of the run.',
+      },
+    ];
+  }
+  const project = await resolveProjectIsolation({
+    runner: host,
+    ...(options.cwd !== undefined ? { cwd: options.cwd } : {}),
+  });
+  if (project.state === 'none') {
+    // The project has no manifest: there is no policy of a project, and the
+    // default isolation is the policy of a project. The runs of this
+    // directory are REFUSED — the doctor does not call that a healthy
+    // machine.
+    return [
+      accountCheck,
+      {
+        id: 'agent-account:project',
+        title: projectTitle,
+        status: 'unsupported',
+        detail:
+          project.reason +
+          ' — the policy of a project is not in force, and the agent-controlled runs of this directory are refused.',
+        hint:
+          'Give the project a manifest (.agent-isolation.yaml), or set ' +
+          AGENT_ACCOUNT_ISOLATION_ENV +
+          '=uid-only to run without the policy of a project — it says so out loud, and every run says which isolation it had.',
+      },
+    ];
+  }
+  // The verdict of the launcher on the worktree is a DIAGNOSTIC: it says
+  // what the launcher thinks of the tree. It is never a check of 10x-chat
+  // that could give a guarantee, and an unknown verdict is never 'ok'.
+  const verdict = await diagnoseWorktree(options.cwd, { runner: host });
+  const level =
+    project.state === 'active'
+      ? 'the manifest of the project decides what the agent may run'
+      : `the policy of the project is NOT in force — ${project.reason}`;
+  if (project.state === 'unavailable') {
+    return [
+      accountCheck,
+      {
+        id: 'agent-account:project',
+        title: projectTitle,
+        status: 'unsupported',
+        detail: `${level}.`,
+        hint: 'The launcher of this machine does not apply the manifest of the project: the runs of it are UID-only, or they are refused.',
+      },
+    ];
+  }
+  if (verdict.unknown) {
+    return [
+      accountCheck,
+      {
+        id: 'agent-account:project',
+        title: projectTitle,
+        status: 'unreachable',
+        detail:
+          level +
+          '. The launcher could not judge the worktree of this project: ' +
+          verdict.failures.join('; ') +
+          '.',
+        hint: 'Run the launcher of the agent isolation on the worktree by hand to see what it could not verify.',
+      },
+    ];
+  }
+  if (!verdict.approved) {
+    return [
+      accountCheck,
+      {
+        id: 'agent-account:project',
+        title: projectTitle,
+        status: 'unsupported',
+        detail:
+          level +
+          '. The worktree of this project is not approved: ' +
+          verdict.failures.join('; ') +
+          '.',
+        hint:
+          'The operator approves the worktree with agent-account apply ' +
+          options.cwd +
+          ' (root). Until then the agent cannot reach it.',
+      },
+    ];
+  }
+  return [
+    accountCheck,
+    {
+      id: 'agent-account:project',
+      title: projectTitle,
+      status: 'ok',
+      detail: `${level}. The worktree of this project is approved.`,
+    },
+  ];
 }
 
 /**

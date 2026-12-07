@@ -1,0 +1,9 @@
+# The toolchain of the repository — one file, one command.
+#
+# The versions are pinned here and nowhere else: the developer and CI
+# install the same tools with `mise install`, and a version that drifts
+# is a version nobody checked.
+[tools]
+node = "22"
+bun = "1.3.14"
+uv = "0.13.11"

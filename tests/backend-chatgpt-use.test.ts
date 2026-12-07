@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { chmod, mkdtemp, readFile, rename, rm, stat, utimes, writeFile } from 'node:fs/promises';
+import { chmod, mkdir, readFile, rename, rm, stat, utimes, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
@@ -14,6 +14,7 @@ import {
   type ProcessRunner,
   readChatgptUseProjects,
   resolveChatgptProject,
+  resolveToolchainProgram,
 } from '../src/backend/chatgpt-use.js';
 import type { BackendFailureKind, BackendSubmission } from '../src/backend/contract.js';
 import {
@@ -22,12 +23,14 @@ import {
   resetSharedRequestQueues,
 } from '../src/backend/queue.js';
 import { providerOfBackend } from '../src/backend/registry.js';
+import { fixtureDir, fixtureProgram, removeFixtureDirs } from './trusted-fixtures.js';
 
 interface Call {
   command: string;
   args: string[];
   timeoutMs?: number;
   input?: string;
+  cwd?: string;
 }
 
 /** Whether the call is a compatibility probe of the backend. */
@@ -66,7 +69,13 @@ function fakeRunner(
   const runner: ProcessRunner = {
     run: async (command, args, options) => {
       if (settings.probes !== 'manual' && isProbe(args)) return probeAnswer(args);
-      calls.push({ command, args, timeoutMs: options?.timeoutMs, input: options?.input });
+      calls.push({
+        command,
+        args,
+        timeoutMs: options?.timeoutMs,
+        input: options?.input,
+        cwd: options?.cwd,
+      });
       const answer = answers.shift();
       if (answer instanceof Error) throw answer;
       return answer ?? { code: 0, stdout: '', stderr: '', timedOut: false };
@@ -75,26 +84,8 @@ function fakeRunner(
   return { runner, calls };
 }
 
-/**
- * A real program file for the CLI, in a private directory.
- *
- * The backend opens the program and reads the identity of the file before it
- * runs anything, so the command has to name a file that exists — installing
- * the real `chatgpt-use` is not a precondition of a unit test, and a test that
- * injects a fake runner only needs the file to be there. The directory is
- * removed when the test ends.
- */
-const programDirs: string[] = [];
-async function programFile(): Promise<string> {
-  const dir = await mkdtemp(path.join(os.tmpdir(), 'ten-x-chat-fixture-cli-'));
-  programDirs.push(dir);
-  const file = path.join(dir, 'chatgpt-use');
-  await writeFile(file, '#!/bin/sh\necho "chatgpt-use 0.1.0"\n');
-  return file;
-}
-
 afterEach(async () => {
-  await Promise.all(programDirs.splice(0).map((dir) => rm(dir, { recursive: true, force: true })));
+  await removeFixtureDirs();
 });
 
 /** The envelope of a completed answer. */
@@ -155,7 +146,7 @@ const request = {
  * path — the schema the request carries is the file the CLI is given.
  */
 async function writeTempSchema(schema: Record<string, unknown>): Promise<string> {
-  const dir = await mkdtemp(path.join(os.tmpdir(), 'ten-x-chat-schema-'));
+  const dir = await fixtureDir('ten-x-chat-schema-');
   const schemaPath = path.join(dir, 'schema.json');
   await writeFile(schemaPath, JSON.stringify(schema));
   return schemaPath;
@@ -194,7 +185,7 @@ describe('the ChatGPT backend of chatgpt-use', () => {
     const { runner, calls } = fakeRunner([
       { code: 0, stdout: completed('the answer'), stderr: '', timedOut: false },
     ]);
-    const backend = createChatgptUseBackend({ runner, command: await programFile() });
+    const backend = createChatgptUseBackend({ runner, command: await fixtureProgram() });
 
     const outcome = await backend.ask(request);
 
@@ -222,7 +213,7 @@ describe('the ChatGPT backend of chatgpt-use', () => {
     const { runner } = fakeRunner([
       { code: 7, stdout: failed('busy', 'no'), stderr: '', timedOut: false },
     ]);
-    const backend = createChatgptUseBackend({ runner, command: await programFile() });
+    const backend = createChatgptUseBackend({ runner, command: await fixtureProgram() });
 
     const outcome = await backend.ask(request);
 
@@ -250,7 +241,7 @@ describe('the ChatGPT backend of chatgpt-use', () => {
         timedOut: false,
       },
     ]);
-    const backend = createChatgptUseBackend({ runner, command: await programFile() });
+    const backend = createChatgptUseBackend({ runner, command: await fixtureProgram() });
 
     const outcome = await backend.ask(request);
 
@@ -277,7 +268,7 @@ describe('the ChatGPT backend of chatgpt-use', () => {
         timedOut: false,
       },
     ]);
-    const backend = createChatgptUseBackend({ runner, command: await programFile() });
+    const backend = createChatgptUseBackend({ runner, command: await fixtureProgram() });
 
     const outcome = await backend.ask(request);
 
@@ -292,7 +283,7 @@ describe('the ChatGPT backend of chatgpt-use', () => {
     const { runner } = fakeRunner([
       { code: 1, stdout: failed('login_required', 'no'), stderr: '', timedOut: false },
     ]);
-    const backend = createChatgptUseBackend({ runner, command: await programFile() });
+    const backend = createChatgptUseBackend({ runner, command: await fixtureProgram() });
 
     const outcome = await backend.ask(request);
 
@@ -306,7 +297,7 @@ describe('the ChatGPT backend of chatgpt-use', () => {
     const { runner } = fakeRunner([
       { code: 5, stdout: failed('incomplete', 'yes'), stderr: '', timedOut: false },
     ]);
-    const backend = createChatgptUseBackend({ runner, command: await programFile() });
+    const backend = createChatgptUseBackend({ runner, command: await fixtureProgram() });
 
     const outcome = await backend.ask(request);
 
@@ -320,7 +311,7 @@ describe('the ChatGPT backend of chatgpt-use', () => {
     const { runner, calls } = fakeRunner([
       { code: 9, stdout: failed('duplicate_request', 'yes'), stderr: '', timedOut: false },
     ]);
-    const backend = createChatgptUseBackend({ runner, command: await programFile() });
+    const backend = createChatgptUseBackend({ runner, command: await fixtureProgram() });
 
     const outcome = await backend.ask(request);
 
@@ -334,7 +325,7 @@ describe('the ChatGPT backend of chatgpt-use', () => {
     const { runner, calls } = fakeRunner([
       { code: 1, stdout: failed('submit_unknown', 'unknown'), stderr: '', timedOut: false },
     ]);
-    const backend = createChatgptUseBackend({ runner, command: await programFile() });
+    const backend = createChatgptUseBackend({ runner, command: await fixtureProgram() });
 
     const outcome = await backend.ask(request);
 
@@ -349,7 +340,7 @@ describe('the ChatGPT backend of chatgpt-use', () => {
     const { runner } = fakeRunner([
       { code: 0, stdout: 'not json', stderr: 'it broke', timedOut: false },
     ]);
-    const backend = createChatgptUseBackend({ runner, command: await programFile() });
+    const backend = createChatgptUseBackend({ runner, command: await fixtureProgram() });
 
     const outcome = await backend.ask(request);
 
@@ -362,7 +353,7 @@ describe('the ChatGPT backend of chatgpt-use', () => {
     const { runner } = fakeRunner([
       { code: 0, stdout: JSON.stringify({ request_id: 'req-1' }), stderr: '', timedOut: false },
     ]);
-    const backend = createChatgptUseBackend({ runner, command: await programFile() });
+    const backend = createChatgptUseBackend({ runner, command: await fixtureProgram() });
 
     const outcome = await backend.ask(request);
 
@@ -380,7 +371,7 @@ describe('the ChatGPT backend of chatgpt-use', () => {
         timedOut: false,
       },
     ]);
-    const backend = createChatgptUseBackend({ runner, command: await programFile() });
+    const backend = createChatgptUseBackend({ runner, command: await fixtureProgram() });
 
     const outcome = await backend.ask(request);
 
@@ -393,7 +384,7 @@ describe('the ChatGPT backend of chatgpt-use', () => {
     const { runner } = fakeRunner([
       { code: 0, stdout: completed('the answer', 'other-request'), stderr: '', timedOut: false },
     ]);
-    const backend = createChatgptUseBackend({ runner, command: await programFile() });
+    const backend = createChatgptUseBackend({ runner, command: await fixtureProgram() });
 
     const outcome = await backend.ask(request);
 
@@ -404,7 +395,7 @@ describe('the ChatGPT backend of chatgpt-use', () => {
 
   it('reports a CLI that cannot be started as unavailable', async () => {
     const { runner } = fakeRunner([new Error('spawn chatgpt-use ENOENT')]);
-    const backend = createChatgptUseBackend({ runner, command: await programFile() });
+    const backend = createChatgptUseBackend({ runner, command: await fixtureProgram() });
 
     const outcome = await backend.ask(request);
 
@@ -418,7 +409,7 @@ describe('the ChatGPT backend of chatgpt-use', () => {
     const { runner, calls } = fakeRunner([
       { code: 0, stdout: completed('ok'), stderr: '', timedOut: false },
     ]);
-    const backend = createChatgptUseBackend({ runner, command: await programFile() });
+    const backend = createChatgptUseBackend({ runner, command: await fixtureProgram() });
 
     await backend.ask({
       ...request,
@@ -441,7 +432,7 @@ describe('the ChatGPT backend of chatgpt-use', () => {
     const { runner, calls } = fakeRunner([
       { code: 0, stdout: completed('the rest'), stderr: '', timedOut: false },
     ]);
-    const backend = createChatgptUseBackend({ runner, command: await programFile() });
+    const backend = createChatgptUseBackend({ runner, command: await fixtureProgram() });
 
     const outcome = await backend.resume(request);
 
@@ -456,7 +447,7 @@ describe('the ChatGPT backend of chatgpt-use', () => {
     const { runner, calls } = fakeRunner([
       { code: 0, stdout: completedValue({ ok: true }), stderr: '', timedOut: false },
     ]);
-    const backend = createChatgptUseBackend({ runner, command: await programFile() });
+    const backend = createChatgptUseBackend({ runner, command: await fixtureProgram() });
 
     const outcome = await backend.resume({
       ...request,
@@ -482,7 +473,7 @@ describe('the ChatGPT backend of chatgpt-use', () => {
       { code: 0, stdout: completed('the answer'), stderr: '', timedOut: false },
       { code: 0, stdout: completed('the rest'), stderr: '', timedOut: false },
     ]);
-    const backend = createChatgptUseBackend({ runner, command: await programFile() });
+    const backend = createChatgptUseBackend({ runner, command: await fixtureProgram() });
 
     await backend.ask(request);
     await backend.resume(request);
@@ -497,7 +488,7 @@ describe('the ChatGPT backend of chatgpt-use', () => {
     const { runner, calls } = fakeRunner([
       { code: 0, stdout: completed('ok'), stderr: '', timedOut: false },
     ]);
-    const backend = createChatgptUseBackend({ runner, command: await programFile() });
+    const backend = createChatgptUseBackend({ runner, command: await fixtureProgram() });
 
     const outcome = await backend.ask(request);
 
@@ -515,7 +506,7 @@ describe('the ChatGPT backend of chatgpt-use', () => {
         timedOut: false,
       },
     ]);
-    const backend = createChatgptUseBackend({ runner, command: await programFile() });
+    const backend = createChatgptUseBackend({ runner, command: await fixtureProgram() });
 
     const outcome = await backend.ask({
       ...request,
@@ -539,7 +530,7 @@ describe('the ChatGPT backend of chatgpt-use', () => {
     const { runner, calls } = fakeRunner([
       { code: 0, stdout: completed('ok'), stderr: '', timedOut: false },
     ]);
-    const backend = createChatgptUseBackend({ runner, command: await programFile() });
+    const backend = createChatgptUseBackend({ runner, command: await fixtureProgram() });
 
     const outcome = await backend.ask({ ...request, chatgptSession: 's1' });
 
@@ -558,7 +549,7 @@ describe('the ChatGPT backend of chatgpt-use', () => {
     const { runner } = fakeRunner([
       { code: 0, stdout: completedStructured({ verdict: 'ok' }), stderr: '', timedOut: false },
     ]);
-    const backend = createChatgptUseBackend({ runner, command: await programFile() });
+    const backend = createChatgptUseBackend({ runner, command: await fixtureProgram() });
 
     const outcome = await backend.ask(request);
 
@@ -573,7 +564,7 @@ describe('the ChatGPT backend of chatgpt-use', () => {
     const { runner, calls } = fakeRunner([
       { code: 0, stdout: completedValue({ verdict: 'ok' }), stderr: '', timedOut: false },
     ]);
-    const backend = createChatgptUseBackend({ runner, command: await programFile() });
+    const backend = createChatgptUseBackend({ runner, command: await fixtureProgram() });
 
     const outcome = await backend.ask({ ...request, outputSchemaPath: schemaPath });
 
@@ -606,7 +597,7 @@ describe('the ChatGPT backend of chatgpt-use', () => {
         timedOut: false,
       },
     ]);
-    const backend = createChatgptUseBackend({ runner, command: await programFile() });
+    const backend = createChatgptUseBackend({ runner, command: await fixtureProgram() });
 
     const outcome = await backend.ask({
       ...request,
@@ -637,7 +628,7 @@ describe('the ChatGPT backend of chatgpt-use', () => {
           timedOut: false,
         },
       ]);
-      const backend = createChatgptUseBackend({ runner, command: await programFile() });
+      const backend = createChatgptUseBackend({ runner, command: await fixtureProgram() });
 
       const outcome = await backend.ask({
         ...request,
@@ -675,7 +666,7 @@ describe('the ChatGPT backend of chatgpt-use', () => {
         timedOut: false,
       },
     ]);
-    const backend = createChatgptUseBackend({ runner, command: await programFile() });
+    const backend = createChatgptUseBackend({ runner, command: await fixtureProgram() });
 
     const outcome = await backend.ask({
       ...request,
@@ -706,7 +697,7 @@ describe('the ChatGPT backend of chatgpt-use', () => {
         timedOut: false,
       },
     ]);
-    const backend = createChatgptUseBackend({ runner, command: await programFile() });
+    const backend = createChatgptUseBackend({ runner, command: await fixtureProgram() });
 
     const outcome = await backend.ask({ ...request, outputSchemaPath: schemaPath });
 
@@ -733,7 +724,7 @@ describe('the ChatGPT backend of chatgpt-use', () => {
         timedOut: false,
       },
     ]);
-    const backend = createChatgptUseBackend({ runner, command: await programFile() });
+    const backend = createChatgptUseBackend({ runner, command: await fixtureProgram() });
 
     const outcome = await backend.ask({ ...request, outputSchemaPath: schemaPath });
 
@@ -759,7 +750,7 @@ describe('the ChatGPT backend of chatgpt-use', () => {
         timedOut: false,
       },
     ]);
-    const backend = createChatgptUseBackend({ runner, command: await programFile() });
+    const backend = createChatgptUseBackend({ runner, command: await fixtureProgram() });
 
     const outcome = await backend.ask({ ...request, outputSchemaPath: schemaPath });
 
@@ -785,7 +776,7 @@ describe('the ChatGPT backend of chatgpt-use', () => {
         timedOut: false,
       },
     ]);
-    const backend = createChatgptUseBackend({ runner, command: await programFile() });
+    const backend = createChatgptUseBackend({ runner, command: await fixtureProgram() });
 
     const outcome = await backend.ask({ ...request, outputSchemaPath: schemaPath });
 
@@ -811,7 +802,7 @@ describe('the ChatGPT backend of chatgpt-use', () => {
         timedOut: false,
       },
     ]);
-    const backend = createChatgptUseBackend({ runner, command: await programFile() });
+    const backend = createChatgptUseBackend({ runner, command: await fixtureProgram() });
 
     const outcome = await backend.ask({ ...request, outputSchemaPath: schemaPath });
 
@@ -837,7 +828,7 @@ describe('the ChatGPT backend of chatgpt-use', () => {
         timedOut: false,
       },
     ]);
-    const backend = createChatgptUseBackend({ runner, command: await programFile() });
+    const backend = createChatgptUseBackend({ runner, command: await fixtureProgram() });
 
     const outcome = await backend.ask({ ...request, outputSchemaPath: schemaPath });
 
@@ -862,7 +853,7 @@ describe('the ChatGPT backend of chatgpt-use', () => {
         timedOut: false,
       },
     ]);
-    const backend = createChatgptUseBackend({ runner, command: await programFile() });
+    const backend = createChatgptUseBackend({ runner, command: await fixtureProgram() });
 
     const outcome = await backend.ask({ ...request, outputSchemaPath: schemaPath });
 
@@ -888,7 +879,7 @@ describe('the ChatGPT backend of chatgpt-use', () => {
         timedOut: false,
       },
     ]);
-    const backend = createChatgptUseBackend({ runner, command: await programFile() });
+    const backend = createChatgptUseBackend({ runner, command: await fixtureProgram() });
 
     const outcome = await backend.ask({ ...request, outputSchemaPath: schemaPath });
 
@@ -919,7 +910,7 @@ describe('the ChatGPT backend of chatgpt-use', () => {
         timedOut: false,
       },
     ]);
-    const backend = createChatgptUseBackend({ runner, command: await programFile() });
+    const backend = createChatgptUseBackend({ runner, command: await fixtureProgram() });
 
     const outcome = await backend.ask({ ...request, outputSchemaPath: schemaPath });
 
@@ -949,7 +940,7 @@ describe('the ChatGPT backend of chatgpt-use', () => {
         timedOut: false,
       },
     ]);
-    const backend = createChatgptUseBackend({ runner, command: await programFile() });
+    const backend = createChatgptUseBackend({ runner, command: await fixtureProgram() });
 
     const outcome = await backend.ask({ ...request, outputSchemaPath: schemaPath });
 
@@ -989,7 +980,7 @@ describe('the ChatGPT backend of chatgpt-use', () => {
         timedOut: false,
       },
     ]);
-    const backend = createChatgptUseBackend({ runner, command: await programFile() });
+    const backend = createChatgptUseBackend({ runner, command: await fixtureProgram() });
 
     const outcome = await backend.ask({ ...request, outputSchemaPath: schemaPath });
 
@@ -1027,7 +1018,7 @@ describe('the ChatGPT backend of chatgpt-use', () => {
         timedOut: false,
       },
     ]);
-    const backend = createChatgptUseBackend({ runner, command: await programFile() });
+    const backend = createChatgptUseBackend({ runner, command: await fixtureProgram() });
 
     const outcome = await backend.ask({ ...request, outputSchemaPath: schemaPath });
 
@@ -1062,7 +1053,7 @@ describe('the ChatGPT backend of chatgpt-use', () => {
         timedOut: false,
       },
     ]);
-    const backend = createChatgptUseBackend({ runner, command: await programFile() });
+    const backend = createChatgptUseBackend({ runner, command: await fixtureProgram() });
 
     const outcome = await backend.ask({ ...request, outputSchemaPath: schemaPath });
 
@@ -1099,7 +1090,7 @@ describe('the ChatGPT backend of chatgpt-use', () => {
         timedOut: false,
       },
     ]);
-    const backend = createChatgptUseBackend({ runner, command: await programFile() });
+    const backend = createChatgptUseBackend({ runner, command: await fixtureProgram() });
 
     const outcome = await backend.ask({ ...request, outputSchemaPath: schemaPath });
 
@@ -1134,7 +1125,7 @@ describe('the ChatGPT backend of chatgpt-use', () => {
         timedOut: false,
       },
     ]);
-    const backend = createChatgptUseBackend({ runner, command: await programFile() });
+    const backend = createChatgptUseBackend({ runner, command: await fixtureProgram() });
 
     const outcome = await backend.ask({ ...request, outputSchemaPath: schemaPath });
 
@@ -1160,7 +1151,7 @@ describe('the ChatGPT backend of chatgpt-use', () => {
         timedOut: false,
       },
     ]);
-    const backend = createChatgptUseBackend({ runner, command: await programFile() });
+    const backend = createChatgptUseBackend({ runner, command: await fixtureProgram() });
 
     const outcome = await backend.ask({ ...request, outputSchemaPath: schemaPath });
 
@@ -1186,7 +1177,7 @@ describe('the ChatGPT backend of chatgpt-use', () => {
         timedOut: false,
       },
     ]);
-    const backend = createChatgptUseBackend({ runner, command: await programFile() });
+    const backend = createChatgptUseBackend({ runner, command: await fixtureProgram() });
 
     const outcome = await backend.ask({ ...request, outputSchemaPath: schemaPath });
 
@@ -1210,7 +1201,7 @@ describe('the ChatGPT backend of chatgpt-use', () => {
         timedOut: false,
       },
     ]);
-    const backend = createChatgptUseBackend({ runner, command: await programFile() });
+    const backend = createChatgptUseBackend({ runner, command: await fixtureProgram() });
 
     const outcome = await backend.ask({ ...request, outputSchemaPath: schemaPath });
 
@@ -1242,7 +1233,7 @@ describe('the ChatGPT backend of chatgpt-use', () => {
         timedOut: false,
       },
     ]);
-    const backend = createChatgptUseBackend({ runner, command: await programFile() });
+    const backend = createChatgptUseBackend({ runner, command: await fixtureProgram() });
 
     const outcome = await backend.ask({ ...request, outputSchemaPath: schemaPath });
 
@@ -1273,7 +1264,7 @@ describe('the ChatGPT backend of chatgpt-use', () => {
         timedOut: false,
       },
     ]);
-    const backend = createChatgptUseBackend({ runner, command: await programFile() });
+    const backend = createChatgptUseBackend({ runner, command: await fixtureProgram() });
 
     const outcome = await backend.ask({ ...request, outputSchemaPath: schemaPath });
 
@@ -1303,7 +1294,7 @@ describe('the ChatGPT backend of chatgpt-use', () => {
           timedOut: false,
         },
       ]);
-      const backend = createChatgptUseBackend({ runner, command: await programFile() });
+      const backend = createChatgptUseBackend({ runner, command: await fixtureProgram() });
 
       const outcome = await backend.ask({ ...request, outputSchemaPath: schemaPath });
 
@@ -1334,7 +1325,7 @@ describe('the ChatGPT backend of chatgpt-use', () => {
         timedOut: false,
       },
     ]);
-    const backend = createChatgptUseBackend({ runner, command: await programFile() });
+    const backend = createChatgptUseBackend({ runner, command: await fixtureProgram() });
 
     const outcome = await backend.ask({ ...request, outputSchemaPath: schemaPath });
 
@@ -1364,7 +1355,7 @@ describe('the ChatGPT backend of chatgpt-use', () => {
         timedOut: false,
       },
     ]);
-    const backend = createChatgptUseBackend({ runner, command: await programFile() });
+    const backend = createChatgptUseBackend({ runner, command: await fixtureProgram() });
 
     const outcome = await backend.ask({ ...request, outputSchemaPath: schemaPath });
 
@@ -1391,7 +1382,7 @@ describe('the ChatGPT backend of chatgpt-use', () => {
         timedOut: false,
       },
     ]);
-    const backend = createChatgptUseBackend({ runner, command: await programFile() });
+    const backend = createChatgptUseBackend({ runner, command: await fixtureProgram() });
 
     const outcome = await backend.ask({ ...request, outputSchemaPath: schemaPath });
 
@@ -1419,7 +1410,7 @@ describe('the ChatGPT backend of chatgpt-use', () => {
         timedOut: false,
       },
     ]);
-    const backend = createChatgptUseBackend({ runner, command: await programFile() });
+    const backend = createChatgptUseBackend({ runner, command: await fixtureProgram() });
 
     const outcome = await backend.ask({ ...request, outputSchemaPath: schemaPath });
 
@@ -1444,7 +1435,7 @@ describe('the ChatGPT backend of chatgpt-use', () => {
         timedOut: false,
       },
     ]);
-    const backend = createChatgptUseBackend({ runner, command: await programFile() });
+    const backend = createChatgptUseBackend({ runner, command: await fixtureProgram() });
 
     const outcome = await backend.ask({ ...request, outputSchemaPath: schemaPath });
 
@@ -1478,7 +1469,7 @@ describe('the ChatGPT backend of chatgpt-use', () => {
         timedOut: false,
       },
     ]);
-    const backend = createChatgptUseBackend({ runner, command: await programFile() });
+    const backend = createChatgptUseBackend({ runner, command: await fixtureProgram() });
 
     const outcome = await backend.ask({ ...request, outputSchemaPath: schemaPath });
 
@@ -1509,7 +1500,7 @@ describe('the ChatGPT backend of chatgpt-use', () => {
         timedOut: false,
       },
     ]);
-    const backend = createChatgptUseBackend({ runner, command: await programFile() });
+    const backend = createChatgptUseBackend({ runner, command: await fixtureProgram() });
 
     const outcome = await backend.ask({ ...request, outputSchemaPath: schemaPath });
 
@@ -1540,7 +1531,7 @@ describe('the ChatGPT backend of chatgpt-use', () => {
         timedOut: false,
       },
     ]);
-    const backend = createChatgptUseBackend({ runner, command: await programFile() });
+    const backend = createChatgptUseBackend({ runner, command: await fixtureProgram() });
 
     const outcome = await backend.ask({ ...request, outputSchemaPath: schemaPath });
 
@@ -1571,7 +1562,7 @@ describe('the ChatGPT backend of chatgpt-use', () => {
         timedOut: false,
       },
     ]);
-    const backend = createChatgptUseBackend({ runner, command: await programFile() });
+    const backend = createChatgptUseBackend({ runner, command: await fixtureProgram() });
 
     const outcome = await backend.ask({ ...request, outputSchemaPath: schemaPath });
 
@@ -1598,7 +1589,7 @@ describe('the ChatGPT backend of chatgpt-use', () => {
         timedOut: false,
       },
     ]);
-    const backend = createChatgptUseBackend({ runner, command: await programFile() });
+    const backend = createChatgptUseBackend({ runner, command: await fixtureProgram() });
 
     const outcome = await backend.ask({ ...request, outputSchemaPath: schemaPath });
 
@@ -1625,7 +1616,7 @@ describe('the ChatGPT backend of chatgpt-use', () => {
         timedOut: false,
       },
     ]);
-    const backend = createChatgptUseBackend({ runner, command: await programFile() });
+    const backend = createChatgptUseBackend({ runner, command: await fixtureProgram() });
 
     const outcome = await backend.ask({ ...request, outputSchemaPath: schemaPath });
 
@@ -1657,7 +1648,7 @@ describe('the ChatGPT backend of chatgpt-use', () => {
         timedOut: false,
       },
     ]);
-    const backend = createChatgptUseBackend({ runner, command: await programFile() });
+    const backend = createChatgptUseBackend({ runner, command: await fixtureProgram() });
 
     const outcome = await backend.ask({ ...request, outputSchemaPath: schemaPath });
 
@@ -1686,7 +1677,7 @@ describe('the ChatGPT backend of chatgpt-use', () => {
         timedOut: false,
       },
     ]);
-    const backend = createChatgptUseBackend({ runner, command: await programFile() });
+    const backend = createChatgptUseBackend({ runner, command: await fixtureProgram() });
 
     const outcome = await backend.ask({ ...request, outputSchemaPath: schemaPath });
 
@@ -1715,7 +1706,7 @@ describe('the ChatGPT backend of chatgpt-use', () => {
         timedOut: false,
       },
     ]);
-    const backend = createChatgptUseBackend({ runner, command: await programFile() });
+    const backend = createChatgptUseBackend({ runner, command: await fixtureProgram() });
 
     const outcome = await backend.ask({ ...request, outputSchemaPath: schemaPath });
 
@@ -1756,7 +1747,7 @@ describe('the ChatGPT backend of chatgpt-use', () => {
           timedOut: false,
         },
       ]);
-      const backend = createChatgptUseBackend({ runner, command: await programFile() });
+      const backend = createChatgptUseBackend({ runner, command: await fixtureProgram() });
 
       const outcome = await backend.ask(request);
 
@@ -1769,7 +1760,7 @@ describe('the ChatGPT backend of chatgpt-use', () => {
 
   it('rejects invalid session values before spawning ask', async () => {
     const { runner, calls } = fakeRunner([]);
-    const backend = createChatgptUseBackend({ runner, command: await programFile() });
+    const backend = createChatgptUseBackend({ runner, command: await fixtureProgram() });
 
     const outcome = await backend.ask({ ...request, chatgptSession: '--evil' });
 
@@ -1793,7 +1784,7 @@ describe('the ChatGPT backend of chatgpt-use', () => {
       ],
       { probes: 'manual' },
     );
-    const backend = createChatgptUseBackend({ runner, command: await programFile() });
+    const backend = createChatgptUseBackend({ runner, command: await fixtureProgram() });
 
     const outcome = await backend.ask({ ...request, outputSchemaPath: schemaPath });
 
@@ -1824,7 +1815,7 @@ describe('the ChatGPT backend of chatgpt-use', () => {
       ],
       { probes: 'manual' },
     );
-    const backend = createChatgptUseBackend({ runner, command: await programFile() });
+    const backend = createChatgptUseBackend({ runner, command: await fixtureProgram() });
 
     const first = await backend.ask({ ...request, chatgptSession: 's1' });
 
@@ -1860,7 +1851,7 @@ describe('the ChatGPT backend of chatgpt-use', () => {
       ],
       { probes: 'manual' },
     );
-    const backend = createChatgptUseBackend({ runner, command: await programFile() });
+    const backend = createChatgptUseBackend({ runner, command: await fixtureProgram() });
 
     const outcome = await backend.ask({ ...request, chatgptSession: 's1' });
 
@@ -1886,7 +1877,7 @@ describe('the ChatGPT backend of chatgpt-use', () => {
       ],
       { probes: 'manual' },
     );
-    const backend = createChatgptUseBackend({ runner, command: await programFile() });
+    const backend = createChatgptUseBackend({ runner, command: await fixtureProgram() });
 
     const outcome = await backend.ask({ ...request, outputSchemaPath: schemaPath });
 
@@ -1907,7 +1898,7 @@ describe('the ChatGPT backend of chatgpt-use', () => {
       [{ code: 0, stdout: 'chatgpt-use 0.0.9\n', stderr: '', timedOut: false }],
       { probes: 'manual' },
     );
-    const backend = createChatgptUseBackend({ runner, command: await programFile() });
+    const backend = createChatgptUseBackend({ runner, command: await fixtureProgram() });
 
     const outcome = await backend.ask(request);
 
@@ -1930,7 +1921,7 @@ describe('the ChatGPT backend of chatgpt-use', () => {
       ],
       { probes: 'manual' },
     );
-    const backend = createChatgptUseBackend({ runner, command: await programFile() });
+    const backend = createChatgptUseBackend({ runner, command: await fixtureProgram() });
 
     const outcome = await backend.ask(request);
 
@@ -1954,7 +1945,7 @@ describe('the ChatGPT backend of chatgpt-use', () => {
         timedOut: false,
       },
     ]);
-    const backend = createChatgptUseBackend({ runner, command: await programFile() });
+    const backend = createChatgptUseBackend({ runner, command: await fixtureProgram() });
     const outcome = await backend.ask({ ...request, outputSchemaPath: schemaPath });
     expect(outcome.ok).toBe(false);
     if (outcome.ok) return;
@@ -1977,7 +1968,7 @@ describe('the ChatGPT backend of chatgpt-use', () => {
         timedOut: false,
       },
     ]);
-    const backend = createChatgptUseBackend({ runner, command: await programFile() });
+    const backend = createChatgptUseBackend({ runner, command: await fixtureProgram() });
     const outcome = await backend.ask({ ...request, outputSchemaPath: schemaPath });
     expect(outcome.ok).toBe(false);
     if (outcome.ok) return;
@@ -2002,7 +1993,7 @@ describe('the ChatGPT backend of chatgpt-use', () => {
         timedOut: false,
       },
     ]);
-    const backend = createChatgptUseBackend({ runner, command: await programFile() });
+    const backend = createChatgptUseBackend({ runner, command: await fixtureProgram() });
     const outcome = await backend.ask({ ...request, outputSchemaPath: schemaPath });
     expect(outcome.ok).toBe(false);
     if (outcome.ok) return;
@@ -2012,7 +2003,7 @@ describe('the ChatGPT backend of chatgpt-use', () => {
   });
 
   it('passes --project for a configured project', async () => {
-    const dir = await mkdtemp(path.join(os.tmpdir(), 'ten-x-chat-projects-'));
+    const dir = await fixtureDir('ten-x-chat-projects-');
     const projectsPath = path.join(dir, 'projects.json');
     await writeFile(
       projectsPath,
@@ -2032,7 +2023,11 @@ describe('the ChatGPT backend of chatgpt-use', () => {
         timedOut: false,
       },
     ]);
-    const backend = createChatgptUseBackend({ runner, projectsPath, command: await programFile() });
+    const backend = createChatgptUseBackend({
+      runner,
+      projectsPath,
+      command: await fixtureProgram(),
+    });
 
     const outcome = await backend.ask({ ...request, chatgptProject: 'chatgpt-use' });
 
@@ -2042,7 +2037,7 @@ describe('the ChatGPT backend of chatgpt-use', () => {
   });
 
   it('fails explicitly and does not run the CLI when the configured project is unresolved', async () => {
-    const dir = await mkdtemp(path.join(os.tmpdir(), 'ten-x-chat-projects-'));
+    const dir = await fixtureDir('ten-x-chat-projects-');
     const projectsPath = path.join(dir, 'projects.json');
     await writeFile(
       projectsPath,
@@ -2050,7 +2045,11 @@ describe('the ChatGPT backend of chatgpt-use', () => {
       'utf8',
     );
     const { runner, calls } = fakeRunner([]);
-    const backend = createChatgptUseBackend({ runner, projectsPath, command: await programFile() });
+    const backend = createChatgptUseBackend({
+      runner,
+      projectsPath,
+      command: await fixtureProgram(),
+    });
 
     const outcome = await backend.ask({ ...request, chatgptProject: 'typo-project' });
 
@@ -2065,7 +2064,7 @@ describe('the ChatGPT backend of chatgpt-use', () => {
   });
 
   it('reads projects.json and resolves a configured project name', async () => {
-    const dir = await mkdtemp(path.join(os.tmpdir(), 'ten-x-chat-projects-'));
+    const dir = await fixtureDir('ten-x-chat-projects-');
     const projectsPath = path.join(dir, 'projects.json');
     await writeFile(projectsPath, JSON.stringify({ 'chatgpt-use': 'g-p-1' }), 'utf8');
 
@@ -2094,7 +2093,7 @@ describe('the ChatGPT backend of chatgpt-use', () => {
         timedOut: false,
       },
     ]);
-    const backend = createChatgptUseBackend({ runner, command: await programFile() });
+    const backend = createChatgptUseBackend({ runner, command: await fixtureProgram() });
 
     const state = await backend.status('req-1');
 
@@ -2112,7 +2111,7 @@ describe('the ChatGPT backend of chatgpt-use', () => {
         timedOut: false,
       },
     ]);
-    const backend = createChatgptUseBackend({ runner, command: await programFile() });
+    const backend = createChatgptUseBackend({ runner, command: await fixtureProgram() });
 
     const state = await backend.status('req-1');
 
@@ -2134,7 +2133,7 @@ describe('the ChatGPT backend of chatgpt-use', () => {
         timedOut: false,
       },
     ]);
-    const backend = createChatgptUseBackend({ runner, command: await programFile() });
+    const backend = createChatgptUseBackend({ runner, command: await fixtureProgram() });
 
     const cancelled = await backend.cancel('req-1');
     expect(cancelled.ok).toBe(true);
@@ -2154,7 +2153,7 @@ describe('the ChatGPT backend of chatgpt-use', () => {
         timedOut: false,
       },
     ]);
-    const backend = createChatgptUseBackend({ runner, command: await programFile() });
+    const backend = createChatgptUseBackend({ runner, command: await fixtureProgram() });
     const outcome = await backend.cancel('req-1', { ...request, chatgptSession: 's1' });
     expect(outcome.ok).toBe(true);
     const cancelCall = calls.find((c) => c.args[0] === 'cancel' && !c.args.includes('--help'));
@@ -2169,7 +2168,7 @@ describe('the ChatGPT backend of chatgpt-use', () => {
       [{ code: 0, stdout: completed('the rest'), stderr: '', timedOut: false }],
       { probes: 'auto' },
     );
-    const backend = createChatgptUseBackend({ runner, command: await programFile() });
+    const backend = createChatgptUseBackend({ runner, command: await fixtureProgram() });
 
     await backend.resume({ ...request, chatgptSession: 'issue-127' });
 
@@ -2191,7 +2190,7 @@ describe('the ChatGPT backend of chatgpt-use', () => {
       ],
       { probes: 'auto' },
     );
-    const backend = createChatgptUseBackend({ runner, command: await programFile() });
+    const backend = createChatgptUseBackend({ runner, command: await fixtureProgram() });
 
     await backend.cancel('req-1', { ...request, chatgptSession: 'issue-127' });
 
@@ -2225,7 +2224,7 @@ describe('the ChatGPT backend of chatgpt-use', () => {
       },
     };
     const queue = createRequestQueue(1);
-    const backend = createChatgptUseBackend({ runner, queue, command: await programFile() });
+    const backend = createChatgptUseBackend({ runner, queue, command: await fixtureProgram() });
 
     const first = backend.ask(request);
     const second = backend.ask({ ...request, requestId: 'req-2' });
@@ -2265,8 +2264,8 @@ describe('the ChatGPT backend of chatgpt-use', () => {
     };
     // Same command/session boundary, different instances, same injected queue.
     const queue = createRequestQueue(1);
-    const a = createChatgptUseBackend({ runner, queue, command: await programFile() });
-    const b = createChatgptUseBackend({ runner, queue, command: await programFile() });
+    const a = createChatgptUseBackend({ runner, queue, command: await fixtureProgram() });
+    const b = createChatgptUseBackend({ runner, queue, command: await fixtureProgram() });
 
     const first = a.ask(request);
     const second = b.ask({ ...request, requestId: 'req-2' });
@@ -2321,7 +2320,7 @@ describe('the ChatGPT backend of chatgpt-use', () => {
       },
     };
     const queue = createRequestQueue(1);
-    const backend = createChatgptUseBackend({ runner, queue, command: await programFile() });
+    const backend = createChatgptUseBackend({ runner, queue, command: await fixtureProgram() });
 
     const first = backend.ask({ ...request, chatgptSession: 'session-a' });
     const second = backend.ask({ ...request, requestId: 'req-2', chatgptSession: 'session-b' });
@@ -2368,7 +2367,7 @@ describe('the ChatGPT backend of chatgpt-use', () => {
         return { code: 0, stdout: completed(prompt, id), stderr: '', timedOut: false };
       },
     };
-    const backend = createChatgptUseBackend({ runner, command: await programFile() });
+    const backend = createChatgptUseBackend({ runner, command: await fixtureProgram() });
     // The default backend falls back to the queue of the account: it is the
     // boundary of the concurrency, not the instance of the backend.
     const account = getSharedRequestQueue(CHATGPT_USE_ACCOUNT_KEY);
@@ -2423,7 +2422,7 @@ describe('the ChatGPT backend of chatgpt-use', () => {
         return answer;
       },
     };
-    const backend = createChatgptUseBackend({ runner, command: await programFile() });
+    const backend = createChatgptUseBackend({ runner, command: await fixtureProgram() });
 
     const first = backend.ask(request);
     const second = backend.ask({ ...request, requestId: 'req-2' });
@@ -2444,7 +2443,7 @@ describe('the ChatGPT backend of chatgpt-use', () => {
     const { runner, calls } = fakeRunner([
       { code: 0, stdout: completed('ok'), stderr: '', timedOut: false },
     ]);
-    const backend = createChatgptUseBackend({ runner, command: await programFile() });
+    const backend = createChatgptUseBackend({ runner, command: await fixtureProgram() });
 
     await backend.ask({
       requestId: 'req-1',
@@ -2486,7 +2485,7 @@ describe('the ChatGPT backend of chatgpt-use', () => {
     const { runner, calls } = fakeRunner([
       { code: 0, stdout: completed('ok'), stderr: '', timedOut: false },
     ]);
-    const backend = createChatgptUseBackend({ runner, command: await programFile() });
+    const backend = createChatgptUseBackend({ runner, command: await fixtureProgram() });
     const prompt = 'x'.repeat(200_000);
 
     const outcome = await backend.ask({ requestId: 'req-1', prompt });
@@ -2501,7 +2500,7 @@ describe('the ChatGPT backend of chatgpt-use', () => {
     const { runner, calls } = fakeRunner([
       { code: 0, stdout: completed('ok'), stderr: '', timedOut: false },
     ]);
-    const backend = createChatgptUseBackend({ runner, command: await programFile() });
+    const backend = createChatgptUseBackend({ runner, command: await fixtureProgram() });
     const prompt = 'x'.repeat(29_000);
 
     await backend.ask({ requestId: 'req-1', prompt });
@@ -2528,7 +2527,7 @@ describe('the ChatGPT backend of chatgpt-use', () => {
       { code: 0, stdout: completed('ok', 'task_3Fa'), stderr: '', timedOut: false },
       { code: 0, stdout: completed('ok'), stderr: '', timedOut: false },
     ]);
-    const backend = createChatgptUseBackend({ runner, command: await programFile() });
+    const backend = createChatgptUseBackend({ runner, command: await fixtureProgram() });
 
     await backend.ask({ requestId: 'task/a', prompt: 'hello' });
     await backend.ask({ requestId: 'task?a', prompt: 'hello' });
@@ -2547,7 +2546,7 @@ describe('the ChatGPT backend of chatgpt-use', () => {
         timedOut: false,
       },
     ]);
-    const backend = createChatgptUseBackend({ runner, command: await programFile() });
+    const backend = createChatgptUseBackend({ runner, command: await fixtureProgram() });
 
     const outcome = await backend.ask(request);
 
@@ -2565,7 +2564,7 @@ describe('the ChatGPT backend of chatgpt-use', () => {
         timedOut: false,
       },
     ]);
-    const backend = createChatgptUseBackend({ runner, command: await programFile() });
+    const backend = createChatgptUseBackend({ runner, command: await fixtureProgram() });
 
     const outcome = await backend.ask(request);
 
@@ -2583,7 +2582,7 @@ describe('the ChatGPT backend of chatgpt-use', () => {
         timedOut: false,
       },
     ]);
-    const backend = createChatgptUseBackend({ runner, command: await programFile() });
+    const backend = createChatgptUseBackend({ runner, command: await fixtureProgram() });
 
     const outcome = await backend.cancel('req-1');
 
@@ -2601,7 +2600,7 @@ describe('the ChatGPT backend of chatgpt-use', () => {
         timedOut: false,
       },
     ]);
-    const backend = createChatgptUseBackend({ runner, command: await programFile() });
+    const backend = createChatgptUseBackend({ runner, command: await fixtureProgram() });
 
     const outcome = await backend.cancel('req-1');
 
@@ -2623,7 +2622,7 @@ describe('the ChatGPT backend of chatgpt-use', () => {
         timedOut: false,
       },
     ]);
-    const backend = createChatgptUseBackend({ runner, command: await programFile() });
+    const backend = createChatgptUseBackend({ runner, command: await fixtureProgram() });
 
     const state = await backend.status('req-1');
 
@@ -2639,7 +2638,7 @@ describe('the ChatGPT backend of chatgpt-use', () => {
         timedOut: false,
       },
     ]);
-    const backend = createChatgptUseBackend({ runner, command: await programFile() });
+    const backend = createChatgptUseBackend({ runner, command: await fixtureProgram() });
 
     const outcome = await backend.resume(request);
 
@@ -2654,7 +2653,7 @@ describe('the ChatGPT backend of chatgpt-use', () => {
       { code: 0, stdout: completed('ok'), stderr: '', timedOut: false },
       { code: 0, stdout: completed('ok'), stderr: '', timedOut: false },
     ]);
-    const backend = createChatgptUseBackend({ runner, command: await programFile() });
+    const backend = createChatgptUseBackend({ runner, command: await fixtureProgram() });
 
     await backend.ask({ requestId: '', prompt: 'hello' });
     await backend.ask({ requestId: 'request', prompt: 'hello' });
@@ -2665,7 +2664,7 @@ describe('the ChatGPT backend of chatgpt-use', () => {
 
   it('reports a CLI that does not finish in time as an unknown submission', async () => {
     const { runner, calls } = fakeRunner([{ code: null, stdout: '', stderr: '', timedOut: true }]);
-    const backend = createChatgptUseBackend({ runner, command: await programFile() });
+    const backend = createChatgptUseBackend({ runner, command: await fixtureProgram() });
 
     const outcome = await backend.ask(request);
 
@@ -2681,7 +2680,7 @@ describe('the ChatGPT backend of chatgpt-use', () => {
     const { runner } = fakeRunner([
       { code: 1, stdout: failed('something_new', 'yes'), stderr: '', timedOut: false },
     ]);
-    const backend = createChatgptUseBackend({ runner, command: await programFile() });
+    const backend = createChatgptUseBackend({ runner, command: await fixtureProgram() });
 
     const outcome = await backend.ask(request);
 
@@ -2718,7 +2717,7 @@ describe('the ChatGPT backend of chatgpt-use', () => {
   });
 
   it('rejects inherited project names instead of resolving Object.prototype members', async () => {
-    const dir = await mkdtemp(path.join(os.tmpdir(), 'ten-x-chat-projects-'));
+    const dir = await fixtureDir('ten-x-chat-projects-');
     const projectsPath = path.join(dir, 'projects.json');
     await writeFile(projectsPath, JSON.stringify({ 'chatgpt-use': 'g-p-1' }), 'utf8');
 
@@ -2733,11 +2732,15 @@ describe('the ChatGPT backend of chatgpt-use', () => {
   });
 
   it('rejects an unresolved configured project even when the name exists on Object.prototype', async () => {
-    const dir = await mkdtemp(path.join(os.tmpdir(), 'ten-x-chat-projects-'));
+    const dir = await fixtureDir('ten-x-chat-projects-');
     const projectsPath = path.join(dir, 'projects.json');
     await writeFile(projectsPath, JSON.stringify({}), 'utf8');
     const { runner, calls } = fakeRunner([]);
-    const backend = createChatgptUseBackend({ runner, projectsPath, command: await programFile() });
+    const backend = createChatgptUseBackend({
+      runner,
+      projectsPath,
+      command: await fixtureProgram(),
+    });
 
     const outcome = await backend.ask({ ...request, chatgptProject: 'constructor' });
 
@@ -2779,7 +2782,7 @@ describe('the ChatGPT backend of chatgpt-use', () => {
         return { code: 0, stdout: completed('ok', id), stderr: '', timedOut: false };
       },
     };
-    const backend = createChatgptUseBackend({ runner, queue, command: await programFile() });
+    const backend = createChatgptUseBackend({ runner, queue, command: await fixtureProgram() });
 
     const first = backend.ask(request);
     const second = backend.ask({ ...request, requestId: 'req-2' });
@@ -2841,7 +2844,7 @@ describe('the ChatGPT backend of chatgpt-use', () => {
         return { code: 0, stdout: completed('ok', id), stderr: '', timedOut: false };
       },
     };
-    const backend = createChatgptUseBackend({ runner, queue, command: await programFile() });
+    const backend = createChatgptUseBackend({ runner, queue, command: await fixtureProgram() });
 
     const first = backend.ask({ ...request, chatgptSession: 'session-a' });
     const second = backend.ask({
@@ -2908,7 +2911,7 @@ describe('the ChatGPT backend of chatgpt-use', () => {
     // Two real files: the program of the CLI is opened and its contents are
     // pinned, so a command that resolves to no file is refused before the
     // queue is reached — and the test would prove nothing about the queue.
-    const dir = await mkdtemp(path.join(os.tmpdir(), 'ten-x-chat-account-'));
+    const dir = await fixtureDir('ten-x-chat-account-');
     const programA = path.join(dir, 'chatgpt-use');
     const programB = path.join(dir, 'chatgpt-use-copy');
     await writeFile(programA, '#!/bin/sh\necho "chatgpt-use 0.1.0"\n');
@@ -2984,8 +2987,8 @@ describe('the ChatGPT backend of chatgpt-use', () => {
         return { code: 0, stdout: completed('ok', id), stderr: '', timedOut: false };
       },
     };
-    const a = createChatgptUseBackend({ runner, command: await programFile() });
-    const b = createChatgptUseBackend({ runner, command: await programFile() });
+    const a = createChatgptUseBackend({ runner, command: await fixtureProgram() });
+    const b = createChatgptUseBackend({ runner, command: await fixtureProgram() });
     const account = getSharedRequestQueue(CHATGPT_USE_ACCOUNT_KEY);
 
     const first = a.ask({ ...request, chatgptSession: 'session-a' });
@@ -3028,7 +3031,7 @@ describe('the ChatGPT backend of chatgpt-use', () => {
         return { code: 0, stdout: completed('ok', id), stderr: '', timedOut: false };
       },
     };
-    const backend = createChatgptUseBackend({ runner, queue, command: await programFile() });
+    const backend = createChatgptUseBackend({ runner, queue, command: await fixtureProgram() });
     const controller = new AbortController();
 
     const first = backend.ask(request);
@@ -3080,7 +3083,7 @@ describe('the ChatGPT backend of chatgpt-use', () => {
         };
       },
     };
-    const backend = createChatgptUseBackend({ runner, command: await programFile() });
+    const backend = createChatgptUseBackend({ runner, command: await fixtureProgram() });
     const controller = new AbortController();
 
     const pending = backend.ask({ ...request, signal: controller.signal });
@@ -3120,7 +3123,7 @@ describe('the ChatGPT backend of chatgpt-use', () => {
         return { code: 0, stdout: completed('ok', id), stderr: '', timedOut: false };
       },
     };
-    const backend = createChatgptUseBackend({ runner, command: await programFile() });
+    const backend = createChatgptUseBackend({ runner, command: await fixtureProgram() });
     const controller = new AbortController();
 
     const pending = backend.ask({ ...request, signal: controller.signal });
@@ -3148,7 +3151,7 @@ describe('the ChatGPT backend of chatgpt-use', () => {
         };
       },
     };
-    const backend = createChatgptUseBackend({ runner, command: await programFile() });
+    const backend = createChatgptUseBackend({ runner, command: await fixtureProgram() });
 
     await backend.status('req-1');
     await backend.cancel('req-1', request);
@@ -3178,7 +3181,7 @@ describe('the ChatGPT backend of chatgpt-use', () => {
         return { code: 0, stdout: completed('ok', id), stderr: '', timedOut: false };
       },
     };
-    const backend = createChatgptUseBackend({ runner, command: await programFile() });
+    const backend = createChatgptUseBackend({ runner, command: await fixtureProgram() });
     const controller = new AbortController();
 
     const pending = backend.ask({ ...request, signal: controller.signal });
@@ -3191,7 +3194,7 @@ describe('the ChatGPT backend of chatgpt-use', () => {
 
   it('reports a cancel that did not answer in time as a timeout', async () => {
     const { runner } = fakeRunner([{ code: 0, stdout: '', stderr: '', timedOut: true }]);
-    const backend = createChatgptUseBackend({ runner, command: await programFile() });
+    const backend = createChatgptUseBackend({ runner, command: await fixtureProgram() });
 
     const outcome = await backend.cancel('req-1', request);
 
@@ -3209,7 +3212,7 @@ describe('the ChatGPT backend of chatgpt-use', () => {
       { code: 0, stdout: completed('ok'), stderr: '', timedOut: false },
       { code: 0, stdout: completed('ok'), stderr: '', timedOut: false },
     ]);
-    const backend = createChatgptUseBackend({ runner, command: await programFile() });
+    const backend = createChatgptUseBackend({ runner, command: await fixtureProgram() });
 
     await backend.ask({ requestId: '', prompt: 'hello' });
     await backend.ask({ requestId: digest, prompt: 'hello' });
@@ -3237,7 +3240,7 @@ describe('the ChatGPT session and the output schema of chatgpt-use', () => {
       [{ code: 0, stdout: completed('the answer'), stderr: '', timedOut: false }],
       { probes: 'auto' },
     );
-    const backend = createChatgptUseBackend({ runner, command: await programFile() });
+    const backend = createChatgptUseBackend({ runner, command: await fixtureProgram() });
 
     const outcome = await backend.ask({ ...request, chatgptSession: '10x-review-abc-i42' });
 
@@ -3250,7 +3253,7 @@ describe('the ChatGPT session and the output schema of chatgpt-use', () => {
     const { runner, calls } = fakeRunner([
       { code: 0, stdout: completed('the answer'), stderr: '', timedOut: false },
     ]);
-    const backend = createChatgptUseBackend({ runner, command: await programFile() });
+    const backend = createChatgptUseBackend({ runner, command: await fixtureProgram() });
 
     await backend.ask(request);
 
@@ -3259,7 +3262,7 @@ describe('the ChatGPT session and the output schema of chatgpt-use', () => {
 
   it('refuses a session name the CLI cannot take without spending a turn', async () => {
     const { runner, calls } = fakeRunner([]);
-    const backend = createChatgptUseBackend({ runner, command: await programFile() });
+    const backend = createChatgptUseBackend({ runner, command: await fixtureProgram() });
 
     const outcome = await backend.ask({ ...request, chatgptSession: '--not-a-session' });
 
@@ -3284,7 +3287,7 @@ describe('the ChatGPT session and the output schema of chatgpt-use', () => {
       ],
       { probes: 'auto' },
     );
-    const backend = createChatgptUseBackend({ runner, command: await programFile() });
+    const backend = createChatgptUseBackend({ runner, command: await fixtureProgram() });
 
     await backend.resume({ ...request, chatgptSession: 'session-a' });
     await backend.cancel('req-1', { ...request, chatgptSession: 'session-a' });
@@ -3296,7 +3299,7 @@ describe('the ChatGPT session and the output schema of chatgpt-use', () => {
   });
 
   it('asks the CLI for a validated value and reports it as the answer', async () => {
-    const dir = await mkdtemp(path.join(os.tmpdir(), '10x-schema-'));
+    const dir = await fixtureDir('10x-schema-');
     const schema = path.join(dir, 'schema.json');
     await writeFile(schema, JSON.stringify({ type: 'object' }));
     const { runner, calls } = fakeRunner(
@@ -3316,7 +3319,7 @@ describe('the ChatGPT session and the output schema of chatgpt-use', () => {
       ],
       { probes: 'auto' },
     );
-    const backend = createChatgptUseBackend({ runner, command: await programFile() });
+    const backend = createChatgptUseBackend({ runner, command: await fixtureProgram() });
 
     const outcome = await backend.ask({ ...request, outputSchemaPath: schema });
 
@@ -3331,7 +3334,7 @@ describe('the ChatGPT session and the output schema of chatgpt-use', () => {
   it('accepts a structured value of null as an answer', async () => {
     // A JSON Schema may allow `null` — it is a value of the schema, not an
     // empty answer.
-    const dir = await mkdtemp(path.join(os.tmpdir(), '10x-schema-null-'));
+    const dir = await fixtureDir('10x-schema-null-');
     const schema = path.join(dir, 'schema.json');
     await writeFile(schema, JSON.stringify({ type: 'null' }));
     const { runner } = fakeRunner(
@@ -3345,7 +3348,7 @@ describe('the ChatGPT session and the output schema of chatgpt-use', () => {
       ],
       { probes: 'auto' },
     );
-    const backend = createChatgptUseBackend({ runner, command: await programFile() });
+    const backend = createChatgptUseBackend({ runner, command: await fixtureProgram() });
 
     const outcome = await backend.ask({ ...request, outputSchemaPath: schema });
 
@@ -3366,7 +3369,7 @@ describe('the ChatGPT session and the output schema of chatgpt-use', () => {
         truncated: true,
       },
     ]);
-    const backend = createChatgptUseBackend({ runner, command: await programFile() });
+    const backend = createChatgptUseBackend({ runner, command: await fixtureProgram() });
 
     const outcome = await backend.ask(request);
 
@@ -3388,7 +3391,7 @@ describe('the ChatGPT session and the output schema of chatgpt-use', () => {
         stderrTruncated: true,
       },
     ]);
-    const backend = createChatgptUseBackend({ runner, command: await programFile() });
+    const backend = createChatgptUseBackend({ runner, command: await fixtureProgram() });
 
     const outcome = await backend.ask(request);
 
@@ -3402,7 +3405,7 @@ describe('the ChatGPT session and the output schema of chatgpt-use', () => {
     // bigger before it sends it: the request is refused here, with the
     // reason, and no turn is spent.
     const { runner, calls } = fakeRunner([]);
-    const backend = createChatgptUseBackend({ runner, command: await programFile() });
+    const backend = createChatgptUseBackend({ runner, command: await fixtureProgram() });
 
     const outcome = await backend.ask({ ...request, prompt: 'x'.repeat(512 * 1024 + 1) });
 
@@ -3431,7 +3434,7 @@ describe('the ChatGPT session and the output schema of chatgpt-use', () => {
         truncated: true,
       },
     ]);
-    const backend = createChatgptUseBackend({ runner, command: await programFile() });
+    const backend = createChatgptUseBackend({ runner, command: await fixtureProgram() });
 
     const state = await backend.status('req-1');
     expect(state.submission).toBe('unknown');
@@ -3444,7 +3447,7 @@ describe('the ChatGPT session and the output schema of chatgpt-use', () => {
 
   it('refuses a schema that cannot be read without spending a turn', async () => {
     const { runner, calls } = fakeRunner([]);
-    const backend = createChatgptUseBackend({ runner, command: await programFile() });
+    const backend = createChatgptUseBackend({ runner, command: await fixtureProgram() });
 
     const outcome = await backend.ask({
       ...request,
@@ -3486,7 +3489,7 @@ describe('the ChatGPT session and the output schema of chatgpt-use', () => {
         };
       },
     };
-    const backend = createChatgptUseBackend({ runner, command: await programFile() });
+    const backend = createChatgptUseBackend({ runner, command: await fixtureProgram() });
 
     const outcome = await backend.ask({ ...request, outputSchemaPath: schemaPath });
 
@@ -3523,7 +3526,7 @@ describe('the ChatGPT session and the output schema of chatgpt-use', () => {
         };
       },
     };
-    const backend = createChatgptUseBackend({ runner, command: await programFile() });
+    const backend = createChatgptUseBackend({ runner, command: await fixtureProgram() });
 
     const outcome = await backend.ask({ ...request, outputSchemaPath: schemaPath });
 
@@ -3549,7 +3552,7 @@ describe('the ChatGPT session and the output schema of chatgpt-use', () => {
         timedOut: false,
       },
     ]);
-    const backend = createChatgptUseBackend({ runner, command: await programFile() });
+    const backend = createChatgptUseBackend({ runner, command: await fixtureProgram() });
 
     const outcome = await backend.ask(request);
 
@@ -3575,7 +3578,7 @@ describe('the ChatGPT session and the output schema of chatgpt-use', () => {
         timedOut: false,
       },
     ]);
-    const backend = createChatgptUseBackend({ runner, command: await programFile() });
+    const backend = createChatgptUseBackend({ runner, command: await fixtureProgram() });
 
     const outcome = await backend.ask(request);
 
@@ -3621,7 +3624,7 @@ describe('the round 18 fixes of the ChatGPT backend', () => {
         timedOut: false,
       },
     ]);
-    const backend = createChatgptUseBackend({ runner, command: await programFile() });
+    const backend = createChatgptUseBackend({ runner, command: await fixtureProgram() });
 
     const outcome = await backend.ask({ ...request, outputSchemaPath: schemaPath });
 
@@ -3649,7 +3652,7 @@ describe('the round 18 fixes of the ChatGPT backend', () => {
         timedOut: false,
       },
     ]);
-    const backend = createChatgptUseBackend({ runner, command: await programFile() });
+    const backend = createChatgptUseBackend({ runner, command: await fixtureProgram() });
 
     const outcome = await backend.ask({ ...request, outputSchemaPath: schemaPath });
 
@@ -3675,7 +3678,7 @@ describe('the round 18 fixes of the ChatGPT backend', () => {
         timedOut: false,
       },
     ]);
-    const backend = createChatgptUseBackend({ runner, command: await programFile() });
+    const backend = createChatgptUseBackend({ runner, command: await fixtureProgram() });
 
     const outcome = await backend.ask({ ...request, outputSchemaPath: schemaPath });
 
@@ -3698,7 +3701,7 @@ describe('the round 18 fixes of the ChatGPT backend', () => {
         timedOut: false,
       },
     ]);
-    const backend = createChatgptUseBackend({ runner, command: await programFile() });
+    const backend = createChatgptUseBackend({ runner, command: await fixtureProgram() });
 
     const outcome = await backend.ask({ ...request, outputSchemaPath: schemaPath });
 
@@ -3712,7 +3715,7 @@ describe('the round 18 fixes of the ChatGPT backend', () => {
     // request is refused before it is sent, and the CLI is never started.
     const schemaPath = await writeTempSchema({ oneOf: [] });
     const { runner, calls } = fakeRunner([]);
-    const backend = createChatgptUseBackend({ runner, command: await programFile() });
+    const backend = createChatgptUseBackend({ runner, command: await fixtureProgram() });
 
     const outcome = await backend.ask({ ...request, outputSchemaPath: schemaPath });
 
@@ -3726,7 +3729,7 @@ describe('the round 18 fixes of the ChatGPT backend', () => {
   it('refuses a resume whose schema holds a composition without a branch', async () => {
     const schemaPath = await writeTempSchema({ anyOf: [] });
     const { runner, calls } = fakeRunner([]);
-    const backend = createChatgptUseBackend({ runner, command: await programFile() });
+    const backend = createChatgptUseBackend({ runner, command: await fixtureProgram() });
 
     const outcome = await backend.resume({ ...request, outputSchemaPath: schemaPath });
 
@@ -3745,7 +3748,7 @@ describe('the round 18 fixes of the ChatGPT backend', () => {
       [{ code: 0, stdout: 'chatgpt-use 0.0.9\n', stderr: '', timedOut: false }],
       { probes: 'manual' },
     );
-    const backend = createChatgptUseBackend({ runner, command: await programFile() });
+    const backend = createChatgptUseBackend({ runner, command: await fixtureProgram() });
 
     const state = await backend.status('req-1');
 
@@ -3760,7 +3763,7 @@ describe('the round 18 fixes of the ChatGPT backend', () => {
       [{ code: 0, stdout: 'chatgpt-use 0.0.9\n', stderr: '', timedOut: false }],
       { probes: 'manual' },
     );
-    const backend = createChatgptUseBackend({ runner, command: await programFile() });
+    const backend = createChatgptUseBackend({ runner, command: await fixtureProgram() });
 
     const outcome = await backend.cancel('req-1');
 
@@ -3774,7 +3777,7 @@ describe('the round 18 fixes of the ChatGPT backend', () => {
   it('probes the version again when the program of the CLI is replaced', async () => {
     // The version belongs to the program that was inspected: a CLI that was
     // replaced in the meantime is a different program, and it is probed again.
-    const dir = await mkdtemp(path.join(os.tmpdir(), 'ten-x-chat-cli-'));
+    const dir = await fixtureDir('ten-x-chat-cli-');
     const file = path.join(dir, 'chatgpt-use');
     await writeFile(file, '#!/bin/sh\necho "chatgpt-use 0.1.0"\n');
     const versionCalls: string[][] = [];
@@ -3841,7 +3844,7 @@ describe('the round 19 fixes of the ChatGPT backend', () => {
         timedOut: false,
       },
     ]);
-    const backend = createChatgptUseBackend({ runner, command: await programFile() });
+    const backend = createChatgptUseBackend({ runner, command: await fixtureProgram() });
 
     const outcome = await backend.ask({ ...request, outputSchemaPath: schemaPath });
 
@@ -3874,7 +3877,7 @@ describe('the round 19 fixes of the ChatGPT backend', () => {
         timedOut: false,
       },
     ]);
-    const backend = createChatgptUseBackend({ runner, command: await programFile() });
+    const backend = createChatgptUseBackend({ runner, command: await fixtureProgram() });
 
     const outcome = await backend.ask({ ...request, outputSchemaPath: schemaPath });
 
@@ -3883,20 +3886,28 @@ describe('the round 19 fixes of the ChatGPT backend', () => {
     expect(outcome.failure.kind).toBe('invalid_output');
   });
 
-  it('runs the program it resolved from PATH and not the name of it', async () => {
+  it('runs the program it resolved from the shared toolchain and not the name of it', async () => {
     // The program that answers and the program whose version was checked are
-    // one program: the backend resolves the name in `PATH` once and hands the
-    // file itself to the runner.
-    const dir = await mkdtemp(path.join(os.tmpdir(), 'ten-x-chat-path-'));
-    const file = path.join(dir, 'chatgpt-use');
+    // one program: the backend resolves the name in the shared toolchain once
+    // and hands the file itself to the runner. The PATH of the developer is
+    // not consulted: the program runs under the account of the agent, and
+    // that account has no PATH of the developer.
+    const toolchain = await fixtureDir('ten-x-chat-toolchain-');
+    const file = path.join(toolchain, 'chatgpt-use');
     await writeFile(file, '#!/bin/sh\nexit 0\n');
+    const ofThePath = await fixtureDir('ten-x-chat-path-');
+    await writeFile(path.join(ofThePath, 'chatgpt-use'), '#!/bin/sh\nexit 0\n');
     const previousPath = process.env.PATH;
-    process.env.PATH = dir;
+    process.env.PATH = ofThePath;
     try {
       const { runner, calls } = fakeRunner([
         { code: 0, stdout: completed('the answer'), stderr: '', timedOut: false },
       ]);
-      const backend = createChatgptUseBackend({ runner, command: 'chatgpt-use' });
+      const backend = createChatgptUseBackend({
+        runner,
+        command: 'chatgpt-use',
+        toolchainDirs: [toolchain],
+      });
 
       const outcome = await backend.ask(request);
 
@@ -3905,7 +3916,8 @@ describe('the round 19 fixes of the ChatGPT backend', () => {
     } finally {
       if (previousPath === undefined) delete process.env.PATH;
       else process.env.PATH = previousPath;
-      await rm(dir, { recursive: true, force: true });
+      await rm(toolchain, { recursive: true, force: true });
+      await rm(ofThePath, { recursive: true, force: true });
     }
   });
 
@@ -3913,11 +3925,12 @@ describe('the round 19 fixes of the ChatGPT backend', () => {
     // The probe of the version and the request go to the same file: the
     // compatibility that was established is the compatibility of the program
     // that answers.
-    const dir = await mkdtemp(path.join(os.tmpdir(), 'ten-x-chat-path-'));
-    const file = path.join(dir, 'chatgpt-use');
+    const toolchain = await fixtureDir('ten-x-chat-toolchain-');
+    const file = path.join(toolchain, 'chatgpt-use');
     await writeFile(file, '#!/bin/sh\nexit 0\n');
+    const ofThePath = await fixtureDir('ten-x-chat-path-');
     const previousPath = process.env.PATH;
-    process.env.PATH = dir;
+    process.env.PATH = ofThePath;
     try {
       const commands: string[] = [];
       const runner: ProcessRunner = {
@@ -3937,7 +3950,11 @@ describe('the round 19 fixes of the ChatGPT backend', () => {
           return { code: 0, stdout: completed('the answer'), stderr: '', timedOut: false };
         },
       };
-      const backend = createChatgptUseBackend({ runner, command: 'chatgpt-use' });
+      const backend = createChatgptUseBackend({
+        runner,
+        command: 'chatgpt-use',
+        toolchainDirs: [toolchain],
+      });
 
       const outcome = await backend.ask(request);
 
@@ -3947,7 +3964,8 @@ describe('the round 19 fixes of the ChatGPT backend', () => {
     } finally {
       if (previousPath === undefined) delete process.env.PATH;
       else process.env.PATH = previousPath;
-      await rm(dir, { recursive: true, force: true });
+      await rm(toolchain, { recursive: true, force: true });
+      await rm(ofThePath, { recursive: true, force: true });
     }
   });
 
@@ -3955,7 +3973,7 @@ describe('the round 19 fixes of the ChatGPT backend', () => {
     // A value of an option is checked like every other value of an option: a
     // value that starts with a dash would be read as another flag by the CLI.
     const { runner, calls } = fakeRunner([]);
-    const backend = createChatgptUseBackend({ runner, command: await programFile() });
+    const backend = createChatgptUseBackend({ runner, command: await fixtureProgram() });
 
     const outcome = await backend.ask({ ...request, model: '--busy' });
 
@@ -3968,7 +3986,7 @@ describe('the round 19 fixes of the ChatGPT backend', () => {
 
   it('refuses a model that carries a control character', async () => {
     const { runner, calls } = fakeRunner([]);
-    const backend = createChatgptUseBackend({ runner, command: await programFile() });
+    const backend = createChatgptUseBackend({ runner, command: await fixtureProgram() });
 
     const outcome = await backend.ask({ ...request, model: 'gpt\n5' });
 
@@ -3983,7 +4001,7 @@ describe('the round 19 fixes of the ChatGPT backend', () => {
     // The path of an attachment is a value of an option as well: a path that
     // starts with a dash is a flag for the CLI, not a file.
     const { runner, calls } = fakeRunner([]);
-    const backend = createChatgptUseBackend({ runner, command: await programFile() });
+    const backend = createChatgptUseBackend({ runner, command: await fixtureProgram() });
 
     const outcome = await backend.ask({ ...request, attachments: ['--busy'] });
 
@@ -3996,7 +4014,7 @@ describe('the round 19 fixes of the ChatGPT backend', () => {
 
   it('refuses a resume whose model would be read as another flag', async () => {
     const { runner, calls } = fakeRunner([]);
-    const backend = createChatgptUseBackend({ runner, command: await programFile() });
+    const backend = createChatgptUseBackend({ runner, command: await fixtureProgram() });
 
     const outcome = await backend.resume({ ...request, model: '--busy' });
 
@@ -4019,7 +4037,7 @@ describe('the round 19 fixes of the ChatGPT backend', () => {
         timedOut: false,
       },
     ]);
-    const backend = createChatgptUseBackend({ runner, command: await programFile() });
+    const backend = createChatgptUseBackend({ runner, command: await fixtureProgram() });
 
     const outcome = await backend.ask({ ...request, outputSchemaPath: schemaPath });
 
@@ -4034,7 +4052,7 @@ describe('the round 19 fixes of the ChatGPT backend', () => {
     // sent.
     const schemaPath = await writeTempSchema({ anyOf: [false] });
     const { runner, calls } = fakeRunner([]);
-    const backend = createChatgptUseBackend({ runner, command: await programFile() });
+    const backend = createChatgptUseBackend({ runner, command: await fixtureProgram() });
 
     const outcome = await backend.ask({ ...request, outputSchemaPath: schemaPath });
 
@@ -4049,7 +4067,7 @@ describe('the round 19 fixes of the ChatGPT backend', () => {
     // The version belongs to the program that was inspected: a CLI that was
     // replaced in the meantime is a different program, it is probed again, and
     // the answer of the new probe is the answer that counts.
-    const dir = await mkdtemp(path.join(os.tmpdir(), 'ten-x-chat-cli-'));
+    const dir = await fixtureDir('ten-x-chat-cli-');
     const file = path.join(dir, 'chatgpt-use');
     await writeFile(file, 'the first program');
     let version = 'chatgpt-use 0.1.0\n';
@@ -4099,7 +4117,7 @@ describe('the round 19 fixes of the ChatGPT backend', () => {
       [{ code: 0, stdout: 'chatgpt-use 0.0.9\n', stderr: '', timedOut: false }],
       { probes: 'manual' },
     );
-    const backend = createChatgptUseBackend({ runner, command: await programFile() });
+    const backend = createChatgptUseBackend({ runner, command: await fixtureProgram() });
 
     const outcome = await backend.resume(request);
 
@@ -4114,7 +4132,7 @@ describe('the round 19 fixes of the ChatGPT backend', () => {
     // The cancel of an interrupted request is sent to the program of the CLI:
     // a program that is not supported any more cancels nothing, and the turn
     // of the model keeps the account of ChatGPT against every other run.
-    const dir = await mkdtemp(path.join(os.tmpdir(), 'ten-x-chat-cli-'));
+    const dir = await fixtureDir('ten-x-chat-cli-');
     const file = path.join(dir, 'chatgpt-use');
     await writeFile(file, 'the first program');
     let version = 'chatgpt-use 0.1.0\n';
@@ -4178,7 +4196,7 @@ describe('the round 20 fixes of the ChatGPT backend', () => {
     // receives the descriptor of that file, so the child starts the file it
     // holds and not the name that points at it. A program that is replaced at
     // its path between the inspection and the start does not run.
-    const dir = await mkdtemp(path.join(os.tmpdir(), 'ten-x-chat-program-'));
+    const dir = await fixtureDir('ten-x-chat-program-');
     const file = path.join(dir, 'chatgpt-use');
     await writeFile(file, 'the program of the CLI');
     const descriptors: number[] = [];
@@ -4217,7 +4235,7 @@ describe('the round 20 fixes of the ChatGPT backend', () => {
     const { runner, calls } = fakeRunner([
       { code: 0, stdout: completedValue({ ok: true }), stderr: '', timedOut: false },
     ]);
-    const backend = createChatgptUseBackend({ runner, command: await programFile() });
+    const backend = createChatgptUseBackend({ runner, command: await fixtureProgram() });
 
     const outcome = await backend.ask({ ...request, outputSchemaPath: schemaPath });
 
@@ -4231,11 +4249,15 @@ describe('the round 20 fixes of the ChatGPT backend', () => {
     // The name of a project is a value of an option as well: it is read from
     // the configuration of the CLI, and a name that starts with a dash would
     // be read as another flag. It is refused before any process starts.
-    const dir = await mkdtemp(path.join(os.tmpdir(), 'ten-x-chat-projects-'));
+    const dir = await fixtureDir('ten-x-chat-projects-');
     const projectsPath = path.join(dir, 'projects.json');
     await writeFile(projectsPath, JSON.stringify({ '-help': 'g-p-1' }));
     const { runner, calls } = fakeRunner([]);
-    const backend = createChatgptUseBackend({ runner, projectsPath, command: await programFile() });
+    const backend = createChatgptUseBackend({
+      runner,
+      projectsPath,
+      command: await fixtureProgram(),
+    });
 
     const outcome = await backend.ask({ ...request, chatgptProject: '-help' });
 
@@ -4251,7 +4273,7 @@ describe('the round 20 fixes of the ChatGPT backend', () => {
     // The help belongs to the program it was read from: a CLI that was
     // replaced advertises the flags of another CLI, and the cached help of
     // the old one must not be used for it.
-    const dir = await mkdtemp(path.join(os.tmpdir(), 'ten-x-chat-program-'));
+    const dir = await fixtureDir('ten-x-chat-program-');
     const file = path.join(dir, 'chatgpt-use');
     await writeFile(file, 'the first program');
     const helpCalls: string[] = [];
@@ -4310,7 +4332,7 @@ describe('the round 20 fixes of the ChatGPT backend', () => {
         return { code: 0, stdout: completed('ok', id), stderr: '', timedOut: false };
       },
     };
-    const backend = createChatgptUseBackend({ runner, command: await programFile() });
+    const backend = createChatgptUseBackend({ runner, command: await fixtureProgram() });
     const account = getSharedRequestQueue(CHATGPT_USE_ACCOUNT_KEY);
 
     const first = backend.ask({ ...request, chatgptSession: 'session-a' });
@@ -4330,7 +4352,7 @@ describe('the round 20 fixes of the ChatGPT backend', () => {
     // an atomic replacement from the file that was there before. A
     // replacement that keeps the size and the modification time of the old
     // file is still another file, and the CLI is probed again.
-    const dir = await mkdtemp(path.join(os.tmpdir(), 'ten-x-chat-program-'));
+    const dir = await fixtureDir('ten-x-chat-program-');
     const file = path.join(dir, 'chatgpt-use');
     await writeFile(file, 'the first program');
     // A round moment: the replacement keeps it exactly.
@@ -4391,7 +4413,7 @@ describe('the round 21 fixes of the ChatGPT backend', () => {
     // inspected. The operation is refused instead of being run against a
     // program nobody checked.
     if (typeof process.getuid === 'function' && process.getuid() === 0) return;
-    const dir = await mkdtemp(path.join(os.tmpdir(), 'ten-x-chat-program-'));
+    const dir = await fixtureDir('ten-x-chat-program-');
     const file = path.join(dir, 'chatgpt-use');
     await writeFile(file, 'the program of the CLI');
     await chmod(file, 0o111);
@@ -4421,7 +4443,7 @@ describe('the round 21 fixes of the ChatGPT backend', () => {
     // program that is written in place keeps its inode, its size and even its
     // modification time. The contents are what tell the two apart, and a
     // program that changed is not run.
-    const dir = await mkdtemp(path.join(os.tmpdir(), 'ten-x-chat-program-'));
+    const dir = await fixtureDir('ten-x-chat-program-');
     const file = path.join(dir, 'chatgpt-use');
     await writeFile(file, 'the first program');
     // A round moment: the change keeps it exactly.
@@ -4457,7 +4479,7 @@ describe('the round 21 fixes of the ChatGPT backend', () => {
   it('does not trust the answer of a program that was changed while it answered', async () => {
     // The program is changed while the run is going: the answer that came is
     // the answer of a program nobody checked, and it is not trusted.
-    const dir = await mkdtemp(path.join(os.tmpdir(), 'ten-x-chat-program-'));
+    const dir = await fixtureDir('ten-x-chat-program-');
     const file = path.join(dir, 'chatgpt-use');
     await writeFile(file, 'the first program');
     const moment = new Date(1_700_000_000_000);
@@ -4488,7 +4510,7 @@ describe('the round 21 fixes of the ChatGPT backend', () => {
     // The check of the version and the read of the receipt share one program:
     // a CLI that is replaced between them is not run at all — the file that
     // answers is the file whose version was checked.
-    const dir = await mkdtemp(path.join(os.tmpdir(), 'ten-x-chat-program-'));
+    const dir = await fixtureDir('ten-x-chat-program-');
     const file = path.join(dir, 'chatgpt-use');
     await writeFile(file, 'the first program');
     const other = path.join(dir, 'other');
@@ -4529,7 +4551,7 @@ describe('the round 21 fixes of the ChatGPT backend', () => {
     // is not spent on it.
     const schemaPath = await writeTempSchema({ type: 'object', allOf: [false] });
     const { runner, calls } = fakeRunner([]);
-    const backend = createChatgptUseBackend({ runner, command: await programFile() });
+    const backend = createChatgptUseBackend({ runner, command: await fixtureProgram() });
 
     const outcome = await backend.ask({ ...request, outputSchemaPath: schemaPath });
 
@@ -4549,7 +4571,7 @@ describe('the round 21 fixes of the ChatGPT backend', () => {
       properties: { ok: { oneOf: [] } },
     });
     const { runner, calls } = fakeRunner([]);
-    const backend = createChatgptUseBackend({ runner, command: await programFile() });
+    const backend = createChatgptUseBackend({ runner, command: await fixtureProgram() });
 
     const outcome = await backend.ask({ ...request, outputSchemaPath: schemaPath });
 
@@ -4570,7 +4592,7 @@ describe('the round 21 fixes of the ChatGPT backend', () => {
     const { runner } = fakeRunner([
       { code: 0, stdout: completedValue({ ok: true }), stderr: '', timedOut: false },
     ]);
-    const backend = createChatgptUseBackend({ runner, command: await programFile() });
+    const backend = createChatgptUseBackend({ runner, command: await fixtureProgram() });
 
     const outcome = await backend.ask({ ...request, outputSchemaPath: schemaPath });
 
@@ -4593,7 +4615,7 @@ describe('the round 23 fixes of the ChatGPT backend', () => {
   it('refuses a program of the CLI that is not there', async () => {
     // A program that is not there is not run by its path: a file that appears
     // at that path afterwards would be started without ever being inspected.
-    const dir = await mkdtemp(path.join(os.tmpdir(), 'ten-x-chat-missing-'));
+    const dir = await fixtureDir('ten-x-chat-missing-');
     const file = path.join(dir, 'chatgpt-use');
     let started = 0;
     const runner: ProcessRunner = {
@@ -4622,7 +4644,7 @@ describe('the round 23 fixes of the ChatGPT backend', () => {
     // The refusal of the program is the refusal of every operation, not of
     // `ask` alone: a resume is a read of a reply, and it is still a read from
     // a program that has to be the one that was inspected.
-    const dir = await mkdtemp(path.join(os.tmpdir(), 'ten-x-chat-missing-'));
+    const dir = await fixtureDir('ten-x-chat-missing-');
     const file = path.join(dir, 'chatgpt-use');
     let started = 0;
     const runner: ProcessRunner = {
@@ -4650,7 +4672,7 @@ describe('the round 23 fixes of the ChatGPT backend', () => {
     // The rule of the round is one rule for every operation: a program that
     // was changed while it answered does not answer the question the caller
     // asked, and a resume is no exception.
-    const dir = await mkdtemp(path.join(os.tmpdir(), 'ten-x-chat-resume-'));
+    const dir = await fixtureDir('ten-x-chat-resume-');
     const file = await programIn(dir);
     const runner: ProcessRunner = {
       run: async (_command, args) => {
@@ -4678,7 +4700,7 @@ describe('the round 23 fixes of the ChatGPT backend', () => {
   it('does not read a receipt from a program that was changed while it answered', async () => {
     // A receipt read by a program that changed under the read says nothing
     // about the request: the state of the request is unknown, never submitted.
-    const dir = await mkdtemp(path.join(os.tmpdir(), 'ten-x-chat-status-'));
+    const dir = await fixtureDir('ten-x-chat-status-');
     const file = await programIn(dir);
     const runner: ProcessRunner = {
       run: async (_command, args) => {
@@ -4706,7 +4728,7 @@ describe('the round 23 fixes of the ChatGPT backend', () => {
 
   it('does not trust a cancel from a program that was changed while it answered', async () => {
     // A cancel that a changed program reports is a cancel nobody established.
-    const dir = await mkdtemp(path.join(os.tmpdir(), 'ten-x-chat-cancel-'));
+    const dir = await fixtureDir('ten-x-chat-cancel-');
     const file = await programIn(dir);
     const runner: ProcessRunner = {
       run: async (_command, args) => {
@@ -4734,7 +4756,7 @@ describe('the round 23 fixes of the ChatGPT backend', () => {
     // The emergency cancel is best-effort, but it is not silent: when the
     // cancel cannot be established, the failure of the cancelled request says
     // so instead of reporting a cancel that did not happen.
-    const dir = await mkdtemp(path.join(os.tmpdir(), 'ten-x-chat-emergency-'));
+    const dir = await fixtureDir('ten-x-chat-emergency-');
     const file = await programIn(dir);
     let cancelled = false;
     let askStarted: (() => void) | undefined;
@@ -4812,7 +4834,7 @@ describe('the round 23 fixes of the ChatGPT backend', () => {
     const { runner, calls } = fakeRunner([
       { code: 0, stdout: completedValue({ ok: true }), stderr: '', timedOut: false },
     ]);
-    const backend = createChatgptUseBackend({ runner, command: await programFile() });
+    const backend = createChatgptUseBackend({ runner, command: await fixtureProgram() });
 
     const outcome = await backend.ask({ ...request, outputSchemaPath: schemaPath });
 
@@ -4833,7 +4855,7 @@ describe('the round 23 fixes of the ChatGPT backend', () => {
     const { runner, calls } = fakeRunner([
       { code: 0, stdout: completedValue({ ok: true }), stderr: '', timedOut: false },
     ]);
-    const backend = createChatgptUseBackend({ runner, command: await programFile() });
+    const backend = createChatgptUseBackend({ runner, command: await fixtureProgram() });
 
     const outcome = await backend.ask({ ...request, outputSchemaPath: schemaPath });
 
@@ -4857,7 +4879,7 @@ describe('the round 24 fixes of the ChatGPT backend', () => {
     // check that is skipped because an earlier probe already passed would
     // widen the window between the last check and the `execve` to the whole of
     // that probe, and a program written in place in that window would answer.
-    const dir = await mkdtemp(path.join(os.tmpdir(), 'ten-x-chat-window-'));
+    const dir = await fixtureDir('ten-x-chat-window-');
     const file = path.join(dir, 'chatgpt-use');
     await writeFile(file, '#!/bin/sh\necho "chatgpt-use 0.1.0"\n');
     let asked = 0;
@@ -4910,7 +4932,7 @@ describe('the round 25 fixes of the ChatGPT backend', () => {
     const { runner, calls } = fakeRunner([
       { code: 0, stdout: completedValue({ ok: true }), stderr: '', timedOut: false },
     ]);
-    const backend = createChatgptUseBackend({ runner, command: await programFile() });
+    const backend = createChatgptUseBackend({ runner, command: await fixtureProgram() });
 
     const outcome = await backend.ask({ ...request, outputSchemaPath: schemaPath });
 
@@ -4931,7 +4953,7 @@ describe('the round 25 fixes of the ChatGPT backend', () => {
     const { runner, calls } = fakeRunner([
       { code: 0, stdout: completedValue({ ok: true }), stderr: '', timedOut: false },
     ]);
-    const backend = createChatgptUseBackend({ runner, command: await programFile() });
+    const backend = createChatgptUseBackend({ runner, command: await fixtureProgram() });
 
     const outcome = await backend.ask({ ...request, outputSchemaPath: schemaPath });
 
@@ -4951,7 +4973,7 @@ describe('the round 25 fixes of the ChatGPT backend', () => {
     const { runner, calls } = fakeRunner([
       { code: 0, stdout: completedValue({ ok: true }), stderr: '', timedOut: false },
     ]);
-    const backend = createChatgptUseBackend({ runner, command: await programFile() });
+    const backend = createChatgptUseBackend({ runner, command: await fixtureProgram() });
 
     const outcome = await backend.ask({ ...request, outputSchemaPath: schemaPath });
 
@@ -5058,7 +5080,7 @@ describe('the round 27 fixes of the ChatGPT backend', () => {
     const { runner, calls } = fakeRunner([
       { code: 0, stdout: completedValue({ ok: true }), stderr: '', timedOut: false },
     ]);
-    const backend = createChatgptUseBackend({ runner, command: await programFile() });
+    const backend = createChatgptUseBackend({ runner, command: await fixtureProgram() });
 
     const outcome = await backend.ask({ ...request, outputSchemaPath: schemaPath });
 
@@ -5076,7 +5098,7 @@ describe('the round 27 fixes of the ChatGPT backend', () => {
     const { runner, calls } = fakeRunner([
       { code: 0, stdout: completedValue({ ok: true }), stderr: '', timedOut: false },
     ]);
-    const backend = createChatgptUseBackend({ runner, command: await programFile() });
+    const backend = createChatgptUseBackend({ runner, command: await fixtureProgram() });
 
     const outcome = await backend.ask({ ...request, outputSchemaPath: schemaPath });
 
@@ -5096,7 +5118,7 @@ describe('the round 28 fixes of the ChatGPT backend', () => {
     // read would be started by its path, so the operation refuses itself
     // instead — with the same failure `ask` reports.
     if (typeof process.getuid === 'function' && process.getuid() === 0) return;
-    const dir = await mkdtemp(path.join(os.tmpdir(), 'ten-x-chat-resume-unreadable-'));
+    const dir = await fixtureDir('ten-x-chat-resume-unreadable-');
     const file = path.join(dir, 'chatgpt-use');
     await writeFile(file, 'the program of the CLI');
     await chmod(file, 0o111);
@@ -5134,7 +5156,7 @@ describe('the round 31 fixes of the ChatGPT backend', () => {
     // trusted, but the request may have reached the model: the state is
     // `unknown`, and never `not_submitted`, which would invite a caller to
     // send the same request a second time.
-    const dir = await mkdtemp(path.join(os.tmpdir(), 'ten-x-chat-check-threw-'));
+    const dir = await fixtureDir('ten-x-chat-check-threw-');
     const file = path.join(dir, 'chatgpt-use');
     await writeFile(file, '#!/bin/sh\necho "chatgpt-use 0.1.0"\n');
     let asked = 0;
@@ -5186,7 +5208,7 @@ describe('the round 33 fixes of the ChatGPT backend', () => {
     // from a program whose contents cannot be checked, so it is not trusted,
     // and the request is `unknown` — never `not_submitted`, which would invite
     // a caller to send the request again.
-    const dir = await mkdtemp(path.join(os.tmpdir(), 'ten-x-chat-resume-threw-'));
+    const dir = await fixtureDir('ten-x-chat-resume-threw-');
     const file = path.join(dir, 'chatgpt-use');
     await writeFile(file, '#!/bin/sh\necho "chatgpt-use 0.1.0"\n');
     let afterTheResume = false;
@@ -5227,7 +5249,7 @@ describe('the round 33 fixes of the ChatGPT backend', () => {
       required: ['ok'],
       properties: { ok: { type: 'boolean' } },
     });
-    const dir = await mkdtemp(path.join(os.tmpdir(), 'ten-x-chat-argv-'));
+    const dir = await fixtureDir('ten-x-chat-argv-');
     const file = path.join(dir, 'chatgpt-use');
     await writeFile(file, '#!/bin/sh\necho "chatgpt-use 0.1.0"\n');
     const asks: string[][] = [];
@@ -5273,7 +5295,7 @@ describe('the round 35 fixes of the ChatGPT backend', () => {
     // one, but the rule that a program has to be there does not weaken with
     // it: a file that appears at the resolved path afterwards would be started
     // by its path without ever being inspected.
-    const dir = await mkdtemp(path.join(os.tmpdir(), 'ten-x-chat-path-fallback-'));
+    const dir = await fixtureDir('ten-x-chat-path-fallback-');
     const file = path.join(dir, 'chatgpt-use');
     let started = 0;
     const runner: ProcessRunner = {
@@ -5304,7 +5326,7 @@ describe('the round 35 fixes of the ChatGPT backend', () => {
   it('still runs a program that is there on a platform that starts it by its path', async () => {
     // The positive control of the rule: a program that exists is opened by its
     // path, and the request runs.
-    const dir = await mkdtemp(path.join(os.tmpdir(), 'ten-x-chat-path-present-'));
+    const dir = await fixtureDir('ten-x-chat-path-present-');
     const file = path.join(dir, 'chatgpt-use');
     await writeFile(file, '#!/bin/sh\necho "chatgpt-use 0.1.0"\n');
     const { runner, calls } = fakeRunner([
@@ -5339,7 +5361,7 @@ describe('the round 37 fixes of the ChatGPT backend', () => {
     // that cannot be made did not pass: nothing runs against a program nobody
     // inspected, and the request was never submitted — the state a caller may
     // safely act on, instead of an unknown one that would leak into the queue.
-    const dir = await mkdtemp(path.join(os.tmpdir(), 'ten-x-chat-precheck-threw-'));
+    const dir = await fixtureDir('ten-x-chat-precheck-threw-');
     const file = path.join(dir, 'chatgpt-use');
     await writeFile(file, '#!/bin/sh\necho "chatgpt-use 0.1.0"\n');
     let started = 0;
@@ -5386,7 +5408,7 @@ describe('the round 38 fixes of the ChatGPT backend', () => {
     // Without a descriptor the check reads the identity of the path: a program
     // that was replaced in the meantime is reported instead of being trusted.
     // It is the weaker guarantee of the platform, and it is not "no check".
-    const dir = await mkdtemp(path.join(os.tmpdir(), 'ten-x-chat-path-changed-'));
+    const dir = await fixtureDir('ten-x-chat-path-changed-');
     const file = path.join(dir, 'chatgpt-use');
     await writeFile(file, '#!/bin/sh\necho "chatgpt-use 0.1.0"\n');
     let asked = 0;
@@ -5424,7 +5446,7 @@ describe('the round 38 fixes of the ChatGPT backend', () => {
 
   it('runs a path-based program that did not change', async () => {
     // The positive control: a program that is the one that was inspected runs.
-    const dir = await mkdtemp(path.join(os.tmpdir(), 'ten-x-chat-path-same-'));
+    const dir = await fixtureDir('ten-x-chat-path-same-');
     const file = path.join(dir, 'chatgpt-use');
     await writeFile(file, '#!/bin/sh\necho "chatgpt-use 0.1.0"\n');
     const { runner, calls } = fakeRunner([
@@ -5457,7 +5479,7 @@ describe('the round 42 fixes of the ChatGPT backend', () => {
     // check of its contents is still the hash of the file: a write in place
     // that keeps the inode, the size and even the modification time is what the
     // hash catches and the metadata does not.
-    const dir = await mkdtemp(path.join(os.tmpdir(), 'ten-x-chat-path-inplace-'));
+    const dir = await fixtureDir('ten-x-chat-path-inplace-');
     const file = path.join(dir, 'chatgpt-use');
     const original = '#!/bin/sh\necho "chatgpt-use 0.1.0"\n';
     await writeFile(file, original);
@@ -5510,7 +5532,7 @@ describe('the round 44 fixes of the ChatGPT backend', () => {
     // very fields a write in place keeps — it would say "unchanged" about a
     // program nobody inspected. The operation is refused instead.
     if (typeof process.getuid === 'function' && process.getuid() === 0) return;
-    const dir = await mkdtemp(path.join(os.tmpdir(), 'ten-x-chat-path-unreadable-'));
+    const dir = await fixtureDir('ten-x-chat-path-unreadable-');
     const file = path.join(dir, 'chatgpt-use');
     await writeFile(file, '#!/bin/sh\necho "chatgpt-use 0.1.0"\n');
     await chmod(file, 0o111);
@@ -5552,7 +5574,7 @@ describe('the round 45 fixes of the ChatGPT backend', () => {
     // the hash of the contents, so a program written in place — same inode,
     // same size, same moment — is a different program: the compatibility
     // answer of the old contents is never reused for the new ones.
-    const dir = await mkdtemp(path.join(os.tmpdir(), 'ten-x-chat-path-cache-'));
+    const dir = await fixtureDir('ten-x-chat-path-cache-');
     const file = path.join(dir, 'chatgpt-use');
     await writeFile(file, '#!/bin/sh\necho "chatgpt-use 0.1.0"\n');
     const moment = new Date(1_700_000_000_000);
@@ -5613,7 +5635,7 @@ describe('the round 47 fixes of the ChatGPT backend', () => {
     const { runner, calls } = fakeRunner([
       { code: 0, stdout: completedValue({ ok: true }), stderr: '', timedOut: false },
     ]);
-    const backend = createChatgptUseBackend({ runner, command: await programFile() });
+    const backend = createChatgptUseBackend({ runner, command: await fixtureProgram() });
 
     const outcome = await backend.ask({ ...request, outputSchemaPath: schemaPath });
 
@@ -5631,7 +5653,7 @@ describe('the round 47 fixes of the ChatGPT backend', () => {
     const { runner, calls } = fakeRunner([
       { code: 0, stdout: completedValue({ ok: true }), stderr: '', timedOut: false },
     ]);
-    const backend = createChatgptUseBackend({ runner, command: await programFile() });
+    const backend = createChatgptUseBackend({ runner, command: await fixtureProgram() });
 
     const outcome = await backend.ask({ ...request, outputSchemaPath: schemaPath });
 
@@ -5652,11 +5674,227 @@ describe('the round 47 fixes of the ChatGPT backend', () => {
     const { runner, calls } = fakeRunner([
       { code: 0, stdout: completedValue({ ok: true }), stderr: '', timedOut: false },
     ]);
-    const backend = createChatgptUseBackend({ runner, command: await programFile() });
+    const backend = createChatgptUseBackend({ runner, command: await fixtureProgram() });
 
     const outcome = await backend.ask({ ...request, outputSchemaPath: schemaPath });
 
     expect(outcome.ok).toBe(true);
     expect(calls.filter((call) => call.args[0] === 'ask')).toHaveLength(1);
+  });
+});
+
+describe('the project context of a request of the ChatGPT backend', () => {
+  afterEach(() => {
+    resetSharedRequestQueues();
+  });
+
+  it('runs the CLI in the directory of the request', async () => {
+    const { runner, calls } = fakeRunner([
+      { code: 0, stdout: completed('the answer'), stderr: '', timedOut: false },
+    ]);
+    const backend = createChatgptUseBackend({ runner, command: await fixtureProgram() });
+
+    const outcome = await backend.ask({ ...request, cwd: '/work/tree' });
+
+    expect(outcome.ok).toBe(true);
+    // The worktree of the Issue of the run is the project context of the
+    // request: the CLI runs there, not in the directory of the shell.
+    expect(calls[0]?.cwd).toBe('/work/tree');
+  });
+
+  it('names no directory when the request names none', async () => {
+    const { runner, calls } = fakeRunner([
+      { code: 0, stdout: completed('the answer'), stderr: '', timedOut: false },
+    ]);
+    const backend = createChatgptUseBackend({ runner, command: await fixtureProgram() });
+
+    await backend.ask(request);
+
+    expect(calls[0]?.cwd).toBeUndefined();
+  });
+});
+describe('the program of the shared toolchain', () => {
+  it('is looked for in the toolchain and not in the PATH of the developer', async () => {
+    const empty = await fixtureDir('ten-x-chat-toolchain-empty-');
+    const full = await fixtureDir('ten-x-chat-toolchain-full-');
+    await writeFile(path.join(full, 'chatgpt-use'), '#!/bin/sh\nexit 0\n');
+
+    try {
+      // The first directory of the toolchain that holds the program is the
+      // one that answers: a program installed twice is the one of the
+      // toolchain of the host, and the doctor checks that same file.
+      expect(await resolveToolchainProgram('chatgpt-use', [empty, full])).toBe(
+        path.join(full, 'chatgpt-use'),
+      );
+      expect(await resolveToolchainProgram('chatgpt-use', [empty])).toBeUndefined();
+    } finally {
+      await rm(empty, { recursive: true, force: true });
+      await rm(full, { recursive: true, force: true });
+    }
+  });
+
+  it('is not a directory that carries that name', async () => {
+    const directory = await fixtureDir('ten-x-chat-toolchain-dir-');
+    await mkdir(path.join(directory, 'chatgpt-use'), { recursive: true });
+
+    try {
+      expect(await resolveToolchainProgram('chatgpt-use', [directory])).toBeUndefined();
+    } finally {
+      await rm(directory, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('the two kinds of run of the ChatGPT backend', () => {
+  afterEach(() => {
+    resetSharedRequestQueues();
+  });
+
+  it('runs the fixed commands of the adapter without a directory', async () => {
+    const schemaPath = await writeTempSchema({ type: 'object' });
+    const agentCalls: string[][] = [];
+    const maintenanceCalls: string[][] = [];
+    // The programs of the model run under the policy of the project of the
+    // request: their runner is the one of the agent-controlled programs.
+    const agent: ProcessRunner = {
+      run: async (_command, args) => {
+        agentCalls.push(args);
+        return { code: 0, stdout: completedValue({ ok: true }), stderr: '', timedOut: false };
+      },
+    };
+    // The fixed commands of the adapter — the version of the CLI, the help of
+    // a flag — compose no model: they run under the account of the agent,
+    // without the policy of a project and without a directory.
+    const maintenance: ProcessRunner = {
+      run: async (_command, args) => {
+        maintenanceCalls.push(args);
+        return probeAnswer(args);
+      },
+    };
+    const backend = createChatgptUseBackend({
+      runner: agent,
+      maintenanceRunner: maintenance,
+      command: await fixtureProgram(),
+    });
+
+    await backend.ask({ ...request, chatgptSession: 's1', outputSchemaPath: schemaPath });
+
+    // The probes went through the maintenance runner.
+    expect(maintenanceCalls.map((args) => args[0]).sort()).toEqual(['--version', 'ask']);
+    // The request of the model went through the runner of the project.
+    expect(agentCalls.map((args) => args[0])).toEqual(['ask']);
+  });
+});
+
+describe('the trust of the CLI of the backend', () => {
+  afterEach(() => {
+    resetSharedRequestQueues();
+  });
+
+  it('refuses a CLI that another user may replace', async () => {
+    // The CLI of the backend runs under the account of the agent, and the
+    // home of that account holds the token of the ChatGPT account: a
+    // directory that anybody may write is not a boundary, and the program
+    // in it is not a program to run.
+    const dir = await fixtureDir('ten-x-chat-untrusted-cli-');
+    const file = path.join(dir, 'chatgpt-use');
+    await writeFile(file, '#!/bin/sh\necho "chatgpt-use 0.1.0"\n');
+    // The directory of the program is writable by another user.
+    await chmod(dir, 0o777);
+    const calls: string[][] = [];
+    const runner: ProcessRunner = {
+      run: async (_command, args) => {
+        calls.push(args);
+        return { code: 0, stdout: '', stderr: '', timedOut: false };
+      },
+    };
+    const backend = createChatgptUseBackend({ runner, command: file });
+
+    const outcome = await backend.ask(request);
+
+    expect(outcome.ok).toBe(false);
+    if (outcome.ok) return;
+    expect(outcome.failure.kind).toBe('unavailable');
+    expect(outcome.failure.submission).toBe('not_submitted');
+    expect(outcome.failure.message).toMatch(/may be replaced/);
+    // Not one call of the CLI: not the request, not the probe of the
+    // version, not the help of a flag — the trust is settled before the
+    // program is asked anything.
+    expect(calls).toEqual([]);
+  });
+
+  it('refuses an absolute command that names a program nobody may replace', async () => {
+    // The check follows the program and not the way it was named: a command
+    // that carries a path is that path, and the file it names is checked
+    // the same way.
+    const dir = await fixtureDir('ten-x-chat-untrusted-command-');
+    const file = path.join(dir, 'chatgpt-use');
+    await writeFile(file, '#!/bin/sh\necho "chatgpt-use 0.1.0"\n');
+    // The file itself is writable by another user.
+    await chmod(file, 0o666);
+    const calls: string[][] = [];
+    const runner: ProcessRunner = {
+      run: async (_command, args) => {
+        calls.push(args);
+        return { code: 0, stdout: '', stderr: '', timedOut: false };
+      },
+    };
+    const backend = createChatgptUseBackend({ runner, command: file });
+
+    const outcome = await backend.ask(request);
+
+    expect(outcome.ok).toBe(false);
+    if (outcome.ok) return;
+    expect(outcome.failure.kind).toBe('unavailable');
+    expect(outcome.failure.message).toMatch(/may be replaced/);
+    expect(calls).toEqual([]);
+  });
+
+  it('refuses a resume from a program that another user may replace', async () => {
+    // The refusal of the program is the refusal of every operation: a
+    // resume is a read of a reply, and it is still a read from a program
+    // that has to be trusted.
+    const dir = await fixtureDir('ten-x-chat-untrusted-resume-');
+    const file = path.join(dir, 'chatgpt-use');
+    await writeFile(file, '#!/bin/sh\necho "chatgpt-use 0.1.0"\n');
+    await chmod(dir, 0o777);
+    const calls: string[][] = [];
+    const runner: ProcessRunner = {
+      run: async (_command, args) => {
+        calls.push(args);
+        return { code: 0, stdout: '', stderr: '', timedOut: false };
+      },
+    };
+    const backend = createChatgptUseBackend({ runner, command: file });
+
+    const outcome = await backend.resume({ ...request, chatgptSession: 'session-a' });
+
+    expect(outcome.ok).toBe(false);
+    if (outcome.ok) return;
+    expect(outcome.failure.kind).toBe('unavailable');
+    expect(outcome.failure.submission).toBe('not_submitted');
+    expect(calls).toEqual([]);
+  });
+
+  it('runs the CLI of the shared toolchain that nobody may replace', async () => {
+    // The positive case: the program of the shared toolchain is trusted —
+    // the file, and every directory of its path, is one that no other user
+    // may write — and the backend runs it.
+    const toolchain = await fixtureDir('ten-x-chat-trusted-toolchain-');
+    const file = path.join(toolchain, 'chatgpt-use');
+    await writeFile(file, '#!/bin/sh\nexit 0\n');
+    const { runner, calls } = fakeRunner([
+      { code: 0, stdout: completed('the answer'), stderr: '', timedOut: false },
+    ]);
+    const backend = createChatgptUseBackend({
+      runner,
+      command: 'chatgpt-use',
+      toolchainDirs: [toolchain],
+    });
+
+    const outcome = await backend.ask(request);
+
+    expect(outcome.ok).toBe(true);
+    expect(calls[0]?.command).toBe(file);
   });
 });

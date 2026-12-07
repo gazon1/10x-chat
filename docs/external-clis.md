@@ -22,6 +22,10 @@ truth.
 The ranges live in `TESTED_VERSIONS` in `src/core/doctor.ts` — the doctor
 reads the same table, so the document and the code cannot drift apart.
 
+The **toolchain of the repository** — node, bun and uv — is pinned in `.mise.toml`
+and installed with one command (`mise install`). The CI installs it from the same
+file, so the developer and the checks run the same versions.
+
 The upper bound is the **next minor line**: a new minor line may change the
 contract of the CLI, so it is checked by hand before it is supported. A patch
 release inside the range is expected to be compatible; the doctor only looks
@@ -35,6 +39,314 @@ no model, changes no notebook and touches no page.
 10x-chat doctor
 ```
 
+## Where the CLIs run
+
+`chatgpt-use` and `notebooklm` are **agent-controlled** programs: their
+arguments come from a model. They run under the **account of the agent**, never
+as the developer — the launcher of the account starts them and hands back their
+exit status. A launcher that is not there is a failure of the run, not a silent
+run as the developer; `TEN_X_CHAT_AGENT_ACCOUNT=off` is the explicit opt-out of
+a developer who runs the CLI outside of the isolation.
+
+Two consequences for the installation:
+
+- the CLIs must live in a **toolchain the account can read** — a private
+  directory of the developer (`~/.local`, mode `0700`) is invisible to it;
+- the login of the CLI lives under the HOME of the account (`/home/agent`),
+  not under the one of the developer: `chatgpt-use init` has to be run there.
+
+The CLI of the backend is resolved in the **shared toolchain** of the host —
+`/usr/local/bin`, `/usr/bin`, `/bin`, in that order — and never in the `PATH` of
+the developer: the account runs it, and the `PATH` of the developer is a `PATH`
+the developer may write. The doctor checks the ownership of that file with the
+same rule as the launcher (`chatgpt-use:toolchain`): a regular file, owned by
+root or by the developer, and no directory of its path writable by the group or
+by others. A CLI that anybody may replace is a CLI of the developer, not of the
+account. The directories of the toolchain may be named by the environment
+(`TEN_X_CHAT_TOOLCHAIN_DIRS`, colon-separated); the named directories replace
+the default toolchain.
+
+The doctor and the login are **split** by the account: the version, the flags and
+the token of `chatgpt-use` and the login of `notebooklm` are asked **under the
+account**, because that state lives in the home of the account — while
+`chrome-use` and the connection to Chrome stay with the developer: the browser
+is the one of the developer.
+
+Those fixed commands — the version of a CLI, the help of a flag, the token, the
+setup of the login, the cancel of a request of ours — compose **no model**: their
+arguments are ours. They therefore run under the account of the agent **without
+the policy of a project**: they need no directory of the developer and no
+approved worktree, and the launcher is told nothing about a project. The
+programs of a model keep the fail-closed default, where the policy of the
+project of the request is mandatory. See
+[docs/agent-account-runner.md](agent-account-runner.md).
+
+The launcher of the account publishes **no version**: there is nothing to
+compare a number against, so its contract is **what it does** — and it is
+**measured**, not declared. `10x-chat doctor` asks the launcher alone (no
+program under the account takes part in it) and names what it found: whether the
+launcher is installed, trusted, runnable, whether the account is really
+enforced (the uid of a trivial run, compared with the identity the launcher
+names itself — root and the uid of the developer are ruled out) and whether the
+invariants of the isolation hold. The doctor never reports `ok` for a
+guarantee it could not verify: a verdict that timed out, was cancelled or was
+cut off is a check that could not be made, not a check that passed. The
+**minimum** that 10x-chat needs is that the launcher is there, trusted and
+enforces the account: the handover `agent-account run -- <program> <args...>`
+must run the program as the account.
+
+The **policy of the project** is a second guarantee and a second check of the
+doctor (`agent-account:project`): the manifest of the project is applied by the
+launcher, and the capability of `--project` is confirmed by a **real run** of
+it — never by its help text. A manifest that is there and cannot be applied is
+`unavailable`, not "no project", and the policy of the project is required by
+default: a run whose project policy is not in force is refused.
+
+The launcher is resolved from an **absolute path** — `TEN_X_CHAT_AGENT_ACCOUNT_BIN`,
+then `/usr/local/bin/agent-account`, then `/usr/bin/agent-account` — and never
+from the `PATH` of the project: a shim of a repository would otherwise replace
+the boundary itself. The path must pass a trust check (root or the developer
+owns it, neither it nor a directory of its path is writable by the group or by
+others).
+
+The launcher of the account is a **security boundary**, and the version it is
+checked against is **pinned** in the CI: the job fetches the audited commit
+`be286f923372c1dbd47d6ea4b03c47abf48a92b2` of
+[agent-isolation](https://github.com/gazon1/agent-isolation) — the commit of the pull
+request [#78](https://github.com/gazon1/agent-isolation/pull/78) that carries the
+**hard stop of a scope** on top of the session API of
+[#69](https://github.com/gazon1/agent-isolation/pull/69) — **by its own name**,
+asserts that the tree it checked out is that commit, and installs **that** tree
+with root rights. A floating `main` would be
+a boundary that changes under the job: two runs of a pull request would check two
+different isolations, and nobody could say what was checked. The commit does not
+move; the head of the pull request does, and it is not what the job installs.
+
+The **session API** of the launcher is the handle of the lifecycle of a run:
+
+```
+agent-account run --project DIR -- PROGRAM [ARGS...]
+agent-account: session: <id>        ← published on stderr, before the program starts
+agent-account session <id>           → running | stopped | unknown
+agent-account session <id> --stop    → the state AFTER the graceful stop
+agent-account session <id> --kill    → the state AFTER the hard stop
+```
+
+The scope of the session holds the whole tree of the invocation, so the stop of a
+run reaches a descendant that left the group of the processes — the group does not
+reach it. The state after the stop is verified, and `unknown` is never a confirmed
+cleanup. Whether the launcher answers the API is **measured** (`sessionApi` in the
+probe and in the doctor), never assumed.
+
+The absence of the API is therefore a **refusal**, not a fallback: an agent-controlled
+run (the programs of a model) on a machine whose launcher has no session API is
+**refused before it starts**, because the lifecycle of the run could not be bound to a
+concrete session and the group of the processes is not an equivalent handle — a
+descendant that called `setsid()` outlives it. The group is available as an **explicit
+development mode** (`TEN_X_CHAT_AGENT_ACCOUNT_LIFECYCLE=group`): it is loud, it is
+reported in the result (`lifecycleLevel: 'group'`), and it is a **different axis** from
+the isolation (`uid-only` is the isolation, the lifecycle is the handle) — the two are
+never mixed. The fixed commands of the operator (the maintenance mode) are the one
+exemption: they run under the account without a session and are warned about.
+
+The id of the session is a **protocol obligation** of the launcher: a run that
+succeeded and received no valid id is a **protocol violation** — the adapter refuses to
+continue and never falls back to the group. A run that **failed** keeps its failure: a
+program that could not be started never reaches the scope, and the launcher publishes
+no id for it ("a launch that never reached the scope leaves it none").
+
+The stop of a scope is **graceful**: systemd stops a unit by signalling it and by
+waiting for the unit's own timeout (`DefaultTimeoutStopUSec`) before the kernel
+kills what is left, and the launcher has no verb that shortens the window. The
+escalation of 10x-chat kills the **group** of the invocation through the account
+(`agent-account run -- /bin/kill -KILL -<pgid>`), and **only** the group: it reaches
+the program of the agent (the group of the invocation holds the whole chain of the
+launch — measured: `systemd-run --user --scope` keeps the process group of its caller,
+and bubblewrap only calls `setsid()` behind `--new-session`, which the launcher does
+not ask for), but it does **not** reach a descendant that left the group. 10x-chat
+therefore claims no more than it does: the SIGKILL is the hard stop of the **group**,
+and the **hard stop of a scope is the launcher's business**. A scope that is still
+`running` or `unknown` after the stop is reported as an **unconfirmed cleanup**
+(`cleanupError` and `orphaned`), never as a success. The **scope is the evidence of
+the cleanup**: a scope that is `stopped` holds no tree of the run, so the cleanup is
+confirmed whatever the kill of the group answered — the group holds the launcher of the
+run itself, a process of the developer, which the account may not signal, so the
+`/bin/kill` answers 1 even when the tree went down. The two diagnostics of the launcher
+— the id of the session among them — are published on the **stderr** of the run, so the
+stderr of the program is in that stream and not the whole of it.
+
+The **probe of the launcher** asks the kernel about a grant with `test -w`, and the
+image of the CI runner answers with the Rust coreutils (`coreutils-from-uutils`):
+its `test` weighs the **mode bits** of the path against the caller and never looks
+at the POSIX ACLs, so it says "no" for a grant the kernel really grants. The GNU
+`test` is the reference of that probe — it asks the kernel (`faccessat` with
+`AT_EACCESS`, so an ACL counts) — and the job installs it into `/usr/local/bin`,
+the first directory of the PATH of the probe. The package is **downloaded, not
+installed**: the image keeps the Rust `test` for everything else, and only the
+probe of the launcher sees the GNU one. The launcher is not changed by this, and
+the defect is upstream's: a verdict that depends on the implementation of `test`
+is a verdict about the image of the runner, not about the isolation.
+
+The **sudo of the image** is the second fact of the machine that the job has to fix.
+The image of the runner answers `sudo` with **sudo-rs** (the Rust reimplementation),
+and the refusal of the agent has a shape of its own (`sudo: Sorry, user agent may not
+run sudo on <host>.`) that the boundary check of the launcher does not recognise: it
+reads the shapes of the GNU sudo. The launcher asks for its inner probe by the path
+(`/usr/bin/sudo`), so the job installs the GNU sudo of the archive and makes it the
+one that answers (`update-alternatives --set sudo /usr/bin/sudo.ws`) — a wrapper in
+another directory would never be asked. The launcher is not changed by this, and the
+defect stays upstream's: a refusal of a shape the launcher does not know is a
+refusal, but the reason it names ("an unrecognised reason") is not the reason.
+
+The **shared pool** is the fourth fact of the machine, and the launcher refuses a host
+that has one and no `heavy` the agent can run: the budget would count nothing, so
+every run is refused (the exit code 2). The tool is
+[heavy](https://github.com/mokevnin/heavy) — the version upstream measured (`v0.1.2`) —
+and the job installs it from its **pinned release** into `/usr/local/bin`, the shared
+toolchain the agent may execute, with the checksum of the archive verified against
+the checksum of that release. A shim of mise is not a binary the agent can run: the
+launcher skips the shims by name, because a shim needs the environment of the
+developer and the run drops it on purpose.
+The contract of the boundary is in
+[docs/agent-account-runner.md](agent-account-runner.md).
+
+### What the launcher owes us (upstream)
+
+Three things the launcher does not offer yet, and 10x-chat does not work around.
+
+1. **A versioned machine protocol.** The answers of the launcher are human-readable
+   text: the id of the session arrives on the **stderr** of the run (the first line
+   of the shape `agent-account: session: <id>`), the identity of the account is read
+   by a regex, and the reasons of a refusal are the `FAIL` lines of the launcher. A
+   shared stderr is a channel of a program, not a channel of a protocol: the id of
+   the session and the output of the program are interleaved on it, and a program of
+   the agent may write a line of that shape itself. The contract we ask for is a
+   **versioned machine protocol** — JSON with explicit fields and **stable error
+   codes**, on a channel of its own (a separate pipe, not the stderr of the
+   program) — so that the id of the session is a value and not a parsed line. This is
+   an **upstream** contract: 10x-chat does not build a protocol on top of a
+   human-readable one, and the regexes it reads today are **not** improved in this
+   repository — a better parser of a worse contract is not a fix.
+
+   **Until that protocol exists**, the contract 10x-chat reads is the contract of
+   the **pinned commit** of [agent-isolation](https://github.com/gazon1/agent-isolation)
+   (see the pin above): the CI job installs that commit by its own name and
+   asserts the tree it checked out is that commit, so the text protocol does not
+   move under the run. The interim limit is documented and measured: the **first**
+   line of the shape `agent-account: session: <id>` is taken (a line that the
+   program of the agent writes later is never taken), and the launcher that
+   publishes no id on a run that **succeeded** is a **protocol violation** that
+   fails the run.
+
+   The **naive forging of the id does not apply**: the launcher publishes the id
+   **before** the program of the agent starts, and the first line of that shape is
+   the one of the launcher. What is left is the protocol itself — text without a
+   version, without stable error codes and without a control channel of its own —
+   and that is upstream's to fix. 10x-chat does not add a second parser on top of
+   it: a better parser of a worse contract is not a fix.
+2. **A hard stop of the scope.** The launcher stops a scope as a unit
+   (`systemctl --user stop`), and systemd waits for the timeout of the unit before
+   the kernel kills what is left (`DefaultTimeoutStopUSec`: 45 s on the machine of
+   the developer, 90 s by default). A descendant that ignores the SIGTERM keeps the
+   run pending for that whole window, and the escalation of 10x-chat — the SIGKILL
+   of the **group** — does not reach it. The launcher should be able to say "kill it
+   now" as well as "stop it": a verb that ends the scope without the window of the
+   unit. A launcher **without** that verb leaves the limit: a scope that is still
+   `running` or `unknown` after the stop is an **unconfirmed cleanup** that 10x-chat
+   reports (`cleanupError` and `orphaned`) instead of hiding.
+
+   The contract we ask for is one more verb of the same family:
+
+   ```
+   agent-account session <id> --stop    → the state AFTER the graceful stop
+   agent-account session <id> --kill    → the state AFTER the hard stop
+   agent-account session <id>           → running | stopped | unknown
+   ```
+
+   The hard stop is the `systemctl --user kill --signal=SIGKILL --kill-whom=all`
+   of the scope `agent-session-<id>.scope` of the **user manager of the account**
+   — the developer may not signal it, so the launcher is the one that can. The
+   launcher has to **verify the state afterwards** and answer `stopped` only when
+   the scope is really gone. The verb answers one word (`running` / `stopped` /
+   `unknown`) with the exit code 3 when the state is `unknown` or when the stop did
+   not reach `stopped`.
+
+   **The verb is DELIVERED**: the upstream pull request
+   [#78](https://github.com/gazon1/agent-isolation/pull/78) — *Give the session a
+   hard stop that kills the whole scope at once* — is merged, and the commit the
+   CI job pins is its commit (`be286f923372c1dbd47d6ea4b03c47abf48a92b2`). The
+   contract it implements is the one asked for above: SIGKILL to **every** process
+   the scope holds, in one operation, through the cgroup — so a descendant that
+   made a POSIX session of its own (`setsid`) and ignores the SIGTERM dies with
+   it, and nothing outside that scope is touched. The success is decided the way
+   `--stop` decides it: **only by the state AFTER the operation**, read
+   independently — `running` or `unknown` after a kill is a failure (exit 3),
+   never a success. The scope is asked BEFORE the kill, so a scope that holds
+   nothing is not signalled at all — that is what makes a repeated kill safe. The
+   whole operation is **bounded**: the kill itself gets 5 s to be answered and the
+   state after it what is left of the 2 s settling wait, and the bound is given to
+   the command INSIDE the transition into the agent — the process that answers it
+   runs as the agent, and the developer cannot signal it. A question that ran out
+   of time was NOT answered, so it is never a state and never a cleanup.
+
+   **The client half of the verb is in place**: 10x-chat asks for it as soon as
+   the launcher advertises it — the help of the verb is the contract
+   (`hardStopIn()`), never a declaration — and the escalation of the SIGKILL
+   carries it: the launcher kills the scope, the whole tree of the run goes with
+   it, and the state AFTER the kill is the evidence. A launcher that does not
+   advertise the verb is asked nothing it cannot answer, and the escalation falls
+   back to the group of the processes — which reaches no descendant that left it.
+
+   The **help probe is a syntax pre-check, not a proof of the guarantee**: it
+   proves that the verb is **advertised**, and not that the command really ends the
+   whole scope. The launcher should publish a **versioned contract of its
+   capabilities** (a version and the list of the verbs it offers) so that the
+   client does not have to read a help text to know what it may ask for. Until it
+   does, the guarantee is proven by the **integration test** of the e2e (the
+   scenario that asserts the strong property), and the launcher of the CI job is the
+   pinned commit that is audited there. The job now **FAILS** when the launcher of
+   the pin does not offer the verb: the strong e2e is mandatory there, so a job
+   that quietly measured the limit instead of the guarantee would report a
+   boundary it never checked.
+
+   **This is an accepted security limitation of 10x-chat, not a closed item:**
+   with the pinned commit, until the verb exists, a descendant that left the group
+   of the processes and ignores the SIGTERM may outlive the timeout of the run by
+   the timeout of the unit. The run reports it — the scope is not `stopped`, the
+   cleanup carries `cleanupError` and `orphaned` — but the process is still there.
+   10x-chat does not write a cgroup supervisor of its own to hide the gap, and
+   the guarantee of the lifecycle of a run is **not counted as met** with that
+   launcher.
+3. **The cancel of a launch that has not reached a scope.** The launcher
+   publishes the id of its scope **before** it starts the program of the agent,
+   so there is a window in which a run is **launching** and not yet bound to a
+   scope: the id is not published, there is no scope to name, and the stop of
+   the run has no handle through the session API. 10x-chat stops the launcher
+   itself in that window (the launcher is a **host-side** program of the
+   developer, and the developer may signal it), waits a **bounded** moment for
+   an id that may arrive late, and then reports the truth: a launch that never
+   reached a scope leaves a cleanup that is **not confirmed** (`cleanupError`
+   and `orphaned`) — a scope the launcher may have created and never named
+   cannot be confirmed, and cannot be stopped by name.
+
+   The contract we ask for is a verb of the same family, for the launch itself:
+
+   ```
+   agent-account run -- <argv>          → publishes the id, then hands over
+   agent-account session <id> --stop    → the state AFTER the graceful stop
+   ```
+
+   and, for the case of a launch that has not published an id: a way to
+   **cancel the launch and say what it left behind** — the launcher knows
+   whether it created a scope before it hung, and 10x-chat does not. The answer
+   has to be a state, not a silence: `no scope was created` (a confirmed
+   cleanup) or `scope <id>` (a scope that can be named and stopped) or
+   `unknown` (never a confirmed cleanup).
+
+   Until that verb exists, the window is handled on the host side and the limit
+   is reported: the timeout and the cancellation of a run always **end** the
+   run, and the run says plainly that the cleanup of a launch that never
+   reached a scope is not confirmed.
 ## What each CLI can actually do
 
 The inventory was taken from the CLIs themselves, not from their documentation.

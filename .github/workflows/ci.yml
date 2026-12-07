@@ -10,16 +10,20 @@ jobs:
   ci:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      # Every action is pinned to the commit of its release (the version is
+      # named at the end of the line): a major tag is a moving target, and the
+      # CI of a security boundary must not change under the run that checks
+      # it. A new commit is a new version, and a new version is audited
+      # before it runs.
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
-      - uses: oven-sh/setup-bun@v2
+      - uses: jdx/mise-action@c37c93293d6b742fc901e1406b8f764f6fb19dac # v2.4.4
         with:
-          # The version the lockfile was written with.
-          bun-version: 1.3.14
-
-      - uses: actions/setup-node@v4
-        with:
-          node-version: "22"
+          # The toolchain is one file: .mise.toml pins node, bun and uv,
+          # and the action installs them in one step. The version of mise
+          # itself is pinned too — the tool of the checks is a boundary of
+          # its own.
+          version: 2026.11.0
 
       - name: Install dependencies
         run: bun install --frozen-lockfile
@@ -43,3 +47,291 @@ jobs:
 
       - name: Build
         run: bun run build
+
+  # The account of the agent — the isolation the agent-controlled programs
+  # run behind. It is a job of its own: the launcher needs root, bubblewrap
+  # and the account of the agent, and the scenarios of the isolation are
+  # only meaningful with it. The job is mandatory: an isolation that is not
+  # exercised is an isolation that only exists in the documentation.
+  agent-account:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - uses: jdx/mise-action@c37c93293d6b742fc901e1406b8f764f6fb19dac # v2.4.4
+        with:
+          # The toolchain is one file: .mise.toml pins node, bun and uv,
+          # and the action installs them in one step. The version of mise
+          # itself is pinned too — the tool of the checks is a boundary of
+          # its own.
+          version: 2026.11.0
+
+      - name: Put uv in /usr/bin
+        # The installer of the launcher resolves `uv` from the system PATH
+        # on purpose: a uv that a user may write is refused by the trust
+        # check of the launcher. The binary of mise is copied there, root
+        # owned: the shim of mise resolves the version by the directory it
+        # runs in, and the launcher is installed from a directory that holds
+        # no configuration of the repository.
+        run: sudo install -m 0755 "$(mise which uv)" /usr/bin/uv
+
+      - name: Install bubblewrap and the ACL tools
+        # `run` builds a mount namespace with bubblewrap, and the launcher
+        # refuses a launch it cannot isolate. The ACL of a path is written
+        # with setfacl, and the snapshot the rollback needs is taken with
+        # getfacl.
+        run: sudo apt-get update && sudo apt-get install -y bubblewrap acl
+
+      - name: The sudo of the image is the GNU one
+        # The image of the runner answers `sudo` with sudo-rs, the Rust
+        # reimplementation. Its refusal of the agent has a shape of its own
+        # — "Sorry, user agent may not run sudo on <host>" — and the boundary
+        # check of the launcher reads only the shapes of the GNU sudo
+        # ("a password is required"). The launcher therefore refuses a machine
+        # that holds no boundary at all, and the refusal is about the READING
+        # of the reading, not about the isolation. The job installs the GNU
+        # sudo of the archive and makes it the one that answers: the inner
+        # probe of the launcher asks for /usr/bin/sudo by its path, so the
+        # alternative itself has to be switched — a wrapper in another
+        # directory would not be asked.
+        #
+        # The facts are printed: the sudo that answered before and the one
+        # that answers now. The job FAILS when the archive has no GNU sudo
+        # for this image: the boundary check of the launcher could not read
+        # the machine, and the isolation would not be checked at all.
+        run: |
+          echo "--- the sudo of the image"
+          /usr/bin/sudo --version | head -1
+          sudo apt-get update -qq
+          sudo apt-get install -y sudo
+          gnu_sudo=""
+          for candidate in /usr/bin/sudo.ws /usr/bin/sudo.gnu; do
+            if [ -x "$candidate" ]; then gnu_sudo="$candidate"; break; fi
+          done
+          if [ -z "$gnu_sudo" ]; then
+            echo "the archive of this image has no GNU sudo: the boundary check of the launcher cannot read the machine"
+            exit 1
+          fi
+          sudo update-alternatives --set sudo "$gnu_sudo"
+          echo "--- the sudo that answers now"
+          /usr/bin/sudo --version | head -1
+
+      - name: Install the launcher of the agent account
+        env:
+          # The version of the launcher this integration is written against.
+          # The launcher is a security boundary and it is installed with root
+          # rights, so a floating `main` is a boundary that changes under the
+          # job: two runs of the PR would check two different isolations, and
+          # nobody could say what was checked. The commit is audited — it is
+          # the commit of the upstream pull request #78 that carries the HARD
+          # stop of the scope (`agent-account session <id> --kill`) on top of
+          # the session API of #69 (the lifecycle of the scope that owns a
+          # run), which the released tag does not have yet. The job FAILS when the
+          # commit cannot be fetched or is not the one that was audited: a
+          # new commit is a new version, and a new version has to be audited
+          # before it runs with root rights.
+          AGENT_ISOLATION_SHA: be286f923372c1dbd47d6ea4b03c47abf48a92b2
+        run: |
+          # The image of the runner leaves /usr/local/bin world-writable, and
+          # the installer of the launcher refuses a directory a non-root user
+          # may replace a file in. The launcher is installed there, root-owned.
+          sudo chown root:root /usr/local /usr/local/bin
+          sudo chmod 0755 /usr/local /usr/local/bin
+          git init -q /tmp/agent-isolation
+          cd /tmp/agent-isolation
+          git remote add origin https://github.com/gazon1/agent-isolation.git
+          # The audited commit ITSELF, fetched by its own name: the head of a
+          # pull request moves, and a boundary that moves under the job is not
+          # a boundary. The commit does not move, or the job fails.
+          git fetch --depth 1 origin "$AGENT_ISOLATION_SHA"
+          git checkout --detach FETCH_HEAD
+          # The version that is verified is the version that is installed.
+          test "$(git rev-parse HEAD)" = "$AGENT_ISOLATION_SHA"
+          # The binary of /usr/bin, not the shim of mise: the shim resolves
+          # the version by the directory it runs in, and this directory holds
+          # no configuration of the repository.
+          /usr/bin/uv sync --locked --group dev
+          # The PATH of root, without the shims of mise: the launcher refuses
+          # a `uv` that a user may write, and the shim of mise lives in the
+          # home of the runner.
+          sudo env PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin ./install.sh
+
+      - name: The launcher answers the session API
+        # The lifecycle of a run belongs to the scope of the session of the
+        # launcher. The verb is the contract the integration is written
+        # against, so a launcher without it is a launcher this job cannot
+        # check the isolation with — and the job says so instead of skipping.
+        run: agent-account session --help
+
+      - name: The launcher offers the hard stop of the scope
+        # The hard stop of a scope (`agent-account session <id> --kill`) is
+        # the verb that ends the whole tree of a run — the descendants that
+        # left the group of the processes included. The strong e2e is
+        # MANDATORY with the pinned commit, so the job FAILS when the
+        # launcher of the pin does not offer the verb: a job that quietly
+        # measured the limit instead of the guarantee would report a boundary
+        # it never checked.
+        run: agent-account session --help | grep -q -- '--kill'
+
+      - name: Put the checkout outside the home of the developer
+        # The launcher closes the home of the developer to the account of the
+        # agent, and the workspace of the runner is inside that home: a
+        # worktree there cannot be reached by the account at all. The
+        # checkout is copied to a directory the home does not hold, and the
+        # scenarios run there.
+        run: |
+          sudo install -d -m 0755 -o "$(id -un)" -g "$(id -gn)" /workspace
+          cp -a "$GITHUB_WORKSPACE" /workspace/10x-chat
+
+      - name: Create the account of the agent
+        # The account is created by the operator of the machine: the job
+        # provisions the worktree of the checkout it runs in.
+        run: sudo agent-account apply /workspace/10x-chat
+
+      - name: The heavy of the shared pool is installed
+        # The launcher refuses a host that counts every heavy BUILD the agent
+        # runs and has no `heavy` the agent can run: the budget would count
+        # nothing. The tool is the one upstream measured (heavy v0.1.2), it is
+        # pinned by its release, the checksum of the archive is verified
+        # against the checksum of that release, and it goes into
+        # /usr/local/bin — the shared toolchain the agent may execute. A shim
+        # of mise is not a binary the agent can run: the launcher skips the
+        # shims by name, because a shim needs the environment of the
+        # developer, and the run drops it on purpose.
+        env:
+          HEAVY_VERSION: v0.1.2
+        run: |
+          set -euo pipefail
+          archive=heavy-x86_64-unknown-linux-gnu.tar.xz
+          base="https://github.com/mokevnin/heavy/releases/download/$HEAVY_VERSION"
+          cd /tmp
+          curl -fsSLO "$base/$archive"
+          curl -fsSLO "$base/$archive.sha256"
+          sha256sum -c "$archive.sha256"
+          tar -xJf "$archive"
+          sudo install -m 0755 -o root -g root "heavy-x86_64-unknown-linux-gnu/heavy" /usr/local/bin/heavy
+          echo "--- the heavy of the machine"
+          /usr/local/bin/heavy --version
+          echo "--- the agent may execute it"
+          sudo --non-interactive --user=agent -- /usr/bin/test -x /usr/local/bin/heavy && echo EXECUTABLE-OK || echo EXECUTABLE-FAILED
+
+      - name: Give the agent its own systemd manager
+        # The scope that owns the process tree of the agent is created by the
+        # manager of the agent, and the account has no session of its own:
+        # the manager is started because the account lingers.
+        run: |
+          sudo loginctl enable-linger agent
+          sudo systemctl start "user@$(id -u agent).service"
+
+      - name: The probe of the launcher asks the kernel
+        # The launcher asks the kernel about a grant with `test -w`, and the
+        # image of the runner answers with the Rust coreutils: its `test`
+        # weighs the MODE bits of the path against the caller and never
+        # looks at the POSIX ACLs, so it says "no" for a grant that the
+        # kernel grants. The GNU `test` is the reference of that probe — it
+        # asks the kernel — and the PATH of the probe starts with
+        # /usr/local/bin, so the job puts the GNU `test` there.
+        #
+        # The facts are printed: the package that answered before and the
+        # one that answers now, the answer of the program of the image and
+        # the answer of the kernel itself. A probe that answers "no" is a
+        # FACT, not a failure of the job: the verdict of the launcher below
+        # is what decides.
+        run: |
+          echo "--- the program that answers the probe of the image"
+          dpkg -S /usr/bin/test 2>/dev/null || true
+          cd /tmp
+          rm -rf /tmp/gnu-coreutils
+          mkdir -p /tmp/gnu-coreutils
+          # The GNU coreutils of the archive ship their programs under the
+          # `gnu` prefix (`gnutest`); the unprefixed `test` of the image is
+          # the Rust one. The package is DOWNLOADED, not installed: the image
+          # keeps the Rust `test` for everything else, and only the probe of
+          # the launcher sees the GNU one.
+          if [ ! -x /usr/bin/gnutest ]; then
+            apt-get download gnu-coreutils
+            dpkg-deb -x /tmp/gnu-coreutils_*.deb /tmp/gnu-coreutils
+          fi
+          gnu_test=/tmp/gnu-coreutils/usr/bin/gnutest
+          if [ ! -x "$gnu_test" ]; then
+            gnu_test=/usr/bin/gnutest
+          fi
+          sudo install -m 0755 "$gnu_test" /usr/local/bin/test
+          echo "--- the program that answers the probe now"
+          dpkg -S /usr/local/bin/test 2>/dev/null || true
+          echo "--- the probe of the image, against the tree"
+          sudo -n -u agent /usr/bin/test -w /workspace/10x-chat && echo ACCESS-OK || echo ACCESS-FAILED
+          echo "--- the probe of the launcher, against the tree"
+          sudo --non-interactive --user=agent -- /usr/bin/env -i HOME=/home/agent PATH=/usr/local/bin:/usr/bin:/bin test -w /workspace/10x-chat && echo ACCESS-OK || echo ACCESS-FAILED
+          echo "--- the probe of the launcher, against the slot of the shared pool"
+          sudo --non-interactive --user=agent -- /usr/bin/env -i HOME=/home/agent PATH=/usr/local/bin:/usr/bin:/bin test -w /var/lib/agent-account/heavy/default/slot-0 && echo SLOT-OK || echo SLOT-FAILED
+          echo "--- the kernel itself, asked about the same tree"
+          sudo -n -u agent python3 -c "import os;p='/workspace/10x-chat';print('real',os.access(p,os.W_OK),'effective',os.access(p,os.W_OK,effective_ids=True))" || true
+
+      - name: The facts of the machine
+        # The kernel is asked about the grants of the launcher: an ACL that
+        # is there and a mode that says so are not a permission the kernel
+        # grants. The facts are printed before the verdict, so a failure of
+        # the verdict can be read against them. A probe that answers "no" is
+        # a FACT, not a failure of the job: the step prints the answer and
+        # goes on, and the verdict of the launcher below is what decides.
+        # (A probe that aborts the step hides the verdict behind a fact.)
+        run: |
+          getent group agent-dev || true
+          id agent || true
+          sudo -n -u agent id || true
+          sudo getfacl -p /workspace/10x-chat || true
+          stat -c '%n %U %G %a' /workspace/10x-chat /workspace || true
+          # The filesystem decides whether an ACL is a permission: the mount
+          # options of the path are a fact of the machine, not of the job.
+          findmnt -T /workspace/10x-chat -o TARGET,SOURCE,FSTYPE,OPTIONS || true
+          if sudo -n -u agent test -w /workspace/10x-chat; then
+            echo "probe -w rc=0"
+          else
+            echo "probe -w rc=$?"
+          fi
+          if sudo -n -u agent test -x /workspace/10x-chat; then
+            echo "probe -x rc=0"
+          else
+            echo "probe -x rc=$?"
+          fi
+
+      - name: The verdict of the launcher
+        # The invariants of the isolation, answered by the launcher itself.
+        # A verdict that could not be made is a failure of the job: the
+        # check runs through sudo, because reading the sudo rules of the
+        # agent needs root, and a boundary that could not be examined is
+        # not a boundary that holds (the launcher answers 3 then).
+        run: sudo agent-account check /workspace/10x-chat
+
+      - name: Install dependencies
+        run: cd /workspace/10x-chat && bun install --frozen-lockfile
+
+      - name: End-to-end (the account of the agent)
+        # The launcher adds the developer to the group of the agent AFTER
+        # the session of the job started, and the supplementary groups of a
+        # session are read when the session starts: the session of the job
+        # is stale, so the unprivileged half of the launcher cannot
+        # traverse the base of the shared pool (its mode 2750 needs the
+        # group) and refuses every run with the code 2. Upstream says it
+        # plainly: the membership applies at the NEXT login.
+        #
+        # The step therefore runs in a session that carries the membership:
+        # sudo reads the groups of the user it runs as, so the run is a
+        # fresh session of the same user. The environment is passed
+        # explicitly, because sudo resets it: the PATH of the toolchain
+        # (the absolute path of bun, the shims of mise are not on the PATH
+        # of sudo) and the flag of the suite.
+        run: |
+          bun_bin="$(mise which bun)"
+          node_bin="$(mise which node)"
+          echo "--- the groups of the session of the job"
+          id -G
+          echo "--- the groups of the session of the step"
+          /usr/bin/sudo --non-interactive --user="$(id -un)" -- /usr/bin/id -G
+          cd /workspace/10x-chat
+          exec /usr/bin/sudo --non-interactive --user="$(id -un)" -- \
+            /usr/bin/env TEN_X_CHAT_AGENT_ACCOUNT_E2E=1 \
+              HOME="$HOME" \
+              PATH="$(dirname "$bun_bin"):$(dirname "$node_bin"):/usr/local/bin:/usr/local/sbin:/usr/bin:/usr/sbin:/bin:/sbin" \
+              "$bun_bin" run test:e2e tests/e2e/agent-account.e2e.ts

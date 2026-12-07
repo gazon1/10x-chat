@@ -1,6 +1,6 @@
 import { spawn } from 'node:child_process';
 import { existsSync } from 'node:fs';
-import { mkdtemp, rm } from 'node:fs/promises';
+import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 
@@ -104,7 +104,9 @@ export function runCli(
   });
 }
 
-/** A throwaway data directory, so a test run never touches the real profile. */
+/**
+ * A throwaway data directory, so a test run never touches the real profile.
+ */
 export async function withTempHome<T>(fn: (home: string) => Promise<T>): Promise<T> {
   const home = await mkdtemp(path.join(os.tmpdir(), '10x-chat-e2e-'));
   try {
@@ -112,4 +114,42 @@ export async function withTempHome<T>(fn: (home: string) => Promise<T>): Promise
   } finally {
     await rm(home, { recursive: true, force: true });
   }
+}
+
+/**
+ * The root of the fixtures of the suite — a directory the trust check of a
+ * program accepts.
+ *
+ * The backend refuses a CLI that another user may replace, and the check
+ * walks the chain of the directories of the path: the temporary directory of
+ * the machine is world-writable, so a fake CLI there is refused for a reason
+ * that has nothing to do with the scenario. The fixtures live under `build/`
+ * instead — in the tree of the repository, where no directory of the chain
+ * is writable by another user.
+ */
+const FIXTURES = path.join(REPO_ROOT, 'build');
+
+/** The directories of the fixtures — removed when the scenario ends. */
+const toolchains: string[] = [];
+
+/**
+ * A directory of a fake CLI — under the tree of the repository.
+ *
+ * The `package.json` of the directory marks the fake as CommonJS: the
+ * package of the repository declares `type: module`, and a stub that Node
+ * loads as an ES module has no `require`.
+ */
+export async function toolchainDir(): Promise<string> {
+  await mkdir(FIXTURES, { recursive: true });
+  const dir = await mkdtemp(path.join(FIXTURES, '10x-chat-e2e-bin-'));
+  await writeFile(path.join(dir, 'package.json'), '{"type":"commonjs"}\n', 'utf-8');
+  toolchains.push(dir);
+  return dir;
+}
+
+/**
+ * Remove the directories of the fixtures.
+ */
+export async function removeToolchainDirs(): Promise<void> {
+  await Promise.all(toolchains.splice(0).map((dir) => rm(dir, { recursive: true, force: true })));
 }

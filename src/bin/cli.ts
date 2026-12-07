@@ -2,6 +2,7 @@
 
 import chalk from 'chalk';
 import { Command } from 'commander';
+import { agentAccountDisabled, warnAboutDisabledAccount } from '../backend/agent-account-runner.js';
 import { createChatCommand } from '../cli/chat.js';
 import { createConfigCommand } from '../cli/config.js';
 import { DEFERRED_COMMANDS, deferredCommandNamed, deferredCommandOf } from '../cli/deferred.js';
@@ -26,6 +27,11 @@ process.on('uncaughtException', (err) => {
 
 // The version of the installed package (works for both src and dist)
 const version = getPackageVersion();
+
+// The boundary of the agent-controlled programs is loud when it is off: the
+// opt-out is inherited by every child of the shell that exports it, so a
+// command that starts nothing says it too.
+if (agentAccountDisabled()) warnAboutDisabledAccount();
 
 const program = new Command();
 

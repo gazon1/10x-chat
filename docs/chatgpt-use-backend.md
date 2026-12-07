@@ -99,12 +99,46 @@ chatgpt-use ask --json --request-id <id> --busy fail [--session <name>] \
 
 - The process is started **without a shell**, so a prompt or a path is never
   interpolated into a command line.
+- The CLI is an **agent-controlled** program: it runs under the **account of
+  the agent**, never as the developer — the launcher of the account starts it
+  and hands back its exit status. A launcher that is not there is a failure of
+  the run, not a silent run as the developer. See
+  [docs/agent-account-runner.md](agent-account-runner.md).
+- The **trust of the CLI is checked in the launch path of the backend itself**,
+  before the file is opened: the program has to be an **absolute path**, and the
+  file and **every directory of its path** (the real path included) have to be
+  ones that the account of the agent may not replace — nothing of them may be
+  writable by the group or by the others, and the file has to belong to the root
+  or to the developer. A program that fails the check is **never started**: the
+  request is `unavailable` with `not_submitted`, and not a single call of the CLI
+  is made. The check is **not** delegated to the doctor — the backend fails
+  closed on its own, before the version and the help of the CLI are probed and
+  before anything is submitted.
+  A hash proves that a file did not change between two checks; it never proves
+  that the file was **trusted**. And a name that carries a path separator is no
+  name of the shared toolchain: the path it names is checked like any other
+  path. The option `command` is therefore a **path of the shared toolchain**,
+  and it is checked exactly like the resolved one.
+- The **descriptor of the program does not survive the handover** to the
+  account: the launcher sanitizes the environment and the `sudo` of the
+  account passes no extra descriptor on, so `/proc/self/fd/3` does not exist
+  there. The CLI is therefore started **by its path** under the account
+  (`descriptorExecution: false`), and the guarantee of the file is the one of
+  the shared toolchain — a directory the account can read and cannot write. The
+  hash of the file around the run stays: a program that was written in place is
+  not run (`rejected`, nothing was submitted) and the answer of a program
+  that changed while it answered is not trusted (`invalid_output`, the
+  submission is `unknown`).
 - **The cleanup of a run takes the process tree**: the process is started as the
   leader of a process group of its own, so a timeout or a cancellation signals
   the group and takes down the subprocesses the CLI spawned — the browser of a
   session — with it, and no one else; the forced kill follows the grace period.
-  The reach of the cleanup is the group: a descendant that leaves it — a session
-  of its own — is out of reach.
+  The reach of the cleanup is the group **when the run has no lifecycle** — and
+  the scope of the session when it has one: the death of the group is then
+  neither the end of the lifecycle nor the end of the escalation, the stop of the
+  scope is asked for even when the group is already gone, and the report of the
+  run is written only after the hard stop of the scope is over. A descendant that
+  leaves the group — a session of its own — is out of the reach of the group.
   The group outlives its leader: the escalation follows the group and not the
   leader, and the run is over only when the group is gone — the next invocation
   never starts next to a live subprocess of the previous one. A group that

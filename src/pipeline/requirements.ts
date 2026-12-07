@@ -116,6 +116,10 @@ export function parseIssue(payload: unknown, expected: number): IssueData {
  * The environment of the command is the environment of the process, unless the
  * caller names another one: the `gh` CLI of a different PATH is another CLI,
  * and a caller that needs a particular one has to be able to say so.
+ *
+ * Trusted host-side: the GitHub CLI of the developer. It carries the
+ * credentials of the developer, so it never runs under the account of the
+ * agent.
  */
 export function runGh(
   args: string[],
