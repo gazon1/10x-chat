@@ -45,9 +45,10 @@ export const AGENT_ACCOUNT_ISOLATION_ENV = 'TEN_X_CHAT_AGENT_ACCOUNT_ISOLATION';
  * `session` (the default) binds the run to the scope of the session of the
  * launcher: the stop of the run reaches the whole tree of it, and a
  * descendant that left the group of the processes is in that scope.
- * `group` is the explicit mode of a developer whose launcher predates the
- * session API: the stop of the run reaches the group of the processes
- * only. It is loud, and every run says which lifecycle it had.
+ * `group` is the explicit opt-out of a developer: the stop of the run
+ * reaches the group of the processes only, and the scope of the session is
+ * not used — whatever the launcher can do. It is loud, and every run says
+ * which lifecycle it had.
  */
 export const AGENT_ACCOUNT_LIFECYCLE_ENV = 'TEN_X_CHAT_AGENT_ACCOUNT_LIFECYCLE';
 
@@ -72,10 +73,10 @@ export type AgentAccountIsolation = IsolationMode;
  *   launcher. The scope holds the whole tree of the run, so the stop of
  *   the run reaches a descendant that left the group of the processes.
  * - `group` — the stop of the run reaches the group of the processes
- *   only. It is the explicit mode of a developer whose launcher has no
- *   session API, it is loud, and it is NOT the same thing as `uid-only`:
- *   the isolation says what the agent may reach, the lifecycle says what
- *   the stop of a run reaches.
+ *   only. It is the explicit opt-out of a developer — the scope of the
+ *   session is not used, whatever the launcher offers — it is loud, and it
+ *   is NOT the same thing as `uid-only`: the isolation says what the
+ *   agent may reach, the lifecycle says what the stop of a run reaches.
  */
 export type AgentAccountLifecycle = 'session' | 'group';
 
@@ -162,9 +163,10 @@ export interface AgentAccountRunnerOptions {
    * substitute for the scope, because a descendant that left the group
    * outlives the stop of the group.
    *
-   * `group` is the explicit mode of a developer whose launcher predates
-   * the session API. It is loud, it is a mode of its own, and every run
-   * says which lifecycle it had.
+   * `group` is the explicit opt-out of a developer: the scope of the
+   * session is not used, whatever the launcher offers — a launcher that
+   * predates the session API, or one that cannot kill a scope. It is loud,
+   * it is a mode of its own, and every run says which lifecycle it had.
    */
   lifecycle?: AgentAccountLifecycle;
 }
@@ -336,8 +338,9 @@ export function createAgentAccountRunner(options: AgentAccountRunnerOptions = {}
         const hardStop = capability.hardStop;
         if (!scope) {
           if (lifecycle === 'group') {
-            // The explicit mode of a developer whose launcher has no session
-            // API. It is loud, and it is a mode of its own.
+            // The explicit opt-out of a developer: the scope of the
+            // session is not used, whatever the launcher offers. It is
+            // loud, and it is a mode of its own.
             warnAboutLifecycle(
               `The lifecycle of the run is set to 'group' by ${AGENT_ACCOUNT_LIFECYCLE_ENV}.`,
             );
@@ -775,9 +778,9 @@ export function isolationFromEnv(): AgentAccountIsolation {
  *
  * The default binds the run to the scope of the session of the launcher: a
  * launcher without the session API refuses the run. `group` is the explicit
- * opt-out of a developer whose launcher predates the session API, and it is
- * loud: the runner warns about it, and every run says which lifecycle it
- * had.
+ * opt-out of a developer — the scope of the session is not used, whatever
+ * the launcher offers — and it is loud: the runner warns about it, and
+ * every run says which lifecycle it had.
  */
 export function lifecycleFromEnv(): AgentAccountLifecycle {
   const named = (process.env[AGENT_ACCOUNT_LIFECYCLE_ENV] ?? '').trim().toLowerCase();

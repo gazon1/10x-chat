@@ -314,11 +314,13 @@ stop of a run reaches. They are two axes, and they are told apart everywhere.
   run. A launcher with the API and without that verb **refuses** the run of an
   agent-controlled program **before the program starts**: a refusal before the
   handover is the only refusal that leaves nothing behind.
-- `TEN_X_CHAT_AGENT_ACCOUNT_LIFECYCLE=group` is the explicit mode of a developer whose
-  launcher predates the API. It is **loud** (a warning on the first run), it is a mode
-  of its own, and every run says which lifecycle it had: `lifecycleLevel: 'group'`. It
-  is **not** the UID-only mode — `TEN_X_CHAT_AGENT_ACCOUNT_ISOLATION=uid-only` says what
-  the agent may reach, the lifecycle says what the stop of a run reaches.
+- `TEN_X_CHAT_AGENT_ACCOUNT_LIFECYCLE=group` is the explicit opt-out of a developer:
+  the scope of the session is **not** used, whatever the launcher offers — a launcher
+  that predates the API, or one that cannot kill a scope. It is **loud** (a warning on
+  the first run), it is a mode of its own, and every run says which lifecycle it had:
+  `lifecycleLevel: 'group'`. It is **not** the UID-only mode —
+  `TEN_X_CHAT_AGENT_ACCOUNT_ISOLATION=uid-only` says what the agent may reach, the
+  lifecycle says what the stop of a run reaches.
 - The **fixed commands of the operator** (`maintenanceProcessRunner()`) are not
   agent-controlled: they compose no model, so a launcher without the session API does
   not refuse them — they run with the group of the processes, and they say so out loud.

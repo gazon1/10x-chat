@@ -173,7 +173,8 @@ A provider is a **name** and a **backend**:
   left the group outlives the stop of it. A launcher with the session API and without the
   hard stop of a scope refuses it as well — the group of the processes is not a substitute
   for the hard stop either. `TEN_X_CHAT_AGENT_ACCOUNT_LIFECYCLE=group` is
-  the explicit mode of a developer whose launcher predates the API: it is loud, it is
+  the explicit opt-out of a developer — the scope of the session is **not** used, whatever
+  the launcher offers: it is loud, it is
   **not** the UID-only mode (the isolation says what the agent may reach, the lifecycle
   says what the stop of a run reaches), and every run says which lifecycle it had
   (`lifecycleLevel: 'group' | 'session'`). A launcher that has the API but publishes no

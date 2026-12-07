@@ -997,12 +997,17 @@ async function agentAccountChecks(
     title,
     status: 'ok',
     detail: measured,
-    hint:
-      lifecycleMode === 'group'
-        ? 'Unset ' +
-          AGENT_ACCOUNT_LIFECYCLE_ENV +
-          ' to bind the runs to the scope of the session of the launcher — the scope holds the whole tree of a run, and it needs the hard stop of a scope (agent-account session <id> --kill).'
-        : 'Install a launcher of the agent isolation that has the session API: the scope of a session holds the whole tree of a run.',
+    // A healthy configuration needs no advice: the scope of the session
+    // holds the whole tree of a run. The group mode is the one that has
+    // something to say — the way out of it is named.
+    ...(lifecycleMode === 'group'
+      ? {
+          hint:
+            'Unset ' +
+            AGENT_ACCOUNT_LIFECYCLE_ENV +
+            ' to bind the runs to the scope of the session of the launcher — the scope holds the whole tree of a run, and it needs the hard stop of a scope (agent-account session <id> --kill).',
+        }
+      : {}),
   };
   const optOut = isolationFromEnv() === 'uid-only';
   const projectTitle = 'The policy of the project is in force';
