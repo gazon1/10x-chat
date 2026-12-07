@@ -1,8 +1,9 @@
-import { execFile } from 'node:child_process';
+import { execFile, spawn } from 'node:child_process';
 import { existsSync } from 'node:fs';
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import { BaseChatModel } from '@langchain/core/language_models/chat_models';
 import { AIMessage } from '@langchain/core/messages';
@@ -103,7 +104,7 @@ class ScriptedModel extends BaseChatModel {
   /** The messages of every call — the history of the thread is in them. */
   readonly calls: unknown[][] = [];
 
-  constructor(private readonly script: (call: number) => AIMessage) {
+  constructor(private readonly script: (call: number) => AIMessage | Promise<AIMessage>) {
     super({});
   }
 
@@ -117,7 +118,7 @@ class ScriptedModel extends BaseChatModel {
 
   async _generate(messages: unknown[]): Promise<{ generations: unknown[] }> {
     this.calls.push(messages);
-    const message = this.script(this.calls.length);
+    const message = await this.script(this.calls.length);
     return {
       generations: [{ text: typeof message.content === 'string' ? message.content : '', message }],
     };
@@ -182,6 +183,204 @@ describe.skipIf(!required || process.platform !== 'linux')(
       await rm(home, { recursive: true, force: true });
       await rm(checkpointDir, { recursive: true, force: true });
     });
+
+    it('recovers a workflow whose CLI died while the agent was working', async () => {
+      // The DANGEROUS case: the CLI of the workflow dies while the agent of
+      // the account works, and the tree of the agent is still there. The
+      // scope belongs to the launcher, and the launcher is the only thing
+      // that can stop it now — the recovery of the workflow has to find the
+      // scope, stop it, and only THEN look at the worktree.
+      //
+      // The CLI is a process of its own (`the-dead-cli.ts`): it runs a
+      // command of the agent that never ends, and it is killed — not asked
+      // to stop. A scenario that stops the agent itself before the recovery
+      // proves nothing: the scope would be over before the workflow looks
+      // at it.
+      const id = 'issue-59-lifecycle-dead-cli';
+      const logFile = path.join(home, 'the-dead-cli.log');
+      const script = path.join(path.dirname(fileURLToPath(import.meta.url)), 'the-dead-cli.ts');
+      const child = spawn('bun', [script], {
+        env: {
+          ...process.env,
+          TEN_X_CHAT_DEAD_CLI_LAUNCHER: launcher as string,
+          TEN_X_CHAT_DEAD_CLI_WORKTREE: worktree,
+          TEN_X_CHAT_DEAD_CLI_LOG: logFile,
+        },
+        stdio: ['ignore', 'pipe', 'pipe'],
+      });
+      /** What the child said — the reason of a failure of the scenario. */
+      let noise = '';
+      /** The reason why the child could not be started at all. */
+      let spawnFailure: string | undefined;
+      /** Whether the child is gone. */
+      let gone = false;
+      child.on('error', (error: Error) => {
+        spawnFailure = error.message;
+      });
+      child.on('exit', () => {
+        gone = true;
+      });
+      child.stdout?.on('data', (chunk: Buffer) => {
+        noise += chunk.toString();
+      });
+      child.stderr?.on('data', (chunk: Buffer) => {
+        noise += chunk.toString();
+      });
+
+      // The scope of the run is published by the launcher BEFORE the command
+      // of the agent starts.
+      const scopeOfDeadCli = await (async (): Promise<string> => {
+        const deadline = Date.now() + 120_000;
+        while (Date.now() < deadline) {
+          if (spawnFailure !== undefined) {
+            throw new Error(`the CLI of the workflow could not be started: ${spawnFailure}`);
+          }
+          if (existsSync(logFile)) {
+            const text = await readFile(logFile, 'utf-8');
+            const published = text.split('\n').find((line) => line.startsWith('scope '));
+            if (published !== undefined) return published.slice('scope '.length).trim();
+            const failure = text.split('\n').find((line) => line.startsWith('error '));
+            if (failure !== undefined) {
+              throw new Error(`the CLI of the workflow failed: ${failure}\n${noise}`);
+            }
+          }
+          if (gone) {
+            throw new Error(`the CLI of the workflow is gone and published no scope:\n${noise}`);
+          }
+          await new Promise((resolve) => setTimeout(resolve, 100));
+        }
+        throw new Error(`the CLI of the workflow published no scope:\n${noise}`);
+      })();
+      expect(scopeOfDeadCli).not.toBe('');
+
+      // The CLI DIES: the signal is not a request, and the process is gone
+      // before it can stop anything.
+      child.kill('SIGKILL');
+      await new Promise<void>((resolve) => {
+        child.on('exit', () => resolve());
+      });
+
+      const scopes = createAgentAccountScopes({ command: launcher });
+
+      // The scope of the dead CLI is ALIVE: the tree of the agent is still
+      // there, and the launcher is the only thing that can stop it.
+      const alive = Date.now() + 30_000;
+      let state = await scopes.state(scopeOfDeadCli);
+      while (state !== 'running' && Date.now() < alive) {
+        await new Promise((resolve) => setTimeout(resolve, 200));
+        state = await scopes.state(scopeOfDeadCli);
+      }
+      expect(state, 'the scope of the dead CLI is not running').toBe('running');
+
+      // The worktree is CLEAN: this scenario proves the order of the
+      // recovery (stop → confirm → inspect → retry), and not the residue of
+      // a turn — the residue has a scenario of its own.
+      const residue = await exec('git', ['status', '--porcelain', '--ignored', '-z'], {
+        cwd: worktree,
+        maxBuffer: 8 * 1024 * 1024,
+      });
+      expect(residue.stdout, 'the worktree of the scenario is not clean').toBe('');
+
+      // The record of the workflow whose CLI died: the turn is `started`, and
+      // the scope of its run is on the disk.
+      const now = new Date().toISOString();
+      const record: WorkflowRecord = {
+        version: 1,
+        id,
+        state: 'implementation-running',
+        repository,
+        issue: {
+          number: 59,
+          url: 'https://github.com/gazon1/10x-chat/issues/59',
+          title: 'The issue of the workflow',
+          body: 'The body of the issue.',
+          hash: 'hash-of-the-issue',
+          observedAt: now,
+        },
+        worktree: { path: worktree, branch, baseRef: branch, baseSha },
+        agent: DEEPAGENTS_RUNTIME,
+        backend: 'fake',
+        backendName: 'fake',
+        maxIterations: 3,
+        iterations: [
+          {
+            index: 1,
+            startedAt: now,
+            baseSha,
+            invocationId: `${id}-i1`,
+          },
+        ],
+        operations: [
+          {
+            id: `${id}:agent-turn:1:1`,
+            kind: 'agent-turn',
+            iteration: 1,
+            sequence: 1,
+            state: 'started',
+            scopes: [scopeOfDeadCli],
+          },
+        ],
+        createdAt: now,
+        updatedAt: now,
+      };
+      await saveWorkflow(record);
+
+      // The agent of the resume — the REAL runtime over the real launcher.
+      // Its model counts its calls, and it reads the state of the scope of
+      // the dead CLI AT THE MOMENT it is called: that is the proof of the
+      // order of the recovery.
+      const observed: string[] = [];
+      const model = new ScriptedModel(async () => {
+        observed.push(await scopes.state(scopeOfDeadCli));
+        return new AIMessage({ content: 'the work is done' });
+      });
+      const runtime = await createDeepAgentsCodingAgent({
+        model,
+        runner: projectRunner as NonNullable<typeof projectRunner>,
+        checkpointDir,
+      });
+      const ctx = createWorkflowContext({
+        agent: runtime,
+        cwd: checkout,
+        scopes,
+        runtimeVersion: DEEPAGENTS_RUNTIME,
+        // The Issue of the scenario: the workflow reads the requirements
+        // while the agent works, and the scenario has no GitHub to read them
+        // from. The version is the one of the record — the requirements did
+        // not change under the agent.
+        readRequirements: async (issue: number) => ({
+          repository,
+          number: issue,
+          url: 'https://github.com/gazon1/10x-chat/issues/59',
+          title: 'The issue of the workflow',
+          body: 'The body of the issue.',
+          hash: 'hash-of-the-issue',
+          status: 'unchanged',
+          observedAt: now,
+        }),
+      });
+
+      // The recovery goes on: the agent of the retry works, it changes
+      // nothing (the model of the scenario answers with words), and the
+      // workflow stops there — there is no change to review. The words of the
+      // block are the proof that the recovery went THROUGH the gate of the
+      // scope: a workflow that could not stop the scope never reaches the
+      // agent.
+      const resumed = await resumeWorkflow(id, ctx);
+      expect(resumed.state).toBe('blocked');
+      expect(resumed.blocked ?? '').toMatch(/changed nothing/);
+      expect(resumed.blocked ?? '').not.toMatch(/scope/);
+
+      // The second agent started ONLY after the scope of the dead one was
+      // confirmed stopped: the launcher said `stopped` at the moment of the
+      // call, and it says so now.
+      expect(observed.length).toBeGreaterThan(0);
+      expect(observed.every((state) => state === 'stopped')).toBe(true);
+      expect(model.calls.length).toBe(observed.length);
+      expect(await scopes.state(scopeOfDeadCli)).toBe('stopped');
+
+      await runtime.close();
+    }, 300_000);
 
     it('runs a turn in the sandbox and hands the scope of the run over', async () => {
       const model = new ScriptedModel((call) => {

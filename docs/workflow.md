@@ -480,6 +480,18 @@ is confirmed stopped, and the stop that confirms every scope. It is a mandatory
 step: a machine that cannot provide the launcher is a failure of the job, not a
 skipped test.
 
+**The dangerous case is the CLI that dies.** A scenario that stops the agent
+before it calls the recovery proves less than it looks like: the scope would
+be over before the workflow looks at it. The scenario of the CI therefore
+spawns the CLI as a process of its own (`tests/e2e/the-dead-cli.ts`), lets it
+run a command of the agent and **kills it** — the scope belongs to the
+launcher, and after the death of the CLI the launcher is the only thing that
+can stop the tree of the agent. The recovery is then called with the scope
+really running, the worktree of the scenario is clean (the scenario proves
+the order — stop, confirm, inspect, retry — and not the residue of a turn),
+and the second agent is watched at the moment it is started: the scope is
+already `stopped` there.
+
 **A stopped turn is not a failed turn.** The outcome of a turn that was stopped
 is `stopped`, and it is not `failed`: a workflow that a user stopped on purpose
 does not block itself with the reason "the agent did not finish the task". The
@@ -613,6 +625,15 @@ whose state nobody could prove. The state is read with `--ignored` and with
 with a space or a newline in it is a name and not a line of a text. Nothing is
 cleaned and nothing is removed — the workflow does not touch the files of the
 developer, not even to make a retry possible.
+
+**The files that the git ignores are a decision of the human.** A build of the
+agent leaves `build/`, `dist/` or a cache behind, and the workflow cannot tell
+a reproducible artifact from a file that matters — so it blocks and it names
+the files (the entries of `git status --porcelain --ignored`). The way out is
+the way of the developer: remove them, or commit them so that the review
+judges them, and resume the workflow. The workflow never cleans the worktree
+by itself: the price of the fail-closed rule is a manual step, and the price
+of a cleanup that guessed would be the data of the user.
 
 ## The seams
 

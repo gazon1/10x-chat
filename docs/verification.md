@@ -3590,3 +3590,67 @@ The limits of the round: the reads of the recovery are now **fail-closed**,
 and a worktree that holds an ignored file (a `node_modules/` of a project, a
 `build/` of a build) **blocks** the recovery of an interrupted turn — the
 workflow waits for a human there, and it does not remove anything by itself.
+
+## 62. The sixth review of pull request #166 — the CLI that dies leaves a scope that is still there
+
+The fifth review asked for the joint scenario of the lifecycle, and the
+scenario was written and it ran — but it proved less than it looked like. The
+test stopped the agent itself before it called the recovery: the scope of the
+interrupted turn was **over** before the workflow looked at it, and the
+dangerous case — the CLI dies and the tree of the agent is still there — was
+never run. The block of that scenario came from the residue that the git
+ignores, and not from the scope, so the order (stop → confirm → inspect →
+retry) was not proved by anything.
+
+**What the scenario does now.** The CLI of the workflow is a process of its
+own (`tests/e2e/the-dead-cli.ts`): it runs ONE command of the agent through
+the **production runner of the account** (a sleep that never ends), it writes
+the id of the scope down, and the scenario **kills it** — SIGKILL, and not a
+request to stop. The scope belongs to the launcher, and after the death of
+the CLI the launcher is the only thing that can stop the tree of the agent.
+The graph of the model is not what keeps a scope alive, so the child does not
+need it.
+
+The scenario proves, in this order:
+
+1. the launcher really sees the scope of the dead CLI as `running` — the
+   scope of a dead process is not over;
+2. the worktree of the scenario is **clean** — the scenario proves the order
+   and not the residue of a turn (the residue has a scenario of its own, and
+   it blocks the recovery with the files it names);
+3. the recovery of the workflow stops the scope through the launcher, and the
+   state **after** the stop is the evidence;
+4. the second agent starts **only after** that: the model of the scenario
+   reads the state of the scope at the moment it is called, and it reads
+   `stopped`.
+
+The workflow ends `blocked` with the words "the agent changed nothing" — the
+model of the scenario answers with words and changes no file, and there is no
+change to review. The words of the block are the proof that the recovery went
+**through** the gate of the scope: a workflow that could not stop the scope
+never reaches the agent.
+
+**The checks of the round**
+
+| # | Command | Result |
+|---|---------|--------|
+| 1 | `bun run typecheck` | PASS |
+| 2 | `bunx biome check . --diagnostic-level=error` | PASS |
+| 3 | `bun run knip` | PASS |
+| 4 | `bunx vitest run` | PASS — 76 files, 1617 tests |
+| 5 | `node ./node_modules/vitest/vitest.mjs run --config vitest.node.config.ts` | PASS — 1 file, 3 tests (the real checkpointer) |
+| 6 | `bun run build` | PASS |
+| 7 | `bun run test:e2e` | PASS locally, except `tests/e2e/agent-account.e2e.ts` — it fails **on this machine only**: the launcher installed here is an old one without the session API, and the same file fails on the commits before too (the launcher of the CI has the API) |
+| 8 | the CI of the head | **PASS** — the job `ci` (typecheck, lint, knip, test, test on node, end-to-end, build) and the job `agent-account` (the launcher, the sandbox, the lifecycle) are **green**. The joint scenario ran there: `tests/e2e/coding-agent-lifecycle.e2e.ts` — **5 tests passed**, and the new one is among them: *recovers a workflow whose CLI died while the agent was working* (run `47930603750` of this tree; the run of the head itself is named in the description of the pull request) |
+
+**Not covered:** the scenario of the lifecycle is proven by the **job of the
+account of the agent** and by nothing else — the launcher installed on this
+machine has no `session` subcommand, so the scopes of the runs cannot be
+asked and the scenario refuses to skip itself. No **live** round trip of the
+DeepAgents runtime was made: the model of the scenarios is a deterministic
+fake, so no model was asked. The workflow was not run against a real Issue of
+a real repository. The **files that the git ignores** are an operational
+trade-off that is accepted on purpose: the recovery blocks on them and names
+them, a human removes or commits them, and the workflow never cleans a
+worktree by itself — the data of the developer is worth more than a retry
+that nobody had to touch.
