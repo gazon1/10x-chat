@@ -89,6 +89,8 @@ The rules of the sandbox:
 - the root of the sandbox is fixed for the life of the adapter: the agent may
   not move its own project;
 - the output of a command is bounded, and a cut output says so;
+- a transfer of a file is bounded in time and in size, and only a regular
+  file is read;
 - a launcher that is missing, a policy that is not in force, a worktree the
   launcher does not approve, an unconfirmed cleanup — all of them fail
   **closed**. There is no fallback to the host.
@@ -126,6 +128,13 @@ of the tree are refused (`invalid_path`). The check resolves the longest
 existing prefix of the path, so a file that is about to be written is checked
 as well.
 
+The name of a path is the name **as it is**: a space at its beginning or at
+its end is a part of the name in POSIX, and trimming the path would read one
+file and write another. A path that cannot be resolved — a component that is
+not a directory, a link that loops, a null byte — is a path that is not
+valid, and it is the error of **that** path: the other paths of the batch are
+not lost by it.
+
 This check is a **defense in depth**: it runs before the use of the path, and
 the two are not one atomic act. The boundary that closes the gap is the
 policy of the project — the tree of the worktree is what the launcher gives
@@ -144,6 +153,20 @@ that did not really finish is not a transfer.
   (`is_directory`). The base64 is read **without a pipeline**: a pipeline
   answers with the exit code of its last command, and a file that is not
   there used to look like an empty file that was read.
+- **Only a regular file is read.** A FIFO without a writer holds the read
+  until it comes, and a socket or a device is not a file at all: the path is
+  refused (`permission_denied`) instead of being read.
+- **The read is bounded.** The content is copied into a file of its own and
+  the copy stops one byte after the bound of a transfer (four mebibytes by
+  default). The size of the file is measured by the copy and not by a
+  `stat`: a stat is a moment of the past, and a file that grows while it is
+  read would slip through it. A file that does not fit the bound is refused,
+  and it is not read to its end.
+- **A transfer has its own bound in time.** A transfer waits for something
+  the model does not control, so it always has a bound (a minute by default,
+  and never longer than the bound of a command). The bound of a command is
+  always there too: a command that never ends holds the account of the
+  agent against every other run.
 - **A write never goes through a link.** The content is written to a file of
   the same directory and that file is **moved** onto the path: the move
   replaces the path itself, so a link that points out of the tree is replaced
@@ -190,7 +213,9 @@ not of the adapter:
   launcher is what closes it — the tree outside of the worktree is not there
   for the account.
 - **The bound of a file.** A download that does not fit the bound of the
-  capture (8 MiB) is refused — a cut file is not a file, so the sandbox answers
+  bound of a transfer (four mebibytes) is refused, and it is not read to its
+  end; a download that does not fit the bound of the capture (8 MiB) is
+  refused as well — a cut file is not a file, so the sandbox answers
   `permission_denied` instead of handing over half a file.
 - **The isolation of the launcher itself.** The `uid-only` mode gives the
   account of the agent its own uid and nothing else; the `project` mode binds
@@ -214,10 +239,15 @@ model reads the same output everywhere:
 | the command was cancelled | the output and `Error: The command was cancelled.` | `null` |
 | the cleanup was not confirmed | the output and `Error: The cleanup of the command is not confirmed — a process of it may still be running.` | `null` |
 | the output was cut | the output and `... The output of the command was cut off.` | the code of the command |
+| the diagnostics were cut | the output and `... The diagnostics of the command were cut off.` | the code of the command |
 | the run was refused | the output and `Error: <the reason of the refusal>` | `null` |
 
 The cleanup that is not confirmed is a **failure of the command**: a process of
 it may still be running, and the caller has to know that.
+
+The diagnostics of the command are part of the answer, so a cut stderr is a
+cut answer: the flag `truncated` says that the output the model reads is not
+the whole of it, whichever stream was cut.
 
 ### The scenarios of the sandbox
 

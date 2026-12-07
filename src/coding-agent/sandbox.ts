@@ -55,6 +55,26 @@ export interface AgentAccountSandboxOptions {
   /** The bound of one command, in milliseconds. */
   readonly timeoutMs?: number;
   /**
+   * The bound of one transfer of a file, in milliseconds.
+   *
+   * A transfer has its own bound because it waits for something the model
+   * does not control: a file that never ends, a pipe that has no writer.
+   * The bound of a command is not a bound of a transfer — a sandbox without
+   * a bound of a command would let a download wait forever.
+   *
+   * The effective bound of a transfer is the smaller of this one and the
+   * bound of a command.
+   */
+  readonly transferTimeoutMs?: number;
+  /**
+   * The size of the biggest file a transfer may carry, in bytes.
+   *
+   * The bound is on the bytes that are READ, not on the bytes that are
+   * captured: a file that grows while it is read is refused, and it is not
+   * read to its end.
+   */
+  readonly maxTransferBytes?: number;
+  /**
    * The abort of the run.
    *
    * A cancelled run takes the command down with it: the stop of the
@@ -63,6 +83,33 @@ export interface AgentAccountSandboxOptions {
    */
   readonly signal?: AbortSignal;
 }
+
+/**
+ * The bound of a command of the model, when the caller gave none.
+ *
+ * A command that never ends holds the account of the agent against every
+ * other run, so the bound is not optional: the caller may raise it, never
+ * remove it.
+ */
+const DEFAULT_COMMAND_TIMEOUT_MS = 300_000;
+
+/**
+ * The bound of a transfer of a file, when the caller gave none.
+ *
+ * A transfer is short by nature: it moves the bytes of one file. A minute
+ * is generous for a file that fits the bound of its size.
+ */
+const DEFAULT_TRANSFER_TIMEOUT_MS = 60_000;
+
+/**
+ * The size of the biggest file a transfer may carry, when the caller gave
+ * none: four mebibytes.
+ *
+ * The base64 of the file is a third bigger than the file, and it has to fit
+ * the capture of the runner (eight mebibytes) — the bound keeps the two
+ * apart.
+ */
+const DEFAULT_MAX_TRANSFER_BYTES = 4 * 1024 * 1024;
 
 /**
  * The DeepAgents runtime.
@@ -143,8 +190,18 @@ const KIND_MARKER = '__10x_kind__:';
  * - `file_not_found` — there is nothing at that path;
  * - `is_directory` — the path is a directory, and a directory is neither
  *   read nor written by a transfer.
+ * - `not_a_regular_file` — the path is a FIFO, a socket or a device: a
+ *   FIFO without a writer would hold the read forever, and none of them is
+ *   a file that can be carried;
+ * - `too_large` — the file is bigger than the bound of a transfer;
+ * - `unreadable` — the file could not be read at all.
  */
-type PathKind = 'file_not_found' | 'is_directory';
+type PathKind =
+  | 'file_not_found'
+  | 'is_directory'
+  | 'not_a_regular_file'
+  | 'too_large'
+  | 'unreadable';
 
 /**
  * The kind of a path, read out of the answer of the shell.
@@ -155,7 +212,29 @@ type PathKind = 'file_not_found' | 'is_directory';
 function kindOf(stdout: string): PathKind | undefined {
   if (!stdout.startsWith(KIND_MARKER)) return undefined;
   const line = stdout.slice(KIND_MARKER.length).split('\n', 1)[0].trim();
-  return line === 'file_not_found' || line === 'is_directory' ? line : undefined;
+  if (
+    line === 'file_not_found' ||
+    line === 'is_directory' ||
+    line === 'not_a_regular_file' ||
+    line === 'too_large' ||
+    line === 'unreadable'
+  ) {
+    return line;
+  }
+  return undefined;
+}
+
+/**
+ * The error of a transfer, in the words of the protocol of DeepAgents.
+ *
+ * The vocabulary of the package is short: a path that is not there, a path
+ * that is a directory, a path that may not be touched and a path that is
+ * not valid. Everything else is a refusal to touch the path.
+ */
+function errorOfKind(kind: PathKind): NonNullable<FileDownloadResponse['error']> {
+  if (kind === 'file_not_found') return 'file_not_found';
+  if (kind === 'is_directory') return 'is_directory';
+  return 'permission_denied';
 }
 
 /**
@@ -193,9 +272,16 @@ function responseOf(result: ProcessResult, timeoutMs: number | undefined): Execu
     for (const line of result.stderr.trim().split('\n')) parts.push(`[stderr] ${line}`);
   }
   let output = parts.length > 0 ? parts.join('\n') : '<no output>';
-  const truncated = result.truncated === true;
-  if (truncated) {
+  // The diagnostics of the command are part of the answer: a command that
+  // wrote more diagnostics than the capture holds has an answer that is cut
+  // off, and the model has to know it — otherwise it takes a half of a
+  // diagnostic for the whole of it.
+  const truncated = result.truncated === true || result.stderrTruncated === true;
+  if (result.truncated === true) {
     output += '\n\n... The output of the command was cut off.';
+  }
+  if (result.stderrTruncated === true) {
+    output += '\n\n... The diagnostics of the command were cut off.';
   }
   // The cleanup of the command that was not confirmed is a failure of the
   // command — a process of it may still be running, and the caller has to
@@ -235,14 +321,36 @@ function responseOf(result: ProcessResult, timeoutMs: number | undefined): Execu
  * like an empty file that was read. The base64 of the file is the answer
  * of the shell, and the node decodes it — the line breaks of the base64
  * are not a problem for the decoder.
+ *
+ * Only a REGULAR file is read. A FIFO would hold the read until a writer
+ * comes, and a socket or a device is not a file at all — the path is refused
+ * instead of being read.
+ *
+ * The read is BOUNDED: the content is copied into a file of its own and the
+ * copy stops one byte after the bound of a transfer. The size of the file
+ * is measured by the copy and not by a `stat` — a stat is a moment of the
+ * past, and a file that grows while it is read would slip through it.
  */
-function downloadCommand(host: string): string {
+function downloadCommand(host: string, maxBytes: number): string {
   const p = shellQuote(host);
   return [
     `p=${p}`,
     `if [ -d "$p" ]; then printf '%s\\n' '${KIND_MARKER}is_directory'; exit 0; fi`,
     `if [ ! -e "$p" ]; then printf '%s\\n' '${KIND_MARKER}file_not_found'; exit 0; fi`,
-    'base64 < "$p"',
+    `if [ ! -f "$p" ]; then printf '%s\\n' '${KIND_MARKER}not_a_regular_file'; exit 0; fi`,
+    // The copy is a file of its own: the size of the content is the size of
+    // the copy, and the copy stops at the bound plus one byte. The copy is
+    // made in the directory of the file — the tree of the agent is the place
+    // the policy of a project lets it write — and the temporary directory
+    // is the second choice, because it may be read-only under the policy.
+    `d=$(dirname "$p")`,
+    `t=$(mktemp "$d/.10x-chat-dl.XXXXXX" 2>/dev/null) || t=$(mktemp "\${TMPDIR:-/tmp}/10x-chat-dl.XXXXXX" 2>/dev/null) || exit 1`,
+    `if ! head -c ${maxBytes + 1} -- "$p" > "$t" 2>/dev/null; then rm -f "$t"; printf '%s\\n' '${KIND_MARKER}file_not_found'; exit 0; fi`,
+    `size=$(wc -c < "$t" | tr -d '[:space:]')`,
+    `if [ -z "$size" ]; then rm -f "$t"; printf '%s\\n' '${KIND_MARKER}unreadable'; exit 0; fi`,
+    `if [ "$size" -gt ${maxBytes} ]; then rm -f "$t"; printf '%s\\n' '${KIND_MARKER}too_large'; exit 0; fi`,
+    'base64 < "$t"',
+    'rm -f "$t"',
   ].join('\n');
 }
 
@@ -302,6 +410,16 @@ export async function createAgentAccountSandbox(
         'The sandbox is refused: the cleanup of a run of the agent could not be confirmed.',
     );
   }
+  // The bounds of the sandbox: a command always has one, a transfer has
+  // its own and it is never longer than the bound of a command. The caller
+  // may give its own bounds; the defaults are the ones that are always
+  // there.
+  const commandTimeoutMs = options.timeoutMs ?? DEFAULT_COMMAND_TIMEOUT_MS;
+  const transferTimeoutMs = Math.min(
+    options.transferTimeoutMs ?? DEFAULT_TRANSFER_TIMEOUT_MS,
+    commandTimeoutMs,
+  );
+  const maxTransferBytes = options.maxTransferBytes ?? DEFAULT_MAX_TRANSFER_BYTES;
 
   class AgentAccountSandbox extends BaseSandbox {
     readonly id: string;
@@ -328,10 +446,23 @@ export async function createAgentAccountSandbox(
      * ran before the use of the path is not one atomic act with it, and the
      * shell of the agent is free to try another path — the launcher is what
      * refuses it.
+     *
+     * The name of a path is the name as it is: a space at its beginning or
+     * at its end is a part of the name in POSIX, and trimming the path would
+     * read one file and write another.
+     *
+     * A path that cannot be resolved is a path that is not valid — a
+     * component that is not a directory, a link that loops, a name that is
+     * too long — and it is the error of THAT path: the other paths of the
+     * batch are not lost by it.
      */
     async #hostPath(sandboxPath: string): Promise<string | undefined> {
-      const raw = sandboxPath.trim();
+      if (typeof sandboxPath !== 'string') return undefined;
+      const raw = sandboxPath;
       if (raw === '') return undefined;
+      // A path with a null byte is not a path: no file system can open it,
+      // and the shell would cut the command at the byte.
+      if (raw.includes('\0')) return undefined;
       let relative: string | undefined;
       if (path.isAbsolute(raw)) {
         relative = isInside(this.#root, raw) ? path.relative(this.#root, raw) : undefined;
@@ -343,7 +474,14 @@ export async function createAgentAccountSandbox(
       if (!isInside(this.#root, host)) return undefined;
       // The symlinks are resolved: a link inside the worktree that points
       // out of it does not open the tree it points at.
-      const real = await realPathOf(host);
+      let real: string;
+      try {
+        real = await realPathOf(host);
+      } catch {
+        // The path cannot be resolved, so it is not a path of the worktree:
+        // `invalid_path` for this file, and the rest of the batch goes on.
+        return undefined;
+      }
       if (!isInside(this.#root, real)) return undefined;
       return host;
     }
@@ -364,11 +502,15 @@ export async function createAgentAccountSandbox(
      * run BEFORE the program starts (the policy of the project is not in
      * force), so the command of the agent has not run when the answer is
      * refused here.
+     *
+     * The bound of the run is always there: a run without a bound waits for
+     * a command that never ends, and a command that never ends holds the
+     * account of the agent against every other run.
      */
-    async #run(command: string, input?: string): Promise<ProcessResult> {
+    async #run(command: string, timeoutMs: number, input?: string): Promise<ProcessResult> {
       const result = await this.#options.runner.run('/bin/sh', ['-c', command], {
         cwd: this.#root,
-        ...(this.#options.timeoutMs !== undefined ? { timeoutMs: this.#options.timeoutMs } : {}),
+        timeoutMs,
         ...(this.#options.signal !== undefined ? { signal: this.#options.signal } : {}),
         ...(input !== undefined ? { input } : {}),
       });
@@ -408,8 +550,8 @@ export async function createAgentAccountSandbox(
         // worktree that is not approved refuses the run: the error travels
         // up to the caller — the command of the agent never runs on the
         // host.
-        const result = await this.#run(command);
-        return responseOf(result, this.#options.timeoutMs);
+        const result = await this.#run(command, commandTimeoutMs);
+        return responseOf(result, commandTimeoutMs);
       } catch (error) {
         return {
           output: `Error: ${(error as Error).message}`,
@@ -422,6 +564,12 @@ export async function createAgentAccountSandbox(
     async uploadFiles(files: Array<[string, Uint8Array]>): Promise<FileUploadResponse[]> {
       const responses: FileUploadResponse[] = [];
       for (const [filePath, content] of files) {
+        // The bound of a transfer is on the bytes that travel: a file that
+        // does not fit it is refused before anything is written.
+        if (content.byteLength > maxTransferBytes) {
+          responses.push({ path: filePath, error: 'permission_denied' });
+          continue;
+        }
         const host = await this.#hostPath(filePath);
         if (host === undefined) {
           responses.push({ path: filePath, error: 'invalid_path' });
@@ -439,6 +587,7 @@ export async function createAgentAccountSandbox(
         try {
           result = await this.#run(
             uploadCommand(host, temporary),
+            transferTimeoutMs,
             Buffer.from(content).toString('base64'),
           );
         } catch (error) {
@@ -453,8 +602,8 @@ export async function createAgentAccountSandbox(
           continue;
         }
         const kind = kindOf(result.stdout);
-        if (kind === 'is_directory') {
-          responses.push({ path: filePath, error: 'is_directory' });
+        if (kind !== undefined) {
+          responses.push({ path: filePath, error: errorOfKind(kind) });
           continue;
         }
         // A transfer that did not really finish is not a transfer: a
@@ -480,7 +629,7 @@ export async function createAgentAccountSandbox(
         }
         let result: ProcessResult;
         try {
-          result = await this.#run(downloadCommand(host));
+          result = await this.#run(downloadCommand(host, maxTransferBytes), transferTimeoutMs);
         } catch (error) {
           console.error(
             `WARNING: the transfer of ${filePath} was refused — ${(error as Error).message}`,
@@ -499,7 +648,10 @@ export async function createAgentAccountSandbox(
         }
         const kind = kindOf(result.stdout);
         if (kind !== undefined) {
-          responses.push({ path: filePath, content: null, error: kind });
+          // The refusal of a path is the refusal of that path: a FIFO, a
+          // file that is too big and a file that is not there are three
+          // different answers.
+          responses.push({ path: filePath, content: null, error: errorOfKind(kind) });
           continue;
         }
         responses.push({

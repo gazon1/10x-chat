@@ -2969,3 +2969,50 @@ unit tests prove the refusals (a runner without the policy of a project, an
 answer of a run that did not have it) and the semantics of the transfers with
 a real shell; the isolation itself is proved on a machine whose launcher can
 apply the policy of a project.
+
+## 53. The second review of pull request #165 — the transfers are bounded, the answers are honest
+
+The second review of [#165](https://github.com/gazon1/10x-chat/pull/165) found
+three medium gaps in the adapter of the sandbox. The architecture was kept
+again — the changes are in `src/coding-agent/sandbox.ts` and its tests:
+
+- **A transfer is bounded in time and in size.** Only a **regular file** is
+  read: a FIFO without a writer held the read until it came, and a socket or
+  a device is not a file at all. The content is copied into a file of its own
+  and the copy stops one byte after the bound of a transfer (four mebibytes
+  by default) — the size is measured by the copy and not by a `stat`, because
+  a stat is a moment of the past and a file that grows while it is read would
+  slip through it. A file that does not fit the bound is refused and is not
+  read to its end. Every transfer has its **own** bound in time (a minute by
+  default, never longer than the bound of a command), and every command has a
+  bound too: a sandbox without a bound of a command would let a download wait
+  forever.
+- **A cut stderr is a cut answer.** The flag `truncated` of the answer of a
+  command said only that the **stdout** was cut, while the diagnostics of the
+  command are part of the answer the model reads. Both streams now mark the
+  answer as cut, and the answer says which one it was. The tests of it run a
+  **real** runner: the capture of the runner is what cuts the output.
+- **The name of a path is the name as it is.** A space at the beginning or at
+  the end of a name is a part of the name in POSIX, and trimming the path
+  read one file and wrote another. A path that cannot be resolved — a
+  component that is not a directory, a link that loops, a null byte — is the
+  error of **that** path, and the other paths of the batch are not lost by it.
+
+**The check run** (2026-12-07, Fedora 44, Node v22):
+
+| # | Command | Result | Notes |
+|---|---------|--------|-------|
+| 1 | `npm run typecheck` | **PASS** | `tsc --noEmit` |
+| 2 | `npm run lint` | **PASS** | `biome check .` — the 49 warnings of the repository are the ones of the earlier rounds |
+| 3 | `npm test` | **PASS** | 74 files, **1695 tests** (8 new) |
+| 4 | `npm run test:e2e` | **PASS** | 52 passed, 27 skipped — the 5 scenarios of the sandbox among the skipped ones: the launcher of this machine has neither the session API nor `--project`, so the policy of a project cannot be applied here |
+| 5 | `npm run knip` | **PASS** | no unused dependency |
+| 6 | `npm run build` | **PASS** | `tsc -p tsconfig.build.json` |
+
+**Not covered:** the isolation of a project is still **unverified on this
+machine** — the launcher that is installed has no session API and no
+`--project`. The bounds of the transfers and the honesty of the answers are
+proved with a **real** shell and a **real** runner, because the semantics of
+the shell are the thing under test. The bound of a file is the bound of the
+transfer (four mebibytes) and the bound of the capture (eight mebibytes): a
+file between them is refused as a cut file rather than handed over half.

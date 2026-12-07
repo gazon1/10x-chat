@@ -136,6 +136,27 @@ describe('the sandbox of the coding agent', () => {
     expect(answer.output).toContain('cut off');
   });
 
+  it('says that the diagnostics were cut off', async () => {
+    // The diagnostics of the command are part of the answer: a command that
+    // wrote more diagnostics than the capture holds has an answer that is
+    // cut off. The run is a real one — the capture of the runner is what
+    // cuts the output.
+    const sandbox = await createAgentAccountSandbox({ runner: shellRunner(), worktree });
+    const answer = await sandbox.execute('dd if=/dev/zero bs=1048576 count=9 1>&2');
+    expect(answer.truncated).toBe(true);
+    expect(answer.output).toContain('diagnostics of the command were cut off');
+  });
+
+  it('says that the output and the diagnostics were cut off', async () => {
+    const sandbox = await createAgentAccountSandbox({ runner: shellRunner(), worktree });
+    const answer = await sandbox.execute(
+      'dd if=/dev/zero bs=1048576 count=9 1>&2; dd if=/dev/zero bs=1048576 count=9',
+    );
+    expect(answer.truncated).toBe(true);
+    expect(answer.output).toContain('output of the command was cut off');
+    expect(answer.output).toContain('diagnostics of the command were cut off');
+  });
+
   it('refuses a command that is not one', async () => {
     const { runner, calls } = fakeRunner();
     const sandbox = await createAgentAccountSandbox({ runner, worktree });
@@ -238,9 +259,24 @@ describe('the sandbox of the coding agent', () => {
     // The base64 of the file is the answer of the shell — there is no
     // pipeline after it: a pipeline answers with the exit code of its last
     // command, and a file that is not there would look like an empty file.
-    expect(calls[0]?.args[1]).toContain(`base64 < "$p"`);
+    // The content is the copy that the shell made, and the copy is bounded.
+    expect(calls[0]?.args[1]).toContain(`base64 < "$t"`);
+    expect(calls[0]?.args[1]).toContain('head -c');
     expect(calls[0]?.args[1]).toContain(`p='${worktree}/notes/tick.log'`);
-    expect(calls[0]?.args[1]).not.toContain('tr -d');
+    // The base64 is not in a pipeline: a pipeline answers with the exit code
+    // of its last command, and a file that is not there would look like an
+    // empty file that was read.
+    expect(calls[0]?.args[1]).not.toMatch(/base64[^\n]*\|/);
+  });
+
+  it('never lets a command of the model wait forever', async () => {
+    // The bound of a run is always there: a command that never ends holds
+    // the account of the agent against every other run.
+    const { runner, calls } = fakeRunner();
+    const sandbox = await createAgentAccountSandbox({ runner, worktree });
+    await sandbox.execute('sleep 1');
+    expect(typeof calls[0]?.options?.timeoutMs).toBe('number');
+    expect(calls[0]?.options?.timeoutMs).toBeGreaterThan(0);
   });
 
   it('reports a file that is not there', async () => {
@@ -309,6 +345,87 @@ describe('the boundary of the sandbox', () => {
 });
 
 describe('the transfers of the sandbox', () => {
+  it('refuses a FIFO instead of waiting for a writer', async () => {
+    // A FIFO without a writer holds the read forever: the path is not a
+    // regular file, so it is refused instead of being read.
+    const sandbox = await createAgentAccountSandbox({ runner: shellRunner(), worktree });
+    const made = await sandbox.execute('mkfifo pipe');
+    expect(made.exitCode).toBe(0);
+    const downloads = await sandbox.downloadFiles(['pipe']);
+    expect(downloads).toEqual([{ path: 'pipe', content: null, error: 'permission_denied' }]);
+  });
+
+  it('refuses a file that is bigger than the bound of a transfer', async () => {
+    await writeFile(path.join(worktree, 'big.bin'), Buffer.alloc(4096, 7));
+    await writeFile(path.join(worktree, 'exact.bin'), Buffer.alloc(1024, 8));
+    const sandbox = await createAgentAccountSandbox({
+      runner: shellRunner(),
+      worktree,
+      maxTransferBytes: 1024,
+    });
+    const downloads = await sandbox.downloadFiles(['big.bin', 'exact.bin']);
+    // The file that does not fit the bound is refused — and it is not read
+    // to its end: the copy of the shell stops at the bound plus one byte.
+    expect(downloads[0]).toEqual({ path: 'big.bin', content: null, error: 'permission_denied' });
+    // The file that fits the bound travels as it is.
+    expect(downloads[1]?.error).toBeNull();
+    expect(downloads[1]?.content).toHaveLength(1024);
+  });
+
+  it('gives every transfer a bound of its own', async () => {
+    // The bound of a transfer is not the bound of a command: a sandbox
+    // without a bound of a command would let a download wait forever.
+    const { runner, calls } = fakeRunner();
+    const sandbox = await createAgentAccountSandbox({ runner, worktree });
+    await sandbox.downloadFiles(['notes/tick.log']);
+    expect(typeof calls[0]?.options?.timeoutMs).toBe('number');
+    expect(calls[0]?.options?.timeoutMs).toBeGreaterThan(0);
+
+    const bounded = fakeRunner();
+    const withBound = await createAgentAccountSandbox({
+      runner: bounded.runner,
+      worktree,
+      transferTimeoutMs: 250,
+    });
+    await withBound.downloadFiles(['notes/tick.log']);
+    expect(bounded.calls[0]?.options?.timeoutMs).toBe(250);
+  });
+
+  it('reads a file whose name holds spaces', async () => {
+    // A space at the beginning or at the end of a name is a part of the
+    // name in POSIX: trimming the path would read one file and write
+    // another.
+    const name = ' spaced .txt';
+    await writeFile(path.join(worktree, name), 'exact\n');
+    const sandbox = await createAgentAccountSandbox({ runner: shellRunner(), worktree });
+    const downloads = await sandbox.downloadFiles([name]);
+    expect(downloads[0]?.error).toBeNull();
+    expect(Buffer.from(downloads[0]?.content ?? []).toString()).toBe('exact\n');
+    // The name without its spaces is another name, and there is nothing at
+    // it.
+    const other = await sandbox.downloadFiles(['spaced.txt']);
+    expect(other[0]?.error).toBe('file_not_found');
+  });
+
+  it('refuses a path that cannot be resolved, and keeps the rest of the batch', async () => {
+    await writeFile(path.join(worktree, 'notes.txt'), 'text\n');
+    const sandbox = await createAgentAccountSandbox({ runner: shellRunner(), worktree });
+    // A component that is not a directory, a null byte and a path that is
+    // empty: three paths that are not valid, and three answers of their
+    // own — the other paths of the batch are not lost by them.
+    const downloads = await sandbox.downloadFiles([
+      'notes.txt/child',
+      'notes\0.txt',
+      '',
+      'notes.txt',
+    ]);
+    expect(downloads[0]?.error).toBe('invalid_path');
+    expect(downloads[1]?.error).toBe('invalid_path');
+    expect(downloads[2]?.error).toBe('invalid_path');
+    expect(downloads[3]?.error).toBeNull();
+    expect(Buffer.from(downloads[3]?.content ?? []).toString()).toBe('text\n');
+  });
+
   it('reports a missing file with a real shell', async () => {
     // The pipeline of the base64 answers with the exit code of its last
     // command: a file that is not there looked like an empty file that was
