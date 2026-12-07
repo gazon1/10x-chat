@@ -1,8 +1,8 @@
 import chalk from 'chalk';
 import { Command } from 'commander';
 import { getBackend, listBackends, providerOfBackend } from '../backend/index.js';
+import { createProductionCodingAgent } from '../coding-agent/production.js';
 import { loadConfig } from '../config.js';
-import { OrcaClient } from '../orca/client.js';
 import {
   createWorkflowContext,
   renderWorkflowReport,
@@ -83,7 +83,6 @@ export function resumeBackendOf(
  */
 export function startOptionsOf(options: {
   issue: number;
-  agent?: string;
   backend: string;
   model?: string;
   maxIterations?: number;
@@ -100,7 +99,6 @@ export function startOptionsOf(options: {
 } {
   return {
     issue: options.issue,
-    ...(options.agent ? { agent: options.agent } : {}),
     backendName: options.backend,
     ...(options.model ? { model: options.model } : {}),
     ...(options.maxIterations !== undefined ? { maxIterations: options.maxIterations } : {}),
@@ -130,14 +128,13 @@ function printState(record: { id: string; state: string; blocked?: string }): vo
 
 export function createWorkflowCommand(): Command {
   const cmd = new Command('workflow').description(
-    'Run the development workflow of a GitHub Issue — Orca works in an isolated worktree, the review pipeline judges the change',
+    'Run the development workflow of a GitHub Issue — the coding agent works in an isolated worktree, the review pipeline judges the change',
   );
 
   cmd
     .command('start')
     .description('Start the workflow of an Issue of the repository of the checkout')
     .requiredOption('--issue <number>', 'The Issue to implement')
-    .option('--agent <id>', 'The Orca agent that implements the change (default: codex)')
     .option('--backend <name>', 'The backend that reviews the change (default: chatgpt-use)')
     .option('--model <name>', 'The model the reviewers use')
     .option('--max-iterations <n>', 'The maximum number of iterations (default: 3)')
@@ -184,7 +181,6 @@ export function createWorkflowCommand(): Command {
         const chatgptProject = backendProvider === 'chatgpt' ? config.chatgptProject : undefined;
         const translated = startOptionsOf({
           issue,
-          ...(options.agent ? { agent: options.agent as string } : {}),
           backend: (options.backend as string | undefined) ?? 'chatgpt-use',
           ...(options.model ? { model: options.model as string } : {}),
           ...(maxIterations !== undefined ? { maxIterations } : {}),
@@ -192,7 +188,7 @@ export function createWorkflowCommand(): Command {
           ...(wait !== undefined ? { wait } : {}),
         });
         const ctx = createWorkflowContext({
-          orca: new OrcaClient(),
+          agent: await createProductionCodingAgent(),
           backend,
           cwd: process.cwd(),
           backendLabel: label,
@@ -289,7 +285,7 @@ export function createWorkflowCommand(): Command {
           return value;
         })();
         const ctx = createWorkflowContext({
-          orca: new OrcaClient(),
+          agent: await createProductionCodingAgent(),
           backend,
           cwd: process.cwd(),
           backendLabel: label,
@@ -317,7 +313,6 @@ export function createWorkflowCommand(): Command {
     .action(async (id: string) => {
       try {
         const ctx = createWorkflowContext({
-          orca: new OrcaClient(),
           cwd: process.cwd(),
         });
         const record = await stopWorkflow(id, ctx);

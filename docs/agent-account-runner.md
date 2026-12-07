@@ -83,7 +83,7 @@ some of them carry the credentials of the developer:
 | `git`, `gh` | `src/pipeline/context.ts`, `src/pipeline/requirements.ts`, `src/workflow/git.ts`, `src/pipeline/review.ts` | the context of a review, the Issue of a run and the worktrees are the work of the developer; `gh` carries its credentials |
 | `chrome-use` and the connection to Chrome | `src/core/doctor.ts` | the browser is the one of the developer |
 | the status of the login | `src/cli/login.ts` | the status is asked in the home of the developer |
-| the orchestration of the worktrees | `src/orca/client.ts` | the worktrees are the workspace of the developer |
+| the orchestration of the worktrees | `src/workflow/worktree.ts` | the worktrees are the workspace of the developer |
 
 The doctor and the login are **split**: the part that touches the state of
 the account runs under the account, and the part that belongs to the machine

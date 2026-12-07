@@ -3159,3 +3159,70 @@ machine** — the launcher that is installed here has no session API and no
 The scenarios that prove the boundary run in the CI job that installs the
 pinned launcher, on the fixture project that the job itself provisions, and
 that job fails when the machine cannot provide the policy of a project.
+
+## 56. Issues #88, #89 and #157 — Git owns the worktrees, DeepAgents is the runtime, the operations are replay-safe
+
+Three Issues were implemented together, because they are one change of the
+workflow: the runtime of the worktrees (Orca) is gone, the coding agent has a
+runtime of its own (DeepAgents) and every external operation of a workflow is
+recorded before it happens.
+
+- **#88 — Orca is gone, Git owns the worktrees.** `src/orca/client.ts` and its
+  test are deleted, and nothing of `src/` mentions Orca any more. The
+  worktrees are now made by `git worktree` itself, through the seam
+  `WorkflowWorktrees` (`src/workflow/worktree.ts`: `list`, `create`, `remove`)
+  and its implementation `nodeWorkflowWorktrees`. The workspace of the
+  worktrees is `/var/tmp/10x-chat/worktrees` on Linux and the temporary
+  directory of the machine elsewhere, and `TEN_X_CHAT_WORKSPACE` overrides it.
+  The directory is made private (`0700`) before every use and a link in that
+  place is refused. The **identity of a worktree is proved, not assumed**
+  anymore: the common directory of its git against the repository of the
+  record, the branch of the workflow, the host of the remote, the path must
+  not be the checkout of the user, the checkout must be clean and the head
+  must be the commit of the base the worktree was created from. One worktree
+  per workflow: the directory carries the id of the workflow as its owner mark
+  (`worktreePathOf`, `ownerOfPath`), and a worktree of another workflow is
+  never adopted.
+- **#89 — DeepAgents is the production runtime.** `src/coding-agent/deepagents.ts`
+  runs the official `deepagents` graph over the SQLite checkpointer of
+  LangGraph — one file per thread under `~/.10x-chat/agents/` — and the thread
+  of a workflow is the id of the workflow (`binding.workflowId`), so a resume
+  opens the same thread. The sandbox is the official `BaseSandbox` over the
+  account of the agent. `src/coding-agent/production.ts` is the composition
+  root: the model is resolved from `TEN_X_CHAT_AGENT_MODEL`,
+  `TEN_X_CHAT_AGENT_BASE_URL` and the secret `agent.apiKey` (or
+  `TEN_X_CHAT_AGENT_API_KEY`), and the model itself is built **lazily** — only
+  when a turn is asked for, so `workflow status` and `workflow stop` keep
+  working on a machine without a model. The runtime is an **optional peer**
+  dependency: a production installation does not pull the LangChain runtime
+  into the CLI of the chat. The seams `createGraph` and `createSaver` keep the
+  tests free of a native SQLite (bun cannot load `better-sqlite3`).
+- **#157 — the external operations are replay-safe.** Every side effect of a
+  workflow — an `agent-turn`, a `review` — has an identity
+  (`${id}:${kind}:${iteration}:${sequence}`) and a state (`intent` → `started` →
+  `completed`, or `unknown`), and the intent is written down **before** the
+  side effect starts. An operation that is known to be finished is reused, one
+  that never reached its side effect (`not_submitted`) may be asked again with
+  the same identity, and one that may have reached it (`unknown`) is **never
+  asked again** — a blind retry would do the work twice. A retry is a **new**
+  operation with the next sequence. The invocation id (`${id}-i<n>`,
+  `${id}-i<n>-<seq>`) is the key the runtime knows a turn by. The movement of
+  the head of the worktree is the proof that a turn may have run: a turn whose
+  worktree moved is not submitted again on its own.
+
+**The check run** (2026-12-07, Node v22, bun):
+
+| # | Command | Result | Notes |
+|---|---------|--------|-------|
+| 1 | `bun run typecheck` | **PASS** | `tsc --noEmit` |
+| 2 | `bunx biome check . --diagnostic-level=error` | **PASS** | no error; the warnings of the repository are the ones of the earlier rounds |
+| 3 | `bun run test` | **PASS** (1 pre-existing failure) | 1573 passed, 1 failed — `tests/agent-account-maintenance.test.ts` asks the CLIs under the account of the agent without a directory and times out under the load of the parallel run; it passes in isolation and on the base commit |
+| 4 | `bun run build` | **PASS** | `tsc -p tsconfig.build.json` |
+
+**Not covered:** no **live** round trip of the DeepAgents runtime was made — the
+model is never asked on this machine, so the runtime is exercised through the
+seams of the tests only; the SQLite checkpointer is not loaded under bun (bun
+cannot load `better-sqlite3`), the tests use the seam `createSaver` and the
+production path is meant for node; the workflow was not run against a real
+Issue of a real repository, and the review of a real pull request was not
+performed by this change.

@@ -48,8 +48,6 @@ export interface WorkflowIssue {
 
 /** The worktree of a workflow. */
 export interface WorkflowWorktree {
-  /** The id of the worktree in Orca. */
-  id: string;
   /** The path of the checkout — the only place the agent may work. */
   path: string;
   /** The branch of the worktree. */
@@ -58,18 +56,6 @@ export interface WorkflowWorktree {
   baseRef: string;
   /** The commit the worktree started at. */
   baseSha: string;
-}
-
-/** The identifiers of the Orca objects a workflow owns. */
-export interface WorkflowOrca {
-  /** The id of the repository in Orca. */
-  repoId: string;
-  /** The id of the Run — the home of the mailbox of the workflow. */
-  runId?: string;
-  /** The id of the Task the worker settles. */
-  taskId?: string;
-  /** The id of the Dispatch — the handle of the worker. */
-  dispatchId?: string;
 }
 
 /** A finding of the review of an iteration. */
@@ -129,15 +115,58 @@ export interface WorkflowIteration {
   /** The commit the iteration ended at. */
   headSha?: string;
   /**
-   * The Dispatch of the worker of the iteration.
+   * The invocation of the agent of the iteration.
    *
-   * It is the identity of the agent: an iteration that was started twice is
-   * one iteration with one Dispatch, and the worker of the previous
-   * iterations is not a candidate for the adoption of the next one.
+   * It is the identity of the turn: an iteration that was started twice is
+   * one iteration with one invocation, and the invocation of the previous
+   * iterations is not the invocation of the next one. The identity belongs
+   * to the application — the runtime names the turn, the workflow names the
+   * operation of it.
    */
-  dispatchId?: string;
+  invocationId?: string;
   /** The review of the iteration. */
   review?: WorkflowReview;
+}
+
+/**
+ * The state of an external operation of the workflow.
+ *
+ * - `intent` — the operation was named and its side effect did not start;
+ * - `started` — the side effect may be running;
+ * - `completed` — the side effect is over and its result is known;
+ * - `unknown` — the side effect may have happened and nobody can say.
+ */
+export type WorkflowOperationState = 'intent' | 'started' | 'completed' | 'unknown';
+
+/** One external operation of the workflow. */
+export interface WorkflowOperation {
+  /**
+   * The identity of the operation.
+   *
+   * It is derived from the workflow, the thread, the iteration, the kind of
+   * the operation and the sequence of the invocation — so the same operation
+   * has the same identity after a restart, and a different operation never
+   * has it.
+   */
+  id: string;
+  /** What the operation does. */
+  kind: 'agent-turn' | 'review';
+  /** The iteration the operation belongs to. */
+  iteration: number;
+  /**
+   * The sequence of the invocation — the first attempt is 1.
+   *
+   * A retry is a new operation with the next sequence: the identity of the
+   * operation of the first attempt stays on the disk, and the retry never
+   * borrows the identity of a side effect that may have happened.
+   */
+  sequence: number;
+  /** The state of the operation. */
+  state: WorkflowOperationState;
+  /** Whether the operation reached its side effect. */
+  submission?: 'not_submitted' | 'submitted' | 'unknown';
+  /** Why the operation ended, when it did not end well. */
+  detail?: string;
 }
 
 /** The record of a workflow — the file on the disk. */
@@ -154,8 +183,22 @@ export interface WorkflowRecord {
   issue: WorkflowIssue;
   /** The worktree of the workflow. */
   worktree?: WorkflowWorktree;
-  /** The identifiers of the Orca objects. */
-  orca?: WorkflowOrca;
+  /**
+   * The thread of the coding agent — the identity of the run of the agent.
+   *
+   * It belongs to the application: the runtime keeps the thread, the record
+   * of the workflow names it, and a resume opens the same one.
+   */
+  threadId?: string;
+  /**
+   * The external operations of the workflow — their identity and their state.
+   *
+   * The ledger is what makes a resume safe: an operation that is known to be
+   * finished is reused, an operation that never reached its side effect may
+   * be asked again with the same identity, and an operation that may have
+   * reached it is never asked again — it needs a human.
+   */
+  operations?: WorkflowOperation[];
   /** The agent that implements the change. */
   agent: string;
   /** The ref the worktree is created from — the default branch of origin. */

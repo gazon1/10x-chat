@@ -6,13 +6,16 @@ application-owned and runtime-free; the sandbox is the DeepAgents adapter over
 the account of the agent.
 
 The issues are [#87](https://github.com/gazon1/10x-chat/issues/87) (the port and
-the fake) and [#161](https://github.com/gazon1/10x-chat/issues/161) (the sandbox).
+the fake), [#161](https://github.com/gazon1/10x-chat/issues/161) (the sandbox) and
+[#89](https://github.com/gazon1/10x-chat/issues/89) (the production runtime).
 The parent is [#85](https://github.com/gazon1/10x-chat/issues/85).
 
 | Module | What it holds |
 | ------ | ------------- |
 | `src/coding-agent/contract.ts` | the port: the words of the workflow, and nothing else |
 | `src/coding-agent/fake.ts` | the deterministic fake of the port |
+| `src/coding-agent/deepagents.ts` | the production runtime of the agent: the official `deepagents` graph over the checkpointer of the threads |
+| `src/coding-agent/production.ts` | the composition root of the agent: the model, the runner of the account and the place of the checkpoints |
 | `src/coding-agent/sandbox.ts` | the DeepAgents sandbox over the account of the agent — the factory, the class and the paths of the model |
 | `src/coding-agent/sandbox-commands.ts` | the shell of the sandbox: the commands of the transfers and the markers of their answers — no state |
 | `src/coding-agent/sandbox-results.ts` | the reading of the answers of the runner: what a result means and what it may claim |
@@ -418,15 +421,56 @@ says that the runtime is missing and how to install it. The doctor tells a
 package whose manifest holds **no version** apart: the hint of the second and
 the third one is not "install it".
 
-The wiring of the runtime into the commands is the work of
-[#89](https://github.com/gazon1/10x-chat/issues/89); this change delivers the
-port, the fake and the sandbox, and the sandbox refuses a runtime that is not
-installed with a message that says so. **Until #89 is done, the workflow of a
-coding agent is not production-ready** — the port, the fake and the sandbox
-are, and the delivery of the runtime is not.
-
 The version that was tested is `deepagents@1.17.1`; the range is
 `>=1.17.0 <1.18.0` (`CODING_AGENT_RUNTIME` in `src/core/doctor.ts`).
+
+### The production runtime
+
+`src/coding-agent/deepagents.ts` is the adapter of the port over the official
+package: the `deepagents` graph drives the loop of the agent, the sandbox of
+[the section above](#the-sandbox) carries every filesystem and shell operation,
+and the official checkpointer of LangGraph
+(`@langchain/langgraph-checkpoint-sqlite`) keeps the thread of the workflow
+between the turns — one database per thread under `~/.10x-chat/agents/`.
+
+The runtime knows nothing of the workflow: it is given a worktree and a thread,
+and it answers with the events of a turn. The **thread of a workflow is the
+workflow** — its id is the id of the workflow — and a thread that is bound to
+another worktree is refused: the agent may not move its own project root.
+
+A turn does not throw: it ends, and the end is the outcome of the turn
+(`completed`, `failed` or `cancelled`). A graph that failed did not throw at the
+model — the failure is the outcome, and the work may have reached the model, so
+the submission is `unknown`.
+
+### The composition root
+
+`src/coding-agent/production.ts` names the model, the boundary of the commands
+and the place of the checkpoints — the objects it builds live here and in the
+runtime, and never in the record of a workflow, which is a file that can be
+read, written and compared.
+
+The model is a **tool-calling** chat model of LangChain: the official provider
+package of Anthropic (`@langchain/anthropic`), which speaks to an
+Anthropic-compatible endpoint. `chatgpt-use` is not a chat model — it answers a
+chat, it does not call tools — and it stays the reviewer of the change.
+
+| What | Where it comes from |
+|---|---|
+| the model | `TEN_X_CHAT_AGENT_MODEL` (or the caller) |
+| the key of the model | `TEN_X_CHAT_AGENT_API_KEY`, or the secret `agent.apiKey` of the secrets store |
+| the endpoint | `TEN_X_CHAT_AGENT_BASE_URL`, or the default of the provider |
+| the commands of the model | the runner of the account of the agent — every one of them runs behind the policy of the project |
+| the checkpoints | `~/.10x-chat/agents/` |
+
+The environment wins over the secrets store: a run of the workflow is a run of
+a shell, and the shell is where the key of the model usually is. The secrets
+store is the fallback — a key that outlives the shell is a key of the store.
+
+The model is resolved **when the agent is asked for a turn** and not before: a
+command that asks the agent for nothing — a stop, a status — must not need a
+model, and a workflow whose checkout is not a repository must say so before it
+complains about the model.
 
 ## What must not be copied from the spike
 

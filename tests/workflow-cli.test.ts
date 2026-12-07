@@ -15,9 +15,11 @@ const exec = promisify(execFile);
 /**
  * The tests of the command of the workflow.
  *
- * The command drives the real CLI: the Orca, the git and the review are not
- * reached here — the workflow of an Issue needs all of them, and the loop
- * itself is covered by the unit tests of the workflow.
+ * The command drives the real CLI: the agent and the review are not reached
+ * here — the workflow of an Issue needs all of them, and the loop itself is
+ * covered by the unit tests of the workflow. The git and the `gh` CLI of the
+ * test are real ones: the worktree of a workflow belongs to the git of the
+ * checkout, and that is proved here.
  */
 
 /** A record of a workflow — the state of a run that has ended. */
@@ -36,13 +38,12 @@ function aRecord(id: string): WorkflowRecord {
       observedAt: '2026-01-01T00:00:00.000Z',
     },
     worktree: {
-      id: 'wt-1',
       path: '/wt/issue-59',
       branch: '10x-chat/issue-59',
       baseRef: 'main',
       baseSha: 'base-sha',
     },
-    agent: 'codex',
+    agent: 'deepagents',
     backend: 'chatgpt-use',
     maxIterations: 3,
     iterations: [],
@@ -310,7 +311,6 @@ describe('the command of the workflow (CLI)', () => {
     expect(
       startOptionsOf({
         issue: 59,
-        agent: 'claude',
         backend: 'chatgpt-use',
         model: 'gpt-5',
         maxIterations: 5,
@@ -319,7 +319,6 @@ describe('the command of the workflow (CLI)', () => {
       }),
     ).toEqual({
       issue: 59,
-      agent: 'claude',
       backendName: 'chatgpt-use',
       model: 'gpt-5',
       maxIterations: 5,
@@ -378,13 +377,12 @@ describe('the command of the workflow (CLI)', () => {
     const home = await mkdtemp(path.join(os.tmpdir(), '10x-chat-workflow-cli-'));
     const bin = path.join(home, 'bin');
     const checkout = path.join(home, 'checkout');
-    const worktree = path.join(home, 'worktree');
+    const workspace = path.join(home, 'workspace');
     await mkdir(bin, { recursive: true });
     await mkdir(checkout, { recursive: true });
 
-    // A checkout of the repository with the worktree of the branch of the
-    // Issue: the workflow checks the identity of the worktree that Orca
-    // reports, and a worktree of another repository is refused.
+    // A checkout of the repository: the worktree of the Issue is a worktree
+    // of its git, and there is no other registry of the worktrees.
     await exec('git', ['init', '-b', 'main', checkout]);
     await exec('git', ['-C', checkout, 'commit', '--allow-empty', '-m', 'the first commit'], {
       env: {
@@ -403,42 +401,21 @@ describe('the command of the workflow (CLI)', () => {
       'origin',
       'https://github.com/gazon1/10x-chat.git',
     ]);
-    await exec('git', [
-      '-C',
-      checkout,
-      'worktree',
-      'add',
-      '-b',
-      '10x-chat/issue-59',
-      worktree,
-      'main',
-    ]);
 
-    // The Orca of the test — it answers like the CLI of Orca does.
+    // The `gh` CLI of the test — it answers with the Issue of the workflow.
     await writeFile(
-      path.join(bin, 'orca'),
+      path.join(bin, 'gh'),
       `#!/bin/sh
 case "$1 $2" in
-"status "*) printf '%s\\n' '{"ok":true,"result":{"runtime":{"state":"ready","reachable":true,"capabilities":["orchestration.contract.v1","worktree.create-agent-options.v1"]},"graph":{"state":"ready"}}}' ;;
-"repo list") printf '%s\\n' '{"ok":true,"result":{"repos":[{"id":"repo-1","path":"${checkout}","gitRemoteIdentity":{"canonicalKey":"github.com/gazon1/10x-chat"}}]}}' ;;
-"worktree list") if [ -f "${home}/worktree-created" ]; then printf '%s\\n' '{"ok":true,"result":{"worktrees":[{"id":"wt-1","path":"${worktree}","branch":"10x-chat/issue-59"}]}}'; else printf '%s\\n' '{"ok":true,"result":{"worktrees":[]}}'; fi ;;
-"worktree create") : > "${home}/worktree-created"; printf '%s\\n' '{"ok":true,"result":{"worktree":{"id":"wt-1","path":"${worktree}","branch":"10x-chat/issue-59"}}}' ;;
-"orchestration run-create") printf '%s\\n' '{"ok":true,"result":{"runId":"run-1"}}' ;;
-"orchestration worker-start") printf '%s\\n' '{"ok":true,"result":{"dispatchId":"dispatch-1","taskId":"task-1","state":"working"}}' ;;
-"orchestration worker-list") printf '%s\\n' '{"ok":true,"result":{"workers":[]}}' ;;
-"orchestration worker-show") printf '%s\\n' '{"ok":true,"result":{"dispatchId":"dispatch-1","state":"working"}}' ;;
-"orchestration check") printf '%s\\n' '{"ok":true,"result":{"messages":[]}}' ;;
-*) printf '%s\\n' '{"ok":true,"result":{}}' ;;
+"auth status") exit 0;;
+"issue view") cat "${path.join(home, 'issue.json')}";;
 esac
 `,
       'utf-8',
     );
-    await chmod(path.join(bin, 'orca'), 0o755);
-
-    // The `gh` CLI of the test — it answers with the Issue of the workflow.
-    const issueFile = path.join(home, 'issue.json');
+    await chmod(path.join(bin, 'gh'), 0o755);
     await writeFile(
-      issueFile,
+      path.join(home, 'issue.json'),
       JSON.stringify({
         number: 59,
         url: 'https://github.com/gazon1/10x-chat/issues/59',
@@ -447,36 +424,37 @@ esac
       }),
       'utf-8',
     );
-    await writeFile(
-      path.join(bin, 'gh'),
-      `#!/bin/sh
-case "$1 $2" in
-"auth status") exit 0;;
-"issue view") cat "${issueFile}";;
-esac
-`,
-      'utf-8',
-    );
-    await chmod(path.join(bin, 'gh'), 0o755);
 
     const res = await runCli(
       ['workflow', 'start', '--issue', '59', '--base', 'main', '--wait', '200'],
-      { TEN_X_CHAT_HOME: home, PATH: `${bin}:${process.env.PATH ?? ''}` },
+      {
+        TEN_X_CHAT_HOME: home,
+        TEN_X_CHAT_WORKSPACE: workspace,
+        PATH: `${bin}:${process.env.PATH ?? ''}`,
+      },
       undefined,
       { cwd: checkout },
     );
 
-    expect(res.code).toBe(0);
-    // The workflow read the Issue, created the worktree and started the agent.
-    expect(res.stdout).toContain(': implementation-running');
+    // The workflow read the Issue and created the worktree of the Issue, and
+    // then it could not start the agent: this machine has no model of the
+    // agent, and the workflow says so instead of claiming that it worked.
+    expect(res.code).toBe(1);
+    expect(res.output).toContain('The model of the coding agent is not named');
+
     const original = process.env.TEN_X_CHAT_HOME;
     process.env.TEN_X_CHAT_HOME = home;
     try {
       const [id] = await listWorkflows();
       const stored = await loadWorkflow(id);
+      expect(stored.state).toBe('blocked');
       expect(stored.worktree?.branch).toBe('10x-chat/issue-59');
-      expect(stored.worktree?.path).toBe(worktree);
-      expect(stored.orca?.dispatchId).toBe('dispatch-1');
+      // The worktree lives under the root of the worktrees and it is named
+      // after the workflow that owns it.
+      expect(stored.worktree?.path).toBe(path.join(workspace, id));
+      // The git of the checkout owns it: it is a worktree of the repository.
+      const { stdout } = await exec('git', ['-C', checkout, 'worktree', 'list', '--porcelain']);
+      expect(stdout).toContain(stored.worktree?.path);
     } finally {
       if (original === undefined) delete process.env.TEN_X_CHAT_HOME;
       else process.env.TEN_X_CHAT_HOME = original;
@@ -487,13 +465,13 @@ esac
     const home = await mkdtemp(path.join(os.tmpdir(), '10x-chat-workflow-cli-'));
     const bin = path.join(home, 'bin');
     const checkout = path.join(home, 'checkout');
-    const worktree = path.join(home, 'worktree');
-    const marker = path.join(home, 'worker-started');
+    const workspace = path.join(home, 'workspace');
     await mkdir(bin, { recursive: true });
     await mkdir(checkout, { recursive: true });
 
     // The checkout of the repository and the worktree of the branch of the
-    // Issue: the workflow of an interrupted run continues in it.
+    // Issue: the workflow of an interrupted run continues in it, and the git
+    // of the checkout has to say that it is its own.
     await exec('git', ['init', '-b', 'main', checkout]);
     await exec('git', ['-C', checkout, 'commit', '--allow-empty', '-m', 'the first commit'], {
       env: {
@@ -512,6 +490,8 @@ esac
       'origin',
       'https://github.com/gazon1/10x-chat.git',
     ]);
+    const id = 'issue-59-20260101000000-abcd1234';
+    const worktree = path.join(workspace, id);
     await exec('git', [
       '-C',
       checkout,
@@ -525,29 +505,20 @@ esac
     const { stdout } = await exec('git', ['-C', worktree, 'rev-parse', 'HEAD']);
     const sha = stdout.trim();
 
-    // The Orca of the test — the agent of the interrupted run is still there.
+    // The `gh` CLI of the test — it answers with the Issue of the workflow.
     await writeFile(
-      path.join(bin, 'orca'),
+      path.join(bin, 'gh'),
       `#!/bin/sh
 case "$1 $2" in
-"status "*) printf '%s\\n' '{"ok":true,"result":{"runtime":{"state":"ready","reachable":true,"capabilities":["orchestration.contract.v1","worktree.create-agent-options.v1"]},"graph":{"state":"ready"}}}' ;;
-"repo list") printf '%s\\n' '{"ok":true,"result":{"repos":[{"id":"repo-1","path":"${checkout}","gitRemoteIdentity":{"canonicalKey":"github.com/gazon1/10x-chat"}}]}}' ;;
-"worktree list") printf '%s\\n' '{"ok":true,"result":{"worktrees":[{"id":"wt-1","path":"${worktree}","branch":"10x-chat/issue-59"}]}}' ;;
-"orchestration worker-list") printf '%s\\n' '{"ok":true,"result":{"workers":[{"dispatchId":"dispatch-1","taskId":"task-1","state":"working"}]}}' ;;
-"orchestration worker-show") printf '%s\\n' '{"ok":true,"result":{"dispatchId":"dispatch-1","state":"working"}}' ;;
-"orchestration worker-start") printf '%s\\n' 'started' > "${marker}"; printf '%s\\n' '{"ok":true,"result":{"dispatchId":"dispatch-2","taskId":"task-2","state":"working"}}' ;;
-"orchestration check") printf '%s\\n' '{"ok":true,"result":{"messages":[]}}' ;;
-*) printf '%s\\n' '{"ok":true,"result":{}}' ;;
+"auth status") exit 0;;
+"issue view") cat "${path.join(home, 'issue.json')}";;
 esac
 `,
       'utf-8',
     );
-    await chmod(path.join(bin, 'orca'), 0o755);
-
-    // The `gh` CLI of the test — it answers with the Issue of the workflow.
-    const issueFile = path.join(home, 'issue.json');
+    await chmod(path.join(bin, 'gh'), 0o755);
     await writeFile(
-      issueFile,
+      path.join(home, 'issue.json'),
       JSON.stringify({
         number: 59,
         url: 'https://github.com/gazon1/10x-chat/issues/59',
@@ -556,21 +527,9 @@ esac
       }),
       'utf-8',
     );
-    await writeFile(
-      path.join(bin, 'gh'),
-      `#!/bin/sh
-case "$1 $2" in
-"auth status") exit 0;;
-"issue view") cat "${issueFile}";;
-esac
-`,
-      'utf-8',
-    );
-    await chmod(path.join(bin, 'gh'), 0o755);
 
     // The record of the interrupted run: the agent works and the workflow
     // waits for it.
-    const id = 'issue-59-20260101000000-abcd1234';
     const original = process.env.TEN_X_CHAT_HOME;
     process.env.TEN_X_CHAT_HOME = home;
     try {
@@ -584,31 +543,44 @@ esac
           hash: hashRequirements('The issue of the workflow', 'The body of the issue.'),
         },
         worktree: {
-          id: 'wt-1',
           path: worktree,
           branch: '10x-chat/issue-59',
           baseRef: 'main',
           baseSha: sha,
         },
-        orca: { repoId: 'repo-1', runId: 'run-1', dispatchId: 'dispatch-1' },
         iterations: [{ index: 1, startedAt: '2026-01-01T00:00:00.000Z', baseSha: sha }],
+        operations: [
+          {
+            id: `${id}:agent-turn:1:1`,
+            kind: 'agent-turn',
+            iteration: 1,
+            sequence: 1,
+            state: 'intent',
+          },
+        ],
       });
 
       const res = await runCli(
         ['workflow', 'resume', id, '--wait', '200'],
-        { TEN_X_CHAT_HOME: home, PATH: `${bin}:${process.env.PATH ?? ''}` },
+        {
+          TEN_X_CHAT_HOME: home,
+          TEN_X_CHAT_WORKSPACE: workspace,
+          PATH: `${bin}:${process.env.PATH ?? ''}`,
+        },
         undefined,
         { cwd: checkout },
       );
 
-      expect(res.code).toBe(0);
-      // The workflow waits for the agent that is still working.
-      expect(res.stdout).toContain(`${id}: implementation-running`);
-      // The agent of the interrupted run was adopted — no second one was started.
-      await expect(readFile(marker, 'utf-8')).rejects.toThrow();
+      // The workflow of the interrupted run proves that the worktree is its
+      // own and asks the agent for the turn again — and there is no model of
+      // the agent on this machine.
+      expect(res.code).toBe(1);
+      expect(res.output).toContain('The model of the coding agent is not named');
       const stored = await loadWorkflow(id);
-      expect(stored.state).toBe('implementation-running');
-      expect(stored.orca?.dispatchId).toBe('dispatch-1');
+      expect(stored.state).toBe('blocked');
+      // The turn was asked again with the same identity: it never reached the
+      // model, and nothing of it ran.
+      expect(stored.iterations[0]?.invocationId).toBe(`${id}-i1`);
     } finally {
       if (original === undefined) delete process.env.TEN_X_CHAT_HOME;
       else process.env.TEN_X_CHAT_HOME = original;

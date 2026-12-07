@@ -98,20 +98,6 @@ export function remoteHost(remoteUrl: string): string {
   return '';
 }
 
-/**
- * The host of the identity of a repository — the empty string when it has none.
- *
- * The identity of Orca is `host/owner/name`: the host is a part of it, and a
- * registration of another host is a registration of another repository.
- */
-export function canonicalHost(canonicalKey: string): string {
-  const trimmed = canonicalKey.trim().replace(/\.git$/, '');
-  const withoutScheme = trimmed.replace(/^[a-z+]+:\/\//i, '').replace(/^[^@/]+@/, '');
-  const parts = withoutScheme.split('/').filter((part) => part !== '');
-  // `host/owner/name` names the host — `owner/name` does not.
-  return parts.length >= 3 ? parts[0].toLowerCase() : '';
-}
-
 /** Whether a ref names a commit of the repository. */
 async function resolvesToCommit(cwd: string, ref: string): Promise<boolean> {
   const sha = await git(['rev-parse', '--verify', '--quiet', `${ref}^{commit}`], cwd).catch(
