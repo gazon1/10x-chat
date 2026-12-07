@@ -1372,6 +1372,159 @@ describe('the development workflow', () => {
     expect(git.dirtyByPath[record.worktree.path]).toEqual(['src/changed.ts']);
   });
 
+  it('stops the scope of an interrupted turn before it asks the agent again', async () => {
+    // The CLI of the workflow died while the agent was working: the scope of
+    // its run may be there, and a clean worktree does not prove that the
+    // agent is stopped. The scope is asked and stopped BEFORE a second agent
+    // starts in the worktree of the workflow.
+    const id = 'issue-59-known';
+    const record = aRecord(id, 'implementation-running');
+    record.worktree = {
+      path: worktreePathOf(id),
+      branch: '10x-chat/issue-59',
+      baseRef: 'main',
+      baseSha: 'base-sha',
+    };
+    record.iterations = [
+      {
+        index: 1,
+        startedAt: '2026-01-01T00:00:00.000Z',
+        baseSha: 'base-sha',
+        invocationId: `${id}-i1`,
+      },
+    ];
+    record.operations = [
+      {
+        id: `${id}:agent-turn:1:1`,
+        kind: 'agent-turn',
+        iteration: 1,
+        sequence: 1,
+        state: 'started',
+        scopes: ['scope-of-the-agent'],
+      },
+    ];
+    await saveWorkflow(record);
+
+    const git = new FakeGit();
+    const worktrees = new FakeWorktrees();
+    worktrees.worktrees.push({
+      path: record.worktree.path,
+      branch: record.worktree.branch,
+      head: 'base-sha',
+    });
+    const order: string[] = [];
+    const scopes: WorkflowScopes = {
+      state: async () => 'running',
+      stop: async (scopeId: string) => {
+        order.push(`stopped:${scopeId}`);
+        return 'stopped';
+      },
+    };
+    const { review } = fakeReview(git, [{ verdict: 'APPROVE', reason: 'the change is correct' }]);
+    const agent = agentOf({
+      turns: [{ events: [{ kind: 'text', text: 'the work is done' }] }],
+      onTurn: () => {
+        order.push('turn');
+        git.head = 'head-sha-1';
+      },
+    });
+    await agent.start(bindingOf(record), 'the task of the run');
+    const ctx = contextOf(agent, git, worktrees, { scopes, review });
+
+    const resumed = await resumeWorkflow(id, ctx);
+
+    // The scope of the interrupted turn was stopped before the new turn, and
+    // the new turn was asked: the workflow did not wait for a human.
+    expect(order[0]).toBe('stopped:scope-of-the-agent');
+    expect(order).toContain('turn');
+    expect(agent.prompts).toHaveLength(1);
+    expect(resumed.state).not.toBe('blocked');
+  });
+
+  it('does not start a second agent while the scope of the interrupted turn may be there', async () => {
+    // The scope of the interrupted turn cannot be asked: nobody can say that
+    // the agent is stopped, and a second agent must not start in a worktree
+    // that another agent may still work in.
+    const id = 'issue-59-known';
+    const record = aRecord(id, 'implementation-running');
+    record.worktree = {
+      path: worktreePathOf(id),
+      branch: '10x-chat/issue-59',
+      baseRef: 'main',
+      baseSha: 'base-sha',
+    };
+    record.iterations = [
+      {
+        index: 1,
+        startedAt: '2026-01-01T00:00:00.000Z',
+        baseSha: 'base-sha',
+        invocationId: `${id}-i1`,
+      },
+    ];
+    record.operations = [
+      {
+        id: `${id}:agent-turn:1:1`,
+        kind: 'agent-turn',
+        iteration: 1,
+        sequence: 1,
+        state: 'started',
+        scopes: ['scope-of-the-agent'],
+      },
+    ];
+    await saveWorkflow(record);
+
+    const git = new FakeGit();
+    const worktrees = new FakeWorktrees();
+    worktrees.worktrees.push({
+      path: record.worktree.path,
+      branch: record.worktree.branch,
+      head: 'base-sha',
+    });
+    const scopes: WorkflowScopes = {
+      state: async () => 'unknown',
+      stop: async () => 'unknown',
+    };
+    const agent = agentOf({
+      turns: [{ events: [{ kind: 'text', text: 'the work is done' }] }],
+    });
+    await agent.start(bindingOf(record), 'the task of the run');
+    const ctx = contextOf(agent, git, worktrees, { scopes });
+
+    const resumed = await resumeWorkflow(id, ctx);
+
+    expect(agent.prompts).toHaveLength(0);
+    expect(resumed.state).toBe('blocked');
+    expect(resumed.blocked).toMatch(/scope-of-the-agent/);
+  });
+
+  it('writes the scope of a run down before the turn of the agent ends', async () => {
+    // The scope is handed over while the turn runs — it is not waited for
+    // the next event of the graph: a command of the model may run for
+    // minutes, and the scope has to be on the disk before it does.
+    const git = new FakeGit();
+    const worktrees = new FakeWorktrees();
+    const { review } = fakeReview(git, [{ verdict: 'APPROVE', reason: 'the change is correct' }]);
+    const agent = agentOf({
+      turns: [
+        {
+          scope: 'scope-of-the-agent',
+          events: [{ kind: 'text', text: 'the work is done' }],
+        },
+      ],
+      onTurn: () => {
+        git.head = 'head-sha-1';
+      },
+    });
+    const ctx = contextOf(agent, git, worktrees, { review });
+
+    const record = await startWorkflow(
+      { issue: 59, cwd: '/repo', backend: createFakeBackend() },
+      ctx,
+    );
+
+    expect(record.operations?.[0]?.scopes).toEqual(['scope-of-the-agent']);
+  });
+
   it('writes the scopes of the runs of the agent down while the turn runs', async () => {
     const git = new FakeGit();
     const worktrees = new FakeWorktrees();

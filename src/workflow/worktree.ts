@@ -1,7 +1,8 @@
 import { execFile } from 'node:child_process';
-import { chmod, lstat, mkdir, stat } from 'node:fs/promises';
+import { stat } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
+import { ensurePrivateDirectory, privateDirectoryRefusal } from '../core/private-dir.js';
 
 /**
  * The worktrees of a workflow — the service of the Git of the checkout.
@@ -138,33 +139,16 @@ export function workspaceRoot(): string {
  */
 export async function ensureWorkspaceRoot(): Promise<string> {
   const root = workspaceRoot();
-  await mkdir(root, { recursive: true, mode: 0o700 });
-  const info = await lstat(root);
-  if (info.isSymbolicLink() || !info.isDirectory()) {
-    throw new Error(`the root of the worktrees is not a directory of yours: ${root}`);
-  }
-  if (process.platform !== 'win32' && typeof process.getuid === 'function') {
-    const refusal = workspaceOwnerRefusal(root, info.uid, process.getuid());
-    if (refusal) throw new Error(refusal);
-  }
-  // The mode of `mkdir` is the mode of a directory it CREATES: a root that is
-  // already there keeps the rights it had. A root that is readable by the
-  // others would let them read the worktrees — and the changes of the Issues
-  // of the developer are in them — so the rights are brought back, and a root
-  // that cannot be brought back is not used.
-  await chmod(root, 0o700);
-  const mode = (await lstat(root)).mode & 0o777;
-  if (mode !== 0o700) {
-    throw new Error(
-      `the root of the worktrees is not private: ${root} — it is ${mode.toString(8)}, and the worktrees of the workflows are not readable by the others`,
-    );
-  }
-  // The parent of the root is the way in: a parent that the others may write
-  // (and that is not sticky) would let them put another directory in the place
-  // of the root. A sticky parent — /tmp is one — only lets the owner of the
-  // name replace it.
+  await ensurePrivateDirectory(root, {
+    label: 'root of the worktrees',
+    hint: `name another one with ${WORKSPACE_ENV}`,
+  });
+  // The parent of the root is the way in: a parent that the others — or the
+  // group of the developer — may write (and that is not sticky) would let
+  // them put another directory in the place of the root. A sticky parent —
+  // /tmp is one — only lets the owner of the name replace it.
   const parent = await stat(path.dirname(root)).catch(() => undefined);
-  if (parent && (parent.mode & 0o002) !== 0 && (parent.mode & 0o1000) === 0) {
+  if (parent && (parent.mode & 0o022) !== 0 && (parent.mode & 0o1000) === 0) {
     throw new Error(
       `the parent of the root of the worktrees may be written by the others: ${path.dirname(root)} — name another one with ${WORKSPACE_ENV}`,
     );
@@ -184,8 +168,13 @@ export function workspaceOwnerRefusal(
   owner: number,
   uid: number,
 ): string | undefined {
-  if (owner === uid) return undefined;
-  return `the root of the worktrees belongs to another user: ${root} — name another one with ${WORKSPACE_ENV}`;
+  return privateDirectoryRefusal(
+    root,
+    owner,
+    uid,
+    'root of the worktrees',
+    `name another one with ${WORKSPACE_ENV}`,
+  );
 }
 
 /**

@@ -1,7 +1,8 @@
-import { mkdir, readFile, rename, writeFile } from 'node:fs/promises';
+import { readFile, rename, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import type { CreateDeepAgentParams } from 'deepagents';
 import type { AgentAccountRunner } from '../backend/agent-account-runner.js';
+import { ensurePrivateDirectory } from '../core/private-dir.js';
 import type {
   CodingAgent,
   CodingAgentBinding,
@@ -123,10 +124,11 @@ async function loadSaver(): Promise<{
   };
 }> {
   try {
-    // The module is named by a variable: the checkpointer is an optional
+    // The import is dynamic and inside a try: the checkpointer is an optional
     // peer of the package, and the CLI that does not use it must not need it.
-    const specifier = '@langchain/langgraph-checkpoint-sqlite';
-    return (await import(specifier)) as never;
+    // The name of the module is a literal — a name in a variable is a name
+    // that the audit of the dependencies cannot see.
+    return (await import('@langchain/langgraph-checkpoint-sqlite')) as never;
   } catch (error) {
     throw new Error(
       'The checkpointer of the coding agent is not installed — the threads of the workflows ' +
@@ -286,8 +288,14 @@ async function readBinding(
   let raw: string;
   try {
     raw = await readFile(bindingPath(threadId, dir), 'utf8');
-  } catch {
-    return undefined;
+  } catch (error) {
+    // Only a file that is not there means that the thread was never bound.
+    // Every other error — the rights, the disk, a broken mount — is a state
+    // that is unknown, and a binding that cannot be read is never replaced.
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return undefined;
+    throw new Error(
+      `The bindings of the thread '${threadId}' cannot be read — ${error instanceof Error ? error.message : String(error)}`,
+    );
   }
   let parsed: unknown;
   try {
@@ -338,7 +346,12 @@ export async function createDeepAgentsCodingAgent(
   options: DeepAgentsOptions,
 ): Promise<CodingAgent> {
   const { createDeepAgent } = await loadDeepAgents();
-  await mkdir(options.checkpointDir, { recursive: true, mode: 0o700 });
+  // The checkpoints of the threads and the bindings of them are the history of
+  // the work of the agent: the directory that holds them is private, and a
+  // directory that cannot be brought back to it is not used.
+  await ensurePrivateDirectory(options.checkpointDir, {
+    label: 'directory of the checkpoints',
+  });
   const createGraph =
     options.createGraph ??
     ((input: {
@@ -431,6 +444,30 @@ export async function createDeepAgentsCodingAgent(
           const scopes = new Set<string>();
           /** The scopes that were not reported to the workflow yet. */
           const unreported = new Set<string>();
+          /** The handoffs of the scopes that are not written down yet. */
+          const handoffs = new Set<Promise<void>>();
+          /**
+           * Hand a scope over to the workflow and wait for the proof that it
+           * is on the disk.
+           *
+           * The scope is known long before the graph gives its next event:
+           * a command of the model may run for minutes, and the workflow must
+           * be able to stop the tree of the agent even then.
+           */
+          const handOver = async (id: string): Promise<void> => {
+            const handover = turn.onScope?.(id);
+            if (!handover) return;
+            const settled = handover.then(
+              () => undefined,
+              () => undefined,
+            );
+            handoffs.add(settled);
+            try {
+              await settled;
+            } finally {
+              handoffs.delete(settled);
+            }
+          };
           /** The cleanup of a run that could not be confirmed. */
           let unconfirmed: string | undefined;
           let reached = false;
@@ -458,9 +495,15 @@ export async function createDeepAgentsCodingAgent(
               runner: options.runner,
               worktree: binding.worktree,
               signal: controller.signal,
-              onScope: (id: string): void => {
+              onScope: (id: string): Promise<void> => {
                 scopes.add(id);
                 unreported.add(id);
+                // The handoff is DURABLE: the workflow writes the scope down
+                // and the answer of it is the proof that the scope is on the
+                // disk. The runtime does not go on with a scope that nobody
+                // holds — a scope that is lost is a tree of processes that
+                // nobody could stop.
+                return handOver(id);
               },
               onUnconfirmed: (reason: string): void => {
                 unconfirmed ??= reason;
@@ -499,6 +542,9 @@ export async function createDeepAgentsCodingAgent(
               const fresh = messages.slice(seen);
               seen = messages.length;
               if (fresh.length > 0) reached = true;
+              // Every scope that is known is on the disk before the workflow
+              // hears about the turn again.
+              await Promise.all([...handoffs]);
               for (const event of eventsOf(fresh)) yield event;
               // The scopes of the runs of the agent are reported as they
               // appear: a stop that happens after the death of the CLI needs
@@ -544,6 +590,10 @@ export async function createDeepAgentsCodingAgent(
               scopes: [...scopes],
             };
           } finally {
+            // The scopes of the turn are on the disk before the turn ends:
+            // an outcome that is read without them is an outcome that lost
+            // the way back to the tree of the agent.
+            await Promise.all([...handoffs]);
             turn.signal?.removeEventListener('abort', onAbort);
             state.outcome = outcome;
             outcomes.set(turn.invocationId, outcome);

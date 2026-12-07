@@ -3306,3 +3306,68 @@ workflow was not run against a real Issue of a real repository; and the
 simplification of the API of the coding agent that the review proposes (the
 `open()`/`run()`/`cancel()` of one interface) was **not** done here: the port
 keeps the shape it had, and only the lifecycle of it was made honest.
+
+## 58. The second review of pull request #166 — the scope is durable, the recovery reconciles it, the CI is green
+
+The second review of the pull request #166 asked for six changes. All of them
+are closed here.
+
+- **F1 — the recovery could start a second agent.** A clean worktree does not
+  prove that the agent of an interrupted turn is stopped. The recovery now
+  **reconciles the scopes first**: the scopes of the runs of the interrupted
+  turn are asked, the running ones are stopped, and the state AFTER the stop is
+  the evidence (`confirmAgentStopped()` in `src/workflow/orchestrator.ts`). A
+  scope that is unknown — or a launcher that cannot be asked — blocks the
+  workflow, and the worktree is looked at only after that.
+- **F2 — the scope was published too late.** The runtime published the scope
+  of a run as an event, and the event was delivered with the next state of the
+  graph of LangGraph — which comes when a tool call is over. A command of the
+  model may run for minutes, and the scope was known by the runtime and
+  unknown by the workflow for all of it. The turn carries an **`onScope`
+  callback** now (`src/coding-agent/contract.ts`): the runtime calls it the
+  moment it knows the scope and waits for the answer, and the answer is the
+  proof that the scope is on the disk. The sandbox waits for that proof too
+  (`src/coding-agent/sandbox.ts`): a command of the agent does not start
+  while the scope of the run before it is not written down.
+- **F3 — the CI was red on Knip.** The checkpointer was imported through a
+  variable, and the audit of the dependencies cannot see a name in a variable:
+  the import is a literal now (`await import('@langchain/langgraph-checkpoint-sqlite')`),
+  the try/catch stays — it is an optional peer — and `bun run knip` passes.
+- **F4 — the parent of the root was checked for the others only.** The check
+  is `0o022` now: a parent that the **group** of the developer may write
+  would let another member of the group replace the root, and the exception of
+  the sticky directory stays.
+- **F5 — every error of the read of a binding was a missing binding.** Only
+  `ENOENT` means that the thread was never bound now: every other error stops
+  the resume, and a binding that cannot be read is never replaced by a new one.
+- **F6 — the directory of the checkpoints was not private.** The mode of
+  `mkdir` is the mode of a directory it creates, so a directory that was
+  already there kept its rights. The helper of the private directories of the
+  runtime (`src/core/private-dir.ts`) is used by both: the root of the
+  worktrees and the directory of the checkpoints are brought back to `0700`,
+  and a directory of another user, a link in its place or a directory that
+  cannot be brought back is refused.
+
+**The check run** (2026-12-07, Node v22, bun):
+
+| # | Command | Result | Notes |
+|---|---------|--------|-------|
+| 1 | `bun run typecheck` | **PASS** | `tsc --noEmit` |
+| 2 | `bunx biome check . --diagnostic-level=error` | **PASS** | no error; the warnings of the repository are the ones of the earlier rounds |
+| 3 | `bun run knip` | **PASS** | no unused dependency — the CI job of the lint is green again |
+| 4 | `bunx vitest run` | **PASS** | 76 files, **1597 tests** (9 new) |
+| 5 | `bun run build` | **PASS** | `tsc -p tsconfig.build.json` |
+
+**Not covered:** no **live** round trip of the DeepAgents runtime was made — the
+model is never asked on this machine, so the runtime is exercised through the
+seams of the tests only; the SQLite checkpointer is **not** loaded under bun
+(bun cannot load `better-sqlite3`), so the release of the real saver is
+exercised through a fake of `db.close()` and the production path is meant for
+node; the stop of a real scope was **not** exercised against a launcher of the
+agent account — the seam `WorkflowScopes` is faked in the tests of the
+workflow; the workflow was not run against a real Issue of a real repository;
+and the **integration test of the whole lifecycle** (a real node, the real
+SQLite saver, the real launcher: a turn, a scope, a stop after the death of
+the workflow, a recovery that does not start a second agent) is still **not**
+there — the three parts of it are covered by their own tests, and the joint
+one is the job of a machine with the launcher of the agent account.

@@ -465,6 +465,28 @@ in it. The runtime publishes the id of a scope as the event `scope`, and the
 workflow writes it down while the turn runs: a stop that happens after the
 death of the CLI has nothing else to reach the tree of the agent with.
 
+**The handoff of a scope is durable.** The event `scope` is not enough: the
+graph of LangGraph gives its next state only when a tool call is over, and a
+command of the model may run for minutes — the scope would be known by the
+runtime and unknown by the workflow for all of it. The turn therefore carries
+an `onScope` callback: the runtime calls it the moment it knows the scope and
+waits for the answer, and the answer is the **proof** that the scope is on the
+disk. The sandbox waits for that proof too: a command of the agent does not
+start while the scope of the run before it is not written down. A scope that
+nobody holds is a tree of processes that nobody could stop.
+
+**The directory of the checkpoints is private.** The checkpoints of the threads
+and the bindings of them are the history of the work of the agent: the
+directory that holds them is brought back to `0700` on every use, and a
+directory that belongs to another user, a link in its place or a directory that
+cannot be brought back to private rights is refused.
+
+**A binding that cannot be read is never replaced.** Only a file that is not
+there means that the thread was never bound. Every other error — the rights,
+the disk — is a state that is unknown, and it stops the resume: a thread whose
+binding cannot be read is never bound to another worktree behind the back of
+the caller.
+
 **A cleanup that is not confirmed is `unknown`.** The end of the stream of the
 graph is not the end of the work: a run whose cleanup could not be confirmed
 leaves the outcome `unknown`, and the turn that was cut off is not a turn that

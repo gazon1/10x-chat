@@ -93,8 +93,13 @@ export interface AgentAccountSandboxOptions {
    * starts, and it is reported here as soon as it is known — a stop that
    * happens after the death of the CLI needs the scope to stop the tree of
    * the agent, and a scope that was never written down cannot be stopped.
+   *
+   * The answer may be a promise: the caller writes the scope down, and the
+   * sandbox waits for that answer before the next run of the agent starts —
+   * a command that runs while its scope is not written down is a command
+   * that nobody could stop.
    */
-  readonly onScope?: (scopeId: string) => void;
+  readonly onScope?: (scopeId: string) => void | Promise<void>;
   /**
    * The cleanup of a run could not be confirmed.
    *
@@ -345,6 +350,18 @@ export async function createAgentAccountSandbox(
       // launcher publishes it before the program of the agent starts, and a
       // scope that is known is a scope that a stop can reach.
       let pending = '';
+      /** The handoffs of the scopes — they are waited for before the run ends. */
+      const handoffs = new Set<Promise<void>>();
+      const noteScope = (id: string): void => {
+        const handover = this.#options.onScope?.(id);
+        if (!handover) return;
+        const settled = Promise.resolve(handover).then(
+          () => undefined,
+          () => undefined,
+        );
+        handoffs.add(settled);
+        void settled.then(() => handoffs.delete(settled));
+      };
       const result = await this.#options.runner.run('/bin/sh', ['-c', command], {
         cwd: this.#root,
         timeoutMs,
@@ -356,11 +373,15 @@ export async function createAgentAccountSandbox(
           pending = lines.pop() ?? '';
           for (const line of lines) {
             const id = sessionIdIn(line);
-            if (id) this.#options.onScope?.(id);
+            if (id) noteScope(id);
           }
         },
       });
-      if (result.sessionId) this.#options.onScope?.(result.sessionId);
+      if (result.sessionId) noteScope(result.sessionId);
+      // The scope of the run is on the disk before the answer of the run is
+      // used: the next command of the agent must not start while the scope of
+      // this one is not written down.
+      await Promise.all([...handoffs]);
       if (result.orphaned === true || result.cleanupError !== undefined) {
         // The tree of the run may be there: the caller is told instead of
         // hearing that the work of the agent is over.

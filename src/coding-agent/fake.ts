@@ -36,6 +36,14 @@ export interface FakeTurn {
    */
   readonly headCommit?: string;
   /**
+   * The scope of the run of the agent.
+   *
+   * The fake hands it over the way the runtime does: the caller writes it
+   * down and the answer of it is awaited — a scope that is not written down
+   * cannot be stopped.
+   */
+  readonly scope?: string;
+  /**
    * The turn waits for a stop: it never ends by itself.
    *
    * It is the turn that a cancellation can catch — the one that is still
@@ -242,6 +250,11 @@ export function createFakeCodingAgent(options: FakeCodingAgentOptions = {}): Fak
       };
 
       const source = (async function* (): AsyncGenerator<CodingAgentEvent, CodingAgentOutcome> {
+        // The scope of the run is handed over before anything else: the
+        // caller writes it down, and the answer of it is awaited.
+        if (scripted?.scope !== undefined && turn.onScope !== undefined) {
+          await turn.onScope(scripted.scope);
+        }
         for (const event of scripted?.events ?? []) {
           if (state.stopped) break;
           yield event;

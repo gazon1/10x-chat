@@ -84,8 +84,10 @@ there keeps the rights it had, and a root that the others may read would let
 them read the changes of the Issues of the developer. The rights are therefore
 brought back to `0700` on every use, and a root that cannot be brought back is
 not used. A root that belongs to **another user** is refused, a symbolic link
-in its place is refused, and a parent that the others may write — and that is
-not sticky — is refused too: it is the way in.
+in its place is refused, and a parent that the **others or the group** of the
+developer may write — and that is not sticky — is refused too: it is the way
+in. The helper of both (`src/core/private-dir.ts`) is the same one that keeps
+the directory of the checkpoints of the agents private.
 
 The worktrees of the repository are read before a new one is created, and a
 worktree of the branch of the Issue that is already there is **adopted** — but
@@ -406,6 +408,12 @@ blocked may still have an agent in its worktree. The state of a workflow that is
 over does not move: a stop is not the cancellation of it, and the reason of the
 stop is written into the history of the run and into the reason of the block.
 
+**The recovery reconciles the scopes before it asks again.** The worktree of an
+interrupted turn is looked at only after the scopes of its runs are confirmed:
+a scope that is still there is stopped, and a scope that cannot be asked
+leaves the workflow blocked. A clean worktree is not a proof that the agent is
+stopped — it is only one half of the proof, and the other half is the scope.
+
 **The stop of a workflow that nobody works on reaches the tree of the agent.**
 The process that worked on a workflow may die, and the tree of the agent may be
 there still. The **scopes** of the runs of the agent are the units of that
@@ -524,7 +532,9 @@ step of the review is the gate that says that the Issue did not drift.
 | The agent is still working when the wait is over | The workflow keeps its state and gives the turn back. `resume` continues it. |
 | The command was interrupted | The record of the last completed step is on the disk. `resume` continues from there. |
 | The turn never reached the model | The turn is asked again with the same identity — the operation kept its `intent`. |
-| The turn may have reached the model and the worktree did not move | The turn is asked again — as a **new** operation with the next sequence. The identity of the operation that may have run stays on the disk. |
+| The turn may have reached the model and the worktree did not move | The turn is asked again — as a **new** operation with the next sequence. The identity of the operation that may have run stays on the disk. The **scopes of the interrupted turn are reconciled first**: a clean worktree does not prove that the agent is stopped. |
+| The scope of the interrupted turn is still there | The scope is stopped through the launcher, and the state **after** the stop is the evidence. The turn is asked again only after that. |
+| The scope of the interrupted turn cannot be asked | The workflow blocks — nobody can say that the agent is stopped, and a second agent must not start in a worktree that another agent may still work in. |
 | The turn may have reached the model and the worktree is dirty | The workflow blocks — the changes that were never committed are work as well, and a head that did not move does not prove that the turn changed nothing. The changes are **not** removed: they are committed (so that the review can judge them) or removed by a human, and the workflow is resumed. |
 | The turn may have reached the model and the worktree moved | The turn is **not** asked again: the workflow says that the turn may have changed the worktree. |
 | The command was interrupted while the review ran | The review of the interrupted run is read back when it judged the same change, and the review is a new operation with the next sequence. |

@@ -84,6 +84,18 @@ describe('the worktrees of the workflows', () => {
     expect((await stat(root)).mode & 0o777).toBe(0o700);
   });
 
+  it('refuses a root whose parent the group of the developer may write', async () => {
+    // The parent of the root is the way in: a parent that the group of the
+    // developer may write would let another member of the group put another
+    // directory in the place of the root.
+    const dir = await mkdtemp(path.join(os.tmpdir(), '10x-chat-workspace-'));
+    await chmod(dir, 0o775);
+    const root = path.join(dir, 'the-workspace');
+    process.env[WORKSPACE_ENV] = root;
+
+    await expect(ensureWorkspaceRoot()).rejects.toThrow(/may be written by the others/);
+  });
+
   it('refuses a root that belongs to another user', () => {
     // The root holds the worktrees of the workflows: a root of another user
     // would let that user read the changes of the Issues of the developer.

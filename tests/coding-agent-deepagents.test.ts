@@ -1,4 +1,4 @@
-import { mkdtemp } from 'node:fs/promises';
+import { chmod, mkdtemp, stat, symlink, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { describe, expect, it } from 'vitest';
@@ -201,6 +201,75 @@ describe('the DeepAgents runtime of the coding agent', () => {
     await agent.close();
   });
 
+  it('brings the directory of the checkpoints back to private rights', async () => {
+    // The mode of `mkdir` is the mode of a directory it CREATES: a directory
+    // that is already there keeps the rights it had, and the checkpoints of
+    // the threads hold the history of the work of the agent.
+    const worktree = await mkdtemp(path.join(os.tmpdir(), '10x-chat-agent-'));
+    const checkpointDir = await mkdtemp(path.join(os.tmpdir(), '10x-chat-checkpoints-'));
+    await chmod(checkpointDir, 0o755);
+
+    const agent = await createDeepAgentsCodingAgent({
+      model: {} as never,
+      runner: aRunner,
+      checkpointDir,
+      createSaver: () => ({}),
+      createGraph: () => aGraph(),
+    });
+
+    expect((await stat(checkpointDir)).mode & 0o777).toBe(0o700);
+    await agent.close();
+  });
+
+  it('refuses a directory of the checkpoints that is a link', async () => {
+    // The identity of a directory is the directory it really is: a link in
+    // the place of the directory of the checkpoints is a refusal.
+    const worktree = await mkdtemp(path.join(os.tmpdir(), '10x-chat-agent-'));
+    const dir = await mkdtemp(path.join(os.tmpdir(), '10x-chat-checkpoints-'));
+    const link = path.join(dir, 'the-checkpoints');
+    await symlink(dir, link);
+
+    await expect(
+      createDeepAgentsCodingAgent({
+        model: {} as never,
+        runner: aRunner,
+        checkpointDir: link,
+        createSaver: () => ({}),
+        createGraph: () => aGraph(),
+      }),
+    ).rejects.toThrow(/not a directory of yours/);
+  });
+
+  it('refuses a binding of a thread that cannot be read', async () => {
+    // A binding that is broken is not a binding that is missing: a thread
+    // whose binding cannot be read is refused, and it is never replaced by a
+    // new one — the thread would move to another worktree without a word.
+    const worktree = await mkdtemp(path.join(os.tmpdir(), '10x-chat-agent-'));
+    const checkpointDir = await mkdtemp(path.join(os.tmpdir(), '10x-chat-checkpoints-'));
+    const binding = aBinding(worktree);
+    const agent = await createDeepAgentsCodingAgent({
+      model: {} as never,
+      runner: aRunner,
+      checkpointDir,
+      createSaver: () => ({}),
+      createGraph: () => aGraph(),
+    });
+    await agent.start(binding, 'the task');
+    await agent.close();
+    await writeFile(path.join(checkpointDir, `${binding.workflowId}.binding.json`), '{ broken');
+
+    const again = await createDeepAgentsCodingAgent({
+      model: {} as never,
+      runner: aRunner,
+      checkpointDir,
+      createSaver: () => ({}),
+      createGraph: () => aGraph(),
+    });
+
+    await expect(again.resume(binding.workflowId, binding)).rejects.toThrow(/cannot be read/);
+    await again.close();
+  });
+
   it('closes the checkpointer through the database of the saver', async () => {
     // The official `SqliteSaver` keeps its connection in `db`: a saver that
     // is closed through another name leaves the file of the thread open.
@@ -287,6 +356,52 @@ describe('the DeepAgents runtime of the coding agent', () => {
     expect(step.done).toBe(true);
     expect(step.value?.kind).toBe('cancelled');
     expect(step.value?.submission).toBe('not_submitted');
+    await agent.close();
+  });
+
+  it('hands the scope of a run over before it tells the workflow anything', async () => {
+    // The scope of a run of the agent is known long before the graph gives
+    // its next event: a command of the model may run for minutes. The
+    // runtime waits for the proof that the scope is on the disk — the
+    // workflow never hears about the turn while a scope of it is not held.
+    const worktree = await mkdtemp(path.join(os.tmpdir(), '10x-chat-agent-'));
+    const checkpointDir = await mkdtemp(path.join(os.tmpdir(), '10x-chat-checkpoints-'));
+    const order: string[] = [];
+    const agent = await createDeepAgentsCodingAgent({
+      model: {} as never,
+      runner: aRunner,
+      checkpointDir,
+      createSaver: () => ({}),
+      createSandbox: async (input) => {
+        // The launcher published the scope of the run.
+        void input.onScope('scope-1');
+        return {};
+      },
+      createGraph: () => ({
+        async stream() {
+          return (async function* () {
+            yield { messages: [{ role: 'user', content: 'the task' }] };
+          })();
+        },
+      }),
+    });
+    const session = await agent.start(aBinding(worktree), 'the task');
+
+    const stream = session.run({
+      invocationId: 'inv-7',
+      prompt: 'the task',
+      onScope: async (scopeId: string) => {
+        order.push(`scope:${scopeId}`);
+        // The write of the scope is slow: the runtime has to wait for it.
+        await new Promise((resolve) => setTimeout(resolve, 20));
+        order.push('written');
+      },
+    });
+    const step = await stream.next();
+    order.push('event');
+
+    expect(order).toEqual(['scope:scope-1', 'written', 'event']);
+    expect(step.done).toBe(false);
     await agent.close();
   });
 

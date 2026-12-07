@@ -146,6 +146,29 @@ describe('the sandbox of the coding agent', () => {
     expect(answer.output).toContain('cut off');
   });
 
+  it('waits for the scope of the run to be written down', async () => {
+    // The scope of a run is the unit of its cleanup: a command of the agent
+    // that runs while its scope is not written down is a command that nobody
+    // could stop. The sandbox waits for the answer of the caller.
+    const worktree = await mkdtemp(path.join(os.tmpdir(), '10x-chat-sandbox-'));
+    const order: string[] = [];
+    const { runner } = fakeRunner([{ sessionId: 'scope-1' }]);
+    const sandbox = await createAgentAccountSandbox({
+      runner,
+      worktree,
+      onScope: async (scopeId: string) => {
+        order.push(`scope:${scopeId}`);
+        await new Promise((resolve) => setTimeout(resolve, 20));
+        order.push('written');
+      },
+    });
+
+    await sandbox.execute('the command of the model');
+
+    expect(order).toEqual(['scope:scope-1', 'written']);
+    await rm(worktree, { recursive: true, force: true });
+  });
+
   it('says that the diagnostics were cut off', async () => {
     // The diagnostics of the command are part of the answer: a command that
     // wrote more diagnostics than the capture holds has an answer that is

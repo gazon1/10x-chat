@@ -158,6 +158,19 @@ export interface CodingAgentTurn {
   readonly prompt: string;
   /** The abort of the turn — a cancelled turn takes its work down with it. */
   readonly signal?: AbortSignal;
+  /**
+   * A run of the agent reached a scope of the launcher.
+   *
+   * The runtime calls it the moment it knows the scope and waits for its
+   * answer: a scope that is not written down cannot be stopped, and a stop
+   * that happens after the death of the CLI reaches the tree of the agent
+   * through the scope.
+   *
+   * The answer is the PROOF that the scope is on the disk: a caller that
+   * cannot write it down refuses the turn, and the runtime does not go on
+   * with a scope that nobody holds.
+   */
+  readonly onScope?: (scopeId: string) => Promise<void>;
 }
 
 /**
