@@ -300,6 +300,13 @@ stop of a run reaches. They are two axes, and they are told apart everywhere.
 |-----------|-------------------------------|------|
 | `session` (the default) | the **scope of the session** of the launcher — the whole tree of the run | the launcher has the session API **and** the hard stop of a scope |
 | `group` | the **group of the processes** only — a descendant that left the group outlives it | the explicit opt-out of a developer |
+| `maintenance` (the fixed commands of the operator) | the scope when the launcher has the API, the **group of the processes** otherwise | not a lifecycle of its own — it is the path of the commands that compose no model |
+
+The lifecycle is an **explicit mode**: it is not chosen by the launcher, and it
+is not derived from what the launcher happens to offer. The session mode needs
+**both** verbs of the launcher, the group mode uses the scope of the session
+**not at all** — even when the launcher has it — and the maintenance path is
+the one that tolerates the limited cleanup, with a warning about it.
 
 - The default is **fail closed**: a launcher **without** the session API **refuses**
   the run of an agent-controlled program. The group of the processes is **not** a
@@ -339,11 +346,17 @@ stop of a run reaches. They are two axes, and they are told apart everywhere.
 The **group of the processes** and the **scope of the session** are two different
 units of the cleanup, and the runner says which one it is:
 
-- **Without a lifecycle the group is the unit**: a group that is gone is a
   cleanup that is done, and the escalation is dropped with it.
-- **With a lifecycle the scope is the unit**: a descendant that left the group
   is still in the scope, so the death of the group says **nothing** about the
   lifecycle. The escalation is **not** dropped when the group disappears, the
+  stop of the scope is asked for even when the group is already gone, and the
+  report of the run is written only **after** the cleanup of the invocation is
+  over — the escalation is a **promise**, not only a timer.
+- **In the `group` mode the group is the unit**: a group that is gone is a
+  cleanup that is done, and the escalation is dropped with it.
+- **In the `session` mode the scope is the unit**: a descendant that left the
+  group is still in the scope, so the death of the group says **nothing** about
+  the lifecycle. The escalation is **not** dropped when the group disappears, the
   stop of the scope is asked for even when the group is already gone, and the
   report of the run is written only **after** the cleanup of the invocation is
   over — the escalation is a **promise**, not only a timer.
@@ -356,7 +369,7 @@ the group was still there. The fix is in the seam
 paths, and only the path **without** a lifecycle drops the escalation.
 
 The lifecycle of a run is an **explicit state machine** and not a set of flags
-(`ScopeState` in `src/backend/agent-account-runner.ts`):
+(`ScopeState` in `src/backend/session-lifecycle.ts`):
 
     starting --the id of the scope is published--> running --a stop is asked--> stopping --the state AFTER the stop--> stopped
                                                  |                                  |

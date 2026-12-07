@@ -2833,4 +2833,39 @@ that left the group and ignores the SIGTERM, gone with the scope) needs the
 launcher of the pin: the launcher that is installed on this machine has
 neither the session API nor the verb, so the suite measured the group mode.
 
+## 50. Round 18 — the lifecycle is an explicit mode, and the docs say it
+
+The threat model described the unit of the cleanup as something the launcher
+decides: the scope when the launcher owns one, the group when it does not.
+The runner has **three explicit modes**, and the documentation now says what
+each of them requires — a documentation change, no runtime abstraction:
+
+- **`session` (the default)** needs **both** verbs of the launcher: the
+  session API **and** the hard stop of a scope
+  (`agent-account session <id> --kill`). A launcher with the API and without
+  that verb **refuses** the run of an agent-controlled program before the
+  program starts;
+- **`group`** is the explicit opt-out of a developer: the scope of the session
+  is **not** used, whatever the launcher offers — the mode is a choice, never
+  a fallback;
+- **`maintenance`** is the path of the fixed commands of the operator: they
+  compose no model, so they are not refused when the launcher offers no scope.
+  They run with the limited cleanup they have and they warn about it.
+
+The tables of the threat model — the invariants, the matrix of the scenarios
+and the guarantees that are missing — carry the rows of the three modes and of
+the doctor (`unsupported` for a machine whose runs are refused, `ok` with the
+degraded mode named for the group), and every row names a test that exists.
+
+**The check run** (2026-12-07, Fedora 44, Node v22):
+
+| # | Command | Result | Notes |
+|---|---------|--------|-------|
+| 1 | `npm run typecheck` | **PASS** | `tsc --noEmit` |
+| 2 | `npm run lint` | **PASS** | `biome check .` — the 49 warnings of the repository are the ones of the earlier rounds |
+| 3 | `npm test` | **PASS** | 72 files, **1642 tests** |
+
+**Not covered:** nothing of the behaviour changed — the round is the
+description of a contract that the code of round 17 already holds.
+
 

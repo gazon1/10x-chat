@@ -26,9 +26,43 @@ command succeeded and the cleanup is unconfirmed. Nothing is folded into the exi
 status of the program, and the cleanup of a run is never reported as a success
 because the program was happy.
 
-The unit of the cleanup is the **scope** when a launcher owns one, and the **group
-of the processes** when it does not — never the leader, and never the fact that a
-program exited with the code 0.
+The unit of the cleanup is **never** the leader, and never the fact that a
+program exited with the code 0. It is the **lifecycle of the run**, and the
+lifecycle is an **explicit mode** of the runner — it is not chosen by the
+launcher, and it is not derived from what the launcher happens to offer.
+
+| lifecycle | the unit of the cleanup | what the launcher must offer | what happens without it |
+|-----------|-----------------------|-----------------------------|-------------------------|
+| `session` (the default) | the **scope of the session** of the launcher — the whole tree of the run | the session API **and** the hard stop of a scope (`agent-account session <id> --kill`) | the run of an agent-controlled program is **refused**, before the program starts |
+| `group` (the explicit opt-out of a developer) | the **group of the processes** only — a descendant that left the group outlives it | nothing — the scope of the session is **not** used, whatever the launcher offers | nothing is missing: the run goes with the group, it says so out loud, and the result says `lifecycleLevel: 'group'` |
+| `maintenance` (the fixed commands of the operator) | the scope when the launcher has the API, the group of the processes otherwise | nothing — these commands compose no model | the command runs with the limit it has, and it **warns** about the limit |
+
+Three points of that table are the contract, and each of them is a decision
+that the code makes **explicitly**:
+
+- the **session mode needs both verbs** of the launcher: the API that stops a
+  scope *gracefully* is not the verb that *ends* it — a graceful stop waits for
+  the own timeout of the unit, and the escalation of a stop reaches the group
+  of the processes only, so a descendant that left the group (`setsid()`) and
+  ignores the SIGTERM outlives a cancelled run. A launcher with the API and
+  without the hard stop **refuses** the run of an agent-controlled program;
+- the **group mode ignores the session API on purpose** — a launcher that can
+  bind a run to a scope is not used for it: the mode is the deliberate choice
+  of a developer whose launcher predates the API, or cannot kill a scope. It
+  is loud, it is named in the result of every run, and it is never a
+  *fallback* — nothing switches to it by itself;
+- the **maintenance mode is a separate path**, not a lifecycle of its own: the
+  fixed commands of the operator (the setup of a token, the version of a CLI,
+  the status and the cancel of a request) compose no model, so they are not
+  refused when the launcher offers no scope. They run with the limited cleanup
+  they have and they say out loud that the escalation of their stop reaches the
+  group of the processes only.
+
+The **doctor reports the effective configuration**, never a wish: a machine
+whose runs are refused is `unsupported`, the group mode is `ok` with the
+degraded mode named, and the UID-only mode is `ok` with its warning. The
+fail-closed behaviour of the runner is never weakened to make the doctor
+green.
 
 ## The invariants
 
@@ -39,6 +73,9 @@ forbids something, is enforced in one place, and is proven by one test.
 |---|---|---|---|
 | **Fail closed for the agent-controlled commands** | running a command of the model as the developer when the launcher is missing or untrusted | `createAgentAccountRunner()` — the trust check and the refusal before the program starts | `refuses to run a program when the launcher is not there`, `refuses to run a program through a launcher that anybody else may replace` |
 | **The isolation and the lifecycle are two axes** | calling a UID-only run a project isolation, or a process group a full cleanup of the tree | `isolationLevel` and `lifecycleLevel` are separate fields of the result | `names no project in the UID-only mode, even when the project has one`, `runs with the group of the processes when the developer asks for it` |
+| **The session mode needs BOTH verbs of the launcher** | starting a run that the launcher can stop gracefully but cannot end | the refusal of `createAgentAccountRunner()` **before** the program starts — the session API and the hard stop of a scope | `refuses an agent-controlled run whose launcher cannot kill a scope`, `refuses the run of a project of a launcher that cannot kill a scope` |
+| **The group mode declines the scope on purpose** | binding a run to a scope that the developer did not ask for, or sliding into the group by itself | the mode comes from the environment alone; the group mode never asks the launcher for a scope, whatever it offers | `keeps the group of the processes as the explicit opt-out`, `runs with the group of the processes when the developer asks for it` |
+| **The maintenance path is a path of its own** | refusing a fixed command of the operator because the launcher offers no scope, or hiding the limit of its cleanup | `maintenanceProcessRunner()` — no policy of a project, no directory, a warning about the limit | `keeps the fixed commands of the operator running without a session API` |
 | **The policy of a project is mandatory by default** | continuing a run whose manifest was found but not applied, or calling a missing manifest a policy | the fail-closed mode — the run is refused before the program starts | `refuses a run whose project policy is not in force`, `refuses a run whose project has no manifest` |
 | **One owner of the lifecycle per run** | stopping the processes of a run by two independent mechanisms at once | one `ProcessLifecycle` in the seam; every stop is awaited before the result | `awaits the stop of the invocation before it reports the run` |
 | **The scope is the unit of the cleanup in the session mode** | taking the death of the leader or of the group for a proof that the scope is stopped | the two units of the cleanup in the seam | `keeps the escalation of the stop when the group is gone and a scope owns the run` |
@@ -91,6 +128,11 @@ adapter, the e2e for the behaviour of the launcher and of systemd.
 | A maintenance command | it gets no policy of a project, and no environment opt-out makes it reachable | `runs a fixed command without a directory` (tests/agent-account-maintenance.test.ts) |
 | `uid-only` | the manifest is neither looked for nor passed, and the result says `uid-only` | `names no project in the UID-only mode, even when the project has one` |
 | The `group` lifecycle | the result says `group`, and never passes it off as the session lifecycle | `runs with the group of the processes when the developer asks for it` |
+| The launcher has the session API but **not** the hard stop of a scope | the agent-controlled run is **refused before the program starts** — the group is not a substitute for the scope | `refuses an agent-controlled run whose launcher cannot kill a scope`, `refuses the run of a project of a launcher that cannot kill a scope` |
+| The `group` lifecycle with a launcher that **has** the session API | the scope is still not used: the mode is the choice of the developer, never of the launcher | `keeps the group of the processes as the explicit opt-out` |
+| A fixed command of the operator and a launcher without a scope | it runs with the limit it has, and it says out loud that the limit is there | `keeps the fixed commands of the operator running without a session API` |
+| The doctor on a machine whose runs are refused | `unsupported`, never `ok` | `reports a launcher without the session API as unsupported`, `reports a launcher without the hard stop of a scope as unsupported` |
+| The doctor on a machine in the `group` mode | `ok`, with the degraded mode named | `reports the group of the processes as a degraded mode` |
 | The timeout came before the process had spawned | the stop is not lost: it waits for the process, and it is one stop | `stops a process whose timeout came before it had spawned`, `sends one stop when the timeout and the cancellation come together`, `asks the lifecycle for the stop when the timeout came before the spawn` |
 
 The unit tests are **not** a proof that a scope is stopped — they are the proof
@@ -124,11 +166,14 @@ first one is the one that is implemented here now:
   gone, the scope is `stopped`, and the run carries neither `cleanupError` nor
   `orphaned`.
 - **What is still claimed for a launcher without the verb** (the one installed on a
-  machine that is not the CI): the cleanup is **reported** as it is — the scope
-  that is still there is `sessionState: 'running'` (or `unknown`), the run carries
-  `cleanupError` and `orphaned`, and the e2e asserts that honest report instead of
-  a cleanup that did not happen. Nothing in the documentation or in the result
-  claims that the scope always ends within two seconds with such a launcher.
+  machine that is not the CI): the **default session mode refuses** the run of an
+  agent-controlled program before the program starts, so there is no cleanup to
+  promise. In the `group` mode and in the **maintenance** path the cleanup is
+  **reported** as it is — the scope that is still there is `sessionState: 'running'`
+  (or `unknown`), the run carries `cleanupError` and `orphaned`, and the e2e asserts
+  that honest report instead of a cleanup that did not happen. Nothing in the
+  documentation or in the result claims that the scope always ends within two
+  seconds with such a launcher.
 
 ### The documentation describes the verified guarantees of a version
 
@@ -149,7 +194,8 @@ pre-check and never as a guarantee.
 | the policy of a project | the run is **refused** in the project mode; the UID-only mode is loud and is named in the result |
 | the approval of a worktree | the run is **refused**; the verdict of the launcher is a diagnostic, and 10x-chat never approves a tree |
 | the answer of the launcher about the scope | `unknown` — nothing is confirmed, and the run carries `cleanupError` and `orphaned` |
-| the hard stop of a scope | the escalation reaches the group of the processes only, and the limit is reported |
+| the hard stop of a scope | in the **default session mode** the run of an agent-controlled program is **refused** before the program starts (the API alone can stop a scope gracefully, not end it); in the `group` mode and in the **maintenance** path the escalation reaches the group of the processes only, the limit is reported and the command warns about it |
+| the doctor on such a machine | `unsupported` for the session mode — the doctor never reports `ok` for a configuration whose runs are refused, and it never weakens the runner to do it |
 
 ## What must never be added here
 
@@ -160,6 +206,10 @@ cross them by accident:
   owner of the scope;
 - a second process supervisor above `ProcessRunner` — the seam is the only one;
 - a fallback from the session to the group when the id of the session is missing;
+- a fallback from the session to the group when the launcher has no hard stop of
+  a scope — the run is refused instead;
+- an automatic choice of the lifecycle — the mode is explicit: `session` by
+  default, `group` only when the developer asks for it in the environment;
 - a fallback to the host runner when the launcher fails;
 - an automatic switch from `project` to `uid-only`;
 - an `unknown` that counts as a cleanup;
