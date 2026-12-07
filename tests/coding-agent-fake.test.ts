@@ -101,6 +101,19 @@ describe('the fake of a coding agent', () => {
     expect(last.value.submission).toBe('submitted');
   });
 
+  it('refuses an invocation id that is already known', async () => {
+    // The identity of an invocation is unique: a turn that reuses the id of
+    // a turn that ended would overwrite its outcome, and the fake would
+    // lose the record of the first turn.
+    const agent = createFakeCodingAgent({ turns: [{ outcome: 'completed' }] });
+    const session = await agent.start(binding, 'the task');
+    const { outcome } = await collect(session.run({ invocationId: 'inv-1', prompt: 'the task' }));
+    expect(outcome.kind).toBe('completed');
+    expect(() => session.run({ invocationId: 'inv-1', prompt: 'the task again' })).toThrow(
+      /already known/,
+    );
+  });
+
   it('does not know a turn that was never asked for', async () => {
     const agent = createFakeCodingAgent();
     const session = await agent.start(binding, 'the task');

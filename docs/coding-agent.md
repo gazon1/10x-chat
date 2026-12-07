@@ -93,6 +93,68 @@ The rules of the sandbox:
   launcher does not approve, an unconfirmed cleanup — all of them fail
   **closed**. There is no fallback to the host.
 
+### The boundary of the sandbox
+
+The sandbox has **one** boundary: the **policy of a project**, applied by the
+launcher. Everything else is a check of the adapter, and a check of the
+adapter is a defense in depth — it is not the boundary.
+
+The account of the agent alone is **not** a boundary for a coding agent. A
+separate uid separates the account from the developer; it does not limit what
+the account reaches. A command of the model is a **shell**: it may read
+whatever the account may read, and the checks of the paths below do not
+confine a shell. Only the launcher can.
+
+The sandbox therefore refuses anything that is not behind the policy of a
+project — twice:
+
+| Check | What it forbids | Where it is enforced |
+| ----- | --------------- | ------------------- |
+| the runner must declare the isolation `project` and the lifecycle `session` | a sandbox that runs behind the account alone, or whose stop does not reach the whole tree of a run | `createAgentAccountSandbox()` — the refusal before anything runs |
+| every answer must come from a run whose level really was `project` and `session` | handing over the answer of a run that was not behind the policy of a project | the adapter — the level of the result (`isolationLevel`, `lifecycleLevel`) is the proof, the declaration of the runner is the intent |
+
+There is no silent downgrade to `uid-only`: the runner of the account refuses
+such a run before the program starts (see
+[agent-account-runner.md](agent-account-runner.md)), and the sandbox refuses a
+runner that asks for one.
+
+### The paths of the model
+
+The paths of the model are resolved against the root of the worktree: an
+absolute path of another project, a traversal and a symlink that points out
+of the tree are refused (`invalid_path`). The check resolves the longest
+existing prefix of the path, so a file that is about to be written is checked
+as well.
+
+This check is a **defense in depth**: it runs before the use of the path, and
+the two are not one atomic act. The boundary that closes the gap is the
+policy of the project — the tree of the worktree is what the launcher gives
+to the account, and a path that leaves it does not exist there. The adapter
+does not replace that boundary with a check of its own, and it does not
+pretend that a check of its own would be one.
+
+### The transfers of a file
+
+A transfer is not a write of a file: it is a run of the account, and a run
+that did not really finish is not a transfer.
+
+- **The kind of the path is asked first.** The content of a file is the base64
+  of it, and the shell answers with the kind of the path when there is no
+  file to read (`file_not_found`) or when the path is a directory
+  (`is_directory`). The base64 is read **without a pipeline**: a pipeline
+  answers with the exit code of its last command, and a file that is not
+  there used to look like an empty file that was read.
+- **A write never goes through a link.** The content is written to a file of
+  the same directory and that file is **moved** onto the path: the move
+  replaces the path itself, so a link that points out of the tree is replaced
+  and never written through.
+- **A transfer that did not finish is not a transfer.** A timeout, a
+  cancellation, a cut output, an unconfirmed cleanup and a process that
+  outlived the run are all failures: the file may be half written, or a
+  process of the run may still be writing it. The answer is
+  `permission_denied` — never a success, and never a `file_not_found` that
+  would disguise a timeout.
+
 ### The states of a sandbox
 
 The doctor tells the three states of the sandbox apart, because they are three
@@ -101,7 +163,7 @@ different guarantees:
 | State | What it means | How it is measured |
 | ----- | ------------- | ----------------- |
 | **configured** | the runtime is installed and its version is the tested one | the check `coding-agent` (the manifest of the package is read; the package is not loaded) |
-| **verified** | the boundary holds on this machine | the check `agent-account` — the identity of the account, the policy of the project and the cleanup of the process tree |
+| **verified** | the boundary holds on this machine — the account of the agent AND the policy of a project | the check `agent-account` — the identity of the account, the policy of the project and the cleanup of the process tree |
 | **unverified** | one of the two could not be measured | the same checks, reported as `missing` or `unavailable` |
 
 A check that could not be carried out is not a passed check. The runtime is
@@ -118,15 +180,15 @@ not of the adapter:
   adapter does not add one and does not remove one: the network visibility of a
   sandbox is the network visibility of the launcher.
 - **The reads outside the tree.** The adapter confines the *paths of the model*
-  to the worktree. A command may ask the launcher for something else, and only
-  the launcher can refuse it. On a launcher that does not confine the reads,
-  a command of the model may read what the account of the agent can read — the
-  adapter does not pretend otherwise, and the check `agent-account` is what
-  says whether the boundary holds.
+  to the worktree. A command is a shell, and a shell may ask the launcher for
+  something else — only the launcher can refuse it. What the launcher gives
+  to the account is the policy of the project, and the manifest of the project
+  is what says what it gives.
 - **The symlinks and the race.** The path of the model is resolved before the
-  command runs (the longest existing prefix of it is resolved), but the check
-  and the use of the path are not one atomic act: a link swapped in between
-  them is a limit of the check, not a bug of the adapter.
+  command runs, but the check and the use of the path are not one atomic act:
+  a link swapped in between them is a limit of the check. The boundary of the
+  launcher is what closes it — the tree outside of the worktree is not there
+  for the account.
 - **The bound of a file.** A download that does not fit the bound of the
   capture (8 MiB) is refused — a cut file is not a file, so the sandbox answers
   `permission_denied` instead of handing over half a file.
@@ -152,9 +214,30 @@ model reads the same output everywhere:
 | the command was cancelled | the output and `Error: The command was cancelled.` | `null` |
 | the cleanup was not confirmed | the output and `Error: The cleanup of the command is not confirmed — a process of it may still be running.` | `null` |
 | the output was cut | the output and `... The output of the command was cut off.` | the code of the command |
+| the run was refused | the output and `Error: <the reason of the refusal>` | `null` |
 
 The cleanup that is not confirmed is a **failure of the command**: a process of
 it may still be running, and the caller has to know that.
+
+### The scenarios of the sandbox
+
+The end-to-end scenarios of the sandbox need a machine that can provide the
+policy of a project. A machine that cannot is **skipped, and it says so** —
+the scenarios are not run in a weaker mode and called a pass:
+
+- the scenarios of the **account** (the identity of the account, the cleanup of
+  the tree of a command) run everywhere the launcher is installed, and they
+  prove what they say: the identity of the account and the cleanup of the
+  group of the processes. They do **not** prove the isolation of a project;
+- the scenarios of the **sandbox** (the worktree of the run, the boundary of
+  the paths, the cleanup of the descendants) need the policy of a project and
+  the scope of a session of the launcher.
+
+The cleanup scenario looks for the **descendant** of the command and not for
+the shell: the marker of the scenario is in the arguments of the descendant
+(the file it watches), so a descendant that outlives its parent is found. A
+marker that only the shell carries would make the scenario pass without
+proving anything.
 
 ## The runtime
 

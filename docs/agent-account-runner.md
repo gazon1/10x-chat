@@ -156,6 +156,14 @@ guarantees, and they are told apart everywhere — in the probe, in the doctor
 - The **chat path carries the project**: the request of the backend names the
   directory of the run (`cwd`), because the fail-closed default refuses a run
   without a project.
+- The **sandbox of a coding agent** (`src/coding-agent/sandbox.ts`) needs the
+  **policy of a project** and the **lifecycle of a session**, and it refuses
+  both without them: a runner that declares another isolation is refused
+  before anything runs, and every answer is checked against the level the run
+  really had (`isolationLevel`, `lifecycleLevel`). The account of the agent is
+  not enough for a coding agent — a command of the model is a shell, and the
+  checks of the paths of the adapter do not confine a shell. See
+  [docs/coding-agent.md](coding-agent.md).
 
 ### What a check of the launcher must be
 

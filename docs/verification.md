@@ -2920,3 +2920,52 @@ symlink check and the use of the path are not one atomic act, and a download
 that does not fit the bound of the capture (8 MiB) is refused rather than
 handed over half. The wiring of the runtime into the commands is the work of
 [#89](https://github.com/gazon1/10x-chat/issues/89).
+## 52. The review of pull request #165 — the sandbox runs behind the policy of a project
+
+The review of [#165](https://github.com/gazon1/10x-chat/pull/165) found two major
+and three medium gaps between the guarantees of the documentation and what the
+adapter enforced. The architecture was kept; the boundary was corrected:
+
+- **The isolation of a project is mandatory now.** The sandbox refuses a
+  runner that does not declare it (before anything runs) and refuses every
+  answer of a run whose level really was not `project` — the declaration of
+  the runner is the intent, the `isolationLevel` of the result is the proof.
+  There is no downgrade to `uid-only`, and the lifecycle of a session is
+  required as well, because the cleanup of a run cannot be confirmed without
+  the scope of the launcher.
+- **The transfers are honest now.** The base64 of a file is read without a
+  pipeline (a pipeline answers with the exit code of its last command, and a
+  file that is not there looked like an empty file); the kind of the path is
+  asked first (`file_not_found`, `is_directory`); a write goes to a file of
+  the same directory that is **moved** onto the path, so a link is replaced and
+  never written through; and a transfer that did not really finish — a
+  timeout, a cancellation, a cut output, an unconfirmed cleanup, a process
+  that outlived the run — is a failure and never a success.
+- **The scenarios of the sandbox need the policy of a project.** A machine
+  that cannot provide it **skips** them and says why; the scenarios of the
+  account (the identity of the account and the cleanup of a run) stay, and
+  they say what they prove. The cleanup scenario looks for the **descendant**
+  of the command — the marker is in the arguments of the descendant — so a
+  descendant that outlives its parent is found.
+- The fake refuses an invocation id that is already known: the identity of an
+  invocation is unique, and a reused id overwrote the outcome of the first
+  turn.
+
+**The check run** (2026-12-07, Fedora 44, Node v22):
+
+| # | Command | Result | Notes |
+|---|---------|--------|-------|
+| 1 | `npm run typecheck` | **PASS** | `tsc --noEmit` |
+| 2 | `npm run lint` | **PASS** | `biome check .` — the 49 warnings of the repository are the ones of the earlier rounds |
+| 3 | `npm test` | **PASS** | 74 files, **1687 tests** |
+| 4 | `npm run test:e2e` | **PASS** | 52 passed, 27 skipped — the 5 scenarios of the sandbox among the skipped ones: the launcher of this machine has neither the session API nor `--project`, so the policy of a project cannot be applied here |
+| 5 | `npm run knip` | **PASS** | no unused dependency |
+| 6 | `npm run build` | **PASS** | `tsc -p tsconfig.build.json` |
+
+**Not covered:** the sandbox itself is **unverified on this machine** — the
+launcher that is installed has no session API and no `--project`, so the
+scenarios of the isolation of a project are skipped with their reason. The
+unit tests prove the refusals (a runner without the policy of a project, an
+answer of a run that did not have it) and the semantics of the transfers with
+a real shell; the isolation itself is proved on a machine whose launcher can
+apply the policy of a project.

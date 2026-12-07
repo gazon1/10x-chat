@@ -121,6 +121,13 @@ export function createFakeCodingAgent(options: FakeCodingAgentOptions = {}): Fak
 
     run(turn: CodingAgentTurn): AsyncGenerator<CodingAgentEvent, CodingAgentOutcome> {
       if (closed) throw new Error('the runtime of the fake is closed');
+      // The identity of an invocation is unique: a turn that reuses the id
+      // of a turn that is running or that ended is a mistake of the caller,
+      // and the fake refuses it instead of overwriting the entry of the
+      // other turn — the outcome of the first turn would be lost.
+      if (running.has(turn.invocationId) || outcomes.has(turn.invocationId)) {
+        throw new Error(`the invocation '${turn.invocationId}' is already known`);
+      }
       prompts.push(turn.prompt);
       // The script of the turn: the next one of the queue. A turn that is
       // not scripted fails — the fake never invents an answer.

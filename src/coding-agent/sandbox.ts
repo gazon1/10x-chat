@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import { realpath } from 'node:fs/promises';
 import path from 'node:path';
 import type {
@@ -6,7 +7,8 @@ import type {
   FileUploadResponse,
   SandboxBackendProtocolV2,
 } from 'deepagents';
-import type { ProcessResult, ProcessRunner } from '../backend/process-runner.js';
+import type { AgentAccountRunner } from '../backend/agent-account-runner.js';
+import type { ProcessResult } from '../backend/process-runner.js';
 
 /**
  * The sandbox of the coding agent: the official `BaseSandbox` of DeepAgents
@@ -32,8 +34,17 @@ export interface AgentAccountSandboxOptions {
    * It is the runner of the account of the agent: a missing launcher, a
    * policy that is not in force or a worktree the launcher does not approve
    * refuses the run — there is no fallback to the host.
+   *
+   * It is not an arbitrary runner: it is the runner of the account, and it
+   * declares the boundary it runs behind. The sandbox needs the policy of
+   * a **project** — the account of the agent alone does not confine the
+   * agent to the tree of the worktree, and a command of the model would
+   * read whatever the account may read. A runner that declares another
+   * isolation is refused, and a run that comes back without the isolation
+   * of a project is refused too: the declaration is the intent, the level
+   * of the result is the proof.
    */
-  readonly runner: ProcessRunner;
+  readonly runner: AgentAccountRunner;
   /**
    * The worktree of the run — the only tree the agent may work in.
    *
@@ -118,6 +129,57 @@ function shellQuote(value: string): string {
 }
 
 /**
+ * The marker of the answer of the shell about the kind of a path.
+ *
+ * The shell answers with a line that starts with it when the path is not a
+ * file that can be read or written. The marker is not in the alphabet of
+ * the base64, so a file of the agent can never be mistaken for the marker.
+ */
+const KIND_MARKER = '__10x_kind__:';
+
+/**
+ * The kind of a path, as the shell of the sandbox sees it.
+ *
+ * - `file_not_found` — there is nothing at that path;
+ * - `is_directory` — the path is a directory, and a directory is neither
+ *   read nor written by a transfer.
+ */
+type PathKind = 'file_not_found' | 'is_directory';
+
+/**
+ * The kind of a path, read out of the answer of the shell.
+ *
+ * The answer of a path that is a file is the content of it — the base64 of
+ * it — and the marker is never in it.
+ */
+function kindOf(stdout: string): PathKind | undefined {
+  if (!stdout.startsWith(KIND_MARKER)) return undefined;
+  const line = stdout.slice(KIND_MARKER.length).split('\n', 1)[0].trim();
+  return line === 'file_not_found' || line === 'is_directory' ? line : undefined;
+}
+
+/**
+ * Whether a transfer of a file really finished.
+ *
+ * A transfer is finished when the command succeeded AND nothing is left
+ * behind: a timeout, a cancellation, a cut output, an unconfirmed cleanup
+ * or a process that outlived the run — every one of them means that the
+ * tree of the run is not in the state the answer claims it is in. A file
+ * that was half written is not a file, and a download that was cut is not a
+ * file either.
+ */
+function transferSucceeded(result: ProcessResult): boolean {
+  if (result.code !== 0) return false;
+  if (result.timedOut) return false;
+  if (result.cancelled === true) return false;
+  if (result.truncated === true) return false;
+  if (result.orphaned === true) return false;
+  if (result.leftBehind === true) return false;
+  if (result.cleanupError !== undefined) return false;
+  return true;
+}
+
+/**
  * The answer of a command of the sandbox.
  *
  * The words are the ones of the reference implementation of the protocol
@@ -166,6 +228,47 @@ function responseOf(result: ProcessResult, timeoutMs: number | undefined): Execu
 }
 
 /**
+ * The command that reads a file of the sandbox.
+ *
+ * The kind of the path is asked FIRST: a pipeline would answer with the
+ * exit code of its last command, and a file that is not there would look
+ * like an empty file that was read. The base64 of the file is the answer
+ * of the shell, and the node decodes it — the line breaks of the base64
+ * are not a problem for the decoder.
+ */
+function downloadCommand(host: string): string {
+  const p = shellQuote(host);
+  return [
+    `p=${p}`,
+    `if [ -d "$p" ]; then printf '%s\\n' '${KIND_MARKER}is_directory'; exit 0; fi`,
+    `if [ ! -e "$p" ]; then printf '%s\\n' '${KIND_MARKER}file_not_found'; exit 0; fi`,
+    'base64 < "$p"',
+  ].join('\n');
+}
+
+/**
+ * The command that writes a file of the sandbox.
+ *
+ * The content is written to a file of the same directory and the file is
+ * MOVED onto the path: the move replaces the path itself, so a link that
+ * points out of the tree is replaced and never written through. A `>` on
+ * the path would follow such a link.
+ */
+function uploadCommand(host: string, temporary: string): string {
+  const p = shellQuote(host);
+  const t = shellQuote(temporary);
+  return [
+    `p=${p}`,
+    `t=${t}`,
+    `if [ -d "$p" ]; then printf '%s\\n' '${KIND_MARKER}is_directory'; exit 0; fi`,
+    `base64 -d > "$t" || { rm -f "$t"; exit 1; }`,
+    // `mv -T` treats the destination as a file and never as a directory:
+    // a link to a directory is not a place to put a file in.
+    `mv -fT "$t" "$p" || { rm -f "$t"; exit 1; }`,
+  ].join('\n');
+}
+
+/**
  * The sandbox of the coding agent over the account of the agent.
  *
  * The factory is asynchronous because the runtime of DeepAgents is loaded
@@ -179,6 +282,26 @@ export async function createAgentAccountSandbox(
   // The root of the sandbox is the real path of the worktree: a symlink
   // that names it must not become a way out of it.
   const root = await realpath(path.resolve(options.worktree));
+  // The boundary of the sandbox is asked BEFORE anything runs: a runner
+  // that does not declare the policy of a project is refused, and so is a
+  // runner whose stop does not reach the whole tree of a run. The account
+  // of the agent alone is not enough: a command of the model would read
+  // whatever the account may read, and the checks of the paths of this
+  // adapter do not confine a shell.
+  if (options.runner.isolation !== 'project') {
+    throw new Error(
+      'The sandbox of a coding agent needs the isolation of a project — the runner declares ' +
+        `the isolation '${options.runner.isolation}', and the account of the agent alone does not confine the agent to the tree of the worktree. ` +
+        'The sandbox is refused: a command of the model would read whatever the account may read.',
+    );
+  }
+  if (options.runner.lifecycle !== 'session') {
+    throw new Error(
+      'The sandbox of a coding agent needs the lifecycle of a session — the runner declares ' +
+        `the lifecycle '${options.runner.lifecycle}', and the group of the processes does not hold a descendant that left it. ` +
+        'The sandbox is refused: the cleanup of a run of the agent could not be confirmed.',
+    );
+  }
 
   class AgentAccountSandbox extends BaseSandbox {
     readonly id: string;
@@ -199,6 +322,12 @@ export async function createAgentAccountSandbox(
      * was told about, or the relative ones that mean the same thing. A path
      * that leaves the worktree is refused: an absolute path of another
      * project, a traversal, or a symlink that points out of the tree.
+     *
+     * The check is a defense in depth and not the boundary: the boundary is
+     * the policy of the project, which the launcher applies. A check that
+     * ran before the use of the path is not one atomic act with it, and the
+     * shell of the agent is free to try another path — the launcher is what
+     * refuses it.
      */
     async #hostPath(sandboxPath: string): Promise<string | undefined> {
       const raw = sandboxPath.trim();
@@ -225,14 +354,38 @@ export async function createAgentAccountSandbox(
      * The command is the string of the model and it is run by the shell of
      * the sandbox — it is an argument of the launcher, never a part of a
      * command line of the host.
+     *
+     * The level of the isolation of the run is checked here: the run of an
+     * agent that did not have the policy of a project answers nothing that
+     * the sandbox may hand over — the command would have run as far as the
+     * account of the agent reaches.
+     *
+     * This check is the second net: the runner of the account refuses such a
+     * run BEFORE the program starts (the policy of the project is not in
+     * force), so the command of the agent has not run when the answer is
+     * refused here.
      */
     async #run(command: string, input?: string): Promise<ProcessResult> {
-      return this.#options.runner.run('/bin/sh', ['-c', command], {
+      const result = await this.#options.runner.run('/bin/sh', ['-c', command], {
         cwd: this.#root,
         ...(this.#options.timeoutMs !== undefined ? { timeoutMs: this.#options.timeoutMs } : {}),
         ...(this.#options.signal !== undefined ? { signal: this.#options.signal } : {}),
         ...(input !== undefined ? { input } : {}),
       });
+      if (result.isolationLevel !== 'project') {
+        throw new Error(
+          'The run of the command did not have the isolation of a project — the launcher did not apply ' +
+            'the policy of the project, and the command would have run as far as the account of the agent reaches. ' +
+            'The answer is refused.',
+        );
+      }
+      if (result.lifecycleLevel !== 'session') {
+        throw new Error(
+          'The run of the command was not bound to the scope of a session of the launcher — the stop of the run ' +
+            'would not have reached a descendant that left the group of the processes. The answer is refused.',
+        );
+      }
+      return result;
     }
 
     async execute(command: string): Promise<ExecuteResponse> {
@@ -250,11 +403,20 @@ export async function createAgentAccountSandbox(
           truncated: false,
         };
       }
-      // A launcher that is missing, a policy that is not in force or a
-      // worktree that is not approved refuses the run: the error travels up
-      // to the caller — the command of the agent never runs on the host.
-      const result = await this.#run(command);
-      return responseOf(result, this.#options.timeoutMs);
+      try {
+        // A launcher that is missing, a policy that is not in force or a
+        // worktree that is not approved refuses the run: the error travels
+        // up to the caller — the command of the agent never runs on the
+        // host.
+        const result = await this.#run(command);
+        return responseOf(result, this.#options.timeoutMs);
+      } catch (error) {
+        return {
+          output: `Error: ${(error as Error).message}`,
+          exitCode: null,
+          truncated: false,
+        };
+      }
     }
 
     async uploadFiles(files: Array<[string, Uint8Array]>): Promise<FileUploadResponse[]> {
@@ -267,14 +429,43 @@ export async function createAgentAccountSandbox(
         }
         // The file is written under the account of the agent: the developer
         // never writes a file of the tree of the agent.
-        const result = await this.#run(
-          `base64 -d > ${shellQuote(host)}`,
-          Buffer.from(content).toString('base64'),
-        );
-        responses.push({
-          path: filePath,
-          error: result.code === 0 ? null : 'permission_denied',
-        });
+        //
+        // The content goes to a file of the same directory, and that file
+        // is MOVED onto the path: the move replaces the path itself, so a
+        // link that points out of the tree is replaced and never written
+        // through.
+        const temporary = path.join(path.dirname(host), `.10x-chat-upload-${randomUUID()}`);
+        let result: ProcessResult;
+        try {
+          result = await this.#run(
+            uploadCommand(host, temporary),
+            Buffer.from(content).toString('base64'),
+          );
+        } catch (error) {
+          // The run was refused: the launcher is missing, the policy of the
+          // project is not in force or the cleanup of the run could not be
+          // confirmed. The operator has to see it — the model only sees the
+          // error of the file.
+          console.error(
+            `WARNING: the transfer of ${filePath} was refused — ${(error as Error).message}`,
+          );
+          responses.push({ path: filePath, error: 'permission_denied' });
+          continue;
+        }
+        const kind = kindOf(result.stdout);
+        if (kind === 'is_directory') {
+          responses.push({ path: filePath, error: 'is_directory' });
+          continue;
+        }
+        // A transfer that did not really finish is not a transfer: a
+        // timeout, a cancellation or an unconfirmed cleanup means that the
+        // file may be half written — or that a process of the run may still
+        // be writing it.
+        if (!transferSucceeded(result)) {
+          responses.push({ path: filePath, error: 'permission_denied' });
+          continue;
+        }
+        responses.push({ path: filePath, error: null });
       }
       return responses;
     }
@@ -287,20 +478,33 @@ export async function createAgentAccountSandbox(
           responses.push({ path: filePath, content: null, error: 'invalid_path' });
           continue;
         }
-        const result = await this.#run(`base64 < ${shellQuote(host)} | tr -d '\n'`);
-        if (result.code !== 0) {
-          responses.push({ path: filePath, content: null, error: 'file_not_found' });
+        let result: ProcessResult;
+        try {
+          result = await this.#run(downloadCommand(host));
+        } catch (error) {
+          console.error(
+            `WARNING: the transfer of ${filePath} was refused — ${(error as Error).message}`,
+          );
+          responses.push({ path: filePath, content: null, error: 'permission_denied' });
           continue;
         }
-        if (result.truncated === true) {
+        // The kind of the path is read only when the transfer really
+        // finished: a timeout that happens to print the marker of a missing
+        // file is not a missing file.
+        if (!transferSucceeded(result)) {
           // A cut file is not a file: the sandbox does not hand over a file
           // that does not fit its bound.
           responses.push({ path: filePath, content: null, error: 'permission_denied' });
           continue;
         }
+        const kind = kindOf(result.stdout);
+        if (kind !== undefined) {
+          responses.push({ path: filePath, content: null, error: kind });
+          continue;
+        }
         responses.push({
           path: filePath,
-          content: new Uint8Array(Buffer.from(result.stdout.trim(), 'base64')),
+          content: new Uint8Array(Buffer.from(result.stdout, 'base64')),
           error: null,
         });
       }
