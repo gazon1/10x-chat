@@ -185,11 +185,14 @@ A provider is a **name** and a **backend**:
   stops the **launcher** itself in that case (`stopTheChild` of the lifecycle hook: the
   launcher is ours, the tree of the run is not), so a timeout or a cancellation always
   ends the run in the bound of the runner — a launcher that hangs before it publishes the
-  id of its session does not keep the promise of the run pending for ever. The cleanup of
-  the scope is **not** confirmed in that window (a scope that was created without an id is
-  a scope nobody can name): the run says so (`cleanupError` and `orphaned`), and the
-  graceful stop **waits a bounded moment** for the id, so a launcher that hands over a
-  moment after the stop was asked is still stopped through its scope. The
+  id of its session does not keep the promise of the run pending for ever. The **order**
+  is the other way round, and it is the order of the handover: the launcher is given a
+  **bounded moment BEFORE it is signalled** (a launcher that is one step away from
+  publishing its id must not be killed before it does — a scope that nobody can name is a
+  scope nobody can stop), and only then it is stopped, and a **second bounded moment**
+  waits for an id that is published while the launcher is on its way out. The cleanup of
+  the scope is **not** confirmed when the id never comes (a scope that was created without
+  an id is a scope nobody can name): the run says so (`cleanupError` and `orphaned`). The
   capabilities of the launcher are **measured** (`probeAgentAccount()`), never declared: the
   doctor names the path, the trust verdict and the level of the isolation, and never reports
   `ok` for a guarantee it could not verify — a check that did not end normally (a timeout, a

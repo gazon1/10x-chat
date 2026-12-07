@@ -1660,4 +1660,40 @@ wait $CHILD`,
     const pid = Number.parseInt((await readFile(pidFile, 'utf8')).trim(), 10);
     expect(alive(pid)).toBe(false);
   }, 30_000);
+
+  it('stops the scope when the launcher hands over after the stop was asked', async () => {
+    // The launcher is one step away from publishing the id of its scope
+    // when the stop is asked. It is NOT signalled before that moment: a
+    // launcher that is killed before it publishes its id leaves a scope
+    // that nobody can name, and the cleanup of the run would be
+    // unconfirmed for a launch that was about to be confirmed.
+    const pidFile = path.join(DIRECTORY, 'handover.pid');
+    const launcher = await launcherOf(
+      'handover',
+      [
+        `echo $$ > ${pidFile}`,
+        'sleep 300 &',
+        'CHILD=$!',
+        `trap 'kill $CHILD 2>/dev/null' TERM`,
+        'sleep 0.5',
+        `echo "agent-account: session: ${SESSION_ID}" >&2`,
+        'wait $CHILD',
+      ].join('\n'),
+    );
+    const runner = createAgentAccountRunner({
+      command: launcher,
+      hostRunner: nodeProcessRunner,
+      isolation: 'uid-only',
+    });
+
+    const result = await runner.run('chatgpt-use', ['ask'], { timeoutMs: 300 });
+
+    expect(result.timedOut).toBe(true);
+    expect(result.sessionId).toBe(SESSION_ID);
+    expect(result.sessionState).toBe('stopped');
+    expect(result.cleanupError).toBeUndefined();
+    expect(result.orphaned).toBeUndefined();
+    const pid = Number.parseInt((await readFile(pidFile, 'utf8')).trim(), 10);
+    expect(alive(pid)).toBe(false);
+  }, 30_000);
 });

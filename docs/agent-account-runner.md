@@ -231,15 +231,21 @@ So a run has two states of the launch (`LaunchState` in
 
 | state | what it is | how a stop reaches it |
 |-------|------------|---------------------|
-| `starting` | the launcher has not published the id of its scope yet — the launch has **not** reached a scope | the runner stops the **launcher** itself: it is a program of the developer, and the developer may signal it |
+| `starting` | the launcher has not published the id of its scope yet — the launch has **not** reached a scope | the **launcher** is stopped: it is a program of the developer, and the developer may signal it |
 | `running` | the scope exists — the id of the session is known | the stop goes through the **scope**, through the session API of the launcher |
 
-- The runner stops the launcher through `stopTheChild` of the lifecycle hook:
-  the lifecycle owns the **tree** of the run (the processes of the account),
-  the runner owns the **launch** (the program it started). A launch that is
-  not stopped never ends, and the timeout of a run has to end the run — a
-  launcher that hangs before it publishes the id of its session does not keep
-  the promise of the run pending for ever.
+- The lifecycle owns the **tree** of the run (the processes of the account),
+  and the runner owns the **launch** (the program it started). The lifecycle
+  says WHEN the launch is stopped: the runner hands it the handle of the
+  child (`stopTheChild` and the `stopChild` of the stop request), and it
+  signals the child at the end of the stop anyway — a launcher that is still
+  alive would keep the promise of the run pending for ever.
+- The **order is the order of the handover**: a launch that is `starting` is
+  given a **bounded moment before the launcher is signalled** (700 ms). The
+  launcher publishes the id of its scope before it starts the program of the
+  agent, and it may be one step away from that — a launcher that is killed
+  before it publishes leaves a scope that nobody can name, and the cleanup of
+  a launch that was about to be confirmed would be reported as unconfirmed.
 - Only the **launcher** is signalled — never the group: the group of the
   invocation may hold the processes of the account, and the developer may not
   signal those.
@@ -247,10 +253,10 @@ So a run has two states of the launch (`LaunchState` in
   `starting`: a scope that the launcher created and never named is a scope
   nobody can stop. The run says so (`cleanupError` and `orphaned`) — it never
   claims a cleanup it could not confirm.
-- The **graceful stop waits a bounded moment** for the id (a second): a launch
-  that hands over a moment after the stop was asked can still be stopped
-  through its scope, and a scope that can be named is a scope that can be
-  stopped. The hard stop does not wait at all.
+- When the handover did not happen, the launcher **is** signalled, and a
+  **second bounded moment** (700 ms) waits for an id that is published while
+  the launcher is on its way out — a scope that can be named is a scope that
+  can be stopped. The hard stop (the SIGKILL) does not wait at all.
 
 ### The lifecycle of a run: the scope or the group
 

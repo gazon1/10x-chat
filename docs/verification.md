@@ -2666,6 +2666,36 @@ id does the same; the id that arrives **while** the run is being stopped is
 used, and the scope ends `stopped` — a confirmed cleanup. The doctor gained a
 scenario per situation of the table above.
 
+**The second review of the round changed the order.** The first fix stopped
+the launcher **before** the lifecycle looked for the id of the scope. That
+destroys the handover: a launcher that was one step away from publishing its
+id dies with the signal, and the scope it created is left without a name —
+the cleanup of a launch that was about to be confirmed was reported as
+unconfirmed. The order is now the order of the handover:
+
+1. the launch is `starting` — the launcher is given a **bounded moment
+   (700 ms) without a signal**, so a launcher that publishes the id on its own
+   is heard;
+2. the launcher is **signalled** (it is a host-side program of the developer,
+   and the developer may signal it — the group of the invocation is never
+   signalled);
+3. a **second bounded moment (700 ms)** waits for an id that is published
+   while the launcher is on its way out;
+4. the scope is stopped through the session API, or the run reports an
+   unconfirmed cleanup.
+
+The lifecycle decides **when** the launch is stopped: the runner hands it the
+handle of the child (`stopTheChild` and the `stopChild` of the stop request)
+and signals the child at the end of the stop anyway — a launcher that is still
+alive would keep the promise of the run pending for ever.
+
+The new scenario of the second review: the launcher publishes the id of its
+scope **after** the stop was asked (on its own, without a signal) — the scope
+is named, stopped and confirmed (`stopped`, no `cleanupError`, no `orphaned`).
+The bound of a run that is stopped in the window of the handover is the
+timeout plus the two waits (1.4 s) and the grace of the runner — bounded, and
+the report of the run says whether the cleanup was confirmed.
+
 **Not covered:**
 
 - A scope that the launcher created and **never named** cannot be confirmed

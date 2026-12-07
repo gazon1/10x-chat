@@ -130,7 +130,7 @@ export interface ProcessResult {
  */
 export interface ProcessLifecycle {
   /**
-   * The runner may stop the child of the invocation itself.
+   * The child of the invocation may be stopped by the runner.
    *
    * The child of a run with a lifecycle is the LAUNCHER of the account: a
    * host-side program of the developer, and the only handle of a launch
@@ -138,6 +138,13 @@ export interface ProcessLifecycle {
    * timeout of a run has to end the run — so the runner stops the child,
    * and the lifecycle keeps the tree of the run: that one belongs to the
    * account, and the developer may not signal the processes of the account.
+   *
+   * The runner does NOT signal the child on its own initiative: it hands
+   * the lifecycle a `stopChild` callback, and the lifecycle calls it when
+   * the launch has to end — a launcher that is one step away from handing
+   * its control over to a scope must not be killed before it does. The
+   * runner signals the child at the end of the stop anyway: a child that
+   * is still alive would keep the promise of the run pending for ever.
    *
    * The default is false: a runner whose child belongs to another account
    * may not signal it.
@@ -159,6 +166,15 @@ export interface ProcessLifecycle {
     pgid: number;
     /** The signal that was asked for. */
     signal: NodeJS.Signals;
+    /**
+     * Stop the child of the invocation — the launcher of the account.
+     *
+     * It is there only when the lifecycle says the child may be stopped
+     * (`stopTheChild`). The lifecycle calls it when the launch has to end;
+     * the runner keeps the handle of the child, and the lifecycle never
+     * signals a process itself.
+     */
+    stopChild?: () => void;
   }): Promise<void>;
 }
 
@@ -487,15 +503,14 @@ export const nodeProcessRunner: ProcessRunner = {
           // lifecycle owns it, and the developer may not signal the
           // processes of the account.
           //
-          // The launch is stopped here, and it is stopped even when the
-          // lifecycle refuses: a launcher that never handed its control
-          // over to a scope (it hangs before it publishes the id of the
-          // session) would keep the run pending for ever, and the timeout
-          // of a run has to end the run. It is stopped BEFORE the tree: a
-          // launcher that is on its way out may still publish the id of
-          // its scope, and a scope that can be named is a scope that can be
-          // stopped.
-          if (lifecycle.stopTheChild === true) stopLauncher(signal);
+          // The launch is NOT stopped before the lifecycle: the launcher
+          // publishes the id of its scope BEFORE it starts the program of
+          // the agent, and a launcher that is one step away from that
+          // handover must not be killed before it makes it — a scope that
+          // can be named is a scope that can be stopped, and the cleanup of
+          // the run is confirmed instead of being reported as unconfirmed.
+          // The lifecycle decides WHEN the launch is stopped: it is given
+          // the handle of the child, and it calls it.
           // The operation of the stop is kept, so the report of the run is
           // not written before the stop is over: a report that claims a
           // confirmed cleanup while the stop is on its way is a wrong report.
@@ -504,9 +519,22 @@ export const nodeProcessRunner: ProcessRunner = {
               // The stop does not carry the directory of the invocation:
               // the tree may be gone by the time the cleanup runs, and a
               // cleanup that depends on it fails exactly when it is needed.
-              await lifecycle.stop({ pgid: pid, signal });
+              await lifecycle.stop({
+                pgid: pid,
+                signal,
+                ...(lifecycle.stopTheChild === true
+                  ? { stopChild: (): void => stopLauncher(signal) }
+                  : {}),
+              });
             } catch (error) {
               cleanupError ??= error instanceof Error ? error.message : String(error);
+            } finally {
+              // The child is stopped at the end of the stop, whatever the
+              // lifecycle answered: a launcher that is still alive would
+              // keep the promise of the run pending for ever, and the
+              // timeout of a run has to end the run. The lifecycle usually
+              // stopped it earlier — this is the net under it.
+              if (lifecycle.stopTheChild === true) stopLauncher(signal);
             }
           })();
           pendingStops.push(stop);

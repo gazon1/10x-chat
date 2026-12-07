@@ -144,8 +144,24 @@ export type ScopeState = 'starting' | 'running' | 'stopping' | 'stopped' | 'unkn
  */
 export type LaunchState = { kind: 'starting' } | { kind: 'running'; sessionId: string };
 
-/** How long the id of the scope of a launch is waited for after a stop. */
-const LAUNCH_WAIT_MS = 1_000;
+/**
+ * How long the id of the scope of a launch is waited for BEFORE the
+ * launcher is signalled.
+ *
+ * The launcher publishes the id of its scope before it starts the program
+ * of the agent, and it may be one step away from that. It is given this
+ * moment WITHOUT a signal: a launcher that is killed before it publishes
+ * its id leaves a scope that nobody can name, and the cleanup of the run
+ * is unconfirmed.
+ */
+const LAUNCH_WAIT_MS = 700;
+
+/**
+ * How long the id of the scope of a launch is waited for AFTER the launcher
+ * was signalled — a launcher that publishes the id while it is on its way
+ * out is still heard.
+ */
+const LAUNCH_AFTER_WAIT_MS = 700;
 
 /** How often the id of the scope of a launch is polled while it is waited for. */
 const LAUNCH_POLL_MS = 50;
@@ -499,8 +515,8 @@ export function createAgentAccountRunner(options: AgentAccountRunnerOptions = {}
          * launcher that never publishes the id does not hold the stop of
          * the run for ever.
          */
-        const waitForLaunch = async (): Promise<LaunchState> => {
-          const deadline = Date.now() + LAUNCH_WAIT_MS;
+        const waitForLaunch = async (ms: number): Promise<LaunchState> => {
+          const deadline = Date.now() + ms;
           while (sessionId === undefined && Date.now() < deadline) {
             await new Promise((resolve) => setTimeout(resolve, LAUNCH_POLL_MS));
           }
@@ -596,20 +612,43 @@ export function createAgentAccountRunner(options: AgentAccountRunnerOptions = {}
             }
             if (sent.has(name)) return;
             sent.add(name);
+            /**
+             * Stop the LAUNCH — the launcher of the account.
+             *
+             * The runner holds the handle of the child and signals it here:
+             * the launcher is a host-side program of the developer, and the
+             * developer may signal it. The group of the invocation is never
+             * signalled — it may hold the processes of the account, and the
+             * developer may not signal those.
+             */
+            const stopLaunch = (): void => {
+              invocation.stopChild?.();
+            };
             if (scope) {
               // The scope of the session owns the whole tree of the
               // invocation: the stop goes through it, and the state AFTER
               // the stop is the evidence — `unknown` is never a cleanup.
               let launch = launchState();
-              if (launch.kind === 'starting' && name === 'TERM') {
-                // The graceful stop gives the launcher a moment to publish
-                // the id of its scope: a launch that hands over a moment
-                // after the stop was asked can still be stopped through
-                // its scope, and a scope that can be named is a scope that
-                // can be stopped. The hard stop does not wait at all — the
-                // launcher is about to be killed, and nothing it publishes
-                // after that is worth waiting for.
-                launch = await waitForLaunch();
+              if (launch.kind === 'starting') {
+                // The launch has NOT handed over yet: the launcher
+                // publishes the id of its scope before it starts the
+                // program of the agent, and it may be one step away from
+                // that. The graceful stop gives it a moment FIRST — and
+                // WITHOUT a signal: a launcher that is killed before it
+                // publishes its id leaves a scope that nobody can name,
+                // and the cleanup of a launch that was one moment away
+                // from a confirmed one is reported as unconfirmed. The
+                // hard stop does not wait at all — the launcher is about
+                // to be killed, and nothing it publishes after that is
+                // worth waiting for.
+                if (name === 'TERM') launch = await waitForLaunch(LAUNCH_WAIT_MS);
+                if (launch.kind === 'starting') {
+                  // The handover did not happen: the launcher is stopped —
+                  // it is ours — and a launcher that publishes the id while
+                  // it is on its way out is still heard.
+                  stopLaunch();
+                  if (name === 'TERM') launch = await waitForLaunch(LAUNCH_AFTER_WAIT_MS);
+                }
               }
               if (launch.kind === 'starting') {
                 // The launch has NOT reached a scope yet: the launcher
@@ -621,12 +660,17 @@ export function createAgentAccountRunner(options: AgentAccountRunnerOptions = {}
                 // before it hung, is NOT confirmed: nobody can name it.
                 // The run says so instead of pretending the cleanup
                 // happened.
+                stopLaunch();
                 throw new Error(
                   'the launch of the run has not reached a scope of the launcher yet — the launcher published no session id, so the scope of the session is not confirmed and the cleanup of the invocation is not confirmed',
                 );
               }
               const id = launch.sessionId;
               if (name === 'TERM') {
+                // The launch is over: the launcher is stopped, and the
+                // scope of the session owns the tree of the run from now
+                // on.
+                stopLaunch();
                 // The SIGTERM is the graceful stop of the scope. The stop of
                 // a scope waits for the unit's own timeout before the
                 // kernel kills what is left, so a program that ignores the
@@ -661,6 +705,7 @@ export function createAgentAccountRunner(options: AgentAccountRunnerOptions = {}
               // kills the tree of the run itself — the descendants that
               // left the group of the processes included. 10x-chat asks
               // for it and never names a unit of systemd of its own.
+              stopLaunch();
               if (hardStop) {
                 scopeStopping();
                 const killed = await killSession(host, program, id);
@@ -683,6 +728,11 @@ export function createAgentAccountRunner(options: AgentAccountRunnerOptions = {}
             // developer may not signal the processes of the account. The
             // argv is built here — the program under the account never names
             // a command that 10x-chat runs.
+            //
+            // The launcher is stopped first: it is a host-side program of
+            // the developer, and the kill of the group below may not reach
+            // it — the account may not signal a process of the developer.
+            stopLaunch();
             //
             // The stop does not depend on the directory of the invocation:
             // the tree may be gone by the time the cleanup runs, and a
