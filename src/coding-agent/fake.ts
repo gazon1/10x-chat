@@ -303,15 +303,23 @@ export function createFakeCodingAgent(options: FakeCodingAgentOptions = {}): Fak
       state.drive = drive;
 
       // The stream of the consumer. The consumer may stop reading it at any
-      // moment — a `break`, a `return()`, or simply the end of its interest
-      // — and the turn must not stay in the running map: the read of a turn
-      // is over, and the turn is stopped with it.
+      // moment — a `break` or a `return()` — and the turn must not stay in
+      // the running map: the read of a turn is over, and the turn is
+      // stopped with it.
       //
       // The `finally` is the way out of every early end: the turn is
       // stopped, driven to its end and waited for, so the outcome is
       // recorded and the invocation leaves the running map. A turn that
       // cannot be driven to its end keeps the outcome `unknown` — the work
       // may have reached the model.
+      //
+      // A consumer that SIMPLY STOPS ASKING does not reach this `finally`:
+      // the generator is suspended at the event it yielded. Nothing here
+      // can see that, and nothing here may guess it — a turn that is quiet
+      // is a turn that works, and a timer of inactivity would stop turns
+      // that are only slow. Such a consumer owes the runtime a `return()`,
+      // a `cancel()` or a `close()`: the ways out that the runtime can
+      // confirm.
       return (async function* (): AsyncGenerator<CodingAgentEvent, CodingAgentOutcome> {
         try {
           for (;;) {

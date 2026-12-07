@@ -3127,10 +3127,14 @@ the commands of the transfers, in the fake and in the doctor:
   the CLI starts and the doctor says that the runtime is missing. The coding
   agent is NOT production ready until #89 delivers the runtime.
 - **A consumer that stops reading stops the turn.** The contract says what
-  the early end of a stream means, and the fake does it: a `break`, a
-  `return()` or a consumer that simply stops asking leaves no invocation in
-  the running map — the turn is stopped, driven to its end and waited for, and
-  the outcome of a turn that may have reached the model stays `unknown`.
+  the early end of a stream means, and the fake does it: a `break` or a
+  `return()` leaves no invocation in the running map — the turn is stopped,
+  driven to its end and waited for, and the outcome of a turn that may have
+  reached the model stays `unknown`. A consumer that SIMPLY STOPS ASKING is
+  a case the runtime cannot see — the generator is suspended at the event it
+  yielded — so such a consumer owes the runtime one of the ways out that
+  can be confirmed: a `return()`, a `cancel()` or a `close()`. There is no
+  timer of inactivity: a turn that is quiet is a turn that works.
 - **The doctor tells the states of a runtime apart.** A package that is not
   there (`missing`), a manifest that cannot be read (`unreachable`) and a
   manifest without a version (`malformed`) are three different answers, and
@@ -3143,7 +3147,7 @@ the commands of the transfers, in the fake and in the doctor:
 |---|---------|--------|-------|
 | 1 | `npm run typecheck` | **PASS** | `tsc --noEmit` |
 | 2 | `npm run lint` | **PASS** | `biome check .` — the 49 warnings of the repository are the ones of the earlier rounds |
-| 3 | `npm test` | **PASS** | 74 files, **1714 tests** (8 new) |
+| 3 | `npm test` | **PASS** | 74 files, **1715 tests** (9 new) |
 | 4 | `npm run test:e2e` | **PASS** | 52 passed, 34 skipped — the 12 scenarios of the sandbox among the skipped ones: the launcher of this machine has neither the session API nor `--project`, so the policy of a project cannot be applied here. The proof of the isolation is the job `agent-account` of the CI, and it FAILS when the machine cannot provide the policy |
 | 5 | `npm run knip` | **PASS** | no unused dependency |
 | 6 | `npm run build` | **PASS** | `tsc -p tsconfig.build.json` |

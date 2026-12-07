@@ -97,11 +97,17 @@ twice is safe.
 ### The stream of a turn
 
 `run()` is a stream, and the **consumer may stop reading it**: a `break` out
-of the loop, a `return()`, or the end of the interest of the consumer. The
-read of a turn is over, and the turn must not stay behind — the invocation is
-stopped, its outcome is recorded, and it leaves the running map. The outcome
-of such a turn is `cancelled`, or `unknown` when the turn may have reached
-the model.
+of the loop or a `return()`. The read of a turn is over, and the turn must
+not stay behind — the invocation is stopped, its outcome is recorded, and it
+leaves the running map. The outcome of such a turn is `cancelled`, or
+`unknown` when the turn may have reached the model.
+
+A consumer that **simply stops asking** is a case the runtime cannot see:
+the generator is suspended at the event it yielded, and nothing happens
+until it is advanced or closed. Such a consumer owes the runtime one of the
+three ways out that can be confirmed — a `return()`, a `cancel()` of the
+invocation or a `close()` of the runtime. There is no timer of inactivity
+here: a turn that is quiet is a turn that works.
 
 The stop of the consumer is not the stop of the work of the agent: a runtime
 that cannot end the work itself says so through the outcome, and the workflow

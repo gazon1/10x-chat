@@ -341,6 +341,26 @@ describe('the stream of a turn that the consumer stops reading', () => {
     expect(await session.cancel('inv-1')).toBe('stopped');
   });
 
+  it('leaves the turn of a consumer that stops asking to the consumer', async () => {
+    // A consumer that simply stops asking for the next event leaves the
+    // generator suspended at the event it took: nothing of the runtime can
+    // see that, and nothing of it may guess it — a turn that is quiet is a
+    // turn that works. The turn stays running, and the ways out that the
+    // runtime CAN confirm are the ones of the consumer: a `return()`, a
+    // `cancel()` or a `close()` of the runtime.
+    const agent = createFakeCodingAgent({
+      turns: [{ events: [{ kind: 'text', text: 'one' }] }],
+    });
+    const session = await agent.start(binding, 'the task');
+    const generator = session.run({ invocationId: 'inv-1', prompt: 'the task' });
+    await generator.next();
+    // The consumer stopped asking: the turn did not end.
+    expect(session.outcome('inv-1')).toBeUndefined();
+    // The stop of the invocation is the way out the runtime confirms.
+    expect(await session.cancel('inv-1')).toBe('stopped');
+    expect(session.outcome('inv-1')?.kind).toBe('cancelled');
+  });
+
   it('does not confirm the stop of a turn that may have reached the model', async () => {
     // The turn may have reached the model: nobody can confirm that the stop
     // got there, and the outcome of the turn is an unknown one.

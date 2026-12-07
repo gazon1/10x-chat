@@ -160,13 +160,24 @@ export interface CodingAgentSession {
    * that fails does not throw: its outcome says how it ended.
    *
    * THE CONSUMER MAY STOP READING. The stream is a stream: a consumer
-   * that breaks out of the loop, that calls `return()` or that simply stops
-   * asking for the next event ends the READ of the turn — and the turn
-   * itself must not stay behind. A runtime that is asked for a turn and
-   * that is left with a half-read invocation is a runtime that leaks it:
-   * the invocation is stopped, its outcome is recorded, and it leaves the
-   * running map. The outcome of such a turn is `cancelled` — or `unknown`
-   * when the turn may have reached the model.
+   * that breaks out of the loop or that calls `return()` ends the READ of
+   * the turn — and the turn itself must not stay behind. A runtime that is
+   * asked for a turn and that is left with a half-read invocation is a
+   * runtime that leaks it: the invocation is stopped, its outcome is
+   * recorded, and it leaves the running map. The outcome of such a turn is
+   * `cancelled` — or `unknown` when the turn may have reached the model.
+   *
+   * A consumer that SIMPLY STOPS ASKING is not a case the runtime can see:
+   * the generator is suspended at an event and nothing happens until it is
+   * advanced or closed. A consumer that ends its interest in a turn it
+   * does not read to the end therefore OWES the runtime a `return()` (or a
+   * `cancel()` of the invocation, or a `close()` of the runtime) — one of
+   * the three, and the runtime does not guess which: there is no timer of
+   * inactivity here, because a turn that is quiet is a turn that works.
+   *
+   * The abort of the turn (`turn.signal`) is the fourth way out: a turn
+   * that waits for a stop ends when the signal is aborted, and it ends
+   * like a turn that was cancelled.
    *
    * The stop of the consumer is not a stop of the work of the agent: a
    * runtime that cannot end the work itself says so through the outcome,
