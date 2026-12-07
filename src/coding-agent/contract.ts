@@ -158,6 +158,19 @@ export interface CodingAgentSession {
    *
    * The events come as they happen; the outcome ends the iteration. A turn
    * that fails does not throw: its outcome says how it ended.
+   *
+   * THE CONSUMER MAY STOP READING. The stream is a stream: a consumer
+   * that breaks out of the loop, that calls `return()` or that simply stops
+   * asking for the next event ends the READ of the turn — and the turn
+   * itself must not stay behind. A runtime that is asked for a turn and
+   * that is left with a half-read invocation is a runtime that leaks it:
+   * the invocation is stopped, its outcome is recorded, and it leaves the
+   * running map. The outcome of such a turn is `cancelled` — or `unknown`
+   * when the turn may have reached the model.
+   *
+   * The stop of the consumer is not a stop of the work of the agent: a
+   * runtime that cannot end the work itself says so through the outcome,
+   * and the workflow reads the outcome, not the end of the stream.
    */
   run(turn: CodingAgentTurn): AsyncGenerator<CodingAgentEvent, CodingAgentOutcome>;
   /** The outcome of a turn that ended — absent while the turn runs. */

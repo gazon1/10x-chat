@@ -1,4 +1,5 @@
 import {
+  chmod,
   mkdir,
   mkdtemp,
   readdir,
@@ -483,6 +484,59 @@ describe('the transfers of the sandbox', () => {
     // The file the link pointed at is untouched: the link was replaced.
     expect(await readFile(path.join(worktree, 'inside.txt'), 'utf8')).toBe('original\n');
     expect(await readFile(path.join(worktree, 'link.txt'), 'utf8')).toBe('\x01\x02\x03');
+  });
+
+  it('creates the parents of a file that is uploaded', async () => {
+    // The file tools of the runtime write into a directory that may not be
+    // there yet: the parents are created under the account of the agent, and
+    // the file lands in them.
+    const sandbox = await createAgentAccountSandbox({ runner: shellRunner(), worktree });
+    const answers = await sandbox.uploadFiles([
+      ['src/generated/report.txt', new Uint8Array([1, 2, 3])],
+    ]);
+    expect(answers).toEqual([{ path: 'src/generated/report.txt', error: null }]);
+    expect(await readFile(path.join(worktree, 'src/generated/report.txt'))).toEqual(
+      Buffer.from([1, 2, 3]),
+    );
+    // The temporary file of the transfer is gone, and the directories it
+    // made are the ones of the file.
+    const left = (await readdir(path.join(worktree, 'src/generated'))).filter((name) =>
+      name.startsWith('.10x-chat-'),
+    );
+    expect(left).toEqual([]);
+  });
+
+  it.skipIf(process.getuid?.() === 0)(
+    'keeps the rest of the batch when a file cannot be written',
+    async () => {
+      // A file that may not be written is the error of THAT file: the other
+      // files of the batch are written.
+      await mkdir(path.join(worktree, 'locked'), { recursive: true });
+      await chmod(path.join(worktree, 'locked'), 0o500);
+      const sandbox = await createAgentAccountSandbox({ runner: shellRunner(), worktree });
+      const answers = await sandbox.uploadFiles([
+        ['locked/note.txt', new Uint8Array([1])],
+        ['open.txt', new Uint8Array([2])],
+      ]);
+      expect(answers[0]?.error).toBe('permission_denied');
+      expect(answers[1]?.error).toBeNull();
+      expect(await readFile(path.join(worktree, 'open.txt'))).toEqual(Buffer.from([2]));
+      await chmod(path.join(worktree, 'locked'), 0o700);
+    },
+  );
+
+  it('keeps the temporary file of an upload in the directory of the file', async () => {
+    // The move onto the path has to be a rename on ONE filesystem: a file of
+    // another one would be copied, and a copy is not atomic. The temporary
+    // file is therefore created in the directory of the file and nowhere
+    // else — a directory that cannot hold it is a refusal.
+    const { runner, calls } = fakeRunner([{ code: 0 }]);
+    const sandbox = await createAgentAccountSandbox({ runner, worktree });
+    await sandbox.uploadFiles([['notes/tick.log', new Uint8Array([1])]]);
+    const command = calls[0]?.args[1] ?? '';
+    expect(command).toContain('mkdir -p "$d"');
+    expect(command).toContain('mktemp "$d/.10x-chat-upload.XXXXXX"');
+    expect(command).not.toContain('TMPDIR');
   });
 
   it('does not report a transfer that did not finish as a transfer', async () => {

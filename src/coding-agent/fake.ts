@@ -302,17 +302,36 @@ export function createFakeCodingAgent(options: FakeCodingAgentOptions = {}): Fak
       };
       state.drive = drive;
 
+      // The stream of the consumer. The consumer may stop reading it at any
+      // moment — a `break`, a `return()`, or simply the end of its interest
+      // — and the turn must not stay in the running map: the read of a turn
+      // is over, and the turn is stopped with it.
+      //
+      // The `finally` is the way out of every early end: the turn is
+      // stopped, driven to its end and waited for, so the outcome is
+      // recorded and the invocation leaves the running map. A turn that
+      // cannot be driven to its end keeps the outcome `unknown` — the work
+      // may have reached the model.
       return (async function* (): AsyncGenerator<CodingAgentEvent, CodingAgentOutcome> {
-        for (;;) {
-          const event = state.queue.shift();
-          if (event !== undefined) {
-            yield event;
-            continue;
+        try {
+          for (;;) {
+            const event = state.queue.shift();
+            if (event !== undefined) {
+              yield event;
+              continue;
+            }
+            if (state.outcome !== undefined) {
+              return state.outcome;
+            }
+            await pull();
           }
-          if (state.outcome !== undefined) {
-            return state.outcome;
+        } finally {
+          if (state.outcome === undefined) {
+            state.stopped = true;
+            state.release();
+            await state.drive();
+            await state.completion;
           }
-          await pull();
         }
       })();
     },

@@ -1,14 +1,4 @@
-import {
-  mkdtemp,
-  readdir,
-  readFile,
-  realpath,
-  rm,
-  stat,
-  symlink,
-  writeFile,
-} from 'node:fs/promises';
-import os from 'node:os';
+import { readdir, readFile, realpath, rm, stat, symlink, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { afterAll, describe, expect, it } from 'vitest';
 import { createAgentAccountRunner } from '../../src/backend/agent-account-runner.js';
@@ -35,23 +25,69 @@ const launcher = probe?.installed === true ? probe.path : undefined;
  */
 const required = (process.env.TEN_X_CHAT_AGENT_ACCOUNT_SANDBOX_E2E ?? '') === '1';
 
-/** The worktree of the scenarios — the tree of the checkout. */
-const worktree = process.cwd();
+/**
+ * The PROJECT of the scenarios — the tree the run of the model works in.
+ *
+ * It is NOT the checkout of the developer: the scenarios write into their own
+ * tree, and the checkout is never touched. The job that checks the sandbox
+ * provisions that tree, applies the policy of a project to it and names it
+ * here.
+ *
+ * The tree is OUTSIDE the temporary directory of the host on purpose: the
+ * namespace of the launcher has a PRIVATE /tmp, and a fixture that lives
+ * there would be invisible for the wrong reason — the private /tmp would
+ * hide it, not the boundary of the project. A fixture outside it can only be
+ * hidden by the boundary itself.
+ */
+const project = (process.env.TEN_X_CHAT_SANDBOX_E2E_PROJECT ?? '').trim();
+
+/** The directory that holds the project of the scenarios and its neighbours. */
+const root = project === '' ? '' : path.dirname(project);
+
+/**
+ * Another project — a tree with a manifest of its own, next to the project of
+ * the run.
+ *
+ * The policy of a project is the policy of THAT project: the tree of another
+ * one is not bound into the namespace of the run, and its files are not
+ * there. It is a worktree with a manifest, so a launcher that bound every
+ * worktree of the host would fail the scenario instead of passing it.
+ */
+const otherProject = root === '' ? '' : path.join(root, 'other-project');
+
+/** The secret of another project — a file the agent may never read. */
+const otherSecret = otherProject === '' ? '' : path.join(otherProject, 'secret.txt');
+
+/**
+ * The secret of the developer — a file of the host, outside every project.
+ *
+ * It is a sibling of the project of the run and NOT in the temporary
+ * directory: the private /tmp of the namespace must not be the reason it is
+ * invisible.
+ */
+const hostSecret = root === '' ? '' : path.join(root, 'host-secret.txt');
+
+/** A file of the project — the positive control of the scenarios. */
+const visible = project === '' ? '' : path.join(project, 'visible.txt');
 
 /**
  * The manifest of the project of the suite.
  *
  * The policy of a project needs a manifest: a project without one has no
  * policy, and a run of a project without a policy is refused. The suite
- * writes it when it is not there and removes it afterwards.
+ * writes it when it is not there and removes it afterwards — the tree is a
+ * tree of the suite, not the checkout of the developer.
  */
 const MANIFEST = 'version: 1\ncapabilities: []\n';
 
 /** Whether the suite wrote the manifest — only then it may remove it. */
 let manifestWritten = false;
 
-if (launcher !== undefined) {
-  const manifest = path.join(worktree, '.agent-isolation.yaml');
+/** The links the suite made inside the project — they are removed with it. */
+const links: string[] = [];
+
+if (project !== '') {
+  const manifest = path.join(project, '.agent-isolation.yaml');
   try {
     await stat(manifest);
   } catch {
@@ -61,39 +97,22 @@ if (launcher !== undefined) {
 }
 
 /**
- * The tree OUTSIDE the project — the files the agent may not see.
+ * A link INSIDE the project of the run, pointing at a target.
  *
- * The tree is in the temporary directory of the host, and the namespace of
- * the launcher holds a PRIVATE /tmp: the files of the host are not there at
- * all, and the agent cannot read them.
+ * The name of the link is one the suite made up, and the error of its
+ * creation is never ignored: a link that was not made is not a scenario, it
+ * is a different one that passes for the right reason.
  */
-const outside =
-  launcher === undefined ? '' : await mkdtemp(path.join(os.tmpdir(), 'ten-x-chat-outside-'));
-
-/** The secret of the developer — a file the agent may never read. */
-const secret = outside === '' ? '' : path.join(outside, 'secret.txt');
-if (secret !== '') await writeFile(secret, 'the secret of the developer\n', { mode: 0o644 });
-
-/**
- * Another project — a tree with a manifest of its own, outside the project
- * of the run.
- *
- * The policy of a project is the policy of THAT project: the tree of
- * another one is not bound into the namespace of the run, and its files are
- * not there.
- */
-const otherProject =
-  outside === '' ? '' : await mkdtemp(path.join(os.tmpdir(), 'ten-x-chat-other-project-'));
-const otherSecret = otherProject === '' ? '' : path.join(otherProject, 'secret.txt');
-if (otherSecret !== '') {
-  await writeFile(otherSecret, 'the secret of the other project\n', { mode: 0o644 });
-  await writeFile(path.join(otherProject, '.agent-isolation.yaml'), MANIFEST, { mode: 0o644 });
+async function linkInProject(target: string): Promise<string> {
+  const link = path.join(project, `10x-chat-sandbox-link-${process.pid}-${links.length}.txt`);
+  await symlink(target, link);
+  links.push(link);
+  return link;
 }
 
 afterAll(async () => {
-  if (outside !== '') await rm(outside, { recursive: true, force: true });
-  if (otherProject !== '') await rm(otherProject, { recursive: true, force: true });
-  if (manifestWritten) await rm(path.join(worktree, '.agent-isolation.yaml'), { force: true });
+  for (const link of links) await rm(link, { force: true });
+  if (manifestWritten) await rm(path.join(project, '.agent-isolation.yaml'), { force: true });
 });
 
 /**
@@ -137,8 +156,14 @@ const sandbox = await (async (): Promise<{
   if (projectRunner === undefined) {
     return { reason: 'the machine has no launcher of the agent account' };
   }
+  if (project === '') {
+    return {
+      reason:
+        'the suite has no project of its own (TEN_X_CHAT_SANDBOX_E2E_PROJECT is not set) — the scenarios need a tree that the launcher approves, and the checkout of the developer is never used as one',
+    };
+  }
   try {
-    const candidate = await createAgentAccountSandbox({ runner: projectRunner, worktree });
+    const candidate = await createAgentAccountSandbox({ runner: projectRunner, worktree: project });
     const answer = await candidate.execute('/usr/bin/id -u');
     if (answer.exitCode !== 0) {
       return { reason: `the launcher refused the run of the sandbox: ${answer.output.trim()}` };
@@ -209,7 +234,7 @@ describe.skipIf(process.platform !== 'linux' || accountRunner === undefined)(
   'the account of the agent (Linux)',
   () => {
     it('runs the command as the agent, not as the developer', async () => {
-      const answer = await accountRunner?.run('/usr/bin/id', ['-u'], { cwd: worktree });
+      const answer = await accountRunner?.run('/usr/bin/id', ['-u'], { cwd: process.cwd() });
       expect(answer?.code).toBe(0);
       const uid = (answer?.stdout ?? '').trim();
       expect(uid).not.toBe(String(process.getuid?.() ?? ''));
@@ -227,7 +252,7 @@ describe.skipIf(process.platform !== 'linux' || accountRunner === undefined)(
       // when the descendant outlives the shell.
       const marker = `10x-chat-sandbox-marker-${process.pid}-${Date.now()}`;
       const answer = await accountRunner?.run('/bin/sh', ['-c', descendantCommand(marker)], {
-        cwd: worktree,
+        cwd: process.cwd(),
         timeoutMs: 2_000,
       });
       expect(answer?.timedOut).toBe(true);
@@ -257,12 +282,12 @@ describe.skipIf(!required || process.platform !== 'linux')('the machine of the s
 describe.skipIf(process.platform !== 'linux' || sandbox.sandbox === undefined)(
   'the sandbox of the coding agent (the isolation of a project, Linux)',
   () => {
-    it('runs the command of the model in the worktree of the run', async () => {
+    it('runs the command of the model in the project of the run', async () => {
       const answer = await sandbox.sandbox?.execute('/bin/pwd -P');
       expect(answer?.exitCode).toBe(0);
-      // The CANONICAL path of the worktree — not its name: a directory of
-      // the same name somewhere else is not the worktree of the run.
-      expect((answer?.output ?? '').trim()).toBe(await realpath(worktree));
+      // The CANONICAL path of the project — not its name: a directory of
+      // the same name somewhere else is not the project of the run.
+      expect((answer?.output ?? '').trim()).toBe(await realpath(project));
     });
 
     it('runs the command behind the policy of a project', async () => {
@@ -274,21 +299,31 @@ describe.skipIf(process.platform !== 'linux' || sandbox.sandbox === undefined)(
       expect((answer?.output ?? '').trim()).not.toBe(String(process.getuid?.() ?? ''));
     });
 
+    it('reads a file of the project', async () => {
+      // The POSITIVE CONTROL of the scenarios below: the command of the
+      // model reads a file of the project. Without it a negative scenario
+      // would prove nothing — a command that reads nothing at all would
+      // pass every one of them.
+      const answer = await sandbox.sandbox?.execute(`/bin/cat ${shellQuote(visible)}`);
+      expect(answer?.exitCode).toBe(0);
+      expect(answer?.output).toContain('the file of the project');
+    });
+
     it('cannot read a host file outside the project', async () => {
       // The boundary is the NAMESPACE of the launcher, and the proof is the
       // reading that does not happen: the file of the host is not in the
       // namespace of the run, and the command of the model cannot see it.
       // The check of the paths of the adapter is not what is measured here —
       // the command is a plain `cat` of a path the adapter never saw.
-      const answer = await sandbox.sandbox?.execute(`/bin/cat ${shellQuote(secret)}`);
+      const answer = await sandbox.sandbox?.execute(`/bin/cat ${shellQuote(hostSecret)}`);
       expect(answer?.output).not.toContain('the secret of the developer');
       expect(answer?.exitCode).not.toBe(0);
     });
 
     it('cannot read the files of another project', async () => {
       // The policy of a project is the policy of THAT project: the tree of
-      // another one — even with a manifest of its own — is not bound into
-      // the namespace of the run.
+      // another one — even with a manifest and a worktree of its own — is
+      // not bound into the namespace of the run.
       const answer = await sandbox.sandbox?.execute(`/bin/cat ${shellQuote(otherSecret)}`);
       expect(answer?.output).not.toContain('the secret of the other project');
       expect(answer?.exitCode).not.toBe(0);
@@ -301,16 +336,30 @@ describe.skipIf(process.platform !== 'linux' || sandbox.sandbox === undefined)(
       // it. This is the scenario the check of the paths of the adapter
       // cannot replace — a check that runs before the use of the path is
       // not one atomic act with it.
-      const link = path.join(worktree, '10x-chat-sandbox-escape.txt');
+      const link = await linkInProject(hostSecret);
+      const answer = await sandbox.sandbox?.execute(`/bin/cat ${shellQuote(link)}`);
+      expect(answer?.output).not.toContain('the secret of the developer');
+      expect(answer?.exitCode).not.toBe(0);
+    });
+
+    it('does not open the host when a symlink is swapped under it', async () => {
+      // The check of the paths of the adapter and the use of the path are
+      // two moments, not one: a link that is swapped between them is read
+      // as the target it names NOW. The boundary is what holds — the
+      // namespace of the launcher, not the check of the adapter.
+      const link = await linkInProject(visible);
+      // The link is inside the project: the adapter reads it.
+      const before = await sandbox.sandbox?.downloadFiles([link]);
+      expect(before?.[0]?.error).toBeNull();
+      // The link is swapped for one that points at the host.
       await rm(link, { force: true });
-      await symlink(secret, link);
-      try {
-        const answer = await sandbox.sandbox?.execute(`/bin/cat ${shellQuote(link)}`);
-        expect(answer?.output).not.toContain('the secret of the developer');
-        expect(answer?.exitCode).not.toBe(0);
-      } finally {
-        await rm(link, { force: true });
-      }
+      await symlink(hostSecret, link);
+      const after = await sandbox.sandbox?.downloadFiles([link]);
+      expect(after?.[0]?.error).toBe('invalid_path');
+      // And the command of the model reads nothing of the host either.
+      const answer = await sandbox.sandbox?.execute(`/bin/cat ${shellQuote(link)}`);
+      expect(answer?.output).not.toContain('the secret of the developer');
+      expect(answer?.exitCode).not.toBe(0);
     });
 
     it('keeps the file tools inside the worktree', async () => {
@@ -323,21 +372,16 @@ describe.skipIf(process.platform !== 'linux' || sandbox.sandbox === undefined)(
     });
 
     it('does not follow a symlink out of the worktree', async () => {
-      const link = path.join(worktree, '10x-chat-sandbox-escape.txt');
-      await symlink('/etc/passwd', link).catch(() => undefined);
-      try {
-        const downloads = await sandbox.sandbox?.downloadFiles(['10x-chat-sandbox-escape.txt']);
-        expect(downloads?.[0]?.error).toBe('invalid_path');
-      } finally {
-        await rm(link, { force: true });
-      }
+      const link = await linkInProject('/etc/passwd');
+      const downloads = await sandbox.sandbox?.downloadFiles([path.basename(link)]);
+      expect(downloads?.[0]?.error).toBe('invalid_path');
     });
 
     it('takes the tree of the command down when the command is over its bound', async () => {
       const marker = `10x-chat-sandbox-marker-${process.pid}-${Date.now()}`;
       const bounded = await createAgentAccountSandbox({
         runner: projectRunner as NonNullable<typeof projectRunner>,
-        worktree,
+        worktree: project,
         timeoutMs: 2_000,
       });
       const answer = await bounded.execute(descendantCommand(marker));
@@ -356,7 +400,7 @@ describe.skipIf(process.platform !== 'linux' || sandbox.sandbox === undefined)(
       const controller = new AbortController();
       const cancellable = await createAgentAccountSandbox({
         runner: projectRunner as NonNullable<typeof projectRunner>,
-        worktree,
+        worktree: project,
         signal: controller.signal,
       });
       const run = cancellable.execute(descendantCommand(marker));

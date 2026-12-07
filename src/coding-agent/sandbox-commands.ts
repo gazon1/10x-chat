@@ -131,10 +131,23 @@ export function downloadCommand(host: string, maxBytes: number): string {
 /**
  * The command that writes a file of the sandbox.
  *
- * The temporary file is created by the shell itself, in the directory of
- * the file, with the mode it gives it (0600): the name is the one the
+ * The parents of the file are created by the shell, under the account of the
+ * agent: the file tools of the runtime write into a directory that may not
+ * be there yet, and the directory has to be created by the account that
+ * writes the file. The directory is checked before the write — a directory
+ * that is not there or that may not be written in is a refusal, not a half
+ * written file.
+ *
+ * The temporary file is created by the shell itself, in the directory of the
+ * file, with the mode it gives it (0600): the name is the one the
  * shell chooses, so two transfers of the same path cannot collide, and a
  * name that a caller made up is not a name that another process can guess.
+ *
+ * The temporary file stays in THAT directory and nowhere else: the move onto
+ * the path has to be a rename on one filesystem, and a file of another
+ * filesystem would be COPIED — a copy is not atomic, and a half written file
+ * would be a file of the agent. A directory that cannot hold the temporary
+ * file is a refusal, never a fallback to another directory.
  *
  * The content is written to that file and the file is MOVED onto the path:
  * the move replaces the path itself, so a link that points out of the tree
@@ -151,7 +164,13 @@ export function uploadCommand(host: string): string {
     `p=${p}`,
     `if [ -d "$p" ]; then printf '%s\\n' '${KIND_MARKER}is_directory'; exit 0; fi`,
     'd=$(dirname "$p")',
-    `t=$(mktemp "$d/.10x-chat-upload.XXXXXX" 2>/dev/null) || t=$(mktemp "\${TMPDIR:-/tmp}/10x-chat-upload.XXXXXX" 2>/dev/null) || exit 1`,
+    // The parents are created under the account of the agent, and the
+    // directory is checked before anything is written in it.
+    'mkdir -p "$d" || exit 1',
+    'if [ ! -d "$d" ] || [ ! -w "$d" ]; then exit 1; fi',
+    // The temporary file is created in the directory of the file and NOWHERE
+    // ELSE: the move onto the path has to be a rename on one filesystem.
+    `t=$(mktemp "$d/.10x-chat-upload.XXXXXX" 2>/dev/null) || exit 1`,
     `trap 'rm -f "$t"' EXIT`,
     `trap 'rm -f "$t"; exit 143' TERM`,
     `trap 'rm -f "$t"; exit 130' INT`,

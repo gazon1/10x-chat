@@ -67,6 +67,14 @@
     "yaml": "^2.9.1",
     "zod": "^4"
   },
+  "peerDependencies": {
+    "deepagents": "1.17.1"
+  },
+  "peerDependenciesMeta": {
+    "deepagents": {
+      "optional": true
+    }
+  },
   "devDependencies": {
     "@biomejs/biome": "^2.0.0",
     "@langchain/core": "1.5.2",

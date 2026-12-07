@@ -328,7 +328,7 @@ afterAll(async () => {
 
 describe('the runtime of the coding agent', () => {
   it('is configured when the version that was tested is installed', async () => {
-    const check = codingAgentRuntimeCheckOf('1.17.1');
+    const check = codingAgentRuntimeCheckOf({ state: 'installed', version: '1.17.1' });
 
     expect(check.id).toBe(CODING_AGENT_CHECK_ID);
     expect(check.status).toBe('ok');
@@ -339,7 +339,7 @@ describe('the runtime of the coding agent', () => {
   });
 
   it('is missing when the runtime is not installed, and the doctor is not broken', async () => {
-    const check = codingAgentRuntimeCheckOf(undefined);
+    const check = codingAgentRuntimeCheckOf({ state: 'missing' });
 
     expect(check.status).toBe('missing');
     expect(check.hint).toContain('deepagents@1.17.1');
@@ -354,10 +354,21 @@ describe('the runtime of the coding agent', () => {
   });
 
   it('refuses a version outside the tested line', async () => {
-    const check = codingAgentRuntimeCheckOf('1.16.0');
+    const check = codingAgentRuntimeCheckOf({ state: 'installed', version: '1.16.0' });
 
     expect(check.status).toBe('unsupported');
     expect(check.detail).toContain('1.17.1');
+  });
+
+  it('tells a broken installation apart from a missing one', async () => {
+    // The package is installed and its manifest cannot be read: the answer
+    // is not "install it", and the doctor says so.
+    const unreachable = codingAgentRuntimeCheckOf({ state: 'unreachable' });
+    expect(unreachable.status).toBe('unreachable');
+    expect(unreachable.hint).toContain('Reinstall');
+    const malformed = codingAgentRuntimeCheckOf({ state: 'malformed' });
+    expect(malformed.status).toBe('malformed');
+    expect(malformed.detail).toContain('broken');
   });
 
   it('fails the doctor when a check that is not optional fails', () => {

@@ -28,6 +28,12 @@
         "typescript": "^5.8.0",
         "vitest": "^3.0.0",
       },
+      "peerDependencies": {
+        "deepagents": "1.17.1",
+      },
+      "optionalPeers": [
+        "deepagents",
+      ],
     },
   },
   "packages": {

@@ -3076,3 +3076,71 @@ machine** — the launcher that is installed here has no session API and no
 The scenarios that prove the boundary run in the CI job that installs the
 pinned launcher, and that job fails when the machine cannot provide the
 policy of a project.
++
+## 55. The fourth review of pull request #165 — the fixture is the proof, not the private /tmp
+
+The fourth review of [#165](https://github.com/gazon1/10x-chat/pull/165) did not
+ask for a new architecture. It asked that the PROOF of the boundary be real
+and that the remaining gaps of the file operations and of the fake be closed.
+The architecture was kept again; the changes are in the fixtures of the CI, in
+the commands of the transfers, in the fake and in the doctor:
+
+- **The proof of the isolation lives outside the private /tmp.** The namespace
+  of the launcher has its own /tmp, so a fixture that lived there would be
+  invisible for the wrong reason — the private /tmp would hide it, not the
+  boundary of the project. The CI now provisions THREE trees next to each
+  other (`/workspace/fixtures/project`, `/workspace/fixtures/other-project`
+  and the file `host-secret.txt` of the host), tells the launcher about ONE of
+  them, and the scenarios of the sandbox check the real thing: a command of
+  the model READS a file of the project (the positive control — a boundary
+  that hides everything would pass the other checks), cannot read the file of
+  the host, cannot read the files of the neighbouring project and cannot
+  follow a symlink out of the tree — not even when the symlink is swapped
+  under it between the check and the read. The checkout of the developer is
+  never written to: the scenarios work on the fixture project, and the names
+  of the links are unique, so no test removes a file of somebody else.
+- **The upload creates its parents.** `mkdir -p` runs under the account of the
+  agent, and the directory is checked before anything is written in it — a
+  directory that is not there or that may not be written in is a refusal, not
+  a half written file. One file of a batch that cannot be written does not
+  cancel the others.
+- **The upload keeps its temporary file in the directory of the file.** The
+  fallback to /tmp is gone: the move onto the path has to be a rename on one
+  filesystem, and a move across a filesystem is a COPY — a copy is not atomic.
+  A directory that cannot hold the temporary file is a refusal, never a
+  fallback. The download keeps its fallback: it replaces nothing.
+- **The runtime is an optional peer.** `deepagents` is declared as an optional
+  peer dependency, so a production installation does NOT pull the LangChain
+  runtime of the agent into the CLI of the chat. MEASURED: `bun install
+  --production` in a clean copy installs no `deepagents` and no `langchain`,
+  the CLI starts and the doctor says that the runtime is missing. The coding
+  agent is NOT production ready until #89 delivers the runtime.
+- **A consumer that stops reading stops the turn.** The contract says what
+  the early end of a stream means, and the fake does it: a `break`, a
+  `return()` or a consumer that simply stops asking leaves no invocation in
+  the running map — the turn is stopped, driven to its end and waited for, and
+  the outcome of a turn that may have reached the model stays `unknown`.
+- **The doctor tells the states of a runtime apart.** A package that is not
+  there (`missing`), a manifest that cannot be read (`unreachable`) and a
+  manifest without a version (`malformed`) are three different answers, and
+  only the first one is answered with an installation. The check still says
+  `configured` — the version of the runtime is not a proof of the isolation.
+
+**The check run** (2026-12-07, Fedora 44, Node v22):
+
+| # | Command | Result | Notes |
+|---|---------|--------|-------|
+| 1 | `npm run typecheck` | **PASS** | `tsc --noEmit` |
+| 2 | `npm run lint` | **PASS** | `biome check .` — the 49 warnings of the repository are the ones of the earlier rounds |
+| 3 | `npm test` | **PASS** | 74 files, **1714 tests** (8 new) |
+| 4 | `npm run test:e2e` | **PASS** | 52 passed, 34 skipped — the 12 scenarios of the sandbox among the skipped ones: the launcher of this machine has neither the session API nor `--project`, so the policy of a project cannot be applied here. The proof of the isolation is the job `agent-account` of the CI, and it FAILS when the machine cannot provide the policy |
+| 5 | `npm run knip` | **PASS** | no unused dependency |
+| 6 | `npm run build` | **PASS** | `tsc -p tsconfig.build.json` |
+| 7 | `bun install --production` (a clean copy) | **PASS** | no `deepagents`, no `langchain`; the CLI starts; the doctor says that the runtime is missing |
+
+**Not covered:** the isolation of a project is still **unverified on this
+machine** — the launcher that is installed here has no session API and no
+`--project`, so the 12 scenarios of the sandbox are skipped with their reason.
+The scenarios that prove the boundary run in the CI job that installs the
+pinned launcher, on the fixture project that the job itself provisions, and
+that job fails when the machine cannot provide the policy of a project.

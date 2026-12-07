@@ -296,6 +296,82 @@ describe('the fake of a coding agent', () => {
   });
 });
 
+describe('the stream of a turn that the consumer stops reading', () => {
+  it('stops the turn when the consumer breaks out of the loop', async () => {
+    // The consumer may stop reading the stream at any moment: the turn must
+    // not stay in the running map, and its outcome must be recorded.
+    const agent = createFakeCodingAgent({
+      turns: [
+        {
+          events: [
+            { kind: 'text', text: 'one' },
+            { kind: 'text', text: 'two' },
+          ],
+        },
+      ],
+    });
+    const session = await agent.start(binding, 'the task');
+    const generator = session.run({ invocationId: 'inv-1', prompt: 'the task' });
+    for await (const event of generator) {
+      expect(event.kind).toBe('text');
+      break;
+    }
+    // The turn ended: the outcome is recorded, and the invocation left the
+    // running map — the stop of a turn that ended is a confirmed one.
+    expect(session.outcome('inv-1')?.kind).toBe('cancelled');
+    expect(await session.cancel('inv-1')).toBe('stopped');
+  });
+
+  it('stops the turn when the consumer returns out of the stream', async () => {
+    const agent = createFakeCodingAgent({
+      turns: [{ events: [{ kind: 'text', text: 'one' }] }],
+    });
+    const session = await agent.start(binding, 'the task');
+    const generator = session.run({ invocationId: 'inv-1', prompt: 'the task' });
+    const first = await generator.next();
+    expect(first.done).toBe(false);
+    // The consumer ends the read of the stream itself.
+    await generator.return({
+      kind: 'cancelled',
+      invocationId: 'inv-1',
+      threadId: session.threadId,
+      submission: 'submitted',
+    });
+    expect(session.outcome('inv-1')?.kind).toBe('cancelled');
+    expect(await session.cancel('inv-1')).toBe('stopped');
+  });
+
+  it('does not confirm the stop of a turn that may have reached the model', async () => {
+    // The turn may have reached the model: nobody can confirm that the stop
+    // got there, and the outcome of the turn is an unknown one.
+    const agent = createFakeCodingAgent({
+      turns: [{ events: [{ kind: 'text', text: 'one' }], ambiguous: true }],
+    });
+    const session = await agent.start(binding, 'the task');
+    const generator = session.run({ invocationId: 'inv-1', prompt: 'the task' });
+    for await (const event of generator) {
+      expect(event.kind).toBe('text');
+      break;
+    }
+    expect(session.outcome('inv-1')?.kind).toBe('unknown');
+    expect(session.outcome('inv-1')?.submission).toBe('submitted');
+  });
+
+  it('releases a turn that nobody read when the runtime is closed', async () => {
+    // A consumer that never reads is a consumer that may never come: the
+    // close of the runtime stops the turn and waits for its end.
+    const agent = createFakeCodingAgent({
+      turns: [{ events: [{ kind: 'text', text: 'one' }] }],
+    });
+    const session = await agent.start(binding, 'the task');
+    session.run({ invocationId: 'inv-1', prompt: 'the task' });
+    await agent.close();
+    expect(agent.closed).toBe(true);
+    // The turn ended and its outcome is recorded: nothing is left behind.
+    expect(session.outcome('inv-1')?.kind).toBe('cancelled');
+  });
+});
+
 describe('the contract of a coding agent', () => {
   it('knows no runtime', async () => {
     // The workflow-facing contract names the operations of the workflow and

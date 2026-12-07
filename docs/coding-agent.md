@@ -94,6 +94,20 @@ end and waited for, and a turn that cannot be confirmed stopped keeps the
 outcome `unknown` — the work may have reached the model. A close that comes
 twice is safe.
 
+### The stream of a turn
+
+`run()` is a stream, and the **consumer may stop reading it**: a `break` out
+of the loop, a `return()`, or the end of the interest of the consumer. The
+read of a turn is over, and the turn must not stay behind — the invocation is
+stopped, its outcome is recorded, and it leaves the running map. The outcome
+of such a turn is `cancelled`, or `unknown` when the turn may have reached
+the model.
+
+The stop of the consumer is not the stop of the work of the agent: a runtime
+that cannot end the work itself says so through the outcome, and the workflow
+reads the outcome, not the end of the stream. A turn that nobody read at all
+is released by the `close()` of the runtime.
+
 ## The sandbox
 
 The sandbox is the official `BaseSandbox` of DeepAgents over the account of the
@@ -195,6 +209,12 @@ that did not really finish is not a transfer.
   the same directory and that file is **moved** onto the path: the move
   replaces the path itself, so a link that points out of the tree is replaced
   and never written through.
+- **A write makes the parents of the file.** The file tools of the runtime
+  write into a directory that may not be there yet, so the parents are
+  created — by the account that writes the file, under the account of the
+  agent. The directory is checked before anything is written in it, and a
+  directory that may not be written in is a refusal of **that** file: the rest
+  of the batch is still written.
 - **A transfer that did not finish is not a transfer.** A timeout, a
   cancellation, a cut output, an unconfirmed cleanup and a process that
   outlived the run are all failures: the file may be half written, or a
@@ -211,11 +231,17 @@ that did not really finish is not a transfer.
   (`permission_denied`) — a `file_not_found` would be a lie about the tree of
   the agent.
 - **The temporary file of a transfer is the shell's own.** It is created with
-  `mktemp` in the directory of the file (the temporary directory of the host
-  is the second choice), with the mode the shell gives it, and it is removed
-  by a trap on **every** way out — the failed copy, the failed size check,
-  the failed encoding and the killed process. A transfer that failed leaves
-  nothing behind in the tree of the agent.
+  `mktemp` in the directory of the file, with the mode the shell gives it, and
+  it is removed by a trap on **every** way out — the failed copy, the failed
+  size check, the failed encoding and the killed process. A transfer that
+  failed leaves nothing behind in the tree of the agent.
+- **The temporary file of a WRITE stays in the directory of the file.** The
+  move onto the path has to be a rename on **one** filesystem: a file of
+  another one would be copied, and a copy is not atomic — a half written file
+  would be a file of the agent. There is no fallback to another directory for
+  a write: a directory that cannot hold the temporary file is a refusal. A
+  **read** may fall back to the temporary directory of the host — it replaces
+  nothing there.
 - **The bounds of the sandbox are checked where they are given.** A bound
   that is not a positive whole number — zero, a negative one, a fraction, an
   infinity — is refused at the construction of the sandbox: a bound goes into
@@ -250,7 +276,14 @@ not of the adapter:
   to the worktree. A command is a shell, and a shell may ask the launcher for
   something else — only the launcher can refuse it. What the launcher gives
   to the account is the policy of the project, and the manifest of the project
-  is what says what it gives.
+  is what says what it gives. The launcher binds a **baseline of the system**
+  (the programs of `/usr`, `/bin` and the like, and a few named files of
+  `/etc`), and that baseline stays visible: the boundary of a project is a
+  boundary of the *trees of the host*, not of the system the agent runs in.
+  A scenario that claims "everything outside the project is invisible" would
+  be claiming more than the launcher promises — the scenarios measure the
+  files of the host and the trees of the other projects, and the positive
+  control measures the files of the project itself.
 - **The symlinks and the race.** The path of the model is resolved before the
   command runs, but the check and the use of the path are not one atomic act:
   a link swapped in between them is a limit of the check. The boundary of the
@@ -314,6 +347,31 @@ marker that only the shell carries would make the scenario pass without
 proving anything. The cleanup is checked on **both** ways out of a run: the
 bound of the command and the cancellation of the run.
 
+The fixtures of the scenarios live in a **project of their own**, next to the
+project of the run and to the file of the host, and **outside the temporary
+directory**:
+
+- the namespace of the launcher has a **private /tmp**, and a fixture that
+  lived there would be invisible for the wrong reason — the private /tmp
+  would hide it, not the boundary of the project. A fixture outside it can
+  only be hidden by the boundary itself;
+- the **second project** is a worktree with a manifest of its own that is
+  never applied: the tree of another project is not bound into the namespace
+  of the run, and the scenario reads its file through `execute()` — a plain
+  `cat` of a path the adapter never saw;
+- the **positive control** reads a file of the project itself: without it a
+  negative scenario would prove nothing, because a command that reads nothing
+  at all would pass every one of them;
+- the **swap of a symlink** is a scenario of its own: the check of the paths
+  of the adapter and the use of the path are two moments, not one, and the
+  boundary — not the check — is what holds when a link is swapped between
+  them.
+
+The checkout of the developer is **never** written to: the suite provisions
+its own tree, the links it makes have names it made up, and the error of
+their creation is never ignored — a link that was not made is not a
+scenario, it is a different one that passes for the right reason.
+
 ### The scenarios are mandatory in the CI
 
 The unit tests prove that the adapter **refuses** a runner without the
@@ -330,16 +388,36 @@ what it had to check is not a security job. On a machine without the launcher
 the scenarios are skipped, and they say why — the proof of the isolation is
 the job, never a local run.
 
+The job provisions the **project of the scenarios** itself and names it in
+TEN_X_CHAT_SANDBOX_E2E_PROJECT: the checkout of the developer is not a
+fixture of a security test, and a project that the launcher does not approve
+is not a project.
+
 ## The runtime
 
-The runtime of the coding agent (`deepagents`) is a **devDependency** on
-purpose: it is loaded on demand (`await import('deepagents')`), and the CLI
+The runtime of the coding agent (`deepagents`) is an **optional** dependency
+on purpose: it is loaded on demand (`await import('deepagents')`), and the CLI
 does not need it to chat or to review. The stack of the runtime drags in the
 whole langchain peer tree — tens of megabytes — and the CLI of a chat must not
-carry it. The wiring of the runtime into the commands is the work of
+carry it.
+
+It is declared as an **optional peer dependency** (`peerDependencies` with
+`peerDependenciesMeta.optional`), and it is a devDependency of the
+repository — the tests and the development need it, and an ordinary
+production installation does not pull it in. **Measured** on a production
+installation (`bun install --production` in a copy of the package): the
+runtime and its peer tree are **not** there, the CLI works, and the doctor
+says that the runtime is missing and how to install it. The doctor tells a
+**missing** package, a package whose manifest **cannot be read** and a
+package whose manifest holds **no version** apart: the hint of the second and
+the third one is not "install it".
+
+The wiring of the runtime into the commands is the work of
 [#89](https://github.com/gazon1/10x-chat/issues/89); this change delivers the
 port, the fake and the sandbox, and the sandbox refuses a runtime that is not
-installed with a message that says so.
+installed with a message that says so. **Until #89 is done, the workflow of a
+coding agent is not production-ready** — the port, the fake and the sandbox
+are, and the delivery of the runtime is not.
 
 The version that was tested is `deepagents@1.17.1`; the range is
 `>=1.17.0 <1.18.0` (`CODING_AGENT_RUNTIME` in `src/core/doctor.ts`).

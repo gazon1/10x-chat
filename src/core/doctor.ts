@@ -790,19 +790,48 @@ export function doctorReportOk(checks: DoctorCheck[]): boolean {
 }
 
 /**
+ * The state of the runtime of the coding agent on this machine.
+ *
+ * The three situations that are not an installed runtime are told apart,
+ * because they are three different answers of the doctor and three
+ * different things to do: the package is NOT there (install it), its
+ * manifest cannot be READ (the installation is broken), or its manifest
+ * holds no version (the installation is broken in another way).
+ */
+export type CodingAgentRuntimeState =
+  | { readonly state: 'installed'; readonly version: string }
+  | { readonly state: 'missing' }
+  | { readonly state: 'unreachable' }
+  | { readonly state: 'malformed' };
+
+/**
  * The version of an installed package — the file of its manifest.
  *
  * The manifest is read, not the package: the runtime of the coding agent
- * is heavy, and a diagnostic must not load it.
+ * is heavy, and a diagnostic must not load it. The failures are told apart
+ * as well: a package that is not installed and a package whose manifest is
+ * broken are two different answers, and the hint of the second one is not
+ * "install it".
  */
-async function packageVersion(name: string): Promise<string | undefined> {
+async function packageVersion(name: string): Promise<CodingAgentRuntimeState> {
+  let manifest: string;
   try {
-    const manifest = createRequire(import.meta.url).resolve(`${name}/package.json`);
-    const parsed = JSON.parse(await readFile(manifest, 'utf8')) as { version?: unknown };
-    return typeof parsed.version === 'string' ? parsed.version : undefined;
+    manifest = createRequire(import.meta.url).resolve(`${name}/package.json`);
   } catch {
-    return undefined;
+    // The package is not installed — the resolution of its manifest is what
+    // failed, and nothing of it is there.
+    return { state: 'missing' };
   }
+  let parsed: { version?: unknown };
+  try {
+    parsed = JSON.parse(await readFile(manifest, 'utf8')) as { version?: unknown };
+  } catch {
+    // The manifest is there and it cannot be read or parsed: the package is
+    // installed, and its installation is broken.
+    return { state: 'unreachable' };
+  }
+  if (typeof parsed.version !== 'string') return { state: 'malformed' };
+  return { state: 'installed', version: parsed.version };
 }
 
 /**
@@ -833,8 +862,20 @@ export async function codingAgentRuntimeCheck(): Promise<DoctorCheck> {
  * The version is a value and not a lookup, so the three states of the check
  * can be told apart without a package on the disk.
  */
-export function codingAgentRuntimeCheckOf(version: string | undefined): DoctorCheck {
-  if (version === undefined) {
+export function codingAgentRuntimeCheckOf(runtime: CodingAgentRuntimeState): DoctorCheck {
+  if (runtime.state === 'unreachable' || runtime.state === 'malformed') {
+    return {
+      id: CODING_AGENT_CHECK_ID,
+      title: 'The runtime of the coding agent is installed',
+      status: runtime.state,
+      detail:
+        'The runtime of the coding agent (the deepagents package) is installed, but its manifest ' +
+        'could not be read — the installation is broken, and the version that is installed is unknown. ' +
+        'The chat and the review do not need it.',
+      hint: `Reinstall deepagents@${CODING_AGENT_RUNTIME.tested} — the version that was tested.`,
+    };
+  }
+  if (runtime.state === 'missing') {
     return {
       id: CODING_AGENT_CHECK_ID,
       title: 'The runtime of the coding agent is installed',
@@ -845,6 +886,7 @@ export function codingAgentRuntimeCheckOf(version: string | undefined): DoctorCh
       hint: `Install deepagents@${CODING_AGENT_RUNTIME.tested} — the version that was tested.`,
     };
   }
+  const version = runtime.version;
   if (!isVersionSupported(version, CODING_AGENT_RUNTIME.range)) {
     return {
       id: CODING_AGENT_CHECK_ID,
