@@ -169,6 +169,32 @@ describe('the sandbox of the coding agent', () => {
     await rm(worktree, { recursive: true, force: true });
   });
 
+  it('refuses the next command when the scope of the run could not be written down', async () => {
+    // A scope that is not on the disk is a tree of processes that nobody
+    // could stop: the run is refused, the failure is not a success, and the
+    // agent does not run another command in the worktree.
+    const { runner, calls } = fakeRunner([{ sessionId: 'scope-1' }]);
+    const sandbox = await createAgentAccountSandbox({
+      runner,
+      worktree,
+      onScope: async () => {
+        throw new Error('the disk is full');
+      },
+    });
+
+    const first = await sandbox.execute('the command of the model');
+
+    expect(first.exitCode).toBeNull();
+    expect(first.output).toMatch(/could not be written down/);
+    expect(first.output).toMatch(/the disk is full/);
+
+    // The second command does not run at all: the runner is not called.
+    const second = await sandbox.execute('another command of the model');
+    expect(second.exitCode).toBeNull();
+    expect(second.output).toMatch(/could not be written down/);
+    expect(calls).toHaveLength(1);
+  });
+
   it('says that the diagnostics were cut off', async () => {
     // The diagnostics of the command are part of the answer: a command that
     // wrote more diagnostics than the capture holds has an answer that is

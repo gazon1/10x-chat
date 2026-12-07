@@ -178,14 +178,15 @@ export interface WorkflowOperation {
    */
   scopes?: string[];
   /**
-   * The state of the scopes of the operation — the proof that the work of the
-   * agent is over.
+   * The scopes of the operation that were confirmed stopped, one by one.
    *
-   * `unknown` is not `stopped`: a scope that could not be asked leaves the
-   * work of the agent in doubt, and a workflow in doubt is not a workflow
-   * that was stopped.
+   * One operation can hold many scopes — every run of the agent has its own
+   * — and the proof of the end of the work of the agent is the proof of EVERY
+   * one of them: a scope that is not in this list is not stopped, and a scope
+   * that could not be asked is never in it. A scope that is missing here is
+   * asked again, never skipped.
    */
-  scopeState?: 'running' | 'stopped' | 'unknown';
+  stoppedScopes?: string[];
 }
 
 /** The record of a workflow — the file on the disk. */

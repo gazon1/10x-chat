@@ -475,6 +475,16 @@ disk. The sandbox waits for that proof too: a command of the agent does not
 start while the scope of the run before it is not written down. A scope that
 nobody holds is a tree of processes that nobody could stop.
 
+**A handoff that fails stops the turn.** The failure of the durable write is
+never swallowed: the promise of the callback is awaited as it is, the runtime
+aborts the turn (the graph and the command of the model are stopped) and the
+outcome is `unknown` — nobody can say whether the tree of the agent is still
+there. The sandbox refuses every command after it: a scope that could not be
+written down is a tree of processes that nobody could stop, and the agent does
+not run anything else in the worktree. The failure of the write of a scope is
+not the success of a tool call: the command is refused and the model is told
+that it failed.
+
 **The directory of the checkpoints is private.** The checkpoints of the threads
 and the bindings of them are the history of the work of the agent: the
 directory that holds them is brought back to `0700` on every use, and a

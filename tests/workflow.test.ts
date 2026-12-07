@@ -1,6 +1,6 @@
 import { execFile } from 'node:child_process';
 import { writeFileSync } from 'node:fs';
-import { chmod, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises';
+import { chmod, mkdir, mkdtemp, readdir, readFile, rm, symlink, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { promisify } from 'node:util';
@@ -15,7 +15,7 @@ import type {
 } from '../src/coding-agent/contract.js';
 import type { FakeThread } from '../src/coding-agent/fake.js';
 import { createFakeCodingAgent, type FakeTurn } from '../src/coding-agent/fake.js';
-import { getWorkflowDir } from '../src/paths.js';
+import { getWorkflowDir, getWorkflowsDir } from '../src/paths.js';
 import { persistRun } from '../src/pipeline/review.js';
 import type {
   Finding,
@@ -263,7 +263,13 @@ interface TestCodingAgent extends CodingAgent {
   readonly threads: readonly FakeThread[];
 }
 
-function agentOf(options: { turns?: FakeTurn[]; onTurn?: () => void } = {}): TestCodingAgent {
+function agentOf(
+  options: {
+    turns?: FakeTurn[];
+    onTurn?: () => void | Promise<void>;
+    afterTurn?: () => void | Promise<void>;
+  } = {},
+): TestCodingAgent {
   const fake = createFakeCodingAgent({ turns: options.turns ?? [] });
   const wrap = (session: CodingAgentSession): CodingAgentSession => ({
     threadId: session.threadId,
@@ -271,10 +277,14 @@ function agentOf(options: { turns?: FakeTurn[]; onTurn?: () => void } = {}): Tes
     run(turn: CodingAgentTurn) {
       const inner = session.run(turn);
       return (async function* () {
-        options.onTurn?.();
-        // The outcome of the turn is the value of the generator: the
-        // workflow reads it there.
-        return yield* inner;
+        await options.onTurn?.();
+        try {
+          // The outcome of the turn is the value of the generator: the
+          // workflow reads it there.
+          return yield* inner;
+        } finally {
+          await options.afterTurn?.();
+        }
       })();
     },
     outcome: (invocationId) => session.outcome(invocationId),
@@ -293,6 +303,22 @@ function agentOf(options: { turns?: FakeTurn[]; onTurn?: () => void } = {}): Tes
       wrap(await fake.resume(threadId, binding)),
     close: () => fake.close(),
   };
+}
+
+/**
+ * The directory of the workflow of the test — the only one in the store.
+ *
+ * The id of a workflow is not known before it is created, and a test that
+ * needs its directory (to break the store of it, for example) finds it the
+ * way a human does: in the store.
+ */
+async function theWorkflowDir(): Promise<string> {
+  const entries = await readdir(getWorkflowsDir(), { withFileTypes: true });
+  const dirs = entries.filter((entry) => entry.isDirectory());
+  if (dirs.length !== 1) {
+    throw new Error(`the store of the workflows holds ${dirs.length} workflows`);
+  }
+  return path.join(getWorkflowsDir(), dirs[0].name);
 }
 
 /** A finding of the review — the shape the pipeline produces. */
@@ -1497,6 +1523,185 @@ describe('the development workflow', () => {
     expect(resumed.blocked).toMatch(/scope-of-the-agent/);
   });
 
+  it('stops every scope of an operation — one scope is not the proof of another', async () => {
+    // One operation holds many scopes: every run of the agent has its own.
+    // The stop of the first one is not the proof that the second one is
+    // over — every scope is asked and stopped on its own.
+    const id = 'issue-59-known';
+    const record = aRecord(id, 'implementation-running');
+    record.worktree = {
+      path: worktreePathOf(id),
+      branch: '10x-chat/issue-59',
+      baseRef: 'main',
+      baseSha: 'base-sha',
+    };
+    record.iterations = [
+      {
+        index: 1,
+        startedAt: '2026-01-01T00:00:00.000Z',
+        baseSha: 'base-sha',
+        invocationId: `${id}-i1`,
+      },
+    ];
+    record.operations = [
+      {
+        id: `${id}:agent-turn:1:1`,
+        kind: 'agent-turn',
+        iteration: 1,
+        sequence: 1,
+        state: 'started',
+        scopes: ['scope-a', 'scope-b'],
+      },
+    ];
+    await saveWorkflow(record);
+
+    const git = new FakeGit();
+    const worktrees = new FakeWorktrees();
+    worktrees.worktrees.push({
+      path: record.worktree.path,
+      branch: record.worktree.branch,
+      head: 'base-sha',
+    });
+    const stopped: string[] = [];
+    const scopes: WorkflowScopes = {
+      state: async () => 'running',
+      stop: async (scopeId: string) => {
+        stopped.push(scopeId);
+        return 'stopped';
+      },
+    };
+    const { review } = fakeReview(git, [{ verdict: 'APPROVE', reason: 'the change is correct' }]);
+    const agent = agentOf({
+      turns: [{ events: [{ kind: 'text', text: 'the work is done' }] }],
+      onTurn: () => {
+        git.head = 'head-sha-1';
+      },
+    });
+    await agent.start(bindingOf(record), 'the task of the run');
+    const ctx = contextOf(agent, git, worktrees, { scopes, review });
+
+    const resumed = await resumeWorkflow(id, ctx);
+
+    // Both scopes were asked and stopped: the second one was not skipped
+    // because the first one was stopped.
+    expect(stopped).toEqual(['scope-a', 'scope-b']);
+    expect(resumed.state).not.toBe('blocked');
+  });
+
+  it('does not start a second agent while a scope of the operation may be there', async () => {
+    // One scope of the operation is stopped, the other one cannot be asked:
+    // the second scope is asked on its own, and nobody can confirm that the
+    // agent is stopped.
+    const id = 'issue-59-known';
+    const record = aRecord(id, 'implementation-running');
+    record.worktree = {
+      path: worktreePathOf(id),
+      branch: '10x-chat/issue-59',
+      baseRef: 'main',
+      baseSha: 'base-sha',
+    };
+    record.iterations = [
+      {
+        index: 1,
+        startedAt: '2026-01-01T00:00:00.000Z',
+        baseSha: 'base-sha',
+        invocationId: `${id}-i1`,
+      },
+    ];
+    record.operations = [
+      {
+        id: `${id}:agent-turn:1:1`,
+        kind: 'agent-turn',
+        iteration: 1,
+        sequence: 1,
+        state: 'started',
+        scopes: ['scope-a', 'scope-b'],
+      },
+    ];
+    await saveWorkflow(record);
+
+    const git = new FakeGit();
+    const worktrees = new FakeWorktrees();
+    worktrees.worktrees.push({
+      path: record.worktree.path,
+      branch: record.worktree.branch,
+      head: 'base-sha',
+    });
+    const asked: string[] = [];
+    const scopes: WorkflowScopes = {
+      state: async (scopeId: string) => {
+        asked.push(scopeId);
+        return scopeId === 'scope-a' ? 'stopped' : 'unknown';
+      },
+      stop: async () => 'stopped',
+    };
+    const agent = agentOf({
+      turns: [{ events: [{ kind: 'text', text: 'the work is done' }] }],
+    });
+    await agent.start(bindingOf(record), 'the task of the run');
+    const ctx = contextOf(agent, git, worktrees, { scopes });
+
+    const resumed = await resumeWorkflow(id, ctx);
+
+    expect(asked).toEqual(['scope-a', 'scope-b']);
+    expect(agent.prompts).toHaveLength(0);
+    expect(resumed.state).toBe('blocked');
+    expect(resumed.blocked).toMatch(/scope-b/);
+  });
+
+  it('does not start a second agent when the scope of the turn could not be written down', async () => {
+    // The scope of a run of the agent is written down while the turn runs: a
+    // write that fails leaves a tree of processes that nobody could stop. The
+    // turn is refused, the workflow is blocked, and the id of the scope stays
+    // on the disk — a stop can still reach the tree of the agent.
+    const git = new FakeGit();
+    const worktrees = new FakeWorktrees();
+    const { review } = fakeReview(git, [{ verdict: 'APPROVE', reason: 'the change is correct' }]);
+    /** The record of the workflow — the store is broken while it is read. */
+    let recordOfTheStore: string | undefined;
+    const agent = agentOf({
+      turns: [
+        {
+          scope: 'scope-of-the-agent',
+          events: [{ kind: 'text', text: 'the work is done' }],
+        },
+      ],
+      onTurn: async () => {
+        // The store of the workflow cannot be read or written while the scope
+        // is handed over: the record of the workflow is not a file any more,
+        // and the store refuses it.
+        const file = path.join(await theWorkflowDir(), 'workflow.json');
+        recordOfTheStore = await readFile(file, 'utf-8');
+        await rm(file, { force: true });
+        await mkdir(file);
+      },
+      afterTurn: async () => {
+        const file = path.join(await theWorkflowDir(), 'workflow.json');
+        await rm(file, {
+          recursive: true,
+          force: true,
+        });
+        await writeFile(file, recordOfTheStore ?? '', { mode: 0o600 });
+      },
+    });
+    const ctx = contextOf(agent, git, worktrees, { review });
+
+    const record = await startWorkflow(
+      { issue: 59, cwd: '/repo', backend: createFakeBackend() },
+      ctx,
+    );
+
+    expect(record.state).toBe('blocked');
+    expect(record.blocked).toMatch(/the turn of the agent failed/);
+    expect(record.operations?.[0]?.scopes).toEqual(['scope-of-the-agent']);
+
+    // A resume of a blocked workflow asks no new turn: a second agent does
+    // not start in a worktree that the tree of the agent may still hold.
+    const resumed = await resumeWorkflow(record.id, ctx);
+    expect(resumed.state).toBe('blocked');
+    expect(agent.prompts).toHaveLength(1);
+  });
+
   it('writes the scope of a run down before the turn of the agent ends', async () => {
     // The scope is handed over while the turn runs — it is not waited for
     // the next event of the graph: a command of the model may run for
@@ -1553,7 +1758,7 @@ describe('the development workflow', () => {
     // turn runs, and its state is the proof that the work of the agent is
     // over.
     expect(record.operations?.[0]?.scopes).toEqual(['scope-of-the-agent']);
-    expect(record.operations?.[0]?.scopeState).toBe('stopped');
+    expect(record.operations?.[0]?.stoppedScopes).toEqual(['scope-of-the-agent']);
   });
 
   it('does not start a second agent when two processes resume the same workflow', async () => {

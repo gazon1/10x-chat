@@ -405,6 +405,53 @@ describe('the DeepAgents runtime of the coding agent', () => {
     await agent.close();
   });
 
+  it('does not go on with a scope that could not be written down', async () => {
+    // The scope of a run of the agent is on the disk or it is nowhere: a
+    // write that fails stops the turn, and the turn is not a success — the
+    // workflow has to know that nobody can stop the tree of the agent.
+    const worktree = await mkdtemp(path.join(os.tmpdir(), '10x-chat-agent-'));
+    const checkpointDir = await mkdtemp(path.join(os.tmpdir(), '10x-chat-checkpoints-'));
+    const agent = await createDeepAgentsCodingAgent({
+      model: {} as never,
+      runner: aRunner,
+      checkpointDir,
+      createSaver: () => ({}),
+      createSandbox: async (input) => {
+        // The launcher published the scope of the run — and the write of it
+        // fails.
+        await input.onScope('scope-1').catch(() => undefined);
+        return {};
+      },
+      createGraph: () => ({
+        async stream() {
+          return (async function* () {
+            yield { messages: [{ role: 'user', content: 'the task' }] };
+          })();
+        },
+      }),
+    });
+    const session = await agent.start(aBinding(worktree), 'the task');
+    const stream = session.run({
+      invocationId: 'inv-8',
+      prompt: 'the task',
+      onScope: async () => {
+        throw new Error('the disk is full');
+      },
+    });
+    let outcome: CodingAgentOutcome | undefined;
+    for (;;) {
+      const step = await stream.next();
+      if (step.done) {
+        outcome = step.value;
+        break;
+      }
+    }
+
+    expect(outcome?.kind).toBe('unknown');
+    expect(outcome?.message).toMatch(/could not be written down/);
+    await agent.close();
+  });
+
   it('says that the work of the agent is unknown when its cleanup is not confirmed', async () => {
     const worktree = await mkdtemp(path.join(os.tmpdir(), '10x-chat-agent-'));
     const checkpointDir = await mkdtemp(path.join(os.tmpdir(), '10x-chat-checkpoints-'));

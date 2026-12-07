@@ -428,6 +428,22 @@ scopes down **while the turn runs**, and a stop asks the launcher about them.
 | the scope is unknown | "The scope of the agent is in an unknown state — nobody can confirm that the agent is stopped." — the workflow is `blocked` |
 | the scopes cannot be asked at all | the workflow is `blocked` — the launcher of the agent account is needed |
 
+**The state of a scope is the state of that scope.** One operation of the agent
+holds many scopes — every run of the agent has its own — and they are stopped
+one by one: the proof that one scope is over is never the proof that another
+one is. The record keeps the list of the scopes of the operation and the list
+of the scopes that were confirmed stopped (`stoppedScopes`); a scope that is
+not in the second list is asked again, never skipped.
+
+**A scope that could not be written down stops the turn.** The id of a scope is
+written down while the turn runs, and the write is durable: the runtime waits
+for the proof that the scope is on the disk. A write that fails is not
+swallowed — the turn is refused, the agent runs no further command, and the
+workflow is `blocked`: a second agent does not start in a worktree that the
+tree of the agent may still hold. The id of the scope stays in the record of
+the process, and the record of the disk carries it again as soon as the store
+answers — a stop can still reach the tree of the agent.
+
 A workflow is `cancelled` only when the scopes are confirmed stopped. A stop
 that could not confirm the work of the agent is `blocked`, and the agent may
 still work in the worktree: a cancelled workflow that lied about it is worse

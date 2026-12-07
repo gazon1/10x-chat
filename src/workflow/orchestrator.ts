@@ -1363,20 +1363,21 @@ function stateAfterOutcome(outcome: CodingAgentOutcome): WorkflowOperationState 
 }
 
 /**
- * The state of the scopes of a turn — the proof that the work of the agent is
- * over.
+ * Whether the turn confirms that every run of the agent is over.
  *
- * `unknown` is not `stopped`: a turn that was cut off, or a stop that nobody
- * confirmed, leaves the tree of the agent in doubt — and a workflow in doubt
- * is not a workflow that was stopped.
+ * A turn that ended well waited for the cleanup of every run of the agent,
+ * and a turn that was stopped on purpose waited for the stop of them: the
+ * scopes of the turn are over. A turn that ended in doubt — an outcome that
+ * is unknown, a stop that nobody confirmed, a turn that failed — confirms
+ * nothing: its scopes are asked again, one by one.
  */
-function scopeStateAfter(
+function turnConfirmsScopes(
   result: { cancellation?: CodingAgentCancellation },
   outcome: CodingAgentOutcome,
-): 'running' | 'stopped' | 'unknown' {
-  if (outcome.kind === 'unknown') return 'unknown';
-  if (outcome.kind === 'cancelled' && result.cancellation !== 'stopped') return 'unknown';
-  return 'stopped';
+): boolean {
+  if (outcome.kind === 'completed') return true;
+  if (outcome.kind === 'cancelled') return result.cancellation === 'stopped';
+  return false;
 }
 
 /** The outcome of the iteration — the words of the record of the workflow. */
@@ -1599,7 +1600,16 @@ async function noteScope(
 ): Promise<void> {
   if ((operation.scopes ?? []).includes(scopeId)) return;
   operation.scopes = [...(operation.scopes ?? []), scopeId];
-  await persistOperations(record, ctx);
+  try {
+    await persistOperations(record, ctx);
+  } catch (error) {
+    // The scope is known but it is not on the disk: the id stays in the
+    // record of the process — the write of the record carries it again — and
+    // the failure is raised: a turn goes on with a scope that nobody holds
+    // only to lose the tree of the agent of the worktree.
+    operation.detail = `the scope ${scopeId} of the run of the agent could not be written down — ${error instanceof Error ? error.message : String(error)}`;
+    throw error;
+  }
 }
 
 /**
@@ -1744,7 +1754,6 @@ async function awaitWorker(record: WorkflowRecord, ctx: WorkflowContext): Promis
     // proof that the previous turn is over is the reconciliation of the
     // scopes, not the clean worktree.
     operation.state = 'unknown';
-    operation.scopeState = 'stopped';
     operation.detail = 'the turn was asked again — it may have reached the model';
     operation = intentOf(record, 'agent-turn', iteration.index);
     iteration.invocationId = invocationIdOf(record, iteration.index, operation.sequence);
@@ -1772,10 +1781,15 @@ async function awaitWorker(record: WorkflowRecord, ctx: WorkflowContext): Promis
     },
   });
   const outcome = result.outcome;
-  // The scopes of the runs of the agent and their state: the proof that the
-  // work of the agent is over, and the units a stop reaches.
+  // The scopes of the runs of the agent: the units a stop reaches. A turn
+  // that confirms that its runs are over confirms every one of them — the
+  // proof of the end of the work of the agent is the proof of EVERY scope.
   operation.scopes = [...new Set([...(operation.scopes ?? []), ...(outcome.scopes ?? [])])];
-  operation.scopeState = scopeStateAfter(result, outcome);
+  if (turnConfirmsScopes(result, outcome)) {
+    operation.stoppedScopes = [
+      ...new Set([...(operation.stoppedScopes ?? []), ...operation.scopes]),
+    ];
+  }
   // A turn that the workflow gave back is not a turn that is over: it may
   // have reached the model, and the resume inspects the worktree before it
   // asks again.
@@ -2656,6 +2670,10 @@ async function finishStop(record: WorkflowRecord, ctx: WorkflowContext): Promise
     await block(record, confirmation.reason ?? 'the agent could not be stopped', ctx);
     return;
   }
+  // The scopes that were stopped are written down before the cancellation:
+  // the proof that a scope is over is per scope, and a record that does not
+  // carry it asks the launcher about a session that ended long ago.
+  await persistOperations(record, ctx);
   await cancelOnDisk(record, ctx);
 }
 
@@ -2730,18 +2748,26 @@ async function confirmAgentStopped(
  *
  * The record says so when the turn of the agent ended and the stop of it was
  * confirmed: the run of the agent is over, and the launcher may not know a
- * session that ended long ago.
+ * session that ended long ago. The proof is per scope: a scope that is not
+ * in the list of the stopped ones is not stopped, even when another scope of
+ * the same operation is.
  */
 function scopeConfirmed(record: WorkflowRecord, id: string): boolean {
-  return (record.operations ?? []).some(
-    (operation) => operation.scopeState === 'stopped' && (operation.scopes ?? []).includes(id),
+  return (record.operations ?? []).some((operation) =>
+    (operation.stoppedScopes ?? []).includes(id),
   );
 }
 
-/** Note that the scopes of the operations are stopped. */
+/**
+ * Note that a scope is stopped — the scope itself, not the operation.
+ *
+ * One operation holds many scopes, and they are stopped one by one: the
+ * proof of one scope is never the proof of another one.
+ */
 function markScopeStopped(record: WorkflowRecord, id: string): void {
   for (const operation of record.operations ?? []) {
-    if ((operation.scopes ?? []).includes(id)) operation.scopeState = 'stopped';
+    if (!(operation.scopes ?? []).includes(id)) continue;
+    operation.stoppedScopes = [...new Set([...(operation.stoppedScopes ?? []), id])];
   }
 }
 

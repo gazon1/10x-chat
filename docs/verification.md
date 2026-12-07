@@ -3371,3 +3371,63 @@ SQLite saver, the real launcher: a turn, a scope, a stop after the death of
 the workflow, a recovery that does not start a second agent) is still **not**
 there — the three parts of it are covered by their own tests, and the joint
 one is the job of a machine with the launcher of the agent account.
+
+## 59. The third review of pull request #166 — a handoff that fails stops the turn, every scope is stopped on its own
+
+The third review of the pull request #166 found two defects in the mechanisms
+of the second round. Both are closed here.
+
+- **F1 — the failure of the durable handoff was swallowed.** The promise of
+  the `onScope` callback was wrapped into `then(() => undefined, () =>
+  undefined)` in two places (`src/coding-agent/deepagents.ts`,
+  `src/coding-agent/sandbox.ts`): a rejected promise became a fulfilled one,
+  so a scope that was **not** on the disk looked like a scope that was. The
+  rejection is raised now: the runtime aborts the turn (`handOver()` in
+  `src/coding-agent/deepagents.ts`), the sandbox refuses every command after
+  the lost scope (`#scopeLost` in `src/coding-agent/sandbox.ts`) and the
+  outcome of the turn is `unknown` — the tree of the agent may be there and
+  nobody could say so. The workflow writes the scope in `noteScope()` and
+  lets the error out: the workflow that cannot write its record does not let
+  the agent go on with a scope that nobody holds.
+- **F2 — the state of the scopes was the state of the operation.** One
+  operation can hold many scopes — every run of the agent has its own — and
+  the record had one `scopeState` for all of them: stopping the first scope
+  of an operation marked the operation as stopped, and the second scope was
+  skipped by `scopeConfirmed()` without being asked. The state is **per
+  scope** now (`scopes` and `stoppedScopes` in `src/workflow/types.ts`):
+  `markScopeStopped()` notes one id, `scopeConfirmed()` looks for that id,
+  and a scope that is not in the list of the stopped ones is asked again, one
+  by one. A turn that ends well — or that was stopped on purpose — confirms
+  every scope of the turn; a turn that ended in doubt confirms none of them.
+  The old `scopeState` of a record of an earlier version is ignored: it is
+  not the proof of a scope, so the scope is asked again.
+
+The simplification the review proposes is half taken: the **durable channel**
+(`onScope`) is the one that writes the scope down, and the event of a scope
+stays an observation — the scope is not written down twice.
+
+**The check run** (2026-12-07, Node v22, bun):
+
+| # | Command | Result | Notes |
+|---|---------|--------|-------|
+| 1 | `bun run typecheck` | **PASS** | `tsc --noEmit` |
+| 2 | `bunx biome check . --diagnostic-level=error` | **PASS** | no error |
+| 3 | `bun run knip` | **PASS** | no unused dependency |
+| 4 | `bunx vitest run` | **PASS** | 76 files, **1602 tests** (5 new) |
+| 5 | `bun run build` | **PASS** | `tsc -p tsconfig.build.json` |
+
+**Not covered:** no **live** round trip of the DeepAgents runtime was made —
+the model is never asked on this machine, so the runtime is exercised through
+the seams of the tests only; the SQLite checkpointer is **not** loaded under
+bun (bun cannot load `better-sqlite3`), so the release of the real saver is
+exercised through a fake of `db.close()` and the production path is meant for
+node; the stop of a real scope was **not** exercised against a launcher of the
+agent account — the seam `WorkflowScopes` is faked in the tests of the
+workflow; the workflow was not run against a real Issue of a real repository;
+and the **integration test of the whole lifecycle** (a real node, the real
+SQLite saver, the real launcher: a turn, a scope, a stop after the death of
+the workflow, a recovery that does not start a second agent) is still **not**
+there. The residual risk of the round: when the record of the workflow cannot
+be written **at all**, the id of a lost scope lives only in the process — the
+CLI says so and the workflow blocks in that process, and a machine whose disk
+fails is a machine whose recovery cannot prove anything.

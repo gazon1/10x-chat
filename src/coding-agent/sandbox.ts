@@ -263,6 +263,14 @@ export async function createAgentAccountSandbox(
     readonly id: string;
     readonly #options: AgentAccountSandboxOptions;
     readonly #root: string;
+    /**
+     * The reason why a scope of the sandbox was lost.
+     *
+     * A scope that could not be written down is a tree of processes that
+     * nobody could stop: the sandbox refuses every command after it, and the
+     * agent does not run anything else in the worktree.
+     */
+    #scopeLost: string | undefined;
 
     constructor(sandboxOptions: AgentAccountSandboxOptions, sandboxRoot: string) {
       super();
@@ -346,21 +354,23 @@ export async function createAgentAccountSandbox(
      * account of the agent against every other run.
      */
     async #run(command: string, timeoutMs: number, input?: string): Promise<ProcessResult> {
+      // A scope that could not be written down is a tree of processes that
+      // nobody could stop: the agent does not run another command.
+      if (this.#scopeLost !== undefined) throw new Error(this.#scopeLost);
       // The stderr of the run is watched for the id of the scope: the
       // launcher publishes it before the program of the agent starts, and a
       // scope that is known is a scope that a stop can reach.
       let pending = '';
       /** The handoffs of the scopes — they are waited for before the run ends. */
-      const handoffs = new Set<Promise<void>>();
+      const handoffs = new Map<Promise<void>, string>();
       const noteScope = (id: string): void => {
         const handover = this.#options.onScope?.(id);
         if (!handover) return;
-        const settled = Promise.resolve(handover).then(
-          () => undefined,
-          () => undefined,
-        );
-        handoffs.add(settled);
-        void settled.then(() => handoffs.delete(settled));
+        // The promise is kept as it is: the failure of the durable write is
+        // the failure of the run. The catch marks it as handled — the run
+        // raises the failure itself, and nobody else waits for it.
+        handoffs.set(handover, id);
+        void handover.catch(() => undefined).then(() => handoffs.delete(handover));
       };
       const result = await this.#options.runner.run('/bin/sh', ['-c', command], {
         cwd: this.#root,
@@ -381,7 +391,15 @@ export async function createAgentAccountSandbox(
       // The scope of the run is on the disk before the answer of the run is
       // used: the next command of the agent must not start while the scope of
       // this one is not written down.
-      await Promise.all([...handoffs]);
+      const waited = await Promise.allSettled([...handoffs.keys()]);
+      const failedAt = waited.findIndex((one) => one.status === 'rejected');
+      if (failedAt >= 0) {
+        const failure = waited[failedAt] as PromiseRejectedResult;
+        const reason =
+          failure.reason instanceof Error ? failure.reason.message : String(failure.reason);
+        this.#scopeLost = `The scope of the run of the agent could not be written down — the run is refused: ${reason}`;
+        throw new Error(this.#scopeLost);
+      }
       if (result.orphaned === true || result.cleanupError !== undefined) {
         // The tree of the run may be there: the caller is told instead of
         // hearing that the work of the agent is over.

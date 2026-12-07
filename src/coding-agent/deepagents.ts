@@ -446,6 +446,8 @@ export async function createDeepAgentsCodingAgent(
           const unreported = new Set<string>();
           /** The handoffs of the scopes that are not written down yet. */
           const handoffs = new Set<Promise<void>>();
+          /** The failure of a durable write — a scope that is nowhere. */
+          let scopeFailure: string | undefined;
           /**
            * Hand a scope over to the workflow and wait for the proof that it
            * is on the disk.
@@ -453,20 +455,41 @@ export async function createDeepAgentsCodingAgent(
            * The scope is known long before the graph gives its next event:
            * a command of the model may run for minutes, and the workflow must
            * be able to stop the tree of the agent even then.
+           *
+           * The failure of the write is NOT swallowed: a scope that is not on
+           * the disk is a tree of processes that nobody could stop, and the
+           * turn goes on only when the scope is on the disk.
            */
           const handOver = async (id: string): Promise<void> => {
             const handover = turn.onScope?.(id);
             if (!handover) return;
-            const settled = handover.then(
-              () => undefined,
-              () => undefined,
-            );
-            handoffs.add(settled);
+            handoffs.add(handover);
             try {
-              await settled;
+              await handover;
+            } catch (error) {
+              scopeFailure = `the scope ${id} of the run of the agent could not be written down — ${error instanceof Error ? error.message : String(error)}`;
+              // The scope is lost: the turn does not go on. The graph and the
+              // command of the model are stopped.
+              controller.abort();
+              throw error;
             } finally {
-              handoffs.delete(settled);
+              handoffs.delete(handover);
             }
+          };
+          /**
+           * Wait for the handoffs that are on the way — the scopes that are
+           * not written down yet.
+           *
+           * A handoff that failed is raised: the turn does not go on with a
+           * scope that nobody holds.
+           */
+          const awaitHandoffs = async (): Promise<void> => {
+            const waited = await Promise.allSettled([...handoffs]);
+            const failed = waited.find((one) => one.status === 'rejected');
+            if (!failed || failed.status !== 'rejected') return;
+            const reason =
+              failed.reason instanceof Error ? failed.reason.message : String(failed.reason);
+            throw new Error(scopeFailure ?? reason);
           };
           /** The cleanup of a run that could not be confirmed. */
           let unconfirmed: string | undefined;
@@ -513,10 +536,13 @@ export async function createDeepAgentsCodingAgent(
             // turn does not start a graph that nobody asked for any more.
             if (controller.signal.aborted) {
               outcome = {
-                kind: 'cancelled',
+                // A scope that could not be written down is `unknown`: nobody
+                // can say whether the tree of the agent is still there.
+                kind: scopeFailure !== undefined ? 'unknown' : 'cancelled',
                 invocationId: turn.invocationId,
                 threadId,
                 submission: 'not_submitted',
+                ...(scopeFailure !== undefined ? { message: scopeFailure } : {}),
                 scopes: [...scopes],
               };
               return outcome;
@@ -544,7 +570,7 @@ export async function createDeepAgentsCodingAgent(
               if (fresh.length > 0) reached = true;
               // Every scope that is known is on the disk before the workflow
               // hears about the turn again.
-              await Promise.all([...handoffs]);
+              await awaitHandoffs();
               for (const event of eventsOf(fresh)) yield event;
               // The scopes of the runs of the agent are reported as they
               // appear: a stop that happens after the death of the CLI needs
@@ -582,18 +608,35 @@ export async function createDeepAgentsCodingAgent(
             // A turn that failed did not throw at the model: the failure is the
             // outcome of the turn, and the work may have reached the model.
             outcome = {
-              kind: controller.signal.aborted ? 'cancelled' : 'failed',
+              // A scope that could not be written down is `unknown`: nobody
+              // can say whether the tree of the agent is still there, and the
+              // workflow asks the launcher about the scope before it asks a
+              // new turn.
+              kind:
+                scopeFailure !== undefined
+                  ? 'unknown'
+                  : controller.signal.aborted
+                    ? 'cancelled'
+                    : 'failed',
               invocationId: turn.invocationId,
               threadId,
               submission: reached ? 'submitted' : 'unknown',
-              message: error instanceof Error ? error.message : String(error),
+              message: scopeFailure ?? (error instanceof Error ? error.message : String(error)),
               scopes: [...scopes],
             };
           } finally {
             // The scopes of the turn are on the disk before the turn ends:
             // an outcome that is read without them is an outcome that lost
             // the way back to the tree of the agent.
-            await Promise.all([...handoffs]);
+            await Promise.allSettled([...handoffs]);
+            if (scopeFailure !== undefined && outcome.kind === 'completed') {
+              outcome = {
+                ...outcome,
+                kind: 'unknown',
+                submission: 'unknown',
+                message: scopeFailure,
+              };
+            }
             turn.signal?.removeEventListener('abort', onAbort);
             state.outcome = outcome;
             outcomes.set(turn.invocationId, outcome);
