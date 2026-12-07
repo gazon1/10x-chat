@@ -39,6 +39,10 @@ export interface WorkflowGit {
    * The removal of a worktree is the removal of a directory: the ignored
    * files go with it, and `git status` does not name them. A worktree that
    * holds anything of that is never removed behind the back of the user.
+   *
+   * It is also the residue of a turn that was interrupted: a file that the
+   * git ignores is a change that no review reads, and a retry that starts in
+   * a worktree that holds one inherits a state nobody judged.
    */
   lossy(cwd: string): Promise<string[]>;
   /**
@@ -78,7 +82,7 @@ export interface WorkflowGit {
  * Trusted host-side: the git of the developer, with its credentials and its
  * configuration.
  */
-function git(args: string[], cwd: string): Promise<string> {
+function git(args: string[], cwd: string, raw = false): Promise<string> {
   return new Promise((resolve, reject) => {
     execFile(
       'git',
@@ -90,10 +94,31 @@ function git(args: string[], cwd: string): Promise<string> {
           reject(new Error(`git ${args.join(' ')} failed: ${reason}`));
           return;
         }
-        resolve(String(stdout).trim());
+        resolve(raw ? String(stdout) : String(stdout).trim());
       },
     );
   });
+}
+
+/**
+ * The entries of `git status --porcelain -z`.
+ *
+ * The names are NUL separated: a name with a space, a quote or a newline in
+ * it is a name and not a line of a text, and the git does not quote it. A
+ * rename carries the name it had before in the next field, and that field is
+ * a part of the entry, not an entry of its own.
+ */
+function parseStatus(output: string): string[] {
+  const fields = output.split('\0');
+  const entries: string[] = [];
+  for (let index = 0; index < fields.length; index += 1) {
+    const field = fields[index] ?? '';
+    if (field === '') continue;
+    entries.push(field);
+    const code = field.slice(0, 2);
+    if (code.includes('R') || code.includes('C')) index += 1;
+  }
+  return entries;
 }
 
 /** The host of a remote URL — the empty string when the URL has none. */
@@ -187,19 +212,13 @@ export const nodeWorkflowGit: WorkflowGit = {
   },
 
   async dirty(cwd) {
-    const status = await git(['status', '--porcelain'], cwd);
-    return status
-      .split('\n')
-      .map((line) => line.trim())
-      .filter((line) => line !== '');
+    const status = await git(['status', '--porcelain', '-z'], cwd, true);
+    return parseStatus(status);
   },
 
   async lossy(cwd) {
-    const status = await git(['status', '--porcelain', '--ignored'], cwd);
-    return status
-      .split('\n')
-      .map((line) => line.trim())
-      .filter((line) => line !== '');
+    const status = await git(['status', '--porcelain', '--ignored', '-z'], cwd, true);
+    return parseStatus(status);
   },
 
   async commonDir(cwd) {

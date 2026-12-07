@@ -40,6 +40,17 @@ jobs:
       - name: Test
         run: bun run test
 
+      - name: Test (the real checkpointer, Node)
+        # The checkpointer of the threads of the workflows is over SQLite, and
+        # SQLite is a native module that Bun cannot load: the ordinary suite
+        # runs on Bun, and the REAL path of the thread of a workflow is
+        # checked here — on Node, the runtime the CLI of the user runs on.
+        #
+        # The step is MANDATORY: a runtime that cannot keep a thread is a
+        # runtime that cannot run a workflow, and a checkpointer that is only
+        # a fake is a checkpointer nobody has run.
+        run: bun run test:node
+
       # The CLI scenarios of the end-to-end suite: no browser, no login, no
       # secrets — they only start the CLI in a throwaway data directory.
       - name: End-to-end (CLI flows)
@@ -396,10 +407,21 @@ jobs:
           bun_bin="$(mise which bun)"
           node_bin="$(mise which node)"
           cd /workspace/10x-chat
-          exec /usr/bin/sudo --non-interactive --user="$(id -un)" -- \
+          /usr/bin/sudo --non-interactive --user="$(id -un)" -- \
             /usr/bin/env TEN_X_CHAT_AGENT_ACCOUNT_SANDBOX_E2E=1 \
               TEN_X_CHAT_SANDBOX_E2E_PROJECT=/workspace/fixtures/project \
               HOME="$HOME" \
               PATH="$(dirname "$bun_bin"):$(dirname "$node_bin"):/usr/local/bin:/usr/local/sbin:/usr/bin:/usr/sbin:/bin:/sbin" \
               "$bun_bin" run test:e2e tests/e2e/coding-agent-sandbox.e2e.ts
+          # The LIFECYCLE of a run of the agent — the runtime, the checkpointer,
+          # the launcher and the recovery of an interrupted turn, together.
+          # The checkpointer of the thread is over SQLite, and SQLite is a
+          # native module that Bun cannot load: the scenario runs on Node —
+          # the runtime the CLI of the user runs on.
+          /usr/bin/sudo --non-interactive --user="$(id -un)" -- \
+            /usr/bin/env TEN_X_CHAT_AGENT_ACCOUNT_SANDBOX_E2E=1 \
+              TEN_X_CHAT_SANDBOX_E2E_PROJECT=/workspace/fixtures/project \
+              HOME="$HOME" \
+              PATH="$(dirname "$bun_bin"):$(dirname "$node_bin"):/usr/local/bin:/usr/local/sbin:/usr/bin:/usr/sbin:/bin:/sbin" \
+              "$node_bin" ./node_modules/vitest/vitest.mjs run --config vitest.e2e.config.ts tests/e2e/coding-agent-lifecycle.e2e.ts
 

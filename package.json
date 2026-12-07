@@ -30,6 +30,7 @@
     "lint:fix": "biome check --fix .",
     "knip": "knip",
     "test": "vitest run",
+    "test:node": "node ./node_modules/vitest/vitest.mjs run --config vitest.node.config.ts",
     "test:watch": "vitest watch",
     "test:e2e": "vitest run --config vitest.e2e.config.ts",
     "review:latency": "node scripts/review-latency.mjs",

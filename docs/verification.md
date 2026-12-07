@@ -3492,3 +3492,72 @@ and a worktree that holds something is never removed by the workflow; and the
 takeover of a worktree is now a rare path (two runs of one Issue never share
 a branch), so the rules of it are exercised by the tests of the seams and not
 by a run of two workflows against a real repository.
+
+## 61. The fifth review of pull request #166 — a read that fails is a doubt, and the lifecycle is checked together
+
+The fifth review of the pull request #166 found two defects in the recovery of
+an interrupted turn and one gap in the proof of the runtime. All of them are
+closed here.
+
+- **P1 — a failed read of the git was a clean worktree.** The head of the
+  worktree and the state of it were read with `catch(() => '')` and
+  `catch(() => [])`: a failed `rev-parse` became an empty head and a failed
+  `git status` became an empty list of changes, and both of them fell through
+  every check — the workflow started a second agent in a worktree whose state
+  it had not read at all. The reads are **fail-closed** now
+  (`awaitWorker()` of `src/workflow/orchestrator.ts`): a head that cannot be
+  read, an empty head and a status that failed are **doubts**, not proofs — the
+  operation becomes `unknown`, the workflow **blocks**, and no agent is started.
+  The check of the agent is the last thing that happens, and it happens only
+  after the state of the worktree is proved.
+- **P2 — the recovery did not see the files that the git ignores.** The check
+  of the removal of a worktree read `git status --porcelain --ignored`, and the
+  check of the recovery read `git status --porcelain` — the second one does
+  not name a file that the git ignores. A turn that left a `build/` behind was
+  a clean worktree, and the retry of the workflow inherited a state that no
+  review reads. The recovery reads the **same** state now (`lossy()` of
+  `src/workflow/git.ts`), and the names are read **NUL separated** (`-z`): a
+  name with a space or a newline in it is a name and not a line of a text.
+  Nothing is cleaned and nothing is removed — there may be the data of the user
+  in those files, and a human decides what happens to them.
+- **P2 — the production path was checked in parts.** The runtime, the
+  checkpointer of SQLite, the launcher and the recovery had a fake each, and a
+  fake for every one of them proves that every one of them works **alone**.
+  Two suites were added: `tests/node/coding-agent-lifecycle.node.test.ts`
+  (the **real** `SqliteSaver` of a thread: it is written down, the runtime is
+  closed, the checkpoint is opened again and the history of the thread is
+  there; a failed handoff of a scope ends the turn and the second command
+  never runs; a resume with another worktree is refused) — it runs on **node**,
+  because SQLite is a native module that Bun cannot load, and it is a step of
+  the ordinary job of the CI; and `tests/e2e/coding-agent-lifecycle.e2e.ts`
+  (the **joint** scenario: the real runtime, the real checkpointer, the real
+  launcher and the real sandbox of the worktree, with a deterministic model and
+  without an LLM: a turn, the durable handoff of its scope, the interruption of
+  the turn, the reopening of the checkpoint of the thread, the recovery that
+  does not start a second agent before the first scope is confirmed stopped, and
+  the stop that confirms every scope) — it runs in the job of the account of the
+  agent, the machine that has the launcher, and the flag of the job turns a
+  machine that cannot provide it into a **failure** instead of a skipped test.
+
+**The check run** (2026-12-07, Node v22, bun):
+
+| # | Command | Result | Notes |
+|---|---------|--------|-------|
+| 1 | `bun run typecheck` | **PASS** | `tsc --noEmit` |
+| 2 | `bunx biome check . --diagnostic-level=error` | **PASS** | no error |
+| 3 | `bun run knip` | **PASS** | no unused dependency |
+| 4 | `bunx vitest run` | **PASS** | 76 files, **1617 tests** (7 new) |
+| 5 | `node ./node_modules/vitest/vitest.mjs run --config vitest.node.config.ts` | **PASS** | 1 file, **3 tests** — the real checkpointer |
+| 6 | `bun run build` | **PASS** | `tsc -p tsconfig.build.json` |
+
+**Not covered:** the joint scenario of the lifecycle could **not** be run on
+this machine — the launcher of the account of the agent that is installed here
+has no `session` subcommand, so the scopes of the runs cannot be asked and the
+scenario refuses to skip itself: it is the job of the account of the agent in
+the CI that proves it, and the local run of it proves nothing. No **live** round
+trip of the DeepAgents runtime was made either — the model of the scenarios is
+a deterministic fake, so the runtime is exercised, but no model was asked.
+The limits of the round: the reads of the recovery are now **fail-closed**,
+and a worktree that holds an ignored file (a `node_modules/` of a project, a
+`build/` of a build) **blocks** the recovery of an interrupted turn — the
+workflow waits for a human there, and it does not remove anything by itself.

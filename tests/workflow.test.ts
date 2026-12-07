@@ -148,6 +148,8 @@ class FakeGit implements WorkflowGit {
   dirtyByPath: Record<string, string[]> = {};
   /** The commits of the paths — the map of the paths. */
   heads: Record<string, string> = {};
+  /** The head of a path cannot be read — the git of the path is broken. */
+  revParseError?: Error;
   /**
    * The common directory of the git of the paths — the map of the paths that
    * belong to another repository. A path that is not in the map belongs to
@@ -191,6 +193,7 @@ class FakeGit implements WorkflowGit {
   }
 
   async revParse(cwd: string, ref = 'HEAD') {
+    if (this.revParseError) throw this.revParseError;
     return this.heads[cwd] ?? this.head;
   }
 
@@ -555,6 +558,42 @@ describe('the development workflow', () => {
     };
   }
 
+  /**
+   * The record of a workflow whose turn was interrupted.
+   *
+   * The turn of the agent is `started`: the CLI of the workflow died while
+   * the agent was working. The state of the worktree is the only thing that
+   * says whether the turn may be asked again — and a state that cannot be
+   * read is not a proof of anything.
+   */
+  function interruptedRecord(id: string): WorkflowRecord {
+    const record = aRecord(id, 'implementation-running');
+    record.worktree = {
+      path: worktreePathOf(id),
+      branch: branchOf(id),
+      baseRef: 'main',
+      baseSha: 'base-sha',
+    };
+    record.iterations = [
+      {
+        index: 1,
+        startedAt: '2026-01-01T00:00:00.000Z',
+        baseSha: 'base-sha',
+        invocationId: `${id}-i1`,
+      },
+    ];
+    record.operations = [
+      {
+        id: `${id}:agent-turn:1:1`,
+        kind: 'agent-turn',
+        iteration: 1,
+        sequence: 1,
+        state: 'started',
+      },
+    ];
+    return record;
+  }
+
   it('runs the loop and completes when the review approves the change', async () => {
     const git = new FakeGit();
     const worktrees = new FakeWorktrees();
@@ -706,7 +745,9 @@ describe('the development workflow', () => {
   it('blocks when the head of the worktree changed during the review', async () => {
     const git = new FakeGit();
     const worktrees = new FakeWorktrees();
-    const { review } = fakeReview(git, [{ verdict: 'APPROVE', reason: 'the change is correct' }]);
+    const { review, seen } = fakeReview(git, [
+      { verdict: 'APPROVE', reason: 'the change is correct' },
+    ]);
     const moving = async (request: WorkflowReviewRequest): Promise<ReviewRun> => {
       const run = await review(request);
       // A commit that lands under the review is a change nobody judged.
@@ -1403,7 +1444,7 @@ describe('the development workflow', () => {
     await saveWorkflow(record);
 
     const git = new FakeGit();
-    git.dirtyByPath[record.worktree.path] = ['src/changed.ts'];
+    git.lossyByPath[record.worktree.path] = ['src/changed.ts'];
     const worktrees = new FakeWorktrees();
     worktrees.worktrees.push({
       path: record.worktree.path,
@@ -1422,7 +1463,211 @@ describe('the development workflow', () => {
     expect(resumed.state).toBe('blocked');
     expect(resumed.blocked).toMatch(/uncommitted changes/);
     // The changes are not removed by the workflow.
-    expect(git.dirtyByPath[record.worktree.path]).toEqual(['src/changed.ts']);
+    expect(git.lossyByPath[record.worktree.path]).toEqual(['src/changed.ts']);
+  });
+
+  it('does not start a second agent when the head of the worktree cannot be read', async () => {
+    // The state of the worktree cannot be read: the workflow does not know
+    // what the interrupted turn did, and a second agent never starts in a
+    // worktree whose state nobody could see.
+    const id = 'issue-59-known';
+    const record = interruptedRecord(id);
+    await saveWorkflow(record);
+
+    const git = new FakeGit();
+    git.revParseError = new Error('the git of the worktree is broken');
+    const worktrees = new FakeWorktrees();
+    worktrees.worktrees.push({
+      path: record.worktree?.path ?? '',
+      branch: record.worktree?.branch ?? '',
+      head: 'base-sha',
+    });
+    const agent = agentOf({
+      turns: [{ events: [{ kind: 'text', text: 'the work is done' }] }],
+    });
+    await agent.start(bindingOf(record), 'the task of the run');
+    const ctx = contextOf(agent, git, worktrees);
+
+    const resumed = await resumeWorkflow(id, ctx);
+
+    expect(agent.prompts).toHaveLength(0);
+    expect(resumed.state).toBe('blocked');
+    expect(resumed.blocked).toMatch(/cannot be read/);
+  });
+
+  it('does not start a second agent when the state of the worktree cannot be read', async () => {
+    // The status of the worktree cannot be read: an empty answer of the git
+    // is not a clean worktree, it is an unknown one.
+    const id = 'issue-59-known';
+    const record = interruptedRecord(id);
+    await saveWorkflow(record);
+
+    const git = new FakeGit();
+    git.lossyError = new Error('the git of the worktree cannot answer');
+    const worktrees = new FakeWorktrees();
+    worktrees.worktrees.push({
+      path: record.worktree?.path ?? '',
+      branch: record.worktree?.branch ?? '',
+      head: 'base-sha',
+    });
+    const agent = agentOf({
+      turns: [{ events: [{ kind: 'text', text: 'the work is done' }] }],
+    });
+    await agent.start(bindingOf(record), 'the task of the run');
+    const ctx = contextOf(agent, git, worktrees);
+
+    const resumed = await resumeWorkflow(id, ctx);
+
+    expect(agent.prompts).toHaveLength(0);
+    expect(resumed.state).toBe('blocked');
+    expect(resumed.blocked).toMatch(/cannot be read/);
+  });
+
+  it('does not start a second agent when the head of the worktree is empty', async () => {
+    const id = 'issue-59-known';
+    const record = interruptedRecord(id);
+    await saveWorkflow(record);
+
+    const git = new FakeGit();
+    git.heads[record.worktree?.path ?? ''] = '';
+    const worktrees = new FakeWorktrees();
+    worktrees.worktrees.push({
+      path: record.worktree?.path ?? '',
+      branch: record.worktree?.branch ?? '',
+      head: 'base-sha',
+    });
+    const agent = agentOf({
+      turns: [{ events: [{ kind: 'text', text: 'the work is done' }] }],
+    });
+    await agent.start(bindingOf(record), 'the task of the run');
+    const ctx = contextOf(agent, git, worktrees);
+
+    const resumed = await resumeWorkflow(id, ctx);
+
+    expect(agent.prompts).toHaveLength(0);
+    expect(resumed.state).toBe('blocked');
+    expect(resumed.blocked).toMatch(/empty/);
+  });
+
+  it('does not start a second agent in a worktree that holds an ignored file', async () => {
+    // The turn left a file that the git ignores: no review reads it, and a
+    // retry beside it inherits a state that nobody judged.
+    const id = 'issue-59-known';
+    const record = interruptedRecord(id);
+    await saveWorkflow(record);
+
+    const git = new FakeGit();
+    git.lossyByPath[record.worktree?.path ?? ''] = ['!! build/output.js'];
+    const worktrees = new FakeWorktrees();
+    worktrees.worktrees.push({
+      path: record.worktree?.path ?? '',
+      branch: record.worktree?.branch ?? '',
+      head: 'base-sha',
+    });
+    const agent = agentOf({
+      turns: [{ events: [{ kind: 'text', text: 'the work is done' }] }],
+    });
+    await agent.start(bindingOf(record), 'the task of the run');
+    const ctx = contextOf(agent, git, worktrees);
+
+    const resumed = await resumeWorkflow(id, ctx);
+
+    expect(agent.prompts).toHaveLength(0);
+    expect(resumed.state).toBe('blocked');
+    expect(resumed.blocked).toMatch(/ignores/);
+    // The file is not removed by the workflow.
+    expect(git.lossyByPath[record.worktree?.path ?? '']).toEqual(['!! build/output.js']);
+  });
+
+  it('does not start a second agent in a worktree that holds an ignored directory', async () => {
+    const id = 'issue-59-known';
+    const record = interruptedRecord(id);
+    await saveWorkflow(record);
+
+    const git = new FakeGit();
+    git.lossyByPath[record.worktree?.path ?? ''] = ['!! node_modules/'];
+    const worktrees = new FakeWorktrees();
+    worktrees.worktrees.push({
+      path: record.worktree?.path ?? '',
+      branch: record.worktree?.branch ?? '',
+      head: 'base-sha',
+    });
+    const agent = agentOf({
+      turns: [{ events: [{ kind: 'text', text: 'the work is done' }] }],
+    });
+    await agent.start(bindingOf(record), 'the task of the run');
+    const ctx = contextOf(agent, git, worktrees);
+
+    const resumed = await resumeWorkflow(id, ctx);
+
+    expect(agent.prompts).toHaveLength(0);
+    expect(resumed.state).toBe('blocked');
+    expect(resumed.blocked).toMatch(/ignores/);
+  });
+
+  it('asks the agent again when the worktree is clean and the head did not move', async () => {
+    // The agent is stopped, the head of the worktree did not move and the
+    // worktree is clean: the turn may be asked again — as a new operation,
+    // with the next sequence.
+    const id = 'issue-59-known';
+    const record = interruptedRecord(id);
+    await saveWorkflow(record);
+
+    const git = new FakeGit();
+    const worktrees = new FakeWorktrees();
+    worktrees.worktrees.push({
+      path: record.worktree?.path ?? '',
+      branch: record.worktree?.branch ?? '',
+      head: 'base-sha',
+    });
+    const agent = agentOf({
+      turns: [{ events: [{ kind: 'text', text: 'the work is done' }] }],
+    });
+    await agent.start(bindingOf(record), 'the task of the run');
+    const ctx = contextOf(agent, git, worktrees);
+
+    const resumed = await resumeWorkflow(id, ctx);
+
+    expect(agent.prompts).toHaveLength(1);
+    // The retry is a new operation: the identity of the first attempt stays
+    // on the disk.
+    const turns = (resumed.operations ?? []).filter(
+      (operation) => operation.kind === 'agent-turn' && operation.iteration === 1,
+    );
+    expect(turns.map((operation) => operation.sequence)).toEqual([1, 2]);
+  });
+
+  it('does not ask the agent again when the head of the worktree moved', async () => {
+    // The interrupted turn committed something: the change goes to the
+    // review, and the turn is not asked again.
+    const id = 'issue-59-known';
+    const record = interruptedRecord(id);
+    await saveWorkflow(record);
+
+    const git = new FakeGit();
+    git.head = 'head-of-the-interrupted-turn';
+    const { review, seen } = fakeReview(git, [
+      { verdict: 'APPROVE', reason: 'the change is correct' },
+    ]);
+    const worktrees = new FakeWorktrees();
+    worktrees.worktrees.push({
+      path: record.worktree?.path ?? '',
+      branch: record.worktree?.branch ?? '',
+      head: 'base-sha',
+    });
+    const agent = agentOf({
+      turns: [{ events: [{ kind: 'text', text: 'the work is done' }] }],
+    });
+    await agent.start(bindingOf(record), 'the task of the run');
+    const ctx = contextOf(agent, git, worktrees, { review });
+
+    const resumed = await resumeWorkflow(id, ctx);
+
+    expect(agent.prompts).toHaveLength(0);
+    // The change of the interrupted turn goes to the review — the turn is
+    // not asked again.
+    expect(seen).toHaveLength(1);
+    expect(seen[0]?.head).toBe('head-of-the-interrupted-turn');
   });
 
   it('stops the scope of an interrupted turn before it asks the agent again', async () => {
@@ -2262,6 +2507,14 @@ describe('the development workflow', () => {
     expect(lossy).toContain('src.txt');
     expect(lossy).toContain('notes.md');
     expect(lossy).toContain('ignored.txt');
+
+    // The names are NUL separated: a name with a space or a newline in it is
+    // a name and not a line of a text.
+    await writeFile(path.join(repo, 'a file with spaces.txt'), 'spaces\n', 'utf-8');
+    await writeFile(path.join(repo, 'a file\nwith a newline.txt'), 'newline\n', 'utf-8');
+    const names = await nodeWorkflowGit.lossy(repo);
+    expect(names).toContain('?? a file with spaces.txt');
+    expect(names).toContain('?? a file\nwith a newline.txt');
   });
 
   it('reviews the change of the worktree with the real pipeline of the repository', async () => {

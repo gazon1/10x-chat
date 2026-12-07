@@ -478,6 +478,27 @@ async function persist(record: WorkflowRecord, ctx: WorkflowContext): Promise<vo
   await writeRecord(record, ctx);
 }
 
+/**
+ * Write the doubt of a turn down without moving the workflow.
+ *
+ * A turn whose outcome cannot be proven is an unknown operation: a resume
+ * that finds it reconciles the scopes of the agent again instead of asking
+ * the turn as if it never happened.
+ */
+async function markDoubt(
+  record: WorkflowRecord,
+  ctx: WorkflowContext,
+  operation: WorkflowOperation,
+  iteration: WorkflowIteration,
+  detail: string,
+): Promise<void> {
+  operation.state = 'unknown';
+  operation.submission = 'unknown';
+  operation.detail = detail;
+  iteration.agentOutcome = 'unknown';
+  await persist(record, ctx);
+}
+
 /** The context of a workflow — the defaults of the dependencies. */
 export function createWorkflowContext(options: {
   agent?: CodingAgent;
@@ -1761,38 +1782,104 @@ async function awaitWorker(record: WorkflowRecord, ctx: WorkflowContext): Promis
       );
       return true;
     }
-    const head = await ctx.git.revParse(worktree.path, 'HEAD').catch(() => '');
-    // The changes that were never committed are work as well: a head that did
-    // not move does not prove that the turn changed nothing.
-    const dirty = await ctx.git.dirty(worktree.path).catch(() => [] as string[]);
-    if (head !== '' && head === iteration.baseSha && dirty.length > 0) {
-      const shown = dirty.slice(0, 10).join('; ');
-      operation.state = 'unknown';
-      operation.submission = 'unknown';
-      operation.detail = 'the turn may have left uncommitted changes in the worktree';
-      iteration.agentOutcome = 'unknown';
-      await persist(record, ctx);
+    // The state of the worktree is read before anything else: a state that
+    // cannot be read is not a clean worktree. An empty head and a failed read
+    // are both a doubt — a second agent never starts in a worktree whose
+    // state nobody could prove.
+    let head: string;
+    try {
+      head = await ctx.git.revParse(worktree.path, 'HEAD');
+    } catch (error) {
+      const reason = error instanceof Error ? error.message : String(error);
+      await markDoubt(
+        record,
+        ctx,
+        operation,
+        iteration,
+        'the state of the worktree could not be read',
+      );
       await block(
         record,
-        `The worktree of the workflow has uncommitted changes — the turn of the agent may have left them: ${shown}${dirty.length > 10 ? ` (+${dirty.length - 10} more)` : ''}. ` +
-          'The changes are not removed, and the workflow does not start a second agent in a worktree that may still be worked in. ' +
-          'Commit them (so that the review can judge them) or remove them, and resume the workflow.',
+        `The head of the worktree of the workflow cannot be read: ${reason}. ` +
+          'The workflow does not start a second agent in a worktree whose state it cannot read.',
         ctx,
       );
       return true;
     }
-    if (head !== '' && head !== iteration.baseSha) {
-      operation.state = 'unknown';
-      operation.submission = 'unknown';
-      operation.detail = 'the turn may have changed the worktree';
-      iteration.agentOutcome = 'unknown';
-      await persist(record, ctx);
+    if (head === '') {
+      await markDoubt(
+        record,
+        ctx,
+        operation,
+        iteration,
+        'the head of the worktree could not be read',
+      );
+      await block(
+        record,
+        'The head of the worktree of the workflow is empty — the workflow does not start a second agent in a worktree whose state it cannot read.',
+        ctx,
+      );
+      return true;
+    }
+    // The residue of the turn: the changes that were never committed and the
+    // files that the git ignores. `git status` without `--ignored` does not
+    // name the second kind, and an ignored file of the turn is a state that
+    // no review reads — a retry that starts beside it inherits it.
+    let residue: string[];
+    try {
+      residue = await ctx.git.lossy(worktree.path);
+    } catch (error) {
+      const reason = error instanceof Error ? error.message : String(error);
+      await markDoubt(
+        record,
+        ctx,
+        operation,
+        iteration,
+        'the state of the worktree could not be read',
+      );
+      await block(
+        record,
+        `The state of the worktree of the workflow cannot be read: ${reason}. ` +
+          'The workflow does not start a second agent in a worktree whose state it cannot read.',
+        ctx,
+      );
+      return true;
+    }
+    if (head !== iteration.baseSha) {
+      await markDoubt(record, ctx, operation, iteration, 'the turn may have changed the worktree');
       await move(
         record,
         'awaiting-review',
         `the turn of the iteration ${iteration.index} may have changed the worktree — it is not asked again`,
         ctx,
       );
+      return true;
+    }
+    if (residue.length > 0) {
+      // The entries of `--porcelain` carry their status in the first two
+      // columns: `!!` is a file that the git ignores.
+      const ignored = residue.filter((entry) => entry.slice(0, 2) === '!!');
+      const changes = residue.filter((entry) => entry.slice(0, 2) !== '!!');
+      const shown = residue.slice(0, 10).join('; ');
+      const more = residue.length > 10 ? ` (+${residue.length - 10} more)` : '';
+      const what =
+        changes.length > 0
+          ? `The worktree of the workflow has uncommitted changes — the turn of the agent may have left them: ${shown}${more}. ` +
+            'The changes are not removed, and the workflow does not start a second agent in a worktree that may still be worked in. ' +
+            'Commit them (so that the review can judge them) or remove them, and resume the workflow.'
+          : `The worktree of the workflow holds files that the git ignores — the turn of the agent may have left them: ${shown}${more}. ` +
+            'The files are not removed, and the workflow does not start a second agent in a worktree that may still be worked in. ' +
+            'Remove them (the review reads the committed state only) and resume the workflow.';
+      await markDoubt(
+        record,
+        ctx,
+        operation,
+        iteration,
+        ignored.length > 0
+          ? 'the turn may have left changes in the worktree'
+          : 'the turn may have left uncommitted changes in the worktree',
+      );
+      await block(record, what, ctx);
       return true;
     }
     // The worktree did not move and the agent is stopped: the turn is safe to
