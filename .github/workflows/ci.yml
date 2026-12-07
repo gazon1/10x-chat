@@ -335,3 +335,30 @@ jobs:
               HOME="$HOME" \
               PATH="$(dirname "$bun_bin"):$(dirname "$node_bin"):/usr/local/bin:/usr/local/sbin:/usr/bin:/usr/sbin:/bin:/sbin" \
               "$bun_bin" run test:e2e tests/e2e/agent-account.e2e.ts
+
+      - name: End-to-end (the sandbox of the coding agent)
+        # The sandbox of the coding agent is the boundary of a run of a model:
+        # the project isolation and the lifecycle of a session are what keep
+        # a command of the model inside its worktree and bring its tree down
+        # when the run ends. The unit tests prove that the adapter REFUSES a
+        # runner without those guarantees — they cannot prove that the
+        # launcher keeps them.
+        #
+        # The step is therefore MANDATORY and it FAILS when the machine
+        # cannot provide the isolation: the flag of the suite turns the
+        # missing launcher, the missing policy and the missing lifecycle
+        # into a failure of the job instead of a skipped test. A security
+        # job that goes green because it skipped what it had to check is not
+        # a security job.
+        #
+        # The scenarios of the sandbox need the same fresh session as the
+        # ones above: the group of the agent is read when the session starts.
+        run: |
+          bun_bin="$(mise which bun)"
+          node_bin="$(mise which node)"
+          cd /workspace/10x-chat
+          exec /usr/bin/sudo --non-interactive --user="$(id -un)" -- \
+            /usr/bin/env TEN_X_CHAT_AGENT_ACCOUNT_SANDBOX_E2E=1 \
+              HOME="$HOME" \
+              PATH="$(dirname "$bun_bin"):$(dirname "$node_bin"):/usr/local/bin:/usr/local/sbin:/usr/bin:/usr/sbin:/bin:/sbin" \
+              "$bun_bin" run test:e2e tests/e2e/coding-agent-sandbox.e2e.ts

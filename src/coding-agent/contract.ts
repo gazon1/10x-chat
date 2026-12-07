@@ -16,9 +16,14 @@
  * The bindings of a run of a coding agent.
  *
  * They are immutable: the identity of the workflow, the repository, the
- * worktree, the two commits and the version of the runtime do not change
+ * worktree, the commit the work started at and the version of the runtime do not change
  * while the run lasts. A thread that was bound to one worktree stays bound
  * to it — the agent may not move its own project root.
+ *
+ * They are the START of the run: the commit the work started at. The
+ * commit the work ended at is not here — an immutable object cannot hold
+ * the end of a work it does not know yet — it is the outcome of the turn
+ * that ended it (`headCommit` of `CodingAgentOutcome`).
  */
 export interface CodingAgentBinding {
   /** The id of the workflow that owns the run. */
@@ -29,8 +34,6 @@ export interface CodingAgentBinding {
   readonly worktree: string;
   /** The commit the work started at. */
   readonly baseCommit: string;
-  /** The commit the work ended at. */
-  readonly headCommit: string;
   /** The version of the runtime that runs the agent. */
   readonly runtimeVersion: string;
 }
@@ -104,6 +107,14 @@ export interface CodingAgentOutcome {
   readonly threadId: CodingThreadId;
   /** Whether the turn reached the model. */
   readonly submission: CodingSubmission;
+  /**
+   * The commit the work ended at.
+   *
+   * It is NOT in the bindings: a binding is the start of the run and it is
+   * immutable, and the end of the work is only known when the work is over.
+   * A runtime that does not commit says nothing here.
+   */
+  readonly headCommit?: string;
   /** Why the turn ended that way — for a failure or a stop. */
   readonly message?: string;
 }

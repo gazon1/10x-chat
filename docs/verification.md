@@ -3016,3 +3016,63 @@ proved with a **real** shell and a **real** runner, because the semantics of
 the shell are the thing under test. The bound of a file is the bound of the
 transfer (four mebibytes) and the bound of the capture (eight mebibytes): a
 file between them is refused as a cut file rather than handed over half.
+
+## 54. The third review of pull request #165 — the proof of the boundary is a job
+
+The third review of [#165](https://github.com/gazon1/10x-chat/pull/165) found one
+major gap and a set of medium ones. The architecture was kept again; the
+changes are in the sandbox, in the fake and in the contract:
+
+- **The boundary of the sandbox is proved by a real run, in the CI.** The
+  unit tests prove that the adapter *refuses* a runner without the policy of a
+  project; they cannot prove that the launcher *keeps* it. The scenarios of
+  the sandbox now check what the boundary really does — a command of the
+  model cannot read a host file outside the project, cannot read the files of
+  another project and cannot follow a symlink out of the tree — and they run
+  in the job that installs the launcher, with the flag of the requirement:
+  `TEN_X_CHAT_AGENT_ACCOUNT_SANDBOX_E2E=1`. The flag turns a machine that
+  cannot provide the policy of a project into a **failure of the job**
+  instead of a skipped test. A security job that goes green because it
+  skipped what it had to check is not a security job.
+- **The cleanup is checked on both ways out of a run:** the bound of the
+  command and the cancellation of the run. The marker of the scenario is in
+  the arguments of the descendant, and the worktree is compared by its
+  canonical path — not by the name of its directory.
+- **The status of the encoding is the status of a transfer.** The shell of the
+  download ends with the status of its `base64`, and the removal of the
+  temporary file cannot hide a failed encoding behind its own zero. A file
+  that cannot be read is a read that failed, not a file that is missing, and
+  the temporary file of a transfer is the one of the shell (`mktemp`, a trap
+  on every way out). The bounds of the sandbox are refused at the
+  construction when they are not positive whole numbers.
+- **The fake confirms a stop.** The invocation carries a completion promise:
+  `stopped` is returned only when the turn really ended — the outcome was
+  recorded and the invocation left the running map. `close()` stops the turns
+  that run, drives them to their end and waits for them, and a close that
+  comes twice is safe.
+- **The bindings are a snapshot.** The runtime copies and freezes them at its
+  boundary, so a caller that mutates its own object cannot change the
+  bindings of a thread that exists. The commit the work *ended* at left the
+  bindings: an immutable object cannot hold the end of a work it does not
+  know yet, and it is the `headCommit` of the outcome of the turn.
+- **The doctor says `configured`.** The check of the runtime says that the
+  runtime is installed and its version is the tested one — it is not a proof
+  of the OS isolation, and it points at the checks that measure it.
+
+**The check run** (2026-12-07, Fedora 44, Node v22):
+
+| # | Command | Result | Notes |
+|---|---------|--------|-------|
+| 1 | `npm run typecheck` | **PASS** | `tsc --noEmit` |
+| 2 | `npm run lint` | **PASS** | `biome check .` — the 49 warnings of the repository are the ones of the earlier rounds |
+| 3 | `npm test` | **PASS** | 74 files, **1706 tests** (11 new) |
+| 4 | `npm run test:e2e` | **PASS** | 52 passed, 32 skipped — the 10 scenarios of the sandbox among the skipped ones: the launcher of this machine has neither the session API nor `--project`, so the policy of a project cannot be applied here. The proof of the isolation is the job `agent-account` of the CI, and it FAILS when the machine cannot provide it |
+| 5 | `npm run knip` | **PASS** | no unused dependency |
+| 6 | `npm run build` | **PASS** | `tsc -p tsconfig.build.json` |
+
+**Not covered:** the isolation of a project is still **unverified on this
+machine** — the launcher that is installed here has no session API and no
+`--project`, so the scenarios of the sandbox are skipped with their reason.
+The scenarios that prove the boundary run in the CI job that installs the
+pinned launcher, and that job fails when the machine cannot provide the
+policy of a project.

@@ -28,6 +28,14 @@ export interface FakeTurn {
   /** Whether the turn reached the model — `submitted` by default. */
   readonly submission?: CodingSubmission;
   /**
+   * The commit the work ended at.
+   *
+   * It is the outcome of the turn and NOT a binding: a binding is the
+   * start of the run, and the end of the work is only known when the work
+   * is over.
+   */
+  readonly headCommit?: string;
+  /**
    * The turn waits for a stop: it never ends by itself.
    *
    * It is the turn that a cancellation can catch — the one that is still
@@ -75,8 +83,8 @@ export interface FakeCodingAgent extends CodingAgent {
   readonly closed: boolean;
 }
 
-/** The state of one running turn of the fake. */
-interface Running {
+/** The state of one invocation of the fake. */
+interface Invocation {
   /** The script of the turn. */
   readonly turn: FakeTurn;
   /** The id of the invocation. */
@@ -89,6 +97,57 @@ interface Running {
   readonly release: () => void;
   /** The promise the generator waits on. */
   readonly waiting: Promise<void>;
+  /**
+   * The completion of the turn.
+   *
+   * It is resolved when the turn is really over — the generator ran its
+   * end, the outcome was recorded and the invocation left the running map.
+   * It is the one truth about the end of a turn: a stop is confirmed only
+   * when it is resolved.
+   */
+  readonly completion: Promise<void>;
+  /** The events the consumer did not take yet. */
+  readonly queue: CodingAgentEvent[];
+  /** The outcome of the turn — it is there when the turn is over. */
+  outcome: CodingAgentOutcome | undefined;
+  /**
+   * The turn is driven to its end.
+   *
+   * The source of the turn is advanced until it is done: the events it
+   * produced on the way are kept for the consumer. A stop and a close use
+   * it — the turn has to end before its end can be confirmed.
+   */
+  drive: () => Promise<void>;
+}
+
+/**
+ * A snapshot of the bindings of a thread.
+ *
+ * The bindings of a thread do not change while it lasts. The object the
+ * caller holds is copied and the copy is frozen, so a caller that mutates
+ * its own object after the start does not change the bindings of a thread
+ * that exists: `readonly` is a promise of the types, and the snapshot is
+ * the promise of the runtime.
+ */
+function snapshotBinding(binding: CodingAgentBinding): CodingAgentBinding {
+  return Object.freeze({ ...binding });
+}
+
+/**
+ * Whether two bindings are the same.
+ *
+ * One comparison, in one place: the fields of a binding, in one order. A
+ * resume of a thread that is bound to another worktree is a mistake, not a
+ * new thread.
+ */
+function sameBinding(one: CodingAgentBinding, other: CodingAgentBinding): boolean {
+  return (
+    one.workflowId === other.workflowId &&
+    one.repository === other.repository &&
+    one.worktree === other.worktree &&
+    one.baseCommit === other.baseCommit &&
+    one.runtimeVersion === other.runtimeVersion
+  );
 }
 
 /**
@@ -106,7 +165,7 @@ export function createFakeCodingAgent(options: FakeCodingAgentOptions = {}): Fak
   /** The prompts of the turns. */
   const prompts: string[] = [];
   /** The turns that run — the ones a stop can catch. */
-  const running = new Map<CodingInvocationId, Running>();
+  const running = new Map<CodingInvocationId, Invocation>();
   /** The outcomes of the turns that ended. */
   const outcomes = new Map<CodingInvocationId, CodingAgentOutcome>();
   /** Whether the runtime was closed. */
@@ -138,6 +197,7 @@ export function createFakeCodingAgent(options: FakeCodingAgentOptions = {}): Fak
       const message =
         scripted?.message ??
         (scripted === undefined ? 'the fake has no turn for this request' : undefined);
+      const headCommit = scripted?.headCommit;
 
       // The turn is registered before the first event: a stop that arrives
       // before the first `next()` still finds it.
@@ -145,13 +205,21 @@ export function createFakeCodingAgent(options: FakeCodingAgentOptions = {}): Fak
       const waiting = new Promise<void>((resolve) => {
         release = resolve;
       });
-      const state: Running = {
+      let complete = (): void => {};
+      const completion = new Promise<void>((resolve) => {
+        complete = resolve;
+      });
+      const state: Invocation = {
         turn: scripted ?? {},
         invocationId: turn.invocationId,
         threadId: thread.threadId,
         stopped: false,
         release,
         waiting,
+        completion,
+        queue: [],
+        outcome: undefined,
+        drive: async () => undefined,
       };
       running.set(turn.invocationId, state);
 
@@ -161,14 +229,19 @@ export function createFakeCodingAgent(options: FakeCodingAgentOptions = {}): Fak
           invocationId: turn.invocationId,
           threadId: thread.threadId,
           submission,
+          ...(headCommit !== undefined ? { headCommit } : {}),
           ...(message !== undefined ? { message } : {}),
         };
         outcomes.set(turn.invocationId, outcome);
         running.delete(turn.invocationId);
+        state.outcome = outcome;
+        // The completion is confirmed here and not before: the outcome is
+        // recorded and the invocation left the running map.
+        complete();
         return outcome;
       };
 
-      return (async function* (): AsyncGenerator<CodingAgentEvent, CodingAgentOutcome> {
+      const source = (async function* (): AsyncGenerator<CodingAgentEvent, CodingAgentOutcome> {
         for (const event of scripted?.events ?? []) {
           if (state.stopped) break;
           yield event;
@@ -180,18 +253,67 @@ export function createFakeCodingAgent(options: FakeCodingAgentOptions = {}): Fak
         }
         if (scripted?.waits === true) {
           // The turn waits for a stop. The abort of the turn is a stop too.
+          let onAbort: (() => void) | undefined;
           const aborted = new Promise<void>((resolve) => {
             if (turn.signal?.aborted === true) {
               resolve();
               return;
             }
-            turn.signal?.addEventListener('abort', () => resolve(), { once: true });
+            onAbort = () => resolve();
+            turn.signal?.addEventListener('abort', onAbort, { once: true });
           });
-          await Promise.race([waiting, aborted]);
+          try {
+            await Promise.race([waiting, aborted]);
+          } finally {
+            // The listener is removed when the turn ends: a signal that
+            // lives long must not collect the listeners of the turns that
+            // ended.
+            if (onAbort !== undefined) turn.signal?.removeEventListener('abort', onAbort);
+          }
           state.stopped = true;
           return finish(scripted.ambiguous === true ? 'unknown' : 'cancelled');
         }
         return finish(outcomeKind);
+      })();
+
+      // The pull of the source: one at a time, and the events go into the
+      // queue of the invocation. The consumer takes the events from there,
+      // and a stop takes them too — a generator that only its consumer can
+      // advance cannot be confirmed stopped by anyone else.
+      let pulling: Promise<void> | undefined;
+      const pull = async (): Promise<void> => {
+        pulling ??= source.next().then((result) => {
+          pulling = undefined;
+          if (result.done) {
+            state.outcome = result.value;
+          } else {
+            state.queue.push(result.value);
+          }
+        });
+        await pulling;
+      };
+
+      // The turn is driven to its end: the source runs until it is done,
+      // and the events it produced on the way are kept for the consumer.
+      const drive = async (): Promise<void> => {
+        while (state.outcome === undefined) {
+          await pull();
+        }
+      };
+      state.drive = drive;
+
+      return (async function* (): AsyncGenerator<CodingAgentEvent, CodingAgentOutcome> {
+        for (;;) {
+          const event = state.queue.shift();
+          if (event !== undefined) {
+            yield event;
+            continue;
+          }
+          if (state.outcome !== undefined) {
+            return state.outcome;
+          }
+          await pull();
+        }
       })();
     },
 
@@ -208,6 +330,15 @@ export function createFakeCodingAgent(options: FakeCodingAgentOptions = {}): Fak
       }
       state.stopped = true;
       state.release();
+      // The turn is driven to its end: a generator that waits for its
+      // consumer cannot be confirmed stopped by anyone else, and the stop
+      // of a turn that is suspended at an event has to reach the script.
+      await state.drive();
+      // The stop is confirmed only when the turn is really over: the
+      // generator ran its end, the outcome was recorded and the invocation
+      // left the running map. A turn that cannot be driven to its end is
+      // not a confirmed stop.
+      await state.completion;
       // An ambiguous turn may have reached the model: nobody can confirm
       // that the stop got there.
       return state.turn.ambiguous === true ? 'unknown' : 'stopped';
@@ -228,7 +359,13 @@ export function createFakeCodingAgent(options: FakeCodingAgentOptions = {}): Fak
     async start(binding: CodingAgentBinding, task: string): Promise<CodingAgentSession> {
       if (closed) throw new Error('the runtime of the fake is closed');
       counter += 1;
-      const thread: FakeThread = { threadId: `thread-${counter}`, binding, task };
+      // The bindings are copied and frozen at the boundary: the thread that
+      // exists is bound to them, not to the object the caller holds.
+      const thread: FakeThread = {
+        threadId: `thread-${counter}`,
+        binding: snapshotBinding(binding),
+        task,
+      };
       threads.push(thread);
       return sessionOf(thread);
     },
@@ -242,14 +379,36 @@ export function createFakeCodingAgent(options: FakeCodingAgentOptions = {}): Fak
       if (thread === undefined) throw new Error(`the fake has no thread '${threadId}'`);
       // The bindings of a thread do not change: a resume of a thread that is
       // bound to another worktree is a mistake, not a new thread.
-      if (JSON.stringify(thread.binding) !== JSON.stringify(binding)) {
+      if (!sameBinding(thread.binding, binding)) {
         throw new Error(`the bindings of the thread '${threadId}' do not change`);
       }
       return sessionOf(thread);
     },
 
     async close(): Promise<void> {
+      // Closing the runtime stops the turns that run: a runtime that is
+      // closed while a turn of it runs is a runtime that leaked it. The
+      // outcome of a turn that cannot be confirmed stopped stays unknown —
+      // the work may have reached the model.
+      //
+      // The runtime is closed FIRST: a turn that is asked for while the
+      // close is at work belongs to a runtime that is on its way out, and
+      // a close that comes twice is safe — the second one finds nothing
+      // to stop.
       closed = true;
+      const active = [...running.values()];
+      for (const state of active) {
+        state.stopped = true;
+        state.release();
+      }
+      // Every active turn is driven to its end and waited for: a runtime
+      // that is closed while a turn of it runs is a runtime that leaked it.
+      await Promise.all(
+        active.map(async (state) => {
+          await state.drive();
+          await state.completion;
+        }),
+      );
     },
   };
 }

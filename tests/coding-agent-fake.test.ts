@@ -14,7 +14,6 @@ const binding: CodingAgentBinding = {
   repository: 'gazon1/10x-chat',
   worktree: '/srv/agent-work/wt1',
   baseCommit: 'aaa',
-  headCommit: 'bbb',
   runtimeVersion: 'deepagents-1.17.1',
 };
 
@@ -88,6 +87,42 @@ describe('the fake of a coding agent', () => {
     expect(last.value.kind).toBe('cancelled');
   });
 
+  it('confirms the stop of a turn that was never consumed', async () => {
+    // The stop is asked for before the first `next()`: the turn is over,
+    // and the stop is confirmed — the fake does not wait for a consumer
+    // that may never come.
+    const agent = createFakeCodingAgent({ turns: [{ waits: true }] });
+    const session = await agent.start(binding, 'the task');
+    const generator = session.run({ invocationId: 'inv-1', prompt: 'the task' });
+    expect(await session.cancel('inv-1')).toBe('stopped');
+    const last = await generator.next();
+    if (last.done !== true) throw new Error('the turn did not end');
+    expect(last.value.kind).toBe('cancelled');
+  });
+
+  it('confirms the stop of a turn that is suspended at an event', async () => {
+    // The consumer took the first event and stopped: the turn is driven to
+    // its end by the stop itself, and the outcome is the one of the stop.
+    const agent = createFakeCodingAgent({
+      turns: [
+        {
+          events: [
+            { kind: 'text', text: 'one' },
+            { kind: 'text', text: 'two' },
+          ],
+        },
+      ],
+    });
+    const session = await agent.start(binding, 'the task');
+    const generator = session.run({ invocationId: 'inv-1', prompt: 'the task' });
+    const first = await generator.next();
+    expect(first.done).toBe(false);
+    expect(await session.cancel('inv-1')).toBe('stopped');
+    const last = await generator.next();
+    if (last.done !== true) throw new Error('the turn did not end');
+    expect(last.value.kind).toBe('cancelled');
+  });
+
   it('does not confirm a stop of a turn that may have reached the model', async () => {
     const agent = createFakeCodingAgent({ turns: [{ waits: true, ambiguous: true }] });
     const session = await agent.start(binding, 'the task');
@@ -136,6 +171,38 @@ describe('the fake of a coding agent', () => {
     expect(last.value.kind).toBe('cancelled');
   });
 
+  it('removes the listener of the abort when the turn ends', async () => {
+    // A signal that lives long must not collect the listeners of the turns
+    // that ended.
+    const agent = createFakeCodingAgent({ turns: [{ waits: true }] });
+    const session = await agent.start(binding, 'the task');
+    const controller = new AbortController();
+    const signal = controller.signal;
+    const added: string[] = [];
+    const removed: string[] = [];
+    const add = signal.addEventListener.bind(signal);
+    const remove = signal.removeEventListener.bind(signal);
+    signal.addEventListener = ((...args: Parameters<typeof add>) => {
+      added.push(String(args[0]));
+      return add(...args);
+    }) as typeof signal.addEventListener;
+    signal.removeEventListener = ((...args: Parameters<typeof remove>) => {
+      removed.push(String(args[0]));
+      return remove(...args);
+    }) as typeof signal.removeEventListener;
+    const generator = session.run({
+      invocationId: 'inv-1',
+      prompt: 'the task',
+      signal,
+    });
+    const running = generator.next();
+    await Promise.resolve();
+    expect(added).toContain('abort');
+    controller.abort();
+    await running;
+    expect(removed).toContain('abort');
+  });
+
   it('reports an interrupted turn', async () => {
     const agent = createFakeCodingAgent({ turns: [{ outcome: 'interrupted' }] });
     const session = await agent.start(binding, 'the task');
@@ -175,6 +242,57 @@ describe('the fake of a coding agent', () => {
     await agent.close();
     expect(agent.closed).toBe(true);
     await expect(agent.start(binding, 'the task')).rejects.toThrow(/closed/);
+  });
+
+  it('stops the turns that run when the runtime is closed', async () => {
+    // A runtime that is closed while a turn of it runs is a runtime that
+    // leaked it: the close stops the turns and waits for their end.
+    const agent = createFakeCodingAgent({
+      turns: [{ waits: true }, { waits: true, ambiguous: true }],
+    });
+    const session = await agent.start(binding, 'the task');
+    const first = session.run({ invocationId: 'inv-1', prompt: 'the task' });
+    const second = session.run({ invocationId: 'inv-2', prompt: 'the task' });
+    const runningFirst = first.next();
+    const runningSecond = second.next();
+    await Promise.resolve();
+    await agent.close();
+    expect(agent.closed).toBe(true);
+    const lastFirst = await runningFirst;
+    if (lastFirst.done !== true) throw new Error('the turn did not end');
+    expect(lastFirst.value.kind).toBe('cancelled');
+    // A turn that may have reached the model cannot be confirmed stopped.
+    const lastSecond = await runningSecond;
+    if (lastSecond.done !== true) throw new Error('the turn did not end');
+    expect(lastSecond.value.kind).toBe('unknown');
+    // A close that comes twice is safe.
+    await agent.close();
+    expect(agent.closed).toBe(true);
+  });
+
+  it('keeps the bindings of a thread when the caller changes its own object', async () => {
+    // `readonly` is a promise of the types; the runtime keeps its promise
+    // with a snapshot.
+    const agent = createFakeCodingAgent({ turns: [{ outcome: 'completed' }] });
+    const mutable: CodingAgentBinding = { ...binding };
+    const session = await agent.start(mutable, 'the task');
+    mutable.worktree = '/srv/agent-work/other';
+    expect(session.binding.worktree).toBe(binding.worktree);
+    expect(agent.threads[0]?.binding.worktree).toBe(binding.worktree);
+    // A resume with the changed bindings is refused: the thread is bound.
+    await expect(agent.resume(session.threadId, mutable)).rejects.toThrow(/do not change/);
+  });
+
+  it('reports the commit the work ended at in the outcome of the turn', async () => {
+    // The commit the work ended at is NOT a binding: a binding is the start
+    // of the run, and the end of the work is only known when it is over.
+    const agent = createFakeCodingAgent({
+      turns: [{ outcome: 'completed', headCommit: 'ccc' }],
+    });
+    const session = await agent.start(binding, 'the task');
+    const { outcome } = await collect(session.run({ invocationId: 'inv-1', prompt: 'the task' }));
+    expect(outcome.headCommit).toBe('ccc');
+    expect(session.outcome('inv-1')?.headCommit).toBe('ccc');
   });
 });
 

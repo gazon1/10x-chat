@@ -1,4 +1,13 @@
-import { mkdir, mkdtemp, readFile, realpath, rm, symlink, writeFile } from 'node:fs/promises';
+import {
+  mkdir,
+  mkdtemp,
+  readdir,
+  readFile,
+  realpath,
+  rm,
+  symlink,
+  writeFile,
+} from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
@@ -503,5 +512,83 @@ describe('the transfers of the sandbox', () => {
     const sandbox = await createAgentAccountSandbox({ runner, worktree });
     const downloads = await sandbox.downloadFiles(['notes/tick.log']);
     expect(downloads[0]?.error).toBe('permission_denied');
+  });
+});
+
+describe('the bounds and the failures of the sandbox', () => {
+  it('refuses a bound that is not a positive whole number', async () => {
+    // A bound goes into a command of the shell: a bound that is not a
+    // positive whole number is refused where the caller can see it, and
+    // not inside a shell.
+    const { runner } = fakeRunner();
+    for (const bound of [0, -1, 1.5, Number.POSITIVE_INFINITY, Number.NaN]) {
+      await expect(
+        createAgentAccountSandbox({ runner, worktree, timeoutMs: bound }),
+      ).rejects.toThrow(/positive whole number/);
+      await expect(
+        createAgentAccountSandbox({ runner, worktree, transferTimeoutMs: bound }),
+      ).rejects.toThrow(/positive whole number/);
+      await expect(
+        createAgentAccountSandbox({ runner, worktree, maxTransferBytes: bound }),
+      ).rejects.toThrow(/positive whole number/);
+    }
+  });
+
+  it('reports a failed encoding as a failed transfer', async () => {
+    // The status of the encoding is the status of the command: a cleanup
+    // that succeeded must not hide a failed base64 behind its own zero.
+    // The base64 of the test fails on purpose — the rest of the shell is
+    // the real one.
+    await writeFile(path.join(worktree, 'notes.txt'), 'text\n');
+    const fake = await mkdtemp(path.join(os.tmpdir(), '10x-chat-fake-bin-'));
+    await writeFile(path.join(fake, 'base64'), '#!/bin/sh\nexit 3\n', { mode: 0o755 });
+    const before = process.env.PATH;
+    process.env.PATH = `${fake}:${before ?? ''}`;
+    try {
+      const sandbox = await createAgentAccountSandbox({ runner: shellRunner(), worktree });
+      const downloads = await sandbox.downloadFiles(['notes.txt']);
+      // The transfer did not finish: the file is not handed over, and the
+      // answer is not an empty file that was read.
+      expect(downloads[0]?.error).toBe('permission_denied');
+      expect(downloads[0]?.content).toBeNull();
+    } finally {
+      process.env.PATH = before;
+      await rm(fake, { recursive: true, force: true });
+    }
+  });
+
+  it.skipIf(process.getuid?.() === 0)(
+    'reports a file that cannot be read as a failure, not as a missing file',
+    async () => {
+      // The file IS there: a failed read is not a missing file, and the
+      // answer says that the path could not be read.
+      await writeFile(path.join(worktree, 'secret.txt'), 'text\n', { mode: 0o000 });
+      const sandbox = await createAgentAccountSandbox({ runner: shellRunner(), worktree });
+      const downloads = await sandbox.downloadFiles(['secret.txt']);
+      expect(downloads[0]?.error).toBe('permission_denied');
+      expect(downloads[0]?.error).not.toBe('file_not_found');
+    },
+  );
+
+  it('leaves no temporary file behind', async () => {
+    // The temporary files of a transfer are removed on every way out: a
+    // transfer that failed leaves nothing in the tree of the agent.
+    await writeFile(path.join(worktree, 'notes.txt'), 'text\n');
+    const sandbox = await createAgentAccountSandbox({ runner: shellRunner(), worktree });
+    await sandbox.downloadFiles(['notes.txt']);
+    await sandbox.uploadFiles([['uploaded.txt', new Uint8Array([1, 2])]]);
+    const left = (await readdir(worktree)).filter((name) => name.startsWith('.10x-chat-'));
+    expect(left).toEqual([]);
+  });
+
+  it('reports a group that outlived its leader as a failure', async () => {
+    // The command ended with the code zero, and its group is still there:
+    // the answer is not a success, because a process of the run may still
+    // be running.
+    const { runner } = fakeRunner([{ code: 0, leftBehind: true }]);
+    const sandbox = await createAgentAccountSandbox({ runner, worktree });
+    const answer = await sandbox.execute('echo hello');
+    expect(answer.exitCode).toBeNull();
+    expect(answer.output).toContain('cleanup of the command is not confirmed');
   });
 });

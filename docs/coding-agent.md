@@ -13,7 +13,9 @@ The parent is [#85](https://github.com/gazon1/10x-chat/issues/85).
 | ------ | ------------- |
 | `src/coding-agent/contract.ts` | the port: the words of the workflow, and nothing else |
 | `src/coding-agent/fake.ts` | the deterministic fake of the port |
-| `src/coding-agent/sandbox.ts` | the DeepAgents sandbox over the account of the agent |
+| `src/coding-agent/sandbox.ts` | the DeepAgents sandbox over the account of the agent — the factory, the class and the paths of the model |
+| `src/coding-agent/sandbox-commands.ts` | the shell of the sandbox: the commands of the transfers and the markers of their answers — no state |
+| `src/coding-agent/sandbox-results.ts` | the reading of the answers of the runner: what a result means and what it may claim |
 
 ## The port
 
@@ -36,10 +38,20 @@ Three identities, told apart on purpose:
 | `CodingInvocationId` | one turn of a thread | nothing — a turn that was cut off is over |
 | `CodingAgentBinding` | the immutable bindings of a run | the whole run |
 
-The bindings carry the workflow id, the repository, the worktree, the base and
-the head commit and the version of the runtime. They do not change while the
-run lasts: a thread that was bound to one worktree stays bound to it, and the
-agent may not move its own project root.
+The bindings carry the workflow id, the repository, the worktree, the commit
+the work **started** at and the version of the runtime. They do not change
+while the run lasts: a thread that was bound to one worktree stays bound to
+it, and the agent may not move its own project root.
+
+The commit the work **ended** at is not a binding: an immutable object cannot
+hold the end of a work it does not know yet. It is the `headCommit` of the
+**outcome** of the turn that ended it, and a runtime that does not commit says
+nothing there.
+
+`readonly` is a promise of the types, and the runtime keeps it: the bindings
+are **snapshotted** at the boundary of the runtime and the copy is frozen, so
+a caller that mutates its own object after the start does not change the
+bindings of a thread that exists.
 
 ### The outcomes
 
@@ -62,6 +74,12 @@ guarantees: `requested` (the stop was asked for, nobody confirmed it),
 `stopped` (the turn is gone) and `unknown` (a descendant of the turn may have
 outlived the stop).
 
+`stopped` is a **confirmed** stop: the turn really ended — its outcome was
+recorded and it left the running map. A stop that only released the turn is
+`requested`, and a turn that cannot be driven to its end is `unknown`: a
+generator that waits for its consumer cannot be confirmed stopped by anyone
+else.
+
 ### The fake
 
 `createFakeCodingAgent()` is the answer of the tests of the workflow: the same
@@ -69,6 +87,12 @@ script always gives the same events, the same outcome and the same answers
 about a stop. Nothing of it is random and nothing of it waits for a clock. A
 turn that is asked for and not scripted **fails** — the fake never invents an
 answer.
+
+`close()` is a **release of the runtime**, and it releases the turns that run:
+the runtime is closed first, the turns that run are stopped, driven to their
+end and waited for, and a turn that cannot be confirmed stopped keeps the
+outcome `unknown` — the work may have reached the model. A close that comes
+twice is safe.
 
 ## The sandbox
 
@@ -177,6 +201,26 @@ that did not really finish is not a transfer.
   process of the run may still be writing it. The answer is
   `permission_denied` — never a success, and never a `file_not_found` that
   would disguise a timeout.
+- **The status of the encoding is the status of the command.** The shell
+  ends with the status of its `base64` and not with the status of the
+  removal of the temporary file: a cleanup that succeeded must not hide a
+  failed encoding behind its own zero. A file that was encoded badly is not
+  a file that was read.
+- **A file that cannot be read is not a file that is missing.** The existence
+  of the path is asked first, and a read that fails is a read that failed
+  (`permission_denied`) — a `file_not_found` would be a lie about the tree of
+  the agent.
+- **The temporary file of a transfer is the shell's own.** It is created with
+  `mktemp` in the directory of the file (the temporary directory of the host
+  is the second choice), with the mode the shell gives it, and it is removed
+  by a trap on **every** way out — the failed copy, the failed size check,
+  the failed encoding and the killed process. A transfer that failed leaves
+  nothing behind in the tree of the agent.
+- **The bounds of the sandbox are checked where they are given.** A bound
+  that is not a positive whole number — zero, a negative one, a fraction, an
+  infinity — is refused at the construction of the sandbox: a bound goes into
+  a command of the shell, and a bound that is not one would change the
+  effective boundary of the sandbox.
 
 ### The states of a sandbox
 
@@ -265,9 +309,26 @@ the scenarios are not run in a weaker mode and called a pass:
 
 The cleanup scenario looks for the **descendant** of the command and not for
 the shell: the marker of the scenario is in the arguments of the descendant
-(the file it watches), so a descendant that outlives its parent is found. A
+(the shell it starts), so a descendant that outlives its parent is found. A
 marker that only the shell carries would make the scenario pass without
-proving anything.
+proving anything. The cleanup is checked on **both** ways out of a run: the
+bound of the command and the cancellation of the run.
+
+### The scenarios are mandatory in the CI
+
+The unit tests prove that the adapter **refuses** a runner without the
+guarantees. They cannot prove that the launcher **keeps** them: only a real
+run of a real command under the real policy of a project shows that a command
+of the model cannot read a host file outside the project, cannot read the
+files of another project and cannot follow a symlink out of the tree.
+
+The job of the CI that installs the launcher therefore runs the scenarios of
+the sandbox with TEN_X_CHAT_AGENT_ACCOUNT_SANDBOX_E2E=1, and the flag turns a machine
+that cannot provide the policy of a project into a **failure of the job**
+instead of a skipped test: a security job that goes green because it skipped
+what it had to check is not a security job. On a machine without the launcher
+the scenarios are skipped, and they say why — the proof of the isolation is
+the job, never a local run.
 
 ## The runtime
 

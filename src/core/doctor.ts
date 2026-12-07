@@ -818,7 +818,10 @@ async function packageVersion(name: string): Promise<string | undefined> {
  *   measured.
  *
  * The check never says `ok` for a boundary it did not measure: it says
- * what is configured and points at the check that verifies the rest.
+ * what is CONFIGURED and points at the checks that verify the rest — the
+ * account of the agent and the policy of the project. A reader of
+ * `coding-agent: ok` must not take it for a proof of the OS isolation of
+ * the sandbox.
  */
 export async function codingAgentRuntimeCheck(): Promise<DoctorCheck> {
   return codingAgentRuntimeCheckOf(await packageVersion('deepagents'));
@@ -861,7 +864,8 @@ export function codingAgentRuntimeCheckOf(version: string | undefined): DoctorCh
     version,
     detail:
       `The runtime of the coding agent is installed (deepagents ${version}). ` +
-      'The boundary of its sandbox is the account of the agent — the check "agent-account" says whether that boundary holds on this machine.',
+      'This is a CONFIGURED runtime, not a VERIFIED boundary: the check "agent-account" measures the account of the agent ' +
+      'and the check "agent-account:project" measures the policy of the project — the sandbox of a coding agent runs behind the second one.',
   };
 }
 

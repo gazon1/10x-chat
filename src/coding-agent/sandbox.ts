@@ -1,4 +1,3 @@
-import { randomUUID } from 'node:crypto';
 import { realpath } from 'node:fs/promises';
 import path from 'node:path';
 import type {
@@ -9,6 +8,8 @@ import type {
 } from 'deepagents';
 import type { AgentAccountRunner } from '../backend/agent-account-runner.js';
 import type { ProcessResult } from '../backend/process-runner.js';
+import { downloadCommand, kindOf, uploadCommand } from './sandbox-commands.js';
+import { errorOfKind, responseOf, transferSucceeded } from './sandbox-results.js';
 
 /**
  * The sandbox of the coding agent: the official `BaseSandbox` of DeepAgents
@@ -112,6 +113,27 @@ const DEFAULT_TRANSFER_TIMEOUT_MS = 60_000;
 const DEFAULT_MAX_TRANSFER_BYTES = 4 * 1024 * 1024;
 
 /**
+ * The bound of a sandbox, checked before it is used.
+ *
+ * A bound is a number of milliseconds or a number of bytes, and it goes
+ * into a command of the shell: a bound that is not a number would become
+ * a word of a command line, and a bound of zero would remove the bound
+ * itself — a transfer without a bound waits for a file that never ends.
+ * A bound that is not a positive whole number is refused here, where the
+ * caller can see it, and not inside a shell.
+ */
+function boundOf(name: string, value: number | undefined, fallback: number): number {
+  if (value === undefined) return fallback;
+  if (!Number.isInteger(value) || value <= 0) {
+    throw new Error(
+      `The ${name} of the sandbox is ${String(value)} — a bound is a positive whole number of milliseconds or bytes, ` +
+        'and a bound that is not one is refused: it would change the effective boundary of the sandbox.',
+    );
+  }
+  return value;
+}
+
+/**
  * The DeepAgents runtime.
  *
  * It is loaded on demand: the CLI does not need the runtime of the coding
@@ -165,218 +187,6 @@ async function realPathOf(target: string): Promise<string> {
 }
 
 /**
- * Quote a path for the shell of the sandbox.
- *
- * The path is an argument of a command of the sandbox — the shell runs
- * under the account of the agent, and the path never reaches a command line
- * of the host.
- */
-function shellQuote(value: string): string {
-  return `'${value.replace(/'/g, `'\\''`)}'`;
-}
-
-/**
- * The marker of the answer of the shell about the kind of a path.
- *
- * The shell answers with a line that starts with it when the path is not a
- * file that can be read or written. The marker is not in the alphabet of
- * the base64, so a file of the agent can never be mistaken for the marker.
- */
-const KIND_MARKER = '__10x_kind__:';
-
-/**
- * The kind of a path, as the shell of the sandbox sees it.
- *
- * - `file_not_found` — there is nothing at that path;
- * - `is_directory` — the path is a directory, and a directory is neither
- *   read nor written by a transfer.
- * - `not_a_regular_file` — the path is a FIFO, a socket or a device: a
- *   FIFO without a writer would hold the read forever, and none of them is
- *   a file that can be carried;
- * - `too_large` — the file is bigger than the bound of a transfer;
- * - `unreadable` — the file could not be read at all.
- */
-type PathKind =
-  | 'file_not_found'
-  | 'is_directory'
-  | 'not_a_regular_file'
-  | 'too_large'
-  | 'unreadable';
-
-/**
- * The kind of a path, read out of the answer of the shell.
- *
- * The answer of a path that is a file is the content of it — the base64 of
- * it — and the marker is never in it.
- */
-function kindOf(stdout: string): PathKind | undefined {
-  if (!stdout.startsWith(KIND_MARKER)) return undefined;
-  const line = stdout.slice(KIND_MARKER.length).split('\n', 1)[0].trim();
-  if (
-    line === 'file_not_found' ||
-    line === 'is_directory' ||
-    line === 'not_a_regular_file' ||
-    line === 'too_large' ||
-    line === 'unreadable'
-  ) {
-    return line;
-  }
-  return undefined;
-}
-
-/**
- * The error of a transfer, in the words of the protocol of DeepAgents.
- *
- * The vocabulary of the package is short: a path that is not there, a path
- * that is a directory, a path that may not be touched and a path that is
- * not valid. Everything else is a refusal to touch the path.
- */
-function errorOfKind(kind: PathKind): NonNullable<FileDownloadResponse['error']> {
-  if (kind === 'file_not_found') return 'file_not_found';
-  if (kind === 'is_directory') return 'is_directory';
-  return 'permission_denied';
-}
-
-/**
- * Whether a transfer of a file really finished.
- *
- * A transfer is finished when the command succeeded AND nothing is left
- * behind: a timeout, a cancellation, a cut output, an unconfirmed cleanup
- * or a process that outlived the run — every one of them means that the
- * tree of the run is not in the state the answer claims it is in. A file
- * that was half written is not a file, and a download that was cut is not a
- * file either.
- */
-function transferSucceeded(result: ProcessResult): boolean {
-  if (result.code !== 0) return false;
-  if (result.timedOut) return false;
-  if (result.cancelled === true) return false;
-  if (result.truncated === true) return false;
-  if (result.orphaned === true) return false;
-  if (result.leftBehind === true) return false;
-  if (result.cleanupError !== undefined) return false;
-  return true;
-}
-
-/**
- * The answer of a command of the sandbox.
- *
- * The words are the ones of the reference implementation of the protocol
- * (the local shell backend of DeepAgents): the output of the command and its
- * diagnostics, the exit code and the mark of a cut output.
- */
-function responseOf(result: ProcessResult, timeoutMs: number | undefined): ExecuteResponse {
-  const parts: string[] = [];
-  if (result.stdout) parts.push(result.stdout);
-  if (result.stderr) {
-    for (const line of result.stderr.trim().split('\n')) parts.push(`[stderr] ${line}`);
-  }
-  let output = parts.length > 0 ? parts.join('\n') : '<no output>';
-  // The diagnostics of the command are part of the answer: a command that
-  // wrote more diagnostics than the capture holds has an answer that is cut
-  // off, and the model has to know it — otherwise it takes a half of a
-  // diagnostic for the whole of it.
-  const truncated = result.truncated === true || result.stderrTruncated === true;
-  if (result.truncated === true) {
-    output += '\n\n... The output of the command was cut off.';
-  }
-  if (result.stderrTruncated === true) {
-    output += '\n\n... The diagnostics of the command were cut off.';
-  }
-  // The cleanup of the command that was not confirmed is a failure of the
-  // command — a process of it may still be running, and the caller has to
-  // know that.
-  if (result.orphaned === true) {
-    return {
-      output: `${output}\n\nError: The cleanup of the command is not confirmed — a process of it may still be running.`,
-      exitCode: null,
-      truncated,
-    };
-  }
-  if (result.timedOut) {
-    const seconds = ((timeoutMs ?? 0) / 1000).toFixed(1);
-    return {
-      output: `${output}\n\nError: Command timed out after ${seconds} seconds.`,
-      exitCode: 124,
-      truncated,
-    };
-  }
-  if (result.cancelled === true) {
-    return {
-      output: `${output}\n\nError: The command was cancelled.`,
-      exitCode: null,
-      truncated,
-    };
-  }
-  const code = result.code ?? 1;
-  if (code !== 0) output = `${output.trimEnd()}\n\nExit code: ${code}`;
-  return { output, exitCode: code, truncated };
-}
-
-/**
- * The command that reads a file of the sandbox.
- *
- * The kind of the path is asked FIRST: a pipeline would answer with the
- * exit code of its last command, and a file that is not there would look
- * like an empty file that was read. The base64 of the file is the answer
- * of the shell, and the node decodes it — the line breaks of the base64
- * are not a problem for the decoder.
- *
- * Only a REGULAR file is read. A FIFO would hold the read until a writer
- * comes, and a socket or a device is not a file at all — the path is refused
- * instead of being read.
- *
- * The read is BOUNDED: the content is copied into a file of its own and the
- * copy stops one byte after the bound of a transfer. The size of the file
- * is measured by the copy and not by a `stat` — a stat is a moment of the
- * past, and a file that grows while it is read would slip through it.
- */
-function downloadCommand(host: string, maxBytes: number): string {
-  const p = shellQuote(host);
-  return [
-    `p=${p}`,
-    `if [ -d "$p" ]; then printf '%s\\n' '${KIND_MARKER}is_directory'; exit 0; fi`,
-    `if [ ! -e "$p" ]; then printf '%s\\n' '${KIND_MARKER}file_not_found'; exit 0; fi`,
-    `if [ ! -f "$p" ]; then printf '%s\\n' '${KIND_MARKER}not_a_regular_file'; exit 0; fi`,
-    // The copy is a file of its own: the size of the content is the size of
-    // the copy, and the copy stops at the bound plus one byte. The copy is
-    // made in the directory of the file — the tree of the agent is the place
-    // the policy of a project lets it write — and the temporary directory
-    // is the second choice, because it may be read-only under the policy.
-    `d=$(dirname "$p")`,
-    `t=$(mktemp "$d/.10x-chat-dl.XXXXXX" 2>/dev/null) || t=$(mktemp "\${TMPDIR:-/tmp}/10x-chat-dl.XXXXXX" 2>/dev/null) || exit 1`,
-    `if ! head -c ${maxBytes + 1} -- "$p" > "$t" 2>/dev/null; then rm -f "$t"; printf '%s\\n' '${KIND_MARKER}file_not_found'; exit 0; fi`,
-    `size=$(wc -c < "$t" | tr -d '[:space:]')`,
-    `if [ -z "$size" ]; then rm -f "$t"; printf '%s\\n' '${KIND_MARKER}unreadable'; exit 0; fi`,
-    `if [ "$size" -gt ${maxBytes} ]; then rm -f "$t"; printf '%s\\n' '${KIND_MARKER}too_large'; exit 0; fi`,
-    'base64 < "$t"',
-    'rm -f "$t"',
-  ].join('\n');
-}
-
-/**
- * The command that writes a file of the sandbox.
- *
- * The content is written to a file of the same directory and the file is
- * MOVED onto the path: the move replaces the path itself, so a link that
- * points out of the tree is replaced and never written through. A `>` on
- * the path would follow such a link.
- */
-function uploadCommand(host: string, temporary: string): string {
-  const p = shellQuote(host);
-  const t = shellQuote(temporary);
-  return [
-    `p=${p}`,
-    `t=${t}`,
-    `if [ -d "$p" ]; then printf '%s\\n' '${KIND_MARKER}is_directory'; exit 0; fi`,
-    `base64 -d > "$t" || { rm -f "$t"; exit 1; }`,
-    // `mv -T` treats the destination as a file and never as a directory:
-    // a link to a directory is not a place to put a file in.
-    `mv -fT "$t" "$p" || { rm -f "$t"; exit 1; }`,
-  ].join('\n');
-}
-
-/**
  * The sandbox of the coding agent over the account of the agent.
  *
  * The factory is asynchronous because the runtime of DeepAgents is loaded
@@ -414,12 +224,16 @@ export async function createAgentAccountSandbox(
   // its own and it is never longer than the bound of a command. The caller
   // may give its own bounds; the defaults are the ones that are always
   // there.
-  const commandTimeoutMs = options.timeoutMs ?? DEFAULT_COMMAND_TIMEOUT_MS;
+  const commandTimeoutMs = boundOf('timeoutMs', options.timeoutMs, DEFAULT_COMMAND_TIMEOUT_MS);
   const transferTimeoutMs = Math.min(
-    options.transferTimeoutMs ?? DEFAULT_TRANSFER_TIMEOUT_MS,
+    boundOf('transferTimeoutMs', options.transferTimeoutMs, DEFAULT_TRANSFER_TIMEOUT_MS),
     commandTimeoutMs,
   );
-  const maxTransferBytes = options.maxTransferBytes ?? DEFAULT_MAX_TRANSFER_BYTES;
+  const maxTransferBytes = boundOf(
+    'maxTransferBytes',
+    options.maxTransferBytes,
+    DEFAULT_MAX_TRANSFER_BYTES,
+  );
 
   class AgentAccountSandbox extends BaseSandbox {
     readonly id: string;
@@ -578,15 +392,16 @@ export async function createAgentAccountSandbox(
         // The file is written under the account of the agent: the developer
         // never writes a file of the tree of the agent.
         //
-        // The content goes to a file of the same directory, and that file
-        // is MOVED onto the path: the move replaces the path itself, so a
+        // The content goes to a file of the same directory — the shell
+        // creates it with `mktemp`, so the name is one the shell chose and
+        // two transfers of the same path cannot collide — and that file is
+        // MOVED onto the path: the move replaces the path itself, so a
         // link that points out of the tree is replaced and never written
         // through.
-        const temporary = path.join(path.dirname(host), `.10x-chat-upload-${randomUUID()}`);
         let result: ProcessResult;
         try {
           result = await this.#run(
-            uploadCommand(host, temporary),
+            uploadCommand(host),
             transferTimeoutMs,
             Buffer.from(content).toString('base64'),
           );
