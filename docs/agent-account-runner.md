@@ -12,6 +12,26 @@ The **invariants** of the boundary — what the account of the agent guarantees,
 it does not, and the test that proves each of them — are in
 [docs/threat-model.md](threat-model.md).
 
+### Where the boundary lives
+
+The account of the agent is an **adapter of the one subprocess boundary**
+(`src/backend/process-runner.ts`), not a second supervisor of the processes.
+The responsibilities are split:
+
+| Module | Responsibility |
+| ------ | -------------- |
+| `src/backend/process-runner.ts` | the processes, the streams, the timeout, the cancellation |
+| `src/backend/launcher-client.ts` | the contract of the launcher and the calls of it |
+| `src/backend/session-lifecycle.ts` | the handshake, the state of the launch, the stops of the scope, the evidence of the cleanup |
+| `src/backend/project-preflight.ts` | the manifest of the project, the worktree, the refusal of a run that may not happen |
+| `src/backend/agent-account-runner.ts` | the integration of the two with `process-runner.ts` |
+
+The **state of a run is one state and one owner**: the launch (`starting`,
+`running`, `failed`) and the scope (`starting`, `running`, `stopping`,
+`stopped`, `unknown`) live in `session-lifecycle.ts`, and the runner reads them
+through functions — a read that the compiler could narrow would believe a state
+that the stops have already moved on from.
+
 ## Which programs are agent-controlled
 
 Two kinds of programs, and the difference is **who decides the arguments**:
@@ -226,13 +246,15 @@ the run. They are two different things, and the id of the session is published
 **between** them: the launcher creates the scope and publishes its id before
 the program of the agent starts.
 
-So a run has two states of the launch (`LaunchState` in
-`src/backend/agent-account-runner.ts`):
+So a run has three states of the launch (`LaunchState` in
+`src/backend/session-lifecycle.ts` — the one owner of the handshake, of the
+state of the launch and of the stops of the scope):
 
 | state | what it is | how a stop reaches it |
 |-------|------------|---------------------|
 | `starting` | the launcher has not published the id of its scope yet — the launch has **not** reached a scope | the **launcher** is stopped: it is a program of the developer, and the developer may signal it |
 | `running` | the scope exists — the id of the session is known | the stop goes through the **scope**, through the session API of the launcher |
+| `failed` | the launch is over and it **never reached a scope** — the launcher ended without publishing an id | there is nothing to stop: the state is final, and the scope of such a launch — if the launcher created one and never named it — is not confirmed |
 
 - The lifecycle owns the **tree** of the run (the processes of the account),
   and the runner owns the **launch** (the program it started). The lifecycle

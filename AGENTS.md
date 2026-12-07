@@ -24,6 +24,9 @@
 | `src/orca/` | The narrow adapter of the Orca CLI: the worktrees and the agents ([docs/workflow.md](docs/workflow.md)) |
 | `src/knowledge/` | The knowledge seam: the `KnowledgeProvider` contract and the NotebookLM provider — no browser ([docs/knowledge.md](docs/knowledge.md)) |
 | `src/backend/process-runner.ts` | The single subprocess boundary: bounded output, redacted stderr |
+| `src/backend/agent-account-runner.ts` | The runner of the agent-controlled programs: the fail-closed integration of the account of the agent into `process-runner.ts` |
+| `src/backend/session-lifecycle.ts` | The lifecycle of the scope of a session: the handshake, the state of the launch, the stops of the scope |
+| `src/backend/project-preflight.ts` | The preflight of a run: the manifest of the project, the worktree, the refusal |
 | `src/cli/` | Commander subcommands: chat, login, doctor, status, session, config, secrets, skill, review, workflow, knowledge |
 | `src/types.ts` | Core types: `ProviderName`, `AppConfig`, `ChatOptions` |
 | `src/secrets.ts` | The secrets store: named values in the system keyring or in the file (`0600` on Unix) |
@@ -79,8 +82,9 @@ A provider is a **name** and a **backend**:
   was asked for before the process was there is delivered when it is there — a stop that
   could not be delivered is never a confirmed cleanup
 - **The account of the agent** (`src/backend/agent-account-runner.ts`, with the client of the
-  launcher in `src/backend/launcher-client.ts` and the policy of a project in
-  `src/backend/project-context.ts`): a program that an
+  launcher in `src/backend/launcher-client.ts`, the lifecycle of the scope in
+  `src/backend/session-lifecycle.ts` and the preflight of the project in
+  `src/backend/project-preflight.ts`): a program that an
   agent controls runs under the **account of the agent**, never as the developer — the
   CLIs of the providers (`chatgpt-use`, `notebooklm`) go through `defaultProcessRunner()`,
   and the launcher `agent-account run -- <argv>` starts them. The rule is **fail closed**:
@@ -148,7 +152,12 @@ A provider is a **name** and a **backend**:
   is a promise, not only a timer). The lifecycle of a run is an **explicit state
   machine** (`ScopeState`: `starting` → `running` → `stopping` → `stopped`, plus
   `unknown`), not a set of flags: `stopped` is final, a scope that is being stopped
-  is reported as `running`, and `unknown` is never a cleanup. The grace period
+  is reported as `running`, and `unknown` is never a cleanup. The **launch** is a
+  state of its own (`LaunchState`: `starting` → `running` with the id of the scope,
+  or `failed`), and it is read through one owner (`session-lifecycle.ts`): a
+  `starting` launch has no scope to name, so the stop of such a run stops the
+  **launcher** — a host-side program of the developer — and reports the scope as
+  unconfirmed, and a `failed` launch never reached a scope at all. The grace period
   between the two signals is armed
   **before** the first stop is awaited: a stop that takes long must not delay the signal
   that follows it. Whether the launcher answers the session API is **measured**

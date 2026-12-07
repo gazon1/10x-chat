@@ -2709,4 +2709,50 @@ the report of the run says whether the cleanup was confirmed.
   fix of P1 works with the contract of today: the id of the session is still
   read from the stderr, and no second parser was added.
 
+## 48. Round 16 — the state of a run has one owner
+
+**The request.** The review of the round 15 accepted the behaviour of P1 and
+of P2, and asked for a small refactoring on top of it: the runner of the
+account had grown into a file of several responsibilities, and the state of a
+run was read from `sessionId === undefined` in several places that did not know
+about each other.
+
+**What was extracted.** Three things, and no framework:
+
+| Module | Responsibility |
+| ------ | -------------- |
+| `src/backend/session-lifecycle.ts` | the handshake (the id of the scope is published by the launcher), the state of the launch, the state of the scope, the graceful stop, the hard stop, the evidence of the cleanup |
+| `src/backend/project-preflight.ts` | the manifest of the project, the worktree, the refusal of a run that may not happen, the level of the isolation the run really had |
+| `src/backend/agent-account-runner.ts` | the integration of the two with `process-runner.ts` — the argv, the signals, the report of the run |
+
+**The state of the launch is explicit.** `LaunchState` is now three states and
+not two: `starting`, `running` (with the id of the scope) and **`failed`** —
+the launch is over and it never reached a scope. The state is written by the
+handshake and by the stops, and it is read through a function: a read that the
+compiler could narrow would believe a state that the run has already moved on
+from. The three states are the three situations that the review told apart —
+the launcher has not published the id yet, the launcher published it, and the
+launcher ended without ever publishing one.
+
+**The behaviour did not change.** The order of the handover (a bounded moment
+without a signal, the signal of the launcher, a second bounded moment, the
+stop of the scope) is the one of the round 15, the fail-closed behaviour of the
+runner is the one of the round 15, and the doctor reports the same statuses.
+The refactoring moved the code; the guarantees are the same ones.
+
+**The check run** (2026-12-07, Fedora 44, Node v26):
+
+| # | Command | Result | Notes |
+|---|---------|--------|-------|
+| 1 | `npm run typecheck` | **PASS** | `tsc --noEmit` |
+| 2 | `npm run lint` | **PASS** | `biome check .` — the 49 warnings of the repository are the ones of the earlier rounds |
+| 3 | `npm test` | **PASS** | 72 files, **1632 tests** |
+| 4 | `npm run test:e2e` (agent account) | **PASS** | 16 scenarios passed, 11 skipped (the scenarios that need the session API of the launcher) |
+| 5 | `npm run build` | **PASS** | `tsc -p tsconfig.build.json` |
+
+**Not covered:** the limits of the round 15 are the limits of this round — a
+scope that the launcher created and never named is reported, not stopped, and
+the fix of that is upstream (`docs/external-clis.md`, "The cancel of a launch
+that has not reached a scope").
+
 

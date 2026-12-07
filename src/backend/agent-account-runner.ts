@@ -2,26 +2,16 @@ import path from 'node:path';
 import {
   AGENT_ACCOUNT_BIN_ENV,
   checkEnded,
-  diagnoseWorktree,
   groupAlive,
   hardStopIn,
   KILL_SIGNAL,
-  killSession,
   PROBE_TIMEOUT_MS,
   resolveLauncher,
   STOP_TIMEOUT_MS,
-  sessionIdIn,
-  stateOfSession,
-  stopSession,
-  waitForStoppedSession,
 } from './launcher-client.js';
-import {
-  nodeProcessRunner,
-  type ProcessLifecycle,
-  type ProcessRunner,
-  type SessionState,
-} from './process-runner.js';
-import { type ProjectIsolation, projectIsolationOf } from './project-context.js';
+import { nodeProcessRunner, type ProcessLifecycle, type ProcessRunner } from './process-runner.js';
+import { type IsolationMode, preflightProject } from './project-preflight.js';
+import { createSessionLifecycle } from './session-lifecycle.js';
 
 /**
  * The environment variable that turns the agent account off.
@@ -73,7 +63,7 @@ export const AGENT_ACCOUNT_LIFECYCLE_ENV = 'TEN_X_CHAT_AGENT_ACCOUNT_LIFECYCLE';
  *   request of ours. It runs under the account of the agent, but without the
  *   policy of a project: it needs no directory and no approved worktree.
  */
-export type AgentAccountIsolation = 'project' | 'uid-only' | 'maintenance';
+export type AgentAccountIsolation = IsolationMode;
 
 /**
  * The lifecycle a run must have.
@@ -108,43 +98,6 @@ export interface SessionCapability {
 }
 
 /**
- * The state of the scope of the session — the lifecycle of a run.
- *
- * It is a state machine, and the transitions are the lifecycle of a run:
- *
- * - `starting` — the launcher has not published the id of the scope yet,
- *   and there is no scope to name.
- * - `running` — the scope is alive and holds the tree of the run, and
- *   no stop was asked for it.
- * - `stopping` — a stop was asked for and the scope is still there: the
- *   state after the stop is not known yet.
- * - `stopped` — the scope is stopped, and the state AFTER the stop says
- *   so. The state is final: a scope that was stopped stays stopped.
- * - `unknown` — the scope could not be asked, and nothing is confirmed.
- *
- * The rule the states exist for: the scope is the unit of the cleanup and
- * the group of the processes is not. A descendant that left the group is
- * still in the scope, so the death of the group moves this machine not at
- * all.
- */
-export type ScopeState = 'starting' | 'running' | 'stopping' | 'stopped' | 'unknown';
-
-/**
- * The state of the launch of a run.
- *
- * The launch and the scope of a session are two different things, and the
- * stop of a run depends on which one it is:
- *
- * - `starting` — the launcher has not published the id of its scope yet:
- *   the launch has not reached a scope, and there is no scope to name.
- *   The launcher itself is stopped — it is a host-side program of the
- *   developer — and the scope, if there is one, is not confirmed.
- * - `running` — the scope exists: the id of the session is known, and the
- *   stop of the run goes through the scope of the session.
- */
-export type LaunchState = { kind: 'starting' } | { kind: 'running'; sessionId: string };
-
-/**
  * How long the id of the scope of a launch is waited for BEFORE the
  * launcher is signalled.
  *
@@ -162,9 +115,6 @@ const LAUNCH_WAIT_MS = 700;
  * out is still heard.
  */
 const LAUNCH_AFTER_WAIT_MS = 700;
-
-/** How often the id of the scope of a launch is polled while it is waited for. */
-const LAUNCH_POLL_MS = 50;
 
 /** The options of the runner of the agent account. */
 export interface AgentAccountRunnerOptions {
@@ -308,30 +258,17 @@ export function createAgentAccountRunner(options: AgentAccountRunnerOptions = {}
   };
 
   /**
-   * The state of the project isolation of a run — measured for every run.
-   *
-   * The state is not cached: a manifest that appears, disappears or is
-   * replaced while the runner lives must not decide the next run, and a
-   * security decision of an earlier run is not a decision about this one.
-   */
-  const projectOf = async (program: string, cwd: string | undefined): Promise<ProjectIsolation> => {
-    if (cwd === undefined) return { state: 'none', reason: 'the run has no directory' };
-    return projectIsolationOf(program, cwd, host);
-  };
-
-  /**
    * Say it out loud: the run is under the account alone.
    *
    * The policy of the project is not in force, and the agent is not limited
    * to the tree of the project. A run that says nothing about it would
    * promise a boundary that is not there.
    */
-  const warnAboutProject = (project: ProjectIsolation): void => {
-    const key = project.project ?? 'the run';
-    if (warned.has(key)) return;
-    warned.add(key);
+  const warnAboutProject = (reason: string): void => {
+    if (warned.has('project')) return;
+    warned.add('project');
     console.error(
-      `WARNING: the run is UID-only — ${project.reason} The agent is not limited to the tree of the project.`,
+      `WARNING: the run is UID-only — ${reason} The agent is not limited to the tree of the project.`,
     );
   };
 
@@ -401,193 +338,39 @@ export function createAgentAccountRunner(options: AgentAccountRunnerOptions = {}
             );
           }
         }
-        // A maintenance command belongs to no project: it has no directory
-        // and no worktree, and the launcher is told nothing about one.
-        //
-        // The UID-only mode is an opt-OUT of the policy of a project: it
-        // does not look for one and it does not pass one. A run that was
-        // told "uid-only" and that runs with the policy of a project is a
-        // run whose configuration says something else than what it does.
-        const project = maintenance
-          ? {
-              state: 'none' as const,
-              reason: 'a maintenance command runs without the policy of a project',
-            }
-          : isolation === 'uid-only'
-            ? {
-                state: 'none' as const,
-                reason: 'the run is UID-only by the explicit choice of the operator',
-              }
-            : await projectOf(program, runOptions.cwd);
-        // The session of the run: the launcher mints it and publishes it
-        // from inside the scope it created. The stop of the invocation
-        // uses it — the scope holds the whole tree of the run, the group of
-        // the processes does not.
-        let sessionId: string | undefined;
-        // The lifecycle of the run — the scope of the session of the
-        // launcher. It is a state machine, and the rule that matters is
-        // one: the scope is the unit of the cleanup, and the group of the
-        // processes is not. The death of the group moves this machine not
-        // at all.
-        let scopeState: ScopeState = 'starting';
-        /**
-         * Record the state the launcher answered with.
-         *
-         * The scope is the evidence of the cleanup: `stopped` is a cleanup,
-         * and `running` and `unknown` are not. The transition is one way —
-         * a scope that was stopped stays stopped, and a stop that is late
-         * cannot un-stop a scope that another stop already stopped.
-         */
-        const scopeIs = (state: SessionState): void => {
-          // A scope that was stopped stays stopped: the cleanup is
-          // confirmed, and no later answer takes it away.
-          if (scopeState === 'stopped') return;
-          if (state === 'stopped') {
-            scopeState = 'stopped';
-            return;
-          }
-          if (state === 'unknown') {
-            scopeState = 'unknown';
-            return;
-          }
-          // A scope that is being stopped and is still there is still being
-          // stopped: the stop is on its way, and the state of the scope is
-          // the only evidence of the cleanup.
-          if (scopeState !== 'stopping') scopeState = 'running';
-        };
-        /**
-         * The scope exists: the launcher published its id.
-         *
-         * A scope that is being stopped stays in that state: the id of a
-         * scope that is on its way out is not the beginning of a new
-         * lifecycle.
-         */
-        const scopeStarted = (): void => {
-          if (scopeState === 'stopped' || scopeState === 'stopping') return;
-          scopeState = 'running';
-        };
-        /**
-         * A stop of the scope was asked for.
-         *
-         * The state after it is not known yet: a scope that is being
-         * stopped is not a scope that is stopped. A scope that was
-         * stopped stays stopped — a stop that is late cannot un-stop a
-         * scope that another stop already stopped.
-         */
-        const scopeStopping = (): void => {
-          if (scopeState === 'stopped') return;
-          scopeState = 'stopping';
-        };
-        /**
-         * The state the report of the run carries.
-         *
-         * A scope that is being stopped is not a scope that is stopped:
-         * only the state AFTER a stop is the evidence of the cleanup.
-         */
-        const publicState = (): SessionState =>
-          scopeState === 'stopped' ? 'stopped' : scopeState === 'unknown' ? 'unknown' : 'running';
-        /**
-         * The state of the scope as it is NOW.
-         *
-         * The read goes through a function: the state is written by the
-         * hooks of the lifecycle, and a read that the compiler could
-         * narrow would believe a state that the hooks have already
-         * moved on from.
-         */
-        const currentScope = (): ScopeState => scopeState;
-        const sessionIdOf = (): string | undefined => sessionId;
-        /**
-         * The state of the launch, as it is NOW.
-         *
-         * The id of the session is published by the launcher while the run
-         * is alive, and the read goes through a function: a read that the
-         * compiler could narrow would believe a state that the run has
-         * already moved on from.
-         */
-        const launchState = (): LaunchState =>
-          sessionId === undefined ? { kind: 'starting' } : { kind: 'running', sessionId };
-        /**
-         * The state of the launch, waited for a moment.
-         *
-         * The launcher publishes the id of its scope before it starts the
-         * program of the agent, and a launch that is slow to publish it
-         * can still be stopped through its scope. The wait is bounded: a
-         * launcher that never publishes the id does not hold the stop of
-         * the run for ever.
-         */
-        const waitForLaunch = async (ms: number): Promise<LaunchState> => {
-          const deadline = Date.now() + ms;
-          while (sessionId === undefined && Date.now() < deadline) {
-            await new Promise((resolve) => setTimeout(resolve, LAUNCH_POLL_MS));
-          }
-          return launchState();
-        };
-        // The lines of the stderr that are not a whole line yet: the id
-        // of the session is published on a line of its own, and a chunk
-        // of a stream may cut it in half.
-        let pending = '';
-        const observer = (chunk: string): void => {
-          if (sessionId !== undefined) return;
-          pending += chunk;
-          const lines = pending.split('\n');
-          pending = lines.pop() ?? '';
-          for (const line of lines) {
-            const id = sessionIdIn(line);
-            if (id !== undefined) {
-              sessionId = id;
-              // The scope exists: the lifecycle of the run is bound to it.
-              scopeStarted();
-              return;
-            }
-          }
-        };
-        if (isolation === 'project') {
-          // The fail-closed mode: the run needs the policy of its project,
-          // and every part of it is checked before the program is started.
-          if (runOptions.cwd === undefined) {
-            throw new Error(
-              'The run has no directory — the policy of a project cannot be in force. ' +
-                'The run is refused: a program of an agent runs under the policy of its project.',
-            );
-          }
-          if (project.state !== 'active') {
-            throw new Error(
-              `The policy of the project is not in force — ${project.reason}. ` +
-                `The run is refused: a program of an agent does not run without the policy of its project.`,
-            );
-          }
-          // The worktree of the run has to be one the launcher approves: an
-          // agent that cannot reach the tree of the project cannot work in
-          // it, and a tree the launcher does not approve is a tree nobody
-          // prepared for the account.
-          const verdict = await diagnoseWorktree(runOptions.cwd, {
-            ...(options.command ? { command: options.command } : {}),
-            runner: host,
-          });
-          if (!verdict.approved) {
-            throw new Error(
-              `The worktree ${runOptions.cwd} is not approved — ${verdict.failures.join('; ')}. ` +
-                `The run is refused: the operator approves the worktree with 'agent-account apply ${runOptions.cwd}'.`,
-            );
-          }
-        } else if (isolation === 'uid-only') {
+        // The preflight of the run: the project, its policy and its
+        // worktree. It refuses the run when the policy of the project is
+        // not in force — a maintenance command belongs to no project, and
+        // the UID-only mode is an opt-OUT of the policy of a project: it
+        // does not look for one and it does not pass one.
+        const project = await preflightProject({
+          program,
+          host,
+          isolation,
+          ...(options.command ? { command: options.command } : {}),
+          ...(runOptions.cwd !== undefined ? { cwd: runOptions.cwd } : {}),
+        });
+        // The lifecycle of the session of the run: the handshake (the id
+        // of the scope is published by the launcher before the program of
+        // the agent starts), the state of the launch, and the stops of the
+        // scope. It is the one owner of the state of the launch — nothing
+        // else in the runner reads the id of the session or the state of
+        // the scope.
+        const session = createSessionLifecycle({ program, host });
+        if (isolation === 'uid-only') {
           // The explicit mode without the policy of a project: the account
           // holds, and the run says out loud that nothing else does. The
           // policy of a project is NOT looked for and NOT passed — the
           // choice of the operator is the choice of the run. The
           // maintenance mode is not that: it is the documented mode of the
           // fixed commands, and it is not a warning.
-          warnAboutProject(project);
+          warnAboutProject(project.reason);
         }
         // The project of the run, when there is one: the launch of the
         // program and the launch that stops it are the same kind of
         // launch, and a stop that goes outside the policy of the project
         // is a launch outside it.
-        const projectArgs: string[] =
-          project.state === 'active' && project.project !== undefined
-            ? ['--project', project.project]
-            : [];
-        const launchArgs = ['run', ...projectArgs];
+        const launchArgs = ['run', ...project.args];
         // The argv of the agent program is handed over as it is: the
         // launcher runs it without a shell, so a prompt or a path is never
         // interpolated into a command line.
@@ -628,7 +411,7 @@ export function createAgentAccountRunner(options: AgentAccountRunnerOptions = {}
               // The scope of the session owns the whole tree of the
               // invocation: the stop goes through it, and the state AFTER
               // the stop is the evidence — `unknown` is never a cleanup.
-              let launch = launchState();
+              let launch = session.launch();
               if (launch.kind === 'starting') {
                 // The launch has NOT handed over yet: the launcher
                 // publishes the id of its scope before it starts the
@@ -641,16 +424,16 @@ export function createAgentAccountRunner(options: AgentAccountRunnerOptions = {}
                 // hard stop does not wait at all — the launcher is about
                 // to be killed, and nothing it publishes after that is
                 // worth waiting for.
-                if (name === 'TERM') launch = await waitForLaunch(LAUNCH_WAIT_MS);
+                if (name === 'TERM') launch = await session.waitForLaunch(LAUNCH_WAIT_MS);
                 if (launch.kind === 'starting') {
                   // The handover did not happen: the launcher is stopped —
                   // it is ours — and a launcher that publishes the id while
                   // it is on its way out is still heard.
                   stopLaunch();
-                  if (name === 'TERM') launch = await waitForLaunch(LAUNCH_AFTER_WAIT_MS);
+                  if (name === 'TERM') launch = await session.waitForLaunch(LAUNCH_AFTER_WAIT_MS);
                 }
               }
-              if (launch.kind === 'starting') {
+              if (launch.kind !== 'running') {
                 // The launch has NOT reached a scope yet: the launcher
                 // publishes the id of the session before it starts the
                 // program of the agent, so there is no scope to name and
@@ -661,9 +444,14 @@ export function createAgentAccountRunner(options: AgentAccountRunnerOptions = {}
                 // The run says so instead of pretending the cleanup
                 // happened.
                 stopLaunch();
-                throw new Error(
-                  'the launch of the run has not reached a scope of the launcher yet — the launcher published no session id, so the scope of the session is not confirmed and the cleanup of the invocation is not confirmed',
-                );
+                const message =
+                  'the launch of the run has not reached a scope of the launcher yet — the launcher published no session id, so the scope of the session is not confirmed and the cleanup of the invocation is not confirmed';
+                // The state of the launch is final: it is over, and it
+                // never reached a scope. Nothing outside the launcher
+                // knows the id of a scope it may have created, so the
+                // cleanup of such a launch is never confirmed.
+                session.failed(message);
+                throw new Error(message);
               }
               const id = launch.sessionId;
               if (name === 'TERM') {
@@ -683,10 +471,8 @@ export function createAgentAccountRunner(options: AgentAccountRunnerOptions = {}
                 // scope that was stopped stays stopped — a late answer
                 // cannot un-stop a scope that another stop already
                 // stopped.
-                scopeStopping();
-                const state = await stopSession(host, program, id);
-                scopeIs(state);
-                if (currentScope() === 'stopped') return;
+                await session.stopScope();
+                if (session.scope() === 'stopped') return;
                 if (hardStop) {
                   // The launcher offers the hard stop of a scope: the
                   // escalation (the SIGKILL) asks for it, and the whole
@@ -698,7 +484,7 @@ export function createAgentAccountRunner(options: AgentAccountRunnerOptions = {}
                   return;
                 }
                 throw new Error(
-                  `the session ${id} is ${state} — the cleanup of the invocation is not confirmed`,
+                  `the session ${id} is ${session.scope()} — the cleanup of the invocation is not confirmed`,
                 );
               }
               // The SIGKILL is the hard stop of the scope: the launcher
@@ -707,16 +493,14 @@ export function createAgentAccountRunner(options: AgentAccountRunnerOptions = {}
               // for it and never names a unit of systemd of its own.
               stopLaunch();
               if (hardStop) {
-                scopeStopping();
-                const killed = await killSession(host, program, id);
-                scopeIs(killed);
+                await session.killScope();
                 // A scope that was stopped before this kill is gone: the
                 // kill of it confirms nothing, but it fails nothing
                 // either — the cleanup is already confirmed, and the
                 // 'stopped' of a scope is final.
-                if (currentScope() === 'stopped') return;
+                if (session.scope() === 'stopped') return;
                 throw new Error(
-                  `the session ${id} is ${publicState()} — the cleanup of the invocation is not confirmed`,
+                  `the session ${id} is ${session.scope()} — the cleanup of the invocation is not confirmed`,
                 );
               }
               // The escalation is the group of the invocation, and it is
@@ -739,7 +523,7 @@ export function createAgentAccountRunner(options: AgentAccountRunnerOptions = {}
             // cleanup that needs it fails exactly when it is needed.
             const killed = await host.run(
               program,
-              ['run', ...projectArgs, '--', '/bin/kill', `-${name}`, `-${invocation.pgid}`],
+              ['run', ...project.args, '--', '/bin/kill', `-${name}`, `-${invocation.pgid}`],
               {
                 timeoutMs: STOP_TIMEOUT_MS,
                 cwd: path.dirname(program),
@@ -770,7 +554,7 @@ export function createAgentAccountRunner(options: AgentAccountRunnerOptions = {}
               ? { cwd: path.dirname(program) }
               : {}),
           ...(runOptions.keepGroup ? { keepGroup: true } : {}),
-          ...(scope ? { stderrObserver: observer } : {}),
+          ...(scope ? { stderrObserver: (chunk: string): void => session.observe(chunk) } : {}),
           lifecycle: lifecycleHook,
         });
         // The scope of the session owns the whole tree of the run, and the
@@ -781,7 +565,7 @@ export function createAgentAccountRunner(options: AgentAccountRunnerOptions = {}
         // A run that asked to keep its group keeps its scope: the CLI of
         // the backend owns the session of the browser.
         let cleanup: string | undefined;
-        const id = sessionIdOf();
+        const id = session.sessionId();
         if (scope && !runOptions.keepGroup) {
           if (id === undefined) {
             // The launcher has the verb of the session but published no id:
@@ -789,48 +573,17 @@ export function createAgentAccountRunner(options: AgentAccountRunnerOptions = {}
             // the run was never bound to a scope. The cleanup is not
             // confirmed — and it is not confirmed to the group of the
             // processes either.
-            scopeIs('unknown');
-            cleanup =
-              'the launcher published no session id — the launch never reached a scope of the launcher, so the cleanup of the invocation is not confirmed';
-          } else {
-            // A scope that was stopped is deactivating for a moment: it
-            // is waited for, because a scope that is reported as running
-            // right after the stop is a scope that has not finished
-            // stopping — not one that never stops.
-            //
-            // The state of the scope says what is owed: a scope that is
-            // being stopped has a stop on its way, and a scope that is
-            // running was never stopped at all.
-            if (currentScope() !== 'stopped') {
-              const stopping = currentScope() === 'stopping';
-              const state = stopping
-                ? await waitForStoppedSession(host, program, id)
-                : await stateOfSession(host, program, id);
-              scopeIs(state);
-              if (currentScope() !== 'stopped' && !stopping) {
-                // The scope was never stopped: it is stopped now, and the
-                // state after the stop is the evidence.
-                scopeStopping();
-                const stopped = await stopSession(host, program, id);
-                scopeIs(stopped);
-              }
-              if (currentScope() !== 'stopped') {
-                cleanup = `the session ${id} is ${publicState()} — the cleanup of the invocation is not confirmed`;
-              }
-            }
-            // The hard stop of a scope: the launcher kills the tree of the
-            // run itself, so a descendant that left the group of the
-            // processes and ignores the SIGTERM goes with it. The state
-            // AFTER the kill is the evidence — an unknown state is never a
-            // cleanup, and a scope that is still there confirms nothing.
-            if (currentScope() !== 'stopped' && hardStop) {
-              const killed = await killSession(host, program, id);
-              scopeIs(killed);
-              if (currentScope() !== 'stopped') {
-                cleanup = `the session ${id} is ${publicState()} — the cleanup of the invocation is not confirmed`;
-              }
-            }
+            session.failed(
+              'the launcher published no session id — the launch never reached a scope of the launcher, so the cleanup of the invocation is not confirmed',
+            );
           }
+          // The cleanup of a run that ended on its own: the scope is asked
+          // for its state, it is stopped when it was not stopped, and the
+          // hard stop of it is asked for when the launcher offers that
+          // verb. The state AFTER a stop is the evidence, and the answer
+          // of the settle is the message of a cleanup that could not be
+          // confirmed.
+          cleanup = await session.settle(hardStop);
         }
         // The protocol of the launcher is broken: it has the verb of the
         // session, but it published no id on a run that otherwise
@@ -860,7 +613,7 @@ export function createAgentAccountRunner(options: AgentAccountRunnerOptions = {}
         // with a failure even when it took the whole tree down. A scope
         // that is still there — or that could not be asked — confirms
         // nothing.
-        const confirmed = scope && currentScope() === 'stopped';
+        const confirmed = scope && session.scope() === 'stopped';
         const cleanupError = confirmed ? undefined : (result.cleanupError ?? cleanup);
         // A cleanup that could not be confirmed leaves the tree of the run
         // unconfirmed: the caller is told that a process of it may still
@@ -871,7 +624,7 @@ export function createAgentAccountRunner(options: AgentAccountRunnerOptions = {}
           ...rest,
           // The level of the isolation the run really had — never a promise
           // that the policy of the project is in force when it is not.
-          isolationLevel: project.state === 'active' ? ('project' as const) : ('uid-only' as const),
+          isolationLevel: project.level,
           // The lifecycle the run really had: the scope of the session of
           // the launcher, or the group of the processes. A run that reached
           // only the group says so — the group is not the scope.
@@ -880,7 +633,7 @@ export function createAgentAccountRunner(options: AgentAccountRunnerOptions = {}
           // the cleanup of a run is confirmed by the scope, not by the
           // group of the processes.
           ...(id !== undefined ? { sessionId: id } : {}),
-          ...(scope ? { sessionState: publicState() } : {}),
+          ...(scope ? { sessionState: session.scope() } : {}),
           ...(cleanupError !== undefined ? { cleanupError } : {}),
           ...(orphaned ? { orphaned: true } : {}),
         };
