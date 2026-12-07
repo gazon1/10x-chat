@@ -254,7 +254,7 @@ state of the launch and of the stops of the scope):
 |-------|------------|---------------------|
 | `starting` | the launcher has not published the id of its scope yet — the launch has **not** reached a scope | the **launcher** is stopped: it is a program of the developer, and the developer may signal it |
 | `running` | the scope exists — the id of the session is known | the stop goes through the **scope**, through the session API of the launcher |
-| `failed` | the launch is over and it **never reached a scope** — the launcher ended without publishing an id | there is nothing to stop: the state is final, and the scope of such a launch — if the launcher created one and never named it — is not confirmed |
+| `failed` | the launch is over and it **never reached a scope** — the launcher ended without publishing an id | there is nothing to stop, and the scope of such a launch — if the launcher created one and never named it — is not confirmed. The state is not final in one case: a launcher that publishes the id **while it is on its way out** reaches its scope after all, and the state is `running` again |
 
 - The lifecycle owns the **tree** of the run (the processes of the account),
   and the runner owns the **launch** (the program it started). The lifecycle
@@ -279,6 +279,11 @@ state of the launch and of the stops of the scope):
   **second bounded moment** (700 ms) waits for an id that is published while
   the launcher is on its way out — a scope that can be named is a scope that
   can be stopped. The hard stop (the SIGKILL) does not wait at all.
+- The **observer stays alive** while the launch is `failed`: the id of a
+  scope that is published after the launcher was given up on is still heard,
+  and the scope of that id is stopped through the session API. A launch that
+  was given up on is not a launch whose scope is lost — the scope is the
+  truth, and a scope that is named can be stopped.
 
 ### The lifecycle of a run: the scope or the group
 

@@ -20,9 +20,12 @@ import type { ProcessRunner, SessionState } from './process-runner.js';
  * - `running` — the scope exists: the id of the session is known, and the
  *   stop of the run goes through the scope of the session.
  * - `failed` — the launch is over and it never reached a scope: the
- *   launcher ended without publishing the id. The state is final, and the
- *   scope of such a launch — if the launcher created one and never named
- *   it — is not confirmed.
+ *   launcher ended without publishing the id, and the scope of such a
+ *   launch — if the launcher created one and never named it — is not
+ *   confirmed. The state is not final in one case: a launcher that
+ *   publishes the id **while it is on its way out** reaches its scope
+ *   after all, and the state is `running` again — the scope is the truth,
+ *   and a scope that is named can be stopped.
  *
  * It is ONE state, and it is read through a function: the state is written
  * by the handshake and by the stops, and a read that the compiler could
@@ -189,7 +192,12 @@ export function createSessionLifecycle(options: {
 
   return {
     observe(chunk: string): void {
-      if (launch.kind !== 'starting') return;
+      // The observer stays alive while the launch is `failed`: the
+      // launcher publishes the id of its scope while it is on its way out,
+      // and a scope that can be named is a scope that can be stopped. The
+      // launch was given up on, but the scope it created is still there —
+      // and the cleanup of it is still possible.
+      if (launch.kind === 'running') return;
       pending += chunk;
       const lines = pending.split('\n');
       pending = lines.pop() ?? '';
@@ -197,6 +205,9 @@ export function createSessionLifecycle(options: {
         const published = sessionIdIn(line);
         if (published === undefined) continue;
         // The scope exists: the lifecycle of the run is bound to it.
+        // The launch that was given up on reaches its scope after all,
+        // and the state says so: the scope is the truth, and a scope
+        // that is named can be stopped.
         launch = { kind: 'running', sessionId: published };
         if (scopeState !== 'stopped' && scopeState !== 'stopping') scopeState = 'running';
         return;

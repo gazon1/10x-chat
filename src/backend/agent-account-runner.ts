@@ -265,8 +265,11 @@ export function createAgentAccountRunner(options: AgentAccountRunnerOptions = {}
    * promise a boundary that is not there.
    */
   const warnAboutProject = (reason: string): void => {
-    if (warned.has('project')) return;
-    warned.add('project');
+    // The warning is said once per reason: a runner that runs several
+    // projects says it for every one of them, and it says it again when
+    // the reason is another one.
+    if (warned.has(reason)) return;
+    warned.add(reason);
     console.error(
       `WARNING: the run is UID-only — ${reason} The agent is not limited to the tree of the project.`,
     );

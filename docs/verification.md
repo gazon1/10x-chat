@@ -2740,13 +2740,27 @@ stop of the scope) is the one of the round 15, the fail-closed behaviour of the
 runner is the one of the round 15, and the doctor reports the same statuses.
 The refactoring moved the code; the guarantees are the same ones.
 
+**The review of the round found one regression, and it was a real one.** The
+`failed` state of the launch made the handshake **terminal**: the observer of
+the stderr stopped listening as soon as the launch was given up on, and a
+launcher that published the id of its scope **while it was on its way out**
+lost that id — the scope could not be named, could not be stopped, and the
+cleanup was reported as unconfirmed for a scope that was there. The previous
+code kept listening and stopped that scope. The state of the launch is not
+final in that case: **the observer stays alive**, and a late publication
+makes the launch `running` again — the scope is the truth, and a scope that is
+named can be stopped. The new scenario of the round: the launcher publishes
+the id 2.6 s into the run (the two waits of the handover are 1.4 s), the scope
+is stopped through the session API, and the run reports `sessionState:
+'stopped'` with no `cleanupError` and no `orphaned`.
+
 **The check run** (2026-12-07, Fedora 44, Node v26):
 
 | # | Command | Result | Notes |
 |---|---------|--------|-------|
 | 1 | `npm run typecheck` | **PASS** | `tsc --noEmit` |
 | 2 | `npm run lint` | **PASS** | `biome check .` — the 49 warnings of the repository are the ones of the earlier rounds |
-| 3 | `npm test` | **PASS** | 72 files, **1632 tests** |
+| 3 | `npm test` | **PASS** | 72 files, **1633 tests** |
 | 4 | `npm run test:e2e` (agent account) | **PASS** | 16 scenarios passed, 11 skipped (the scenarios that need the session API of the launcher) |
 | 5 | `npm run build` | **PASS** | `tsc -p tsconfig.build.json` |
 

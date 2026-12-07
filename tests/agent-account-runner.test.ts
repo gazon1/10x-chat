@@ -1696,4 +1696,41 @@ wait $CHILD`,
     const pid = Number.parseInt((await readFile(pidFile, 'utf8')).trim(), 10);
     expect(alive(pid)).toBe(false);
   }, 30_000);
+
+  it('stops the scope when the id of the session arrives after the launch was given up', async () => {
+    // The launcher publishes the id of its scope LATE: the two waits of
+    // the handover are over, the launch was given up on, and the id comes
+    // while the launcher is on its way out. The observer stays alive: a
+    // scope that can be named is a scope that can be stopped, and the
+    // cleanup of the run is confirmed instead of being reported as
+    // unconfirmed for a scope that is there.
+    //
+    // The id is published by a child of the launcher: the launcher itself
+    // is gone by then, and the id is the last thing that is written on the
+    // stderr of the run.
+    const pidFile = path.join(DIRECTORY, 'verylate.pid');
+    const launcher = await launcherOf(
+      'verylate',
+      [
+        `echo $$ > ${pidFile}`,
+        `( sleep 2.6; echo "agent-account: session: ${SESSION_ID}" >&2 ) &`,
+        'wait',
+      ].join('\n'),
+    );
+    const runner = createAgentAccountRunner({
+      command: launcher,
+      hostRunner: nodeProcessRunner,
+      isolation: 'uid-only',
+    });
+
+    const result = await runner.run('chatgpt-use', ['ask'], { timeoutMs: 300 });
+
+    expect(result.timedOut).toBe(true);
+    expect(result.sessionId).toBe(SESSION_ID);
+    expect(result.sessionState).toBe('stopped');
+    expect(result.cleanupError).toBeUndefined();
+    expect(result.orphaned).toBeUndefined();
+    const pid = Number.parseInt((await readFile(pidFile, 'utf8')).trim(), 10);
+    expect(alive(pid)).toBe(false);
+  }, 30_000);
 });
