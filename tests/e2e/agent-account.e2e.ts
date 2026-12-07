@@ -84,10 +84,19 @@ const hardStop = await (async (): Promise<boolean> => {
  *
  * The scope of the session of the launcher owns the whole tree of a run;
  * the group of the processes does not. The suite picks the lifecycle it
- * can measure: the scope when the launcher has the API, the group — with
- * its warning — when it has not.
+ * can measure: the scope when the launcher has the API AND the hard stop
+ * of a scope (the default lifecycle of a run needs both), the group —
+ * with its warning — when it has not.
  */
-const lifecycle = sessionApi ? 'session' : 'group';
+const lifecycle = sessionApi && hardStop ? 'session' : 'group';
+
+/**
+ * Whether the runs of the suite are bound to the scope of a session.
+ *
+ * The scope is the unit of the cleanup, and the group of the processes is
+ * not: a descendant that left the group outlives the stop of the group.
+ */
+const scope = sessionApi && hardStop;
 
 /**
  * The project of the run.
@@ -423,6 +432,19 @@ describe('the machine of the isolation', () => {
     },
   );
 
+  it.skipIf(!required || process.platform !== 'linux')(
+    'has the hard stop of a scope in the launcher',
+    () => {
+      // The default lifecycle of a run needs BOTH verbs of the launcher:
+      // the session API and the hard stop of a scope. Without the hard
+      // stop the graceful stop of a scope waits for the own timeout of
+      // the unit, and the escalation of a stop reaches the group of the
+      // processes only — a descendant that left the group outlives the
+      // run, and the agent-controlled runs of such a machine are refused.
+      expect(hardStop, 'the launcher of the agent account cannot kill a scope').toBe(true);
+    },
+  );
+
   it.skipIf(!required || process.platform !== 'linux')('has an approved worktree', async () => {
     // The verdict of the operator: the launcher reads the sudo rules of the
     // agent only for a caller that may read them, and that caller is root.
@@ -514,7 +536,7 @@ describe.skipIf(process.platform !== 'linux' || (runner === undefined && !requir
       // gone and the scope says so — whatever the kill of the group
       // answered (the group holds the launcher of the run itself, a
       // process of the developer, which the account may not signal).
-      if (sessionApi) expect(result.sessionState).toBe('stopped');
+      if (scope) expect(result.sessionState).toBe('stopped');
     }, 30_000);
 
     it('does not run a program through its descriptor', async () => {
@@ -648,7 +670,7 @@ describe.skipIf(process.platform !== 'linux' || (runner === undefined && !requir
       // The group of the invocation is gone: the stop reached it.
       expect(result.orphaned).toBeUndefined();
 
-      const alive = await waitForProcesses(marker, sessionApi ? 5_000 : 0);
+      const alive = await waitForProcesses(marker, scope ? 5_000 : 0);
       if (required) {
         // The mandatory job checks the whole lifecycle: the scope of the
         // session owns the whole tree, so the descendant that left the group
@@ -656,9 +678,10 @@ describe.skipIf(process.platform !== 'linux' || (runner === undefined && !requir
         // limit instead of the property would pass on a launcher that cannot
         // stop a run at all.
         expect(sessionApi, 'the launcher of the agent account has no session API').toBe(true);
+        expect(hardStop, 'the launcher of the agent account cannot kill a scope').toBe(true);
         expect(result.sessionState).toBe('stopped');
         expect(alive).toEqual([]);
-      } else if (sessionApi) {
+      } else if (scope) {
         // The scope owns the whole tree: the descendant that left the group
         // is gone with the scope, and the state after the stop is the
         // evidence — `unknown` is never a cleanup.
@@ -705,7 +728,7 @@ describe.skipIf(process.platform !== 'linux' || (runner === undefined && !requir
         expect(result.timedOut).toBe(false);
         expect(result.code).toBe(0);
 
-        if (sessionApi && hardStop) {
+        if (scope) {
           // The strong property: the scope is the unit of the cleanup, and
           // the death of the group did not end it. The hard stop of the
           // scope reached the descendant that left the group of the
@@ -719,27 +742,12 @@ describe.skipIf(process.platform !== 'linux' || (runner === undefined && !requir
           // the scope did not wait for the natural end of the graceful
           // stop, the hard stop ended it.
           expect(Date.now() - started).toBeLessThan(unitStopTimeoutMs);
-        } else if (sessionApi) {
-          // The limit of a launcher that has no hard stop of a scope: the
-          // graceful stop of the scope waits for the own timeout of the
-          // unit, so the descendant that left the group is still there and
-          // the run says that the cleanup of it is not confirmed. The
-          // guarantee of the lifecycle of a run is NOT met here, and the
-          // scenario measures it instead of claiming it.
-          expect(result.sessionState).not.toBe('stopped');
-          expect(result.cleanupError).toBeDefined();
-          expect(result.orphaned).toBe(true);
-          const alive = await waitForProcesses(marker, 0);
-          expect(alive.length).toBeGreaterThan(0);
-          // The developer may not signal a process of the account: the
-          // descendant is stopped through the account.
-          for (const process of alive) {
-            await run('/bin/kill', ['-KILL', String(process.pid)]);
-          }
         } else {
-          // The launcher has no session API: the stop of the run reaches
-          // the group of the processes only, and the descendant that left
-          // it outlives the run.
+          // The launcher has no scope that the stop of the run can reach:
+          // either it has no session API at all, or it cannot kill a scope
+          // — and the default lifecycle refuses the second one. The stop
+          // of the run reaches the group of the processes only, and the
+          // descendant that left it outlives the run.
           expect(result.lifecycleLevel).toBe('group');
           const alive = await waitForProcesses(marker, 0);
           expect(alive.length).toBeGreaterThan(0);
@@ -817,18 +825,27 @@ describe.skipIf(process.platform !== 'linux' || (runner === undefined && !requir
 
         expect(result.timedOut).toBe(true);
         if (sessionApi) {
-          // The scope of the session is still there: the graceful stop of
-          // it waits for the own timeout of the unit, and the run does not
-          // count that as a cleanup.
-          expect(result.sessionState).not.toBe('stopped');
-          expect(result.cleanupError).toBeDefined();
-          expect(result.orphaned).toBe(true);
-        } else {
-          // The group of the processes is not the scope: the run says
-          // which lifecycle it had, and it is not the one that reaches the
-          // whole tree.
-          expect(result.lifecycleLevel).toBe('group');
+          // The default lifecycle of a run needs BOTH verbs of the
+          // launcher: the session API and the hard stop of a scope. This
+          // launcher has the API and not the verb, so the run of an
+          // agent-controlled program is REFUSED before the program starts:
+          // the graceful stop of a scope waits for the own timeout of the
+          // unit and the escalation of a stop reaches the group of the
+          // processes only, so a descendant that left the group would
+          // outlive a cancelled run.
+          const refused = createAgentAccountRunner({
+            command: launcher,
+            isolation: 'uid-only',
+            lifecycle: 'session',
+          });
+          await expect(refused.run('/bin/sh', ['-c', 'sleep 30'])).rejects.toThrow(
+            /hard stop of a scope/,
+          );
         }
+        // The group of the processes is not the scope: the run says which
+        // lifecycle it had, and it is not the one that reaches the whole
+        // tree.
+        expect(result.lifecycleLevel).toBe('group');
 
         // The descendant is measured, not promised: it left the group and
         // it ignores the SIGTERM, so the stop of the run does not reach

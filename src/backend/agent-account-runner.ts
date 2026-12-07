@@ -292,6 +292,26 @@ export function createAgentAccountRunner(options: AgentAccountRunnerOptions = {}
     );
   };
 
+  /**
+   * Say it out loud: the launcher cannot end a scope.
+   *
+   * The graceful stop of a scope waits for the own timeout of the unit of
+   * the launcher before the kernel kills what is left, and the escalation
+   * of a stop reaches the group of the processes only: a descendant that
+   * left the group outlives the stop of the run. A fixed command of the
+   * operator is not a program that a model composes, so it runs with that
+   * limit — and it says so.
+   */
+  const warnAboutHardStop = (): void => {
+    if (warned.has('hard-stop')) return;
+    warned.add('hard-stop');
+    console.error(
+      'WARNING: the launcher of the agent account cannot kill a scope — ' +
+        'the graceful stop of a scope waits for the own timeout of the unit, and the escalation of a stop reaches the group of the processes only: ' +
+        'a descendant that left the group outlives the stop of this command.',
+    );
+  };
+
   return {
     // The descriptor of the program does not survive the handover: the
     // program is started by its path under the account.
@@ -338,6 +358,37 @@ export function createAgentAccountRunner(options: AgentAccountRunnerOptions = {}
               'The launcher of the agent account has no session API — the lifecycle of a run cannot be bound to a scope of the launcher. ' +
                 'The run is refused: the group of the processes does not hold a descendant that left it, so the stop of the run would not reach the whole tree of it. ' +
                 `Install a launcher of the agent isolation that has the session API, or set ${AGENT_ACCOUNT_LIFECYCLE_ENV}=group to run with the group of the processes only — it says so out loud, and every run says which lifecycle it had.`,
+            );
+          }
+        }
+        if (scope && !hardStop) {
+          // The launcher can stop a scope GRACEFULLY, and that is not the
+          // same thing as being able to end it: the graceful stop waits
+          // for the own timeout of the unit before the kernel kills what
+          // is left, and the escalation of a stop reaches the group of
+          // the processes only. A descendant that left the group (a
+          // setsid) and ignores the SIGTERM outlives the run — and a run
+          // that was cancelled may not leave such a process behind.
+          //
+          // The default lifecycle of a run therefore needs BOTH verbs of
+          // the launcher: the session API and the hard stop of a scope
+          // (`agent-account session <id> --kill`). The program is not
+          // started at all: a refusal before the handover is the only
+          // refusal that leaves nothing behind.
+          if (maintenance) {
+            // A fixed command of the operator is not a program that a
+            // model composes: it takes no argument of a model and it
+            // needs no scope of its own to be stopped. It runs with the
+            // limit it has, and it says the limit out loud.
+            warnAboutHardStop();
+          } else {
+            throw new Error(
+              'The launcher of the agent account has the session API but not the hard stop of a scope ' +
+                '(`agent-account session <id> --kill`) — the graceful stop of a scope waits for the own timeout of the unit, and the escalation of a stop would reach the group of the processes only. ' +
+                'The run is refused: a descendant that left the group of the processes (a setsid) and ignores the SIGTERM would outlive a cancelled run, and the scope of the session is the only unit that holds it. ' +
+                'Install a launcher of the agent isolation that offers the hard stop of a scope, or set ' +
+                AGENT_ACCOUNT_LIFECYCLE_ENV +
+                '=group to run with the group of the processes only — it says so out loud, and every run says which lifecycle it had.',
             );
           }
         }

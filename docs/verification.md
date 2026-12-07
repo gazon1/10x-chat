@@ -2769,4 +2769,68 @@ scope that the launcher created and never named is reported, not stopped, and
 the fix of that is upstream (`docs/external-clis.md`, "The cancel of a launch
 that has not reached a scope").
 
+## 49. Round 17 — the default lifecycle needs the hard stop of a scope
+
+**The request.** P2 of the review: a launcher that has the session API but not
+the hard stop of a scope (`agent-account session <id> --kill`) still allowed
+the run of an agent-controlled program. The graceful stop of a scope waits for
+the own timeout of the unit before the kernel kills what is left, so the
+escalation of a stop reached the **group of the processes** only — and a
+descendant that left the group (a `setsid()`) and ignored the SIGTERM
+outlived a cancelled run. The run reported that honestly (`cleanupError`,
+`orphaned`), but the default mode allowed a run whose cleanup it cannot
+guarantee, and the doctor called such a machine healthy.
+
+**The two capabilities are told apart.** The session API stops a scope
+gracefully; the hard stop ends it. They are two verbs of the launcher, and the
+default lifecycle needs **both**:
+
+| Capability | Measured by | What it buys |
+| ---------- | ----------- | ------------ |
+| `sessionApi` | `agent-account session --help` answers with the code 0 | the scope of the session can be asked about and stopped |
+| `hardStop` | the help of the verb advertises `--kill` (`hardStopIn()`) | the scope can be **ended**: the whole tree of the run goes with it, the descendants that left the group of the processes included |
+
+- `AgentAccountProbe` carries `hardStop` now, and `probeAgentAccount()`
+  measures it with the same `hardStopIn()` the runner uses.
+- `createAgentAccountRunner()` refuses the run of an agent-controlled program
+  **before `host.run()`** when the launcher has the session API and not the
+  hard stop: the program is never started, and a refusal before the handover
+  is the only refusal that leaves nothing behind.
+- The **doctor** reports `unsupported` for the same configuration — a machine
+  whose ordinary runs are refused is not a healthy machine — and the explicit
+  `group` mode stays `ok` with its degraded mode named.
+- The **fixed commands of the operator** (`maintenanceProcessRunner()`) are not
+  agent-controlled: they compose no model, so they run with the limit they
+  have (the graceful stop of the scope, or the group of the processes) and say
+  the limit out loud.
+
+**The scenarios of the round:**
+
+| Scenario | What it measures |
+| -------- | ---------------- |
+| the launcher has the session API and not the hard stop | the run of an agent-controlled program is **refused**, and the program was never started |
+| the launcher has the session API and the hard stop | the run is bound to the scope of the session |
+| the graceful stop did not finish the scope | the escalation asks the launcher to kill the scope, and the group of the processes is not signalled |
+| the launcher has no session API | the fixed commands of the operator still run, with the group of the processes, and they say so |
+| the developer asks for the group of the processes | the run goes, the lifecycle of the run is `group`, and the warning names the limit |
+| the doctor of a launcher without the hard stop | `unsupported` under the default lifecycle, and `ok` with the degraded mode under the explicit `group` mode |
+
+**The check run** (2026-12-07, Fedora 44, Node v22):
+
+| # | Command | Result | Notes |
+|---|---------|--------|-------|
+| 1 | `npm run typecheck` | **PASS** | `tsc --noEmit` |
+| 2 | `npm run lint` | **PASS** | `biome check .` — the 49 warnings of the repository are the ones of the earlier rounds |
+| 3 | `npm test` | **PASS** | 72 files, **1642 tests** |
+| 4 | `npm run test:e2e` (agent account) | **PASS** | 16 scenarios passed, 12 skipped (the scenarios that need the session API of the launcher) |
+| 5 | `npm run build` | **PASS** | `tsc -p tsconfig.build.json` |
+
+**Not covered:** the limits of the earlier rounds are the limits of this round —
+a scope that the launcher created and never named is reported, not stopped, and
+the fix of that is upstream (`docs/external-clis.md`, "The cancel of a launch
+that has not reached a scope"). The strong e2e of the hard stop (a descendant
+that left the group and ignores the SIGTERM, gone with the scope) needs the
+launcher of the pin: the launcher that is installed on this machine has
+neither the session API nor the verb, so the suite measured the group mode.
+
 

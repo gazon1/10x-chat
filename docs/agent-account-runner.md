@@ -182,6 +182,7 @@ that says `ok` for a machine whose runs are refused hides the refusal.
 | situation | the doctor says |
 |-----------|----------------|
 | the launcher has no session API, the lifecycle is `session` (the default) | `unsupported` — the runs of an agent-controlled program are **refused** |
+| the launcher has the session API but **not** the hard stop of a scope, the lifecycle is `session` (the default) | `unsupported` — the runs of an agent-controlled program are **refused**: the graceful stop of a scope waits for the timeout of the unit, and the escalation would reach the group of the processes only |
 | the launcher has no session API, the lifecycle is `group` (the explicit opt-out) | `ok`, with the **degraded** mode named: the stop of a run reaches the group of the processes only |
 | the project has no manifest, the isolation is `project` (the default) | `unsupported` — the runs of that directory are **refused** |
 | the project has no manifest, the isolation is `uid-only` (the explicit opt-out) | `ok`, with the **UID-only** warning of the mode |
@@ -232,11 +233,16 @@ agent-account session <id> --kill    → the state AFTER the hard stop (the laun
   The state AFTER the kill is the evidence, exactly as after the graceful
   stop. A launcher that does not advertise the verb has only the graceful
   stop, and the limit stays: the run reports the cleanup as not confirmed.
+  The **default lifecycle of a run needs both verbs**: a launcher that can
+  stop a scope but cannot end it refuses the run of an agent-controlled
+  program (see the next section).
 - A launcher **without** the API is measured, not assumed:
   `probeAgentAccount()` asks `agent-account session --help` and reports
-  `sessionApi`. Without it the group of the processes is the only handle
-  there is — and it is **not** a substitute for the scope: the run of an
-  agent-controlled program is **refused** (see the next section).
+  `sessionApi` and `hardStop` — the help of the verb is the contract of
+  the launcher, and `--kill` is a flag of it. Without the API the group of
+  the processes is the only handle there is — and it is **not** a substitute
+  for the scope: the run of an agent-controlled program is **refused** (see
+  the next section).
 
 ### The launch and the scope: two units of the cleanup
 
@@ -292,7 +298,7 @@ stop of a run reaches. They are two axes, and they are told apart everywhere.
 
 | lifecycle | what the stop of a run reaches | when |
 |-----------|-------------------------------|------|
-| `session` (the default) | the **scope of the session** of the launcher — the whole tree of the run | the launcher has the session API |
+| `session` (the default) | the **scope of the session** of the launcher — the whole tree of the run | the launcher has the session API **and** the hard stop of a scope |
 | `group` | the **group of the processes** only — a descendant that left the group outlives it | the explicit opt-out of a developer |
 
 - The default is **fail closed**: a launcher **without** the session API **refuses**
@@ -300,6 +306,14 @@ stop of a run reaches. They are two axes, and they are told apart everywhere.
   substitute for the scope: a descendant that called `setsid()` is in the scope and
   not in the group, so the stop of the group does not reach it. The refusal names
   the way out — a launcher with the API, or `TEN_X_CHAT_AGENT_ACCOUNT_LIFECYCLE=group`.
+- The default needs **both** verbs of the launcher: the session API **and** the hard
+  stop of a scope (`agent-account session <id> --kill`). The graceful stop of a
+  scope waits for the own timeout of the unit before the kernel kills what is
+  left, and the escalation of a stop reaches the group of the processes only — a
+  descendant that called `setsid()` and ignores the SIGTERM outlives a cancelled
+  run. A launcher with the API and without that verb **refuses** the run of an
+  agent-controlled program **before the program starts**: a refusal before the
+  handover is the only refusal that leaves nothing behind.
 - `TEN_X_CHAT_AGENT_ACCOUNT_LIFECYCLE=group` is the explicit mode of a developer whose
   launcher predates the API. It is **loud** (a warning on the first run), it is a mode
   of its own, and every run says which lifecycle it had: `lifecycleLevel: 'group'`. It
@@ -308,6 +322,9 @@ stop of a run reaches. They are two axes, and they are told apart everywhere.
 - The **fixed commands of the operator** (`maintenanceProcessRunner()`) are not
   agent-controlled: they compose no model, so a launcher without the session API does
   not refuse them — they run with the group of the processes, and they say so out loud.
+  The same is true of a launcher that has the session API but cannot kill a scope: the
+  command runs with the graceful stop of the scope, and it says out loud that the
+  escalation of its stop reaches the group of the processes only.
 - A launcher that **has** the session API and publishes **no id** on a run that
   **succeeded** breaks its protocol: the lifecycle of the run cannot be bound to a
   scope, so the run **fails** and never falls back to the group. A run that **failed**

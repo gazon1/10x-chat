@@ -118,6 +118,8 @@ interface FakeOptions {
     projectExit?: number;
     /** The launcher answers the session API. */
     sessionApi?: boolean;
+    /** The launcher advertises the hard stop of a scope. */
+    hardStop?: boolean;
   };
   /** The help calls that did not answer in time — `command subcommand` is the key. */
   helpTimeout?: string[];
@@ -209,7 +211,13 @@ function fakeRunner(options: FakeOptions = {}): { runner: ProcessRunner; calls: 
             if (options.agentAccount?.sessionApi === false) {
               return { code: 2, stdout: '', stderr: 'no such command', timedOut: false };
             }
-            return ok('usage: agent-account session <id> [--stop] [--kill]');
+            // The hard stop of a scope is a flag of the verb: a launcher
+            // that does not advertise it has none.
+            return ok(
+              `usage: agent-account session <id> [--stop]${
+                options.agentAccount?.hardStop === false ? '' : ' [--kill]'
+              }`,
+            );
           }
           return ok('stopped');
         }
@@ -504,6 +512,44 @@ describe('the doctor of 10x-chat', () => {
     // API: the runs go, and they say out loud that the stop of a run does
     // not reach a descendant that left the group.
     const { runner } = fakeRunner({ agentAccount: { sessionApi: false } });
+    process.env.TEN_X_CHAT_AGENT_ACCOUNT_LIFECYCLE = 'group';
+
+    try {
+      const report = await runDoctor({ runner, toolchainDirs: [toolchainDir], cwd: workDir });
+
+      const check = checkOf(report, 'agent-account');
+      expect(check.status).toBe('ok');
+      expect(check.detail).toContain('the group of the processes');
+      expect(check.detail).toContain('a descendant that left the group');
+    } finally {
+      delete process.env.TEN_X_CHAT_AGENT_ACCOUNT_LIFECYCLE;
+    }
+  });
+
+  it('reports a launcher without the hard stop of a scope as unsupported', async () => {
+    // The session API stops a scope gracefully, and that is not the same
+    // thing as being able to end it: the graceful stop waits for the own
+    // timeout of the unit, and the escalation of a stop reaches the group
+    // of the processes only. A descendant that left the group would
+    // outlive a cancelled run — so the default lifecycle refuses such a
+    // run before the program starts, and the doctor must not call that
+    // machine healthy.
+    const { runner } = fakeRunner({ agentAccount: { hardStop: false } });
+
+    const report = await runDoctor({ runner, toolchainDirs: [toolchainDir], cwd: workDir });
+
+    const check = checkOf(report, 'agent-account');
+    expect(check.status).toBe('unsupported');
+    expect(check.detail).toContain('hard stop of a scope');
+    expect(check.hint).toContain('TEN_X_CHAT_AGENT_ACCOUNT_LIFECYCLE');
+    expect(report.ok).toBe(false);
+  });
+
+  it('reports the group of the processes as available without the hard stop', async () => {
+    // The explicit opt-out of a developer: the runs of the machine go,
+    // and the stop of a run does not reach a descendant that left the
+    // group of the processes. The doctor says so out loud.
+    const { runner } = fakeRunner({ agentAccount: { hardStop: false } });
     process.env.TEN_X_CHAT_AGENT_ACCOUNT_LIFECYCLE = 'group';
 
     try {

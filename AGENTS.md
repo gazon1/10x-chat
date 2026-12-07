@@ -134,9 +134,14 @@ A provider is a **name** and a **backend**:
   (`agent-account run -- /bin/kill -<SIG> -<pgid>`) — and **only the group**: a
   descendant that left it is in the scope of the session, and a signal to the group does
   not reach it. The hard stop of a scope is the business of the launcher (agent-isolation),
-  never a claim of this adapter — and a launcher that does not offer it (the verb we ask
-  for is `agent-account session <id> --kill`) lets an escaped descendant that ignores the
-  SIGTERM outlive the timeout of the run: an **accepted security limitation**, reported
+  never a claim of this adapter — and the **default lifecycle of a run needs both
+  verbs**: the session API **and** the hard stop (the verb we ask for is
+  `agent-account session <id> --kill`). A launcher that has the API and not that verb
+  lets an escaped descendant that ignores the SIGTERM outlive the timeout of the run,
+  so it **refuses** the run of an agent-controlled program — the refusal comes
+  **before the program starts**, and a refusal before the handover is the only refusal
+  that leaves nothing behind. The limit stays for the fixed commands of the operator
+  and for the explicit group mode: an **accepted security limitation**, reported
   (`cleanupError`, `orphaned`) and written down
   (`docs/external-clis.md`, "What the launcher owes us"). The verb **is** upstream now —
   the commit of the pull request #78 of agent-isolation (`be286f92`) is the one the CI
@@ -161,11 +166,13 @@ A provider is a **name** and a **backend**:
   between the two signals is armed
   **before** the first stop is awaited: a stop that takes long must not delay the signal
   that follows it. Whether the launcher answers the session API is **measured**
-  (`sessionApi`), never assumed, and the **lifecycle of a run is its own axis**:
+  (`sessionApi` and `hardStop`), never assumed, and the **lifecycle of a run is its own axis**:
   `session` (the default) binds the run to the scope of the session, and a launcher
   **without** the session API **refuses** the run of an agent-controlled program — the
   group of the processes is not a substitute for the scope, because a descendant that
-  left the group outlives the stop of it. `TEN_X_CHAT_AGENT_ACCOUNT_LIFECYCLE=group` is
+  left the group outlives the stop of it. A launcher with the session API and without the
+  hard stop of a scope refuses it as well — the group of the processes is not a substitute
+  for the hard stop either. `TEN_X_CHAT_AGENT_ACCOUNT_LIFECYCLE=group` is
   the explicit mode of a developer whose launcher predates the API: it is loud, it is
   **not** the UID-only mode (the isolation says what the agent may reach, the lifecycle
   says what the stop of a run reaches), and every run says which lifecycle it had
@@ -208,8 +215,11 @@ A provider is a **name** and a **backend**:
   cancellation, a cut answer) is **not** a check that passed. The doctor reports the
   **configuration of the runner**, not a wish: a launcher without the session API under
   the default lifecycle is `unsupported` (the runs of an agent-controlled program are
-  refused), the same launcher under the explicit `group` mode is a **degraded** mode that
-  says so out loud, a project without a manifest under the default isolation is
+  refused), a launcher with the session API and without the hard stop of a scope is
+  `unsupported` as well (the graceful stop of a scope waits for the timeout of the unit,
+  and the escalation would reach the group of the processes only), the same launcher under
+  the explicit `group` mode is a **degraded** mode that says so out loud, a project
+  without a manifest under the default isolation is
   `unsupported` (the runs of it are refused), the same project under the explicit
   `uid-only` mode is `ok` with the warning of the mode, and a project whose policy is in
   force and whose worktree is approved is `ok`. The **two levels** of the

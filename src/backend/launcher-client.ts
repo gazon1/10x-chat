@@ -361,6 +361,19 @@ export interface AgentAccountProbe {
    */
   sessionApi: boolean;
   /**
+   * The launcher offers the HARD stop of a scope.
+   *
+   * The session API stops a scope gracefully: the stop waits for the own
+   * timeout of the unit of the launcher before the kernel kills what is
+   * left. The hard stop is a flag of the verb of the session
+   * (`agent-account session <id> --kill`), and it is the only way to end a
+   * scope that holds a descendant that left the group of the processes and
+   * ignores the SIGTERM. A launcher that has the API but not that verb
+   * cannot guarantee the cleanup of a run, and the agent-controlled runs
+   * of such a machine are refused.
+   */
+  hardStop: boolean;
+  /**
    * The identity of the account of a run: the uid and the gid it had.
    */
   account?: AccountIdentity;
@@ -469,6 +482,7 @@ export async function probeAgentAccount(
     trusted: trust.trusted,
     runnable: false,
     sessionApi: false,
+    hardStop: false,
     accountEnforced: false,
     problems: [],
   };
@@ -498,8 +512,13 @@ export async function probeAgentAccount(
       timeoutMs: PROBE_TIMEOUT_MS,
     });
     probe.sessionApi = checkEnded(session) && session.code === 0;
+    // The hard stop of a scope is a flag of the verb of the session: the
+    // help of it is the contract the launcher offers, and a launcher that
+    // does not advertise it has none.
+    probe.hardStop = probe.sessionApi && hardStopIn(`${session.stdout}\n${session.stderr}`);
   } catch {
     probe.sessionApi = false;
+    probe.hardStop = false;
   }
   // The verdict of the launcher on the invariants of the isolation, and the
   // identity of the account it names.

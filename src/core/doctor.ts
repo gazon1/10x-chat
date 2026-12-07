@@ -814,16 +814,35 @@ async function agentAccountChecks(
     ];
   }
   const account = probe.account;
+  // The lifecycle a run really has: the scope of the session of the
+  // launcher, or the group of the processes. The doctor reports the
+  // configuration of the RUNNER, and the runner follows the environment.
+  const lifecycleMode = lifecycleFromEnv();
   // The lifecycle is told apart from the isolation: the isolation says what
   // the agent may reach, the lifecycle says what the stop of a run reaches.
   // A launcher without the session API has no scope to stop, and the group
   // of the processes is not a substitute for one — the agent-controlled
-  // runs of such a machine are refused.
+  // runs of such a machine are refused. A launcher with the session API
+  // but without the hard stop of a scope cannot end a scope that holds a
+  // descendant that left the group of the processes: the graceful stop
+  // waits for the own timeout of the unit, and the escalation of a stop
+  // reaches the group only — the agent-controlled runs of such a machine
+  // are refused as well.
   const lifecycle =
     'the lifecycle of a run is the ' +
-    (probe.sessionApi
-      ? 'scope of the session of the launcher, stopped through the account.'
-      : 'process group of the invocation only — the launcher has no session API, so a descendant that left the group outlives the stop of a run.');
+    (lifecycleMode === 'group'
+      ? probe.sessionApi
+        ? 'group of the processes only (' +
+          AGENT_ACCOUNT_LIFECYCLE_ENV +
+          '=group) — the mode was chosen explicitly, and the stop of a run does not reach a descendant that left the group of the processes.'
+        : 'group of the processes only (' +
+          AGENT_ACCOUNT_LIFECYCLE_ENV +
+          '=group) — the launcher has no session API, and the stop of a run does not reach a descendant that left the group of the processes.'
+      : probe.sessionApi
+        ? probe.hardStop
+          ? 'scope of the session of the launcher, stopped through the account.'
+          : 'scope of the session of the launcher, but the launcher cannot kill a scope — the escalation of a stop would reach the group of the processes only, so a descendant that left the group outlives the stop of a run.'
+        : 'process group of the invocation only — the launcher has no session API, so a descendant that left the group outlives the stop of a run.');
   // The three reasons a run is not under the policy of a project are told
   // apart: the policy of the project (the default), the explicit opt-out
   // of a developer, and the fixed commands of the operator — the login of a
@@ -930,7 +949,6 @@ async function agentAccountChecks(
   // The doctor reports the configuration of the RUNNER, not a wish: a
   // check that says `ok` for a machine whose runs are refused is a check
   // that hides the refusal.
-  const lifecycleMode = lifecycleFromEnv();
   if (!probe.sessionApi && lifecycleMode !== 'group') {
     // The lifecycle of a run is the scope of the session of the launcher,
     // and this launcher has no session API: a run that cannot be bound to
@@ -951,22 +969,40 @@ async function agentAccountChecks(
       },
     ];
   }
+  if (probe.sessionApi && !probe.hardStop && lifecycleMode !== 'group') {
+    // The launcher can stop a scope gracefully, and that is not the same
+    // thing as being able to end it: the graceful stop waits for the own
+    // timeout of the unit, and the escalation of a stop reaches the group
+    // of the processes only. A descendant that left the group (a setsid)
+    // and ignores the SIGTERM outlives a cancelled run — and the default
+    // lifecycle REFUSES such a run before the program starts. The doctor
+    // says so instead of saying ok.
+    return [
+      {
+        id: 'agent-account',
+        title,
+        status: 'unsupported',
+        detail:
+          measured +
+          ' The launcher has the session API but not the hard stop of a scope (agent-account session <id> --kill): the graceful stop of a scope waits for the own timeout of the unit and the escalation of a stop reaches the group of the processes only, so a descendant that left the group outlives the stop of a run. The agent-controlled runs are refused.',
+        hint:
+          'Install a launcher of the agent isolation that offers the hard stop of a scope, or set ' +
+          AGENT_ACCOUNT_LIFECYCLE_ENV +
+          '=group to run with the group of the processes only — it says so out loud, and every run says which lifecycle it had.',
+      },
+    ];
+  }
   const accountCheck: DoctorCheck = {
     id: 'agent-account',
     title,
     status: 'ok',
-    detail:
-      measured +
-      (probe.sessionApi
-        ? ''
-        : ' The launcher has no session API and the lifecycle of a run is the group of the processes (' +
+    detail: measured,
+    hint:
+      lifecycleMode === 'group'
+        ? 'Unset ' +
           AGENT_ACCOUNT_LIFECYCLE_ENV +
-          '=group) — the runs go, but the stop of a run does not reach a descendant that left the group.'),
-    ...(probe.sessionApi
-      ? {}
-      : {
-          hint: 'Install a launcher of the agent isolation that has the session API: the scope of a session holds the whole tree of a run.',
-        }),
+          ' to bind the runs to the scope of the session of the launcher — the scope holds the whole tree of a run, and it needs the hard stop of a scope (agent-account session <id> --kill).'
+        : 'Install a launcher of the agent isolation that has the session API: the scope of a session holds the whole tree of a run.',
   };
   const optOut = isolationFromEnv() === 'uid-only';
   const projectTitle = 'The policy of the project is in force';
