@@ -65,12 +65,19 @@ worktree — are never lost to an older copy of the record.
 
 ## The worktree belongs to one workflow
 
-The branch of the worktree is derived from the Issue (`10x-chat/issue-<n>`) and
-the **name of the directory is the name of the workflow**: the worktree of a
-workflow lives under the root of the worktrees and its directory is named after
-the workflow that owns it. That name is the mark of its owner — a worktree of
-another workflow is another directory, and a worktree that carries the name of
-a workflow of this one is a worktree that somebody else made.
+The branch of the worktree is derived from the **workflow**
+(`10x-chat/<workflow-id>`) and the **name of the directory is the name of the
+workflow**: the worktree of a workflow lives under the root of the worktrees
+and its directory is named after the workflow that owns it. That name is the
+mark of its owner — a worktree of another workflow is another directory, and a
+worktree that carries the name of a workflow of this one is a worktree that
+somebody else made.
+
+**The branch belongs to the workflow, not to the Issue.** An Issue may be run
+again, and the run of yesterday keeps its commits on its own branch: two runs
+of one Issue never share a branch and never share a worktree, so the second
+run starts at the commit it asked for and never inherits the work of the run
+before it. The branch of a run that is over is never reset for a new run.
 
 The root of the worktrees is **outside of the home of the developer**: on Linux
 it is `/var/tmp/10x-chat/worktrees`, elsewhere the temporary directory of the
@@ -90,16 +97,20 @@ in. The helper of both (`src/core/private-dir.ts`) is the same one that keeps
 the directory of the checkpoints of the agents private.
 
 The worktrees of the repository are read before a new one is created, and a
-worktree of the branch of the Issue that is already there is **adopted** — but
+worktree of the branch of the workflow that is already there is **adopted** — but
 only when it is provably the worktree of this workflow:
 
 | The worktree that is already there | What the workflow does |
 |---|---|
 | the checkout of the user (the main worktree) | refuses it — the agent never works in the checkout of the user |
 | a symbolic link to the checkout of the user | refuses it — the identity of a checkout is the directory it really is, and the git of the checkout resolves the links |
-| a worktree of another branch | refuses it — the name of the Issue is not the proof of the ownership |
+| a worktree of another branch | refuses it — the name of the workflow is not the proof of the ownership |
 | the worktree of another workflow (the name of its directory) | refuses it — two workflows never share a checkout — unless the record of that run is a run of the same Issue, and then it is the worktree of a run that died |
-| two worktrees of the branch of the Issue | refuses it — an ambiguity is never guessed |
+| the worktree of a **blocked** workflow | refuses it — a blocked workflow is not a stopped workflow: nobody can say that the agent of it is over, and a human decides what happens to it |
+| the worktree of a workflow whose agent is not confirmed stopped | refuses it — the scopes of the agent are asked, and a scope that is running is stopped and confirmed; a scope that is unknown, or a launcher that cannot be asked, refuses the takeover |
+| a worktree that holds anything a removal would take with it | refuses it — the changes that are not committed, the files that are not tracked and the files that the git ignores go with the directory, and the work of the developer is never thrown away |
+| a worktree whose state cannot be read | refuses it — a check that could not be carried out is not a passed check |
+| two worktrees of the branch of the workflow | refuses it — an ambiguity is never guessed |
 | a worktree with changes that are not committed | refuses it — the agent would carry the work of somebody else into the change of the Issue |
 | a worktree that starts at another commit | refuses it — the change would be compared with another code |
 | the worktree of this workflow, untouched at the base | adopts it — the answer of a lost command is not a reason to make a second worktree |
@@ -108,11 +119,20 @@ only when it is provably the worktree of this workflow:
 git has just created is checked before the agent may work in it: it must not be
 the checkout of the user, its git must be the git of the repository of the
 Issue (the common directory of the two is the proof — a worktree of another
-repository has another one), it must work on the branch of the Issue, it must
+repository has another one), it must work on the branch of the workflow, it must
 belong to the same repository and the same host, and it must be clean. A
 worktree whose branch cannot be read at all is refused too: a branch that
-cannot be proved is not the branch of the Issue. A worktree that does not pass
+cannot be proved is not the branch of the workflow. A worktree that does not pass
 the check is refused, and the agent never works in it.
+
+**The removal of a worktree is a removal of a directory.** Before a worktree
+is removed, its state is read: the changes that are not committed, the files
+that are not tracked and the files that the git ignores (`git status
+--porcelain --ignored`) are what the removal would take away. A worktree that
+holds any of them is left alone, and so is a worktree whose state cannot be
+read. The workflow never cleans, resets, stashes or moves the work of the
+developer — those are operations on the data of somebody else, and they need a
+policy of their own.
 
 **The identity of a checkout is the directory it really is.** A path and the
 checkout it names are two different things: a symbolic link to the checkout of

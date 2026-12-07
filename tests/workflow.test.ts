@@ -113,6 +113,16 @@ function recordingBackend(): { backend: AiBackend; prompts: string[] } {
   return { backend, prompts };
 }
 
+/**
+ * The branch of the worktree of a workflow.
+ *
+ * The branch belongs to the workflow, not to the Issue: two runs of one
+ * Issue never share a branch.
+ */
+function branchOf(id: string): string {
+  return `10x-chat/${id}`;
+}
+
 /** The git of the tests — the head of the worktree is a variable. */
 class FakeGit implements WorkflowGit {
   head = 'base-sha';
@@ -161,8 +171,14 @@ class FakeGit implements WorkflowGit {
    * checkout of the user.
    */
   mainWorktrees: Record<string, string> = {};
-  /** The branch of the worktree of the Issue — the branch the workflow wants. */
-  defaultBranch = '10x-chat/issue-59';
+  /** The branch of the checkout of the user — the branch of a path that is not a worktree. */
+  defaultBranch = 'main';
+  /** The worktrees of the repository — the git knows the branch of a worktree. */
+  worktrees?: FakeWorktrees;
+  /** The paths that a removal of the worktree would take with them. */
+  lossyByPath: Record<string, string[]> = {};
+  /** The state of the worktree cannot be read. */
+  lossyError?: Error;
   /** The URL of the origin remote of the checkout. */
   remote = 'https://github.com/gazon1/10x-chat.git';
 
@@ -200,7 +216,14 @@ class FakeGit implements WorkflowGit {
   }
 
   async branch(cwd: string) {
-    return this.branches[cwd] ?? this.defaultBranch;
+    if (cwd in this.branches) return this.branches[cwd];
+    const own = this.worktrees?.worktrees.find((entry) => entry.path === cwd);
+    return own?.branch ?? this.defaultBranch;
+  }
+
+  async lossy(cwd: string) {
+    if (this.lossyError) throw this.lossyError;
+    return this.lossyByPath[cwd] ?? [];
   }
 
   async toplevel(cwd: string) {
@@ -437,7 +460,7 @@ describe('the development workflow', () => {
   /** The context of a test — the clock moves on every call. */
   function contextOf(
     agent: CodingAgent,
-    git: WorkflowGit,
+    git: FakeGit,
     worktrees: FakeWorktrees,
     options: {
       review?: (request: WorkflowReviewRequest) => Promise<ReviewRun>;
@@ -462,6 +485,9 @@ describe('the development workflow', () => {
   ): WorkflowContext {
     let tick = 0;
     const cwd = options.cwd ?? '/repo';
+    // The git of the checkout knows the branch of every worktree of the
+    // repository — the branch a worktree is on is what the git says.
+    git.worktrees = worktrees;
     return createWorkflowContext({
       agent,
       cwd,
@@ -549,7 +575,7 @@ describe('the development workflow', () => {
     );
 
     expect(record.state).toBe('completed');
-    expect(record.worktree?.branch).toBe('10x-chat/issue-59');
+    expect(record.worktree?.branch).toBe(branchOf(record.id));
     // The worktree lives under the root of the worktrees — outside of the home
     // of the developer — and it is named after the workflow that owns it.
     expect(record.worktree?.path).toBe(path.join(workspace, record.id));
@@ -569,6 +595,7 @@ describe('the development workflow', () => {
   it('binds the thread of the agent to the workflow and to its worktree', async () => {
     const git = new FakeGit();
     const worktrees = new FakeWorktrees();
+    git.worktrees = worktrees;
     const bindings: CodingAgentBinding[] = [];
     const agent = agentOf({
       turns: [{ events: [{ kind: 'text', text: 'the work is done' }] }],
@@ -866,7 +893,7 @@ describe('the development workflow', () => {
     const record = aRecord(id, 'implementation-running');
     record.worktree = {
       path: worktreePathOf(id),
-      branch: '10x-chat/issue-59',
+      branch: branchOf(id),
       baseRef: 'main',
       baseSha: 'base-sha',
     };
@@ -925,7 +952,7 @@ describe('the development workflow', () => {
     const record = aRecord(id, 'implementation-running');
     record.worktree = {
       path: worktreePathOf(id),
-      branch: '10x-chat/issue-59',
+      branch: branchOf(id),
       baseRef: 'main',
       baseSha: 'base-sha',
     };
@@ -980,7 +1007,7 @@ describe('the development workflow', () => {
     const record = aRecord(id, 'implementation-running');
     record.worktree = {
       path: worktreePathOf(id),
-      branch: '10x-chat/issue-59',
+      branch: branchOf(id),
       baseRef: 'main',
       baseSha: 'base-sha',
     };
@@ -1038,7 +1065,7 @@ describe('the development workflow', () => {
     const record = aRecord(id, 'awaiting-review');
     record.worktree = {
       path: worktreePathOf(id),
-      branch: '10x-chat/issue-59',
+      branch: branchOf(id),
       baseRef: 'main',
       baseSha: 'base-sha',
     };
@@ -1196,7 +1223,7 @@ describe('the development workflow', () => {
     const record = aRecord(id, 'implementation-running');
     record.worktree = {
       path: worktreePathOf(id),
-      branch: '10x-chat/issue-59',
+      branch: branchOf(id),
       baseRef: 'main',
       baseSha: 'base-sha',
     };
@@ -1251,7 +1278,7 @@ describe('the development workflow', () => {
     const record = aRecord(id, 'implementation-running');
     record.worktree = {
       path: worktreePathOf(id),
-      branch: '10x-chat/issue-59',
+      branch: branchOf(id),
       baseRef: 'main',
       baseSha: 'base-sha',
     };
@@ -1298,7 +1325,7 @@ describe('the development workflow', () => {
     const record = aRecord(id, 'implementation-running');
     record.worktree = {
       path: worktreePathOf(id),
-      branch: '10x-chat/issue-59',
+      branch: branchOf(id),
       baseRef: 'main',
       baseSha: 'base-sha',
     };
@@ -1352,7 +1379,7 @@ describe('the development workflow', () => {
     const record = aRecord(id, 'implementation-running');
     record.worktree = {
       path: worktreePathOf(id),
-      branch: '10x-chat/issue-59',
+      branch: branchOf(id),
       baseRef: 'main',
       baseSha: 'base-sha',
     };
@@ -1407,7 +1434,7 @@ describe('the development workflow', () => {
     const record = aRecord(id, 'implementation-running');
     record.worktree = {
       path: worktreePathOf(id),
-      branch: '10x-chat/issue-59',
+      branch: branchOf(id),
       baseRef: 'main',
       baseSha: 'base-sha',
     };
@@ -1475,7 +1502,7 @@ describe('the development workflow', () => {
     const record = aRecord(id, 'implementation-running');
     record.worktree = {
       path: worktreePathOf(id),
-      branch: '10x-chat/issue-59',
+      branch: branchOf(id),
       baseRef: 'main',
       baseSha: 'base-sha',
     };
@@ -1531,7 +1558,7 @@ describe('the development workflow', () => {
     const record = aRecord(id, 'implementation-running');
     record.worktree = {
       path: worktreePathOf(id),
-      branch: '10x-chat/issue-59',
+      branch: branchOf(id),
       baseRef: 'main',
       baseSha: 'base-sha',
     };
@@ -1596,7 +1623,7 @@ describe('the development workflow', () => {
     const record = aRecord(id, 'implementation-running');
     record.worktree = {
       path: worktreePathOf(id),
-      branch: '10x-chat/issue-59',
+      branch: branchOf(id),
       baseRef: 'main',
       baseSha: 'base-sha',
     };
@@ -1809,7 +1836,7 @@ describe('the development workflow', () => {
     // command is not a reason to make a second worktree of the same Issue.
     worktrees.worktrees.push({
       path: worktreePathOf(id),
-      branch: '10x-chat/issue-59',
+      branch: branchOf(id),
       head: 'base-sha',
     });
     const { review } = fakeReview(git, [{ verdict: 'APPROVE', reason: 'the change is correct' }]);
@@ -1914,8 +1941,8 @@ describe('the development workflow', () => {
     const git = new FakeGit();
     const worktrees = new FakeWorktrees();
     worktrees.worktrees.push(
-      { path: worktreePathOf(id, '/one'), branch: '10x-chat/issue-59', head: 'base-sha' },
-      { path: worktreePathOf(id, '/two'), branch: '10x-chat/issue-59', head: 'base-sha' },
+      { path: worktreePathOf(id, '/one'), branch: branchOf(id), head: 'base-sha' },
+      { path: worktreePathOf(id, '/two'), branch: branchOf(id), head: 'base-sha' },
     );
     const ctx = contextOf(agentOf(), git, worktrees);
 
@@ -1931,7 +1958,7 @@ describe('the development workflow', () => {
     // not the worktree of this one, and the record of it is not there.
     worktrees.worktrees.push({
       path: worktreePathOf('issue-59-other'),
-      branch: '10x-chat/issue-59',
+      branch: branchOf(id),
       head: 'base-sha',
     });
     const ctx = contextOf(agentOf(), git, worktrees);
@@ -1941,12 +1968,220 @@ describe('the development workflow', () => {
     );
   });
 
+  it('never takes over the worktree of a blocked workflow', async () => {
+    const id = 'issue-59-known';
+    await saveWorkflow(aRecord(id, 'issue-loaded'));
+    // The workflow of the worktree is blocked: a blocked workflow is not a
+    // stopped workflow — nobody can say that its agent is over.
+    await saveWorkflow(aRecord('issue-59-other', 'blocked'));
+    const git = new FakeGit();
+    const worktrees = new FakeWorktrees();
+    worktrees.worktrees.push({
+      path: worktreePathOf('issue-59-other'),
+      branch: branchOf(id),
+      head: 'base-sha',
+    });
+    const ctx = contextOf(agentOf(), git, worktrees);
+
+    await expect(resumeWorkflow(id, ctx)).rejects.toThrow(/is blocked/);
+    // The worktree of the blocked workflow is left alone, and no agent is
+    // started in it.
+    expect(worktrees.removed).toEqual([]);
+    expect(worktrees.created).toEqual([]);
+  });
+
+  it('never takes over the worktree of a workflow whose agent is not confirmed stopped', async () => {
+    const id = 'issue-59-known';
+    await saveWorkflow(aRecord(id, 'issue-loaded'));
+    // The workflow of the worktree is over, but the run of its agent is not
+    // confirmed: the scope of it was never stopped, and there is no launcher
+    // here that could be asked about it.
+    const other = aRecord('issue-59-other', 'completed');
+    other.operations = [
+      {
+        id: 'issue-59-other:agent-turn:1:1',
+        kind: 'agent-turn',
+        iteration: 1,
+        sequence: 1,
+        state: 'completed',
+        scopes: ['scope-of-the-agent'],
+      },
+    ];
+    await saveWorkflow(other);
+    const git = new FakeGit();
+    const worktrees = new FakeWorktrees();
+    worktrees.worktrees.push({
+      path: worktreePathOf('issue-59-other'),
+      branch: branchOf(id),
+      head: 'base-sha',
+    });
+    const ctx = contextOf(agentOf(), git, worktrees);
+
+    await expect(resumeWorkflow(id, ctx)).rejects.toThrow(/not confirmed stopped/);
+    expect(worktrees.removed).toEqual([]);
+    expect(worktrees.created).toEqual([]);
+  });
+
+  it('never takes over the worktree of a workflow whose scope is in an unknown state', async () => {
+    const id = 'issue-59-known';
+    await saveWorkflow(aRecord(id, 'issue-loaded'));
+    const other = aRecord('issue-59-other', 'completed');
+    other.operations = [
+      {
+        id: 'issue-59-other:agent-turn:1:1',
+        kind: 'agent-turn',
+        iteration: 1,
+        sequence: 1,
+        state: 'completed',
+        scopes: ['scope-of-the-agent'],
+      },
+    ];
+    await saveWorkflow(other);
+    const git = new FakeGit();
+    const worktrees = new FakeWorktrees();
+    worktrees.worktrees.push({
+      path: worktreePathOf('issue-59-other'),
+      branch: branchOf(id),
+      head: 'base-sha',
+    });
+    const ctx = contextOf(agentOf(), git, worktrees, {
+      scopes: {
+        state: async () => 'unknown',
+        stop: async () => 'unknown',
+      },
+    });
+
+    await expect(resumeWorkflow(id, ctx)).rejects.toThrow(/unknown state/);
+    expect(worktrees.removed).toEqual([]);
+  });
+
+  it('stops the scope of a workflow that is over before it takes its worktree', async () => {
+    const id = 'issue-59-known';
+    await saveWorkflow(aRecord(id, 'issue-loaded'));
+    const other = aRecord('issue-59-other', 'completed');
+    other.operations = [
+      {
+        id: 'issue-59-other:agent-turn:1:1',
+        kind: 'agent-turn',
+        iteration: 1,
+        sequence: 1,
+        state: 'completed',
+        scopes: ['scope-of-the-agent'],
+      },
+    ];
+    await saveWorkflow(other);
+    const git = new FakeGit();
+    const worktrees = new FakeWorktrees();
+    worktrees.worktrees.push({
+      path: worktreePathOf('issue-59-other'),
+      branch: branchOf(id),
+      head: 'base-sha',
+    });
+    const stopped: string[] = [];
+    const ctx = contextOf(agentOf(), git, worktrees, {
+      scopes: {
+        state: async () => 'running',
+        stop: async (scope: string) => {
+          stopped.push(scope);
+          return 'stopped';
+        },
+      },
+    });
+
+    await resumeWorkflow(id, ctx);
+    // The scope of the agent of the workflow that is over is stopped and
+    // confirmed before its worktree is taken.
+    expect(stopped).toEqual(['scope-of-the-agent']);
+    expect(worktrees.removed).toEqual([worktreePathOf('issue-59-other')]);
+  });
+
+  it('never removes a worktree that holds something a removal would take with it', async () => {
+    const id = 'issue-59-known';
+    await saveWorkflow(aRecord(id, 'issue-loaded'));
+    await saveWorkflow(aRecord('issue-59-other', 'completed'));
+    const git = new FakeGit();
+    const worktrees = new FakeWorktrees();
+    worktrees.worktrees.push({
+      path: worktreePathOf('issue-59-other'),
+      branch: branchOf(id),
+      head: 'base-sha',
+    });
+    // The work of the developer is in the worktree: a change that is not
+    // committed, a file that is not tracked, a file that the git ignores —
+    // the removal of the directory would take all of it away.
+    git.lossyByPath[worktreePathOf('issue-59-other')] = [
+      ' M src/workflow/orchestrator.ts',
+      '?? notes.md',
+      '!! node_modules/',
+    ];
+    const ctx = contextOf(agentOf(), git, worktrees);
+
+    await expect(resumeWorkflow(id, ctx)).rejects.toThrow(
+      /holds something that a removal would take with it/,
+    );
+    expect(worktrees.removed).toEqual([]);
+    expect(worktrees.created).toEqual([]);
+  });
+
+  it('never removes a worktree whose state cannot be read', async () => {
+    const id = 'issue-59-known';
+    await saveWorkflow(aRecord(id, 'issue-loaded'));
+    await saveWorkflow(aRecord('issue-59-other', 'completed'));
+    const git = new FakeGit();
+    git.lossyError = new Error('the disk is gone');
+    const worktrees = new FakeWorktrees();
+    worktrees.worktrees.push({
+      path: worktreePathOf('issue-59-other'),
+      branch: branchOf(id),
+      head: 'base-sha',
+    });
+    const ctx = contextOf(agentOf(), git, worktrees);
+
+    await expect(resumeWorkflow(id, ctx)).rejects.toThrow(/cannot be read/);
+    expect(worktrees.removed).toEqual([]);
+  });
+
+  it('gives a second workflow of an Issue its own branch and the base commit', async () => {
+    const git = new FakeGit();
+    const worktrees = new FakeWorktrees();
+    const { review } = fakeReview(git, [
+      { verdict: 'APPROVE', reason: 'the change is correct' },
+      { verdict: 'APPROVE', reason: 'the change is correct' },
+    ]);
+    const agent = agentOf({
+      turns: [{ events: [{ kind: 'text', text: 'the work is done' }] }],
+    });
+    const ctx = contextOf(agent, git, worktrees, { review });
+
+    const first = await startWorkflow(
+      { issue: 59, cwd: '/repo', backend: createFakeBackend() },
+      ctx,
+    );
+    // The first run of the Issue leaves a commit on its own branch.
+    git.heads[first.worktree?.path ?? ''] = 'head-of-the-first-run';
+    const second = await startWorkflow(
+      { issue: 59, cwd: '/repo', backend: createFakeBackend() },
+      ctx,
+    );
+
+    // The branch belongs to the workflow: the second run of the Issue does
+    // not share the branch of the first one, and it does not start at the
+    // commit of the first one.
+    expect(second.worktree?.branch).toBe(branchOf(second.id));
+    expect(second.worktree?.branch).not.toBe(first.worktree?.branch);
+    expect(second.worktree?.baseSha).toBe('base-sha');
+    expect(worktrees.created[1]?.baseRef).toBe('main');
+    // The worktree of the first run is left alone — it is not taken over.
+    expect(worktrees.removed).toEqual([]);
+    expect(worktrees.worktrees.map((entry) => entry.path)).toContain(first.worktree?.path);
+  });
+
   it('does not continue on a worktree that the git does not have anymore', async () => {
     const id = 'issue-59-known';
     const record = aRecord(id, 'implementation-running');
     record.worktree = {
       path: worktreePathOf(id),
-      branch: '10x-chat/issue-59',
+      branch: branchOf(id),
       baseRef: 'main',
       baseSha: 'base-sha',
     };
@@ -1965,7 +2200,7 @@ describe('the development workflow', () => {
     const record = aRecord(id, 'implementation-running');
     record.worktree = {
       path: worktreePathOf(id),
-      branch: '10x-chat/issue-59',
+      branch: branchOf(id),
       baseRef: 'main',
       baseSha: 'base-sha',
     };
@@ -2003,6 +2238,30 @@ describe('the development workflow', () => {
     const ctx = contextOf(agentOf(), git, worktrees);
 
     await expect(resumeWorkflow(id, ctx)).rejects.toThrow(/the base ref of the checkout/);
+  });
+
+  it('names everything a removal of the worktree would take with it', async () => {
+    // The real git of a real checkout: the removal of a worktree is the
+    // removal of a directory, and the ignored files go with it.
+    const dir = await mkdtemp(path.join(os.tmpdir(), '10x-chat-workflow-lossy-'));
+    const repo = path.join(dir, 'repo');
+    await mkdir(repo, { recursive: true });
+    await gitIn(repo, 'init', '--initial-branch=main');
+    await writeFile(path.join(repo, 'src.txt'), 'one\n', 'utf-8');
+    await writeFile(path.join(repo, '.gitignore'), 'ignored.txt\n', 'utf-8');
+    await gitIn(repo, 'add', '.');
+    await gitIn(repo, 'commit', '-m', 'first');
+
+    // A clean checkout holds nothing that a removal would take with it.
+    expect(await nodeWorkflowGit.lossy(repo)).toEqual([]);
+
+    await writeFile(path.join(repo, 'src.txt'), 'two\n', 'utf-8');
+    await writeFile(path.join(repo, 'notes.md'), 'notes\n', 'utf-8');
+    await writeFile(path.join(repo, 'ignored.txt'), 'ignored\n', 'utf-8');
+    const lossy = (await nodeWorkflowGit.lossy(repo)).join('\n');
+    expect(lossy).toContain('src.txt');
+    expect(lossy).toContain('notes.md');
+    expect(lossy).toContain('ignored.txt');
   });
 
   it('reviews the change of the worktree with the real pipeline of the repository', async () => {

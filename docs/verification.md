@@ -3431,3 +3431,64 @@ there. The residual risk of the round: when the record of the workflow cannot
 be written **at all**, the id of a lost scope lives only in the process — the
 CLI says so and the workflow blocks in that process, and a machine whose disk
 fails is a machine whose recovery cannot prove anything.
+
+## 60. The fourth review of pull request #166 — the branch belongs to the workflow, a blocked workflow is not a stopped one, a worktree with work in it is never removed
+
+The fourth review of the pull request #166 found three defects around the
+takeover of a worktree. All of them are closed here.
+
+- **P1 — a blocked workflow was a proof that the agent is stopped.** A blocked
+  workflow is terminal, and the terminal state was read as "the agent of it is
+  over". The worktree of a **blocked** workflow is never taken over now
+  (`refusalOfForeign()` in `src/workflow/orchestrator.ts`): nobody can say that
+  the agent of it is stopped, and a human decides what happens to it. A
+  workflow that is over is taken over only when its agent is **confirmed**
+  stopped: the scopes of it are asked, a running scope is stopped and the
+  state after the stop is the evidence, and a scope that is unknown — or a
+  launcher that cannot be asked — refuses the takeover. The state of the
+  business and the state of the processes are two different things.
+- **P1 — the removal of a worktree could take the work of the developer with
+  it.** The check of the dirty state ran **after** the removal. The state of
+  the worktree is read **before** it now (`refusalOfRemoval()`): the changes
+  that are not committed, the files that are not tracked and the files that the
+  git ignores (`git status --porcelain --ignored`, the new `lossy()` of
+  `src/workflow/git.ts`) are what the removal would take away. A worktree that
+  holds any of them is left alone, and so is a worktree whose state cannot be
+  read. The workflow never cleans, resets, stashes or moves the work of the
+  developer.
+- **P2 — a second run of an Issue started at the commit of the first one.** The
+  branch was derived from the Issue, so the branch of the run of yesterday was
+  still in the git, and the new worktree was created **on it** — at the commit
+  of the old run, and not at the commit the workflow asked for. The branch
+  belongs to the **workflow** now (`10x-chat/<workflow-id>`): two runs of one
+  Issue never share a branch and never share a worktree, the second run starts
+  at the commit it asked for, and the branch of the run that is over is never
+  reset.
+
+**The check run** (2026-12-07, Node v22, bun):
+
+| # | Command | Result | Notes |
+|---|---------|--------|-------|
+| 1 | `bun run typecheck` | **PASS** | `tsc --noEmit` |
+| 2 | `bunx biome check . --diagnostic-level=error` | **PASS** | no error |
+| 3 | `bun run knip` | **PASS** | no unused dependency |
+| 4 | `bunx vitest run` | **PASS** | 76 files, **1610 tests** (8 new) |
+| 5 | `bun run build` | **PASS** | `tsc -p tsconfig.build.json` |
+
+**Not covered:** no **live** round trip of the DeepAgents runtime was made —
+the model is never asked on this machine, so the runtime is exercised through
+the seams of the tests only; the SQLite checkpointer is **not** loaded under
+bun (bun cannot load `better-sqlite3`), so the release of the real saver is
+exercised through a fake of `db.close()` and the production path is meant for
+node; the stop of a real scope was **not** exercised against a launcher of the
+agent account — the seam `WorkflowScopes` is faked in the tests of the
+workflow; the workflow was not run against a real Issue of a real repository;
+and the **integration test of the whole lifecycle** (a real node, the real
+SQLite saver, the real launcher: a turn, a scope, a stop after the death of
+the workflow, a recovery that does not start a second agent) is still **not**
+there. The limits of the round: the worktrees of the runs that are over stay
+on the disk with their branches and their commits — nothing cleans them up,
+and a worktree that holds something is never removed by the workflow; and the
+takeover of a worktree is now a rare path (two runs of one Issue never share
+a branch), so the rules of it are exercised by the tests of the seams and not
+by a run of two workflows against a real repository.

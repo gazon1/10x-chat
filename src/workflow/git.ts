@@ -32,6 +32,16 @@ export interface WorkflowGit {
    */
   dirty(cwd: string): Promise<string[]>;
   /**
+   * Everything a removal of the checkout would take with it — the changes
+   * that are not committed, the files that are not tracked and the files
+   * that the git ignores.
+   *
+   * The removal of a worktree is the removal of a directory: the ignored
+   * files go with it, and `git status` does not name them. A worktree that
+   * holds anything of that is never removed behind the back of the user.
+   */
+  lossy(cwd: string): Promise<string[]>;
+  /**
    * The common directory of the git of a checkout — the `.git` of the
    * repository the worktree belongs to.
    *
@@ -178,6 +188,14 @@ export const nodeWorkflowGit: WorkflowGit = {
 
   async dirty(cwd) {
     const status = await git(['status', '--porcelain'], cwd);
+    return status
+      .split('\n')
+      .map((line) => line.trim())
+      .filter((line) => line !== '');
+  },
+
+  async lossy(cwd) {
+    const status = await git(['status', '--porcelain', '--ignored'], cwd);
     return status
       .split('\n')
       .map((line) => line.trim())

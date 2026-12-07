@@ -39,7 +39,7 @@ function aRecord(id: string): WorkflowRecord {
     },
     worktree: {
       path: '/wt/issue-59',
-      branch: '10x-chat/issue-59',
+      branch: `10x-chat/${id}`,
       baseRef: 'main',
       baseSha: 'base-sha',
     },
@@ -448,7 +448,7 @@ esac
       const [id] = await listWorkflows();
       const stored = await loadWorkflow(id);
       expect(stored.state).toBe('blocked');
-      expect(stored.worktree?.branch).toBe('10x-chat/issue-59');
+      expect(stored.worktree?.branch).toBe(`10x-chat/${id}`);
       // The worktree lives under the root of the worktrees and it is named
       // after the workflow that owns it.
       expect(stored.worktree?.path).toBe(path.join(workspace, id));
@@ -498,7 +498,7 @@ esac
       'worktree',
       'add',
       '-b',
-      '10x-chat/issue-59',
+      `10x-chat/${id}`,
       worktree,
       'main',
     ]);
@@ -544,7 +544,7 @@ esac
         },
         worktree: {
           path: worktree,
-          branch: '10x-chat/issue-59',
+          branch: `10x-chat/${id}`,
           baseRef: 'main',
           baseSha: sha,
         },

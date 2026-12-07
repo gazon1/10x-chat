@@ -870,13 +870,16 @@ function reviewOf(run: ReviewRun, reportPath: string): WorkflowReview {
 }
 
 /**
- * The branch of the worktree of an Issue.
+ * The branch of the worktree of a workflow.
  *
- * The branch belongs to the Issue, not to the run: the change of an Issue is
- * one change, and the corrections of the review are committed on it.
+ * The branch belongs to the **workflow**, not to the Issue: an Issue may be
+ * run again, and the run of yesterday keeps its commits on its own branch.
+ * Two workflows of one Issue never share a branch — and never a worktree —
+ * so a new run starts at the commit it asked for and never inherits the
+ * work of the run before it.
  */
-function branchOf(issue: number): string {
-  return `10x-chat/issue-${issue}`;
+function branchOf(record: WorkflowRecord): string {
+  return `10x-chat/${record.id}`;
 }
 
 /** Whether the branch of a worktree is the branch of the workflow. */
@@ -1029,7 +1032,46 @@ async function refusalOfForeign(
   if (!isTerminal(previous.state)) {
     return `The worktree ${candidate.path} belongs to the workflow ${owner}, which still runs — the workflow does not share a worktree with another run.`;
   }
+  // A blocked workflow is not a stopped workflow: the state of the agent of
+  // it is unknown, and the worktree of a blocked workflow is never taken
+  // over. A human decides what happens to it.
+  if (previous.state === 'blocked') {
+    return `The worktree ${candidate.path} belongs to the workflow ${owner}, which is blocked — nobody can say that the agent of it is stopped, and the workflow does not take the worktree of a blocked workflow.`;
+  }
+  // The agent of the workflow that is over must be over too: the scopes of
+  // it are asked, and a scope that cannot be confirmed stops the takeover —
+  // the tree of the agent may be there, and it would work in a worktree that
+  // is about to be taken away.
+  const confirmation = await confirmAgentStopped(previous, ctx);
+  if (!confirmation.stopped) {
+    return `The worktree ${candidate.path} belongs to the workflow ${owner}, whose agent is not confirmed stopped — ${confirmation.reason ?? 'nobody can say that the agent of it is over'}.`;
+  }
   return undefined;
+}
+
+/**
+ * Why the workflow may not remove the worktree — nothing when it may.
+ *
+ * The removal of a worktree is the removal of a directory: the changes that
+ * are not committed, the files that are not tracked and the files that the
+ * git ignores go with it. The state of the worktree is read BEFORE the
+ * removal, and a worktree that holds anything — or whose state cannot be
+ * read — is left alone: the work of the developer is not thrown away.
+ */
+async function refusalOfRemoval(
+  ctx: WorkflowContext,
+  worktreePath: string,
+): Promise<string | undefined> {
+  let lossy: string[];
+  try {
+    lossy = await ctx.git.lossy(worktreePath);
+  } catch (error) {
+    const reason = error instanceof Error ? error.message : String(error);
+    return `The state of the worktree ${worktreePath} cannot be read — the workflow does not remove a worktree whose contents it cannot see: ${reason}`;
+  }
+  if (lossy.length === 0) return undefined;
+  const shown = lossy.slice(0, 10).join('; ');
+  return `The worktree ${worktreePath} holds something that a removal would take with it (${shown}${lossy.length > 10 ? ` (+${lossy.length - 10} more)` : ''}) — the workflow does not throw away the work of the developer.`;
 }
 
 /** The step that creates the worktree of the Issue — with the git of the checkout. */
@@ -1047,7 +1089,7 @@ async function createWorktree(record: WorkflowRecord, ctx: WorkflowContext): Pro
   // of the review carry it, and a record that does not name it makes the brief
   // of the agent incomplete.
   record.baseRef = baseRef;
-  const branch = branchOf(record.issue.number);
+  const branch = branchOf(record);
   const baseSha = await ctx.git.revParse(ctx.cwd, baseRef);
   // The worktree lives under the root of the workspace — outside of the home
   // of the developer, and named after the workflow that owns it.
@@ -1076,9 +1118,14 @@ async function createWorktree(record: WorkflowRecord, ctx: WorkflowContext): Pro
     if (candidate) {
       const refusal = await refusalOfForeign(ctx, candidate, record);
       if (refusal) throw new WorkflowError(refusal);
-      // The worktree of a run that is over gives the branch back: the change
-      // of this run starts from the commit of the Issue, and not from the work
-      // of a run that was judged already.
+      // Nothing that the removal would take with it may be lost: the
+      // worktree of a run that is over may hold the work of the developer,
+      // and it is checked BEFORE the removal, not after it.
+      const loss = await refusalOfRemoval(ctx, candidate.path);
+      if (loss) throw new WorkflowError(loss);
+      // The worktree of this workflow at another path is replaced by the one
+      // of this run: the branch of the workflow is its own, and it starts at
+      // the commit the workflow asked for.
       await ctx.worktrees.remove(repoPath, candidate.path);
     } else {
       // The name of the worktree belongs to the workflow: a worktree of that
