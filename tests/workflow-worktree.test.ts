@@ -1,4 +1,4 @@
-import { mkdtemp, symlink } from 'node:fs/promises';
+import { chmod, mkdir, mkdtemp, stat, symlink } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
@@ -6,6 +6,7 @@ import {
   ensureWorkspaceRoot,
   ownerOfPath,
   WORKSPACE_ENV,
+  workspaceOwnerRefusal,
   workspaceRoot,
   worktreePathOf,
 } from '../src/workflow/worktree.js';
@@ -65,5 +66,30 @@ describe('the worktrees of the workflows', () => {
     process.env[WORKSPACE_ENV] = link;
 
     await expect(ensureWorkspaceRoot()).rejects.toThrow(/not a directory of yours/);
+  });
+
+  it('brings a root that is already there back to private rights', async () => {
+    // The mode of `mkdir` is the mode of a directory it CREATES: a root that
+    // is already there keeps the rights it had, and a root that the others
+    // may read would let them read the worktrees of the workflows.
+    const dir = await mkdtemp(path.join(os.tmpdir(), '10x-chat-workspace-'));
+    const root = path.join(dir, 'the-workspace');
+    await mkdir(root, { recursive: true, mode: 0o755 });
+    await chmod(root, 0o755);
+    process.env[WORKSPACE_ENV] = root;
+
+    const ready = await ensureWorkspaceRoot();
+
+    expect(ready).toBe(root);
+    expect((await stat(root)).mode & 0o777).toBe(0o700);
+  });
+
+  it('refuses a root that belongs to another user', () => {
+    // The root holds the worktrees of the workflows: a root of another user
+    // would let that user read the changes of the Issues of the developer.
+    expect(workspaceOwnerRefusal('/tmp/the-workspace', 1000, 1001)).toMatch(
+      /belongs to another user/,
+    );
+    expect(workspaceOwnerRefusal('/tmp/the-workspace', 1000, 1000)).toBeUndefined();
   });
 });

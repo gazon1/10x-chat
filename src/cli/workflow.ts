@@ -1,6 +1,8 @@
 import chalk from 'chalk';
 import { Command } from 'commander';
+import { createAgentAccountScopes } from '../backend/agent-account-scopes.js';
 import { getBackend, listBackends, providerOfBackend } from '../backend/index.js';
+import type { CodingAgent } from '../coding-agent/contract.js';
 import { createProductionCodingAgent } from '../coding-agent/production.js';
 import { loadConfig } from '../config.js';
 import {
@@ -20,6 +22,24 @@ import { loadWorkflow } from '../workflow/store.js';
  * isolated worktree, a coding agent, an independent review, the findings back
  * to the agent — until the review approves the change or the workflow blocks.
  */
+
+/**
+ * Release the runtime of the coding agent. A failure to release it is a
+ * warning, not a failure of the workflow: the work of the agent is already
+ * on the disk, and a checkpointer that stays open does not undo it.
+ */
+async function closeCodingAgent(agent: CodingAgent | undefined): Promise<void> {
+  if (!agent) return;
+  try {
+    await agent.close();
+  } catch (error) {
+    console.error(
+      chalk.yellow(
+        `Warning: the runtime of the coding agent was not released: ${error instanceof Error ? error.message : String(error)}`,
+      ),
+    );
+  }
+}
 
 /** A positive integer of the command line — the whole argument, or nothing. */
 function positiveInteger(raw: string): number | undefined {
@@ -172,6 +192,8 @@ export function createWorkflowCommand(): Command {
         return value;
       })();
 
+      let agent: CodingAgent | undefined;
+      let failure: unknown;
       try {
         const { backend, label } = resolveBackend(options.backend as string | undefined);
         const config = await loadConfig();
@@ -187,10 +209,12 @@ export function createWorkflowCommand(): Command {
           ...(options.base ? { base: options.base as string } : {}),
           ...(wait !== undefined ? { wait } : {}),
         });
+        agent = await createProductionCodingAgent();
         const ctx = createWorkflowContext({
-          agent: await createProductionCodingAgent(),
+          agent,
           backend,
           cwd: process.cwd(),
+          scopes: createAgentAccountScopes(),
           backendLabel: label,
           backendName: translated.backendName,
           ...(options.model ? { model: options.model as string } : {}),
@@ -224,8 +248,15 @@ export function createWorkflowCommand(): Command {
         // A blocked workflow is not a clean exit: the change was not judged.
         process.exitCode = exitCodeOf(record.state);
       } catch (error) {
+        failure = error;
+      } finally {
+        // The runtime of the agent holds the checkpointer of its threads:
+        // a workflow that ends must release it.
+        await closeCodingAgent(agent);
+      }
+      if (failure !== undefined) {
         console.error(
-          chalk.red(`Error: ${error instanceof Error ? error.message : String(error)}`),
+          chalk.red(`Error: ${failure instanceof Error ? failure.message : String(failure)}`),
         );
         process.exit(1);
       }
@@ -266,6 +297,8 @@ export function createWorkflowCommand(): Command {
     .option('--model <name>', 'The model the reviewers use')
     .option('--wait <ms>', 'How long to wait for the agent before the workflow gives the turn back')
     .action(async (id: string, options) => {
+      let agent: CodingAgent | undefined;
+      let failure: unknown;
       try {
         // The record is read before the backend is resolved: a workflow is
         // resumed with the backend and the model it was started with.
@@ -284,10 +317,12 @@ export function createWorkflowCommand(): Command {
           }
           return value;
         })();
+        agent = await createProductionCodingAgent();
         const ctx = createWorkflowContext({
-          agent: await createProductionCodingAgent(),
+          agent,
           backend,
           cwd: process.cwd(),
+          scopes: createAgentAccountScopes(),
           backendLabel: label,
           backendName: chosen.backend,
           ...(chosen.model ? { model: chosen.model } : {}),
@@ -299,8 +334,15 @@ export function createWorkflowCommand(): Command {
         // A blocked workflow is not a clean exit: the change was not judged.
         process.exitCode = exitCodeOf(record.state);
       } catch (error) {
+        failure = error;
+      } finally {
+        // The runtime of the agent holds the checkpointer of its threads:
+        // a workflow that ends must release it.
+        await closeCodingAgent(agent);
+      }
+      if (failure !== undefined) {
         console.error(
-          chalk.red(`Error: ${error instanceof Error ? error.message : String(error)}`),
+          chalk.red(`Error: ${failure instanceof Error ? failure.message : String(failure)}`),
         );
         process.exit(1);
       }
@@ -314,6 +356,9 @@ export function createWorkflowCommand(): Command {
       try {
         const ctx = createWorkflowContext({
           cwd: process.cwd(),
+          // The scopes of the runs of the agent: a stop that happens after
+          // the death of the CLI reaches the tree of the agent through them.
+          scopes: createAgentAccountScopes(),
         });
         const record = await stopWorkflow(id, ctx);
         printState(record);

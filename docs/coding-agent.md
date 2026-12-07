@@ -443,6 +443,40 @@ A turn does not throw: it ends, and the end is the outcome of the turn
 model — the failure is the outcome, and the work may have reached the model, so
 the submission is `unknown`.
 
+### The lifecycle of the runtime
+
+The runtime holds three things that outlive a turn: the **checkpointer** of a
+thread, the **binding** of a thread and the **turns** that run.
+
+**The binding of a thread is written down and never rewritten.** The
+checkpointer of LangGraph keeps the history of the thread, but it does not know
+the worktree the thread works in, so the bindings are kept beside it
+(`<threadId>.binding.json`, `0600`, written atomically). A `start` writes them,
+a `resume` reads them and compares **every** field — the workflow, the
+repository, the worktree, the commit the work started at and the version of the
+runtime. A thread that is opened with another worktree is refused **before** the
+sandbox is made and before the model is asked: a thread that moved is a turn
+that runs in the wrong tree.
+
+**The scopes of the runs are published while the turn runs.** Every command of
+the agent runs under a scope of the launcher, and the scope holds the whole
+tree of the run — a descendant that left the group of the processes is still
+in it. The runtime publishes the id of a scope as the event `scope`, and the
+workflow writes it down while the turn runs: a stop that happens after the
+death of the CLI has nothing else to reach the tree of the agent with.
+
+**A cleanup that is not confirmed is `unknown`.** The end of the stream of the
+graph is not the end of the work: a run whose cleanup could not be confirmed
+leaves the outcome `unknown`, and the turn that was cut off is not a turn that
+is over.
+
+**The close of the runtime releases everything.** The turns that run are
+stopped, driven to their end and waited for; the checkpointer of every thread
+is closed **after** that — the connection of SQLite is in `db` of the official
+`SqliteSaver`, and it is closed there. A close that comes twice is safe, a
+runtime that is closed takes no new turn, and a release that fails is reported
+instead of being swallowed: a cleanup that is not confirmed is not a cleanup.
+
 ### The composition root
 
 `src/coding-agent/production.ts` names the model, the boundary of the commands

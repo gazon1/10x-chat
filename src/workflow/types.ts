@@ -167,6 +167,25 @@ export interface WorkflowOperation {
   submission?: 'not_submitted' | 'submitted' | 'unknown';
   /** Why the operation ended, when it did not end well. */
   detail?: string;
+  /**
+   * The scopes of the runs of the agent — the units of the cleanup.
+   *
+   * A scope holds the whole tree of a run of the agent, and a descendant that
+   * left the group of the processes is still in it. The ids are written down
+   * WHILE the turn runs: a stop that happens after the death of the CLI
+   * needs them to stop the tree of the agent, and a scope that was never
+   * written down cannot be stopped.
+   */
+  scopes?: string[];
+  /**
+   * The state of the scopes of the operation — the proof that the work of the
+   * agent is over.
+   *
+   * `unknown` is not `stopped`: a scope that could not be asked leaves the
+   * work of the agent in doubt, and a workflow in doubt is not a workflow
+   * that was stopped.
+   */
+  scopeState?: 'running' | 'stopped' | 'unknown';
 }
 
 /** The record of a workflow — the file on the disk. */

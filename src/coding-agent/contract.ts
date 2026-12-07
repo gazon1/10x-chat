@@ -77,7 +77,17 @@ export type CodingAgentEvent =
   /** The agent called a tool. */
   | { readonly kind: 'tool'; readonly name: string }
   /** Something happened that is neither of the two. */
-  | { readonly kind: 'notice'; readonly text: string };
+  | { readonly kind: 'notice'; readonly text: string }
+  /**
+   * A run of the agent reached a scope of the launcher.
+   *
+   * The scope is the unit of the cleanup: it holds the whole tree of the
+   * run, and a descendant that left the group of the processes is still in
+   * it. The workflow writes the id down while the turn runs — a stop that
+   * happens after the death of the CLI needs the scope to stop the tree of
+   * the agent, and a scope that is not known cannot be stopped.
+   */
+  | { readonly kind: 'scope'; readonly id: string };
 
 /**
  * How a turn ended.
@@ -117,6 +127,14 @@ export interface CodingAgentOutcome {
   readonly headCommit?: string;
   /** Why the turn ended that way — for a failure or a stop. */
   readonly message?: string;
+  /**
+   * The scopes of the runs of the agent under the account.
+   *
+   * They are the units a stop of the workflow reaches: the work of the agent
+   * is done when the scopes of it are stopped, and a scope that could not be
+   * stopped leaves the workflow in doubt.
+   */
+  readonly scopes?: readonly string[];
 }
 
 /**

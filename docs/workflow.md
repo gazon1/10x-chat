@@ -78,6 +78,15 @@ host, and `TEN_X_CHAT_WORKSPACE` names another one. The account of the agent
 must never reach the home of the developer — the keys, the tokens and the
 history of the shell are there.
 
+**The root of the worktrees is private.** The mode of a directory that `mkdir`
+creates is the mode of a directory that is **created** — a root that is already
+there keeps the rights it had, and a root that the others may read would let
+them read the changes of the Issues of the developer. The rights are therefore
+brought back to `0700` on every use, and a root that cannot be brought back is
+not used. A root that belongs to **another user** is refused, a symbolic link
+in its place is refused, and a parent that the others may write — and that is
+not sticky — is refused too: it is the way in.
+
 The worktrees of the repository are read before a new one is created, and a
 worktree of the branch of the Issue that is already there is **adopted** — but
 only when it is provably the worktree of this workflow:
@@ -397,6 +406,25 @@ blocked may still have an agent in its worktree. The state of a workflow that is
 over does not move: a stop is not the cancellation of it, and the reason of the
 stop is written into the history of the run and into the reason of the block.
 
+**The stop of a workflow that nobody works on reaches the tree of the agent.**
+The process that worked on a workflow may die, and the tree of the agent may be
+there still. The **scopes** of the runs of the agent are the units of that
+cleanup: a scope holds the whole tree of a run, and a descendant that left the
+group of the processes is still in it. The workflow writes the ids of the
+scopes down **while the turn runs**, and a stop asks the launcher about them.
+
+| What the launcher reports | What the workflow says |
+|---|---|
+| the scope is stopped | the scope is noted as stopped, and the stop goes on |
+| the scope is running | the scope is stopped, and the state **after** the stop is the evidence |
+| the scope is unknown | "The scope of the agent is in an unknown state — nobody can confirm that the agent is stopped." — the workflow is `blocked` |
+| the scopes cannot be asked at all | the workflow is `blocked` — the launcher of the agent account is needed |
+
+A workflow is `cancelled` only when the scopes are confirmed stopped. A stop
+that could not confirm the work of the agent is `blocked`, and the agent may
+still work in the worktree: a cancelled workflow that lied about it is worse
+than a blocked one.
+
 **A stopped turn is not a failed turn.** The outcome of a turn that was stopped
 is `stopped`, and it is not `failed`: a workflow that a user stopped on purpose
 does not block itself with the reason "the agent did not finish the task". The
@@ -497,6 +525,7 @@ step of the review is the gate that says that the Issue did not drift.
 | The command was interrupted | The record of the last completed step is on the disk. `resume` continues from there. |
 | The turn never reached the model | The turn is asked again with the same identity — the operation kept its `intent`. |
 | The turn may have reached the model and the worktree did not move | The turn is asked again — as a **new** operation with the next sequence. The identity of the operation that may have run stays on the disk. |
+| The turn may have reached the model and the worktree is dirty | The workflow blocks — the changes that were never committed are work as well, and a head that did not move does not prove that the turn changed nothing. The changes are **not** removed: they are committed (so that the review can judge them) or removed by a human, and the workflow is resumed. |
 | The turn may have reached the model and the worktree moved | The turn is **not** asked again: the workflow says that the turn may have changed the worktree. |
 | The command was interrupted while the review ran | The review of the interrupted run is read back when it judged the same change, and the review is a new operation with the next sequence. |
 | The agent changed nothing | The workflow blocks — there is no change to review. |
@@ -523,6 +552,7 @@ tests need no GitHub, no model and no runtime:
 | Seam | Default | Replaced by the tests with |
 |---|---|---|
 | `CodingAgent` | the DeepAgents runtime (`src/coding-agent/deepagents.ts`) | the fake of the port (`src/coding-agent/fake.ts`) |
+| the scopes of the runs | the launcher of the agent account (`src/backend/agent-account-scopes.ts`) | a fake that holds the state of the scopes |
 | `WorkflowGit` | `git` (`src/workflow/git.ts`) | a fake with a variable head |
 | `WorkflowWorktrees` | `git worktree` (`src/workflow/worktree.ts`) | a fake that holds the worktrees of the repository |
 | the review | `runReviewPipeline()` (`src/pipeline/review.ts`) | a fake that answers with a verdict |

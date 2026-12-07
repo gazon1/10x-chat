@@ -640,7 +640,18 @@ export function createAgentAccountRunner(
               ? { cwd: path.dirname(program) }
               : {}),
           ...(runOptions.keepGroup ? { keepGroup: true } : {}),
-          ...(scope ? { stderrObserver: (chunk: string): void => session.observe(chunk) } : {}),
+          // The stderr of the run is watched for two things: the handshake of
+          // the launcher (the id of the scope) and the caller that wants to
+          // see what the program of the agent writes. Both are served — a
+          // caller that watches the output may not lose the id of the scope.
+          ...(scope || runOptions.stderrObserver
+            ? {
+                stderrObserver: (chunk: string): void => {
+                  if (scope) session.observe(chunk);
+                  runOptions.stderrObserver?.(chunk);
+                },
+              }
+            : {}),
           lifecycle: lifecycleHook,
         });
         // The scope of the session owns the whole tree of the run, and the

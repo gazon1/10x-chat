@@ -7,6 +7,7 @@ import type { AiBackend } from '../backend/contract.js';
 import type {
   CodingAgent,
   CodingAgentBinding,
+  CodingAgentCancellation,
   CodingAgentEvent,
   CodingAgentOutcome,
   CodingAgentSession,
@@ -95,6 +96,21 @@ export interface WorkflowReviewRequest {
   runDir: string;
 }
 
+/**
+ * The scopes of the runs of the agent — the units of the cleanup.
+ *
+ * A scope holds the whole tree of a run of the agent: a descendant that left
+ * the group of the processes is still in it. The scopes are the units a stop
+ * reaches, and the state AFTER a stop is the evidence of it — `unknown` is
+ * never `stopped`.
+ */
+export interface WorkflowScopes {
+  /** The state of a scope — `unknown` when nobody can say. */
+  state(id: string): Promise<'running' | 'stopped' | 'unknown'>;
+  /** Stop a scope — the state AFTER the stop is the evidence. */
+  stop(id: string): Promise<'running' | 'stopped' | 'unknown'>;
+}
+
 /** The dependencies of a workflow — the seams the tests replace. */
 export interface WorkflowContext {
   /**
@@ -108,6 +124,14 @@ export interface WorkflowContext {
   backend?: AiBackend;
   /** The git of the checkout. */
   git: WorkflowGit;
+  /**
+   * The scopes of the runs of the agent — the launcher of the account.
+   *
+   * The seam is what a stop needs when nobody works on the workflow: the
+   * process that worked on it is gone, and the tree of the agent may be
+   * there still. A workflow without the seam cannot confirm a stop.
+   */
+  scopes?: WorkflowScopes;
   /** The worktrees of the repository — the git of the checkout owns them. */
   worktrees: WorkflowWorktrees;
   /** The checkout the workflow was started in. */
@@ -461,6 +485,7 @@ export function createWorkflowContext(options: {
   cwd: string;
   git?: WorkflowGit;
   worktrees?: WorkflowWorktrees;
+  scopes?: WorkflowScopes;
   model?: string;
   backendLabel?: string;
   backendName?: string;
@@ -479,6 +504,7 @@ export function createWorkflowContext(options: {
     ...(options.backend ? { backend: options.backend } : {}),
     git: options.git ?? nodeWorkflowGit,
     worktrees: options.worktrees ?? nodeWorkflowWorktrees,
+    ...(options.scopes ? { scopes: options.scopes } : {}),
     cwd: options.cwd,
     ...(options.model ? { model: options.model } : {}),
     ...(options.backendLabel ? { backendLabel: options.backendLabel } : {}),
@@ -1336,6 +1362,23 @@ function stateAfterOutcome(outcome: CodingAgentOutcome): WorkflowOperationState 
   return 'unknown';
 }
 
+/**
+ * The state of the scopes of a turn — the proof that the work of the agent is
+ * over.
+ *
+ * `unknown` is not `stopped`: a turn that was cut off, or a stop that nobody
+ * confirmed, leaves the tree of the agent in doubt — and a workflow in doubt
+ * is not a workflow that was stopped.
+ */
+function scopeStateAfter(
+  result: { cancellation?: CodingAgentCancellation },
+  outcome: CodingAgentOutcome,
+): 'running' | 'stopped' | 'unknown' {
+  if (outcome.kind === 'unknown') return 'unknown';
+  if (outcome.kind === 'cancelled' && result.cancellation !== 'stopped') return 'unknown';
+  return 'stopped';
+}
+
 /** The outcome of the iteration — the words of the record of the workflow. */
 function outcomeAfterOutcome(
   outcome: CodingAgentOutcome,
@@ -1367,12 +1410,14 @@ async function waitForAgent(
   record: WorkflowRecord,
   ctx: WorkflowContext,
   session: CodingAgentSession,
-  turn: { invocationId: string; prompt: string },
+  turn: { invocationId: string; prompt: string; operation: WorkflowOperation },
 ): Promise<{
   outcome: CodingAgentOutcome;
   report: string;
   stopped: boolean;
   gaveBack: boolean;
+  /** The answer of the stop of the turn — the proof that the work is over. */
+  cancellation?: CodingAgentCancellation;
   /** The Issue changed under the agent — the work is judged against another version. */
   stale?: string;
   /** The Issue could not be read — the turn goes back and nobody is blamed. */
@@ -1389,6 +1434,8 @@ async function waitForAgent(
   let pending: Promise<IteratorResult<CodingAgentEvent, CodingAgentOutcome>> = stream.next();
   let abandon = Number.POSITIVE_INFINITY;
   let gaveBack = false;
+  /** The answer of the stop of the turn — the proof that the work is over. */
+  let cancellation: CodingAgentCancellation | undefined;
   // The Issue is read while the agent works: a requirement that changed
   // during the implementation invalidates the context the agent works on.
   let lastRead = 0;
@@ -1403,7 +1450,9 @@ async function waitForAgent(
         // requirements are the ones the agent works on nor that they changed.
         // The turn goes back instead, and a `resume` asks again.
         controller.abort();
-        await session.cancel(turn.invocationId).catch(() => 'unknown');
+        const cancellation = await session
+          .cancel(turn.invocationId)
+          .catch((): CodingAgentCancellation => 'unknown');
         return {
           outcome: {
             kind: 'unknown',
@@ -1415,6 +1464,7 @@ async function waitForAgent(
           report: reportOf(texts),
           stopped: false,
           gaveBack: false,
+          cancellation,
           pending: true,
         };
       }
@@ -1423,7 +1473,9 @@ async function waitForAgent(
         // a version of the Issue that nobody read. The agent is stopped and
         // the workflow blocks for the reevaluation.
         controller.abort();
-        await session.cancel(turn.invocationId).catch(() => 'unknown');
+        const cancellation = await session
+          .cancel(turn.invocationId)
+          .catch((): CodingAgentCancellation => 'unknown');
         return {
           outcome: {
             kind: 'unknown',
@@ -1435,6 +1487,7 @@ async function waitForAgent(
           report: reportOf(texts),
           stopped: false,
           gaveBack: false,
+          cancellation,
           stale: `the issue #${record.issue.number} changed while the agent was working — the change was judged against another version of the requirements`,
         };
       }
@@ -1448,14 +1501,18 @@ async function waitForAgent(
       const stored = await storedRecord(record.id);
       if (stored?.state === 'stopping' || stored?.state === 'cancelled') {
         controller.abort();
-        await session.cancel(turn.invocationId).catch(() => 'unknown');
+        cancellation = await session
+          .cancel(turn.invocationId)
+          .catch((): CodingAgentCancellation => 'unknown');
         abandon = Date.now() + ABANDON_MS;
       } else if (ctx.now().getTime() >= deadline) {
         // The workflow gives the turn back: the turn is stopped, and nobody
         // knows how far it got.
         gaveBack = true;
         controller.abort();
-        await session.cancel(turn.invocationId).catch(() => 'unknown');
+        cancellation = await session
+          .cancel(turn.invocationId)
+          .catch((): CodingAgentCancellation => 'unknown');
         abandon = Date.now() + ABANDON_MS;
       }
       if (Date.now() >= abandon) {
@@ -1472,6 +1529,7 @@ async function waitForAgent(
           report: reportOf(texts),
           stopped: false,
           gaveBack,
+          cancellation,
         };
       }
       continue;
@@ -1489,13 +1547,33 @@ async function waitForAgent(
         report: reportOf(texts),
         stopped: false,
         gaveBack,
+        cancellation,
       };
     }
     const result = step.value;
     if (result.done) {
-      return { outcome: result.value, report: reportOf(texts), stopped: false, gaveBack };
+      return {
+        outcome: result.value,
+        report: reportOf(texts),
+        stopped: false,
+        gaveBack,
+        cancellation,
+      };
     }
     if (result.value.kind === 'text') texts.push(result.value.text);
+    if (result.value.kind === 'scope') {
+      // The scope of a run of the agent is written down WHILE the turn runs:
+      // a stop that happens after the death of the CLI needs the scope to
+      // stop the tree of the agent, and a scope that was never written down
+      // cannot be stopped.
+      const id = result.value.id;
+      if (!(turn.operation.scopes ?? []).includes(id)) {
+        turn.operation.scopes = [...(turn.operation.scopes ?? []), id];
+        await persistOperations(record, ctx);
+      }
+      pending = stream.next();
+      continue;
+    }
     pending = stream.next();
   }
 }
@@ -1588,6 +1666,25 @@ async function awaitWorker(record: WorkflowRecord, ctx: WorkflowContext): Promis
   // The worktree is the proof.
   if (operation.state === 'started' || operation.state === 'unknown') {
     const head = await ctx.git.revParse(worktree.path, 'HEAD').catch(() => '');
+    // The changes that were never committed are work as well: a head that did
+    // not move does not prove that the turn changed nothing.
+    const dirty = await ctx.git.dirty(worktree.path).catch(() => [] as string[]);
+    if (head !== '' && head === iteration.baseSha && dirty.length > 0) {
+      const shown = dirty.slice(0, 10).join('; ');
+      operation.state = 'unknown';
+      operation.submission = 'unknown';
+      operation.detail = 'the turn may have left uncommitted changes in the worktree';
+      iteration.agentOutcome = 'unknown';
+      await persist(record, ctx);
+      await block(
+        record,
+        `The worktree of the workflow has uncommitted changes — the turn of the agent may have left them: ${shown}${dirty.length > 10 ? ` (+${dirty.length - 10} more)` : ''}. ` +
+          'The changes are not removed, and the workflow does not start a second agent in a worktree that may still be worked in. ' +
+          'Commit them (so that the review can judge them) or remove them, and resume the workflow.',
+        ctx,
+      );
+      return true;
+    }
     if (head !== '' && head !== iteration.baseSha) {
       operation.state = 'unknown';
       operation.submission = 'unknown';
@@ -1620,8 +1717,12 @@ async function awaitWorker(record: WorkflowRecord, ctx: WorkflowContext): Promis
   operation.state = 'started';
   await persist(record, ctx);
   const prompt = await promptOf(record, ctx, iteration);
-  const result = await waitForAgent(record, ctx, session, { invocationId, prompt });
+  const result = await waitForAgent(record, ctx, session, { invocationId, prompt, operation });
   const outcome = result.outcome;
+  // The scopes of the runs of the agent and their state: the proof that the
+  // work of the agent is over, and the units a stop reaches.
+  operation.scopes = [...new Set([...(operation.scopes ?? []), ...(outcome.scopes ?? [])])];
+  operation.scopeState = scopeStateAfter(result, outcome);
   // A turn that the workflow gave back is not a turn that is over: it may
   // have reached the model, and the resume inspects the worktree before it
   // asks again.
@@ -2493,7 +2594,85 @@ async function waitForTerminal(id: string, ms: number): Promise<WorkflowRecord |
  * finishes the stop.
  */
 async function finishStop(record: WorkflowRecord, ctx: WorkflowContext): Promise<void> {
+  // The work of the agent has to be over before the workflow is cancelled: a
+  // workflow that is cancelled while the agent still works in its worktree is
+  // a workflow that lied. A stop that nobody confirmed blocks the workflow
+  // instead of claiming a success.
+  const confirmation = await confirmAgentStopped(record, ctx);
+  if (!confirmation.stopped) {
+    await block(record, confirmation.reason ?? 'the agent could not be stopped', ctx);
+    return;
+  }
   await cancelOnDisk(record, ctx);
+}
+
+/**
+ * The scopes of the runs of the agent — every scope of the record.
+ *
+ * A scope holds the whole tree of a run of the agent, and a descendant that
+ * left the group of the processes is still in it. The scopes are the units a
+ * stop reaches.
+ */
+function scopesOf(record: WorkflowRecord): string[] {
+  const scopes = new Set<string>();
+  for (const operation of record.operations ?? []) {
+    for (const id of operation.scopes ?? []) scopes.add(id);
+  }
+  return [...scopes];
+}
+
+/**
+ * Confirm that the work of the agent is over.
+ *
+ * The scopes are asked, and a scope that is still there is stopped: the state
+ * AFTER the stop is the evidence, and `unknown` is never `stopped`. A scope
+ * that cannot be asked leaves the workflow in doubt — the workflow blocks and
+ * a human decides.
+ */
+async function confirmAgentStopped(
+  record: WorkflowRecord,
+  ctx: WorkflowContext,
+): Promise<{ stopped: boolean; reason?: string }> {
+  const scopes = scopesOf(record);
+  // The agent ran no command of the account: there is nothing to stop.
+  if (scopes.length === 0) return { stopped: true };
+  if (!ctx.scopes) {
+    return {
+      stopped: false,
+      reason:
+        `The runs of the agent of the workflow are not confirmed — the scopes ${scopes.join(', ')} could not be asked. ` +
+        'The launcher of the agent account is needed to stop them.',
+    };
+  }
+  for (const id of scopes) {
+    const state = await ctx.scopes.state(id);
+    if (state === 'stopped') {
+      markScopeStopped(record, id);
+      continue;
+    }
+    if (state === 'unknown') {
+      return {
+        stopped: false,
+        reason: `The scope ${id} of the agent of the workflow is in an unknown state — nobody can confirm that the agent is stopped.`,
+      };
+    }
+    const stopped = await ctx.scopes.stop(id);
+    if (stopped !== 'stopped') {
+      return {
+        stopped: false,
+        reason: `The scope ${id} of the agent of the workflow is still '${stopped}' — the agent could not be stopped.`,
+      };
+    }
+    markScopeStopped(record, id);
+  }
+  return { stopped: true };
+}
+
+/** Note that the scopes of the operations are stopped. */
+function markScopeStopped(record: WorkflowRecord, id: string): void {
+  for (const operation of record.operations ?? []) {
+    if ((operation.scopes ?? []).includes(id)) operation.scopeState = 'stopped';
+  }
 }
 
 /**

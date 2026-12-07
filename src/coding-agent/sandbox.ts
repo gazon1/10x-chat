@@ -7,6 +7,7 @@ import type {
   SandboxBackendProtocolV2,
 } from 'deepagents';
 import type { AgentAccountRunner } from '../backend/agent-account-runner.js';
+import { sessionIdIn } from '../backend/launcher-client.js';
 import type { ProcessResult } from '../backend/process-runner.js';
 import { downloadCommand, kindOf, uploadCommand } from './sandbox-commands.js';
 import { errorOfKind, responseOf, transferSucceeded } from './sandbox-results.js';
@@ -83,6 +84,24 @@ export interface AgentAccountSandboxOptions {
    * the scope of the session.
    */
   readonly signal?: AbortSignal;
+  /**
+   * A run of the agent reached a scope of the launcher.
+   *
+   * The scope is the unit of the cleanup: it holds the whole tree of the
+   * run, and a descendant that left the group of the processes is still in
+   * it. The id is published by the launcher BEFORE the program of the agent
+   * starts, and it is reported here as soon as it is known — a stop that
+   * happens after the death of the CLI needs the scope to stop the tree of
+   * the agent, and a scope that was never written down cannot be stopped.
+   */
+  readonly onScope?: (scopeId: string) => void;
+  /**
+   * The cleanup of a run could not be confirmed.
+   *
+   * A run that leaves a process behind is not a run that is over: the caller
+   * says so instead of claiming that the work of the agent is done.
+   */
+  readonly onUnconfirmed?: (reason: string) => void;
 }
 
 /**
@@ -322,12 +341,33 @@ export async function createAgentAccountSandbox(
      * account of the agent against every other run.
      */
     async #run(command: string, timeoutMs: number, input?: string): Promise<ProcessResult> {
+      // The stderr of the run is watched for the id of the scope: the
+      // launcher publishes it before the program of the agent starts, and a
+      // scope that is known is a scope that a stop can reach.
+      let pending = '';
       const result = await this.#options.runner.run('/bin/sh', ['-c', command], {
         cwd: this.#root,
         timeoutMs,
         ...(this.#options.signal !== undefined ? { signal: this.#options.signal } : {}),
         ...(input !== undefined ? { input } : {}),
+        stderrObserver: (chunk: string): void => {
+          pending += chunk;
+          const lines = pending.split('\n');
+          pending = lines.pop() ?? '';
+          for (const line of lines) {
+            const id = sessionIdIn(line);
+            if (id) this.#options.onScope?.(id);
+          }
+        },
       });
+      if (result.sessionId) this.#options.onScope?.(result.sessionId);
+      if (result.orphaned === true || result.cleanupError !== undefined) {
+        // The tree of the run may be there: the caller is told instead of
+        // hearing that the work of the agent is over.
+        this.#options.onUnconfirmed?.(
+          result.cleanupError ?? 'the cleanup of the run of the agent was not confirmed',
+        );
+      }
       if (result.isolationLevel !== 'project') {
         throw new Error(
           'The run of the command did not have the isolation of a project — the launcher did not apply ' +

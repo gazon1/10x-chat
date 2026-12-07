@@ -3226,3 +3226,83 @@ cannot load `better-sqlite3`), the tests use the seam `createSaver` and the
 production path is meant for node; the workflow was not run against a real
 Issue of a real repository, and the review of a real pull request was not
 performed by this change.
+
+## 57. The review of pull request #166 — the stop is confirmed, the binding is immutable, the runtime is released
+
+The review of the pull request #166 asked for ten changes. Nine of them are
+closed here, and the tenth (the receipt of an execution, F8) is closed by the
+ledger itself: the record of an operation carries the scopes of the runs of the
+agent and their state, so a second store of receipts would be a second truth.
+
+- **F1 — the workspace is brought back to private rights.** The mode of a
+  directory that `mkdir` creates is the mode of a directory that is **created**:
+  a root that is already there kept the rights it had. `ensureWorkspaceRoot()`
+  (`src/workflow/worktree.ts`) brings the rights of the root back to `0700`,
+  checks that they are `0700`, refuses a root that belongs to another user
+  (`workspaceOwnerRefusal()`), refuses a link and refuses a parent that the
+  others may write and that is not sticky.
+- **F2 — a stop is confirmed, not announced.** A `stop` of a workflow that
+  nobody works on used to cancel the record and nothing else: the tree of the
+  agent could be there still. The **scopes** of the runs of the agent are the
+  units of that cleanup — the runtime publishes them as the event `scope`
+  (`src/coding-agent/contract.ts`, `src/coding-agent/sandbox.ts`), the workflow
+  writes them down **while the turn runs** (`src/workflow/orchestrator.ts`),
+  and a stop asks the launcher about them through the seam `WorkflowScopes`
+  (`src/backend/agent-account-scopes.ts`). A scope that is stopped confirms the
+  stop, a scope that is running is stopped and the state **after** the stop is
+  the evidence, and a scope that is unknown — or a launcher that cannot be
+  asked at all — leaves the workflow **blocked** instead of `cancelled`.
+- **F3 — the binding of a thread is immutable on the disk.** The checkpointer
+  of LangGraph keeps the history of a thread, not the tree it works in, so the
+  bindings are written beside it (`<threadId>.binding.json`, `0600`, atomic)
+  and compared field by field on a resume (`bindThread()`,
+  `bindingRefusal()` in `src/coding-agent/deepagents.ts`): the workflow, the
+  repository, the worktree, the commit the work started at and the version of
+  the runtime. A thread that moved is refused **before** the sandbox and the
+  model are touched.
+- **F4 and F10 — the checkpointer is closed through `db`, and a failure of the
+  release is reported.** The official `SqliteSaver` keeps its connection in
+  `db`, not in `conn` (`releaseSaver()`), the release of a thread happens once,
+  and a close that fails throws instead of being swallowed: a cleanup that is
+  not confirmed is not a cleanup.
+- **F5 — the close of the runtime stops the turns that run.** The map of the
+  running turns moved from the session to the runtime: a close stops them,
+  releases the generator of a turn whose consumer stopped reading, waits for
+  their end and only then closes the checkpointer of every thread. A closed
+  runtime takes no new turn, and a close that comes twice is safe.
+- **F6 — a signal that is already aborted is honoured.** The listener of the
+  abort was registered, but the signal was never read: a turn that was cancelled
+  before it started would have run the model. The signal is read after the
+  listener is there and again before the graph starts, and a turn that finds it
+  aborted ends as `cancelled` with the submission `not_submitted`.
+- **F7 — the end of the stream is not the end of the work.** A run whose
+  cleanup could not be confirmed (`orphaned`, a cleanup error) makes the outcome
+  `unknown` with the reason, and the scopes of the runs are reported to the
+  workflow as they appear.
+- **F9 — a dirty worktree is work.** The recovery looked at the head of the
+  worktree only: a turn that changed the files and died before the commit left
+  a head that did not move. The recovery reads the changes that are not
+  committed now: the operation becomes `unknown` and the workflow **blocks** —
+  the changes are not removed, and a second agent is not started in a worktree
+  that may still be worked in.
+
+**The check run** (2026-12-07, Node v22, bun):
+
+| # | Command | Result | Notes |
+|---|---------|--------|-------|
+| 1 | `bun run typecheck` | **PASS** | `tsc --noEmit` |
+| 2 | `bunx biome check . --diagnostic-level=error` | **PASS** | no error; the warnings of the repository are the ones of the earlier rounds |
+| 3 | `bunx vitest run` | **PASS** | 76 files, **1588 tests** (14 new) |
+| 4 | `bun run build` | **PASS** | `tsc -p tsconfig.build.json` |
+
+**Not covered:** no **live** round trip of the DeepAgents runtime was made — the
+model is never asked on this machine, so the runtime is exercised through the
+seams of the tests only; the SQLite checkpointer is **not** loaded under bun (bun
+cannot load `better-sqlite3`), so the release of the real saver is exercised
+through a fake of `db.close()` and the production path is meant for node; the
+stop of a real scope was **not** exercised against a launcher of the agent
+account — the seam `WorkflowScopes` is faked in the tests of the workflow; the
+workflow was not run against a real Issue of a real repository; and the
+simplification of the API of the coding agent that the review proposes (the
+`open()`/`run()`/`cancel()` of one interface) was **not** done here: the port
+keeps the shape it had, and only the lifecycle of it was made honest.

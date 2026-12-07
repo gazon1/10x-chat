@@ -1,4 +1,4 @@
-import { mkdir } from 'node:fs/promises';
+import { mkdir, readFile, rename, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import type { CreateDeepAgentParams } from 'deepagents';
 import type { AgentAccountRunner } from '../backend/agent-account-runner.js';
@@ -74,6 +74,20 @@ export interface DeepAgentsOptions {
    * needs no thread says so here.
    */
   createSaver?: (threadId: CodingThreadId) => unknown;
+  /**
+   * The factory of the sandbox of the turn — the seam of the tests.
+   *
+   * The sandbox is the boundary of the agent: every filesystem and shell
+   * operation of the model goes through it. The seam is what lets the tests
+   * of the lifecycle of the runtime need no launcher.
+   */
+  createSandbox?: (input: {
+    runner: AgentAccountRunner;
+    worktree: string;
+    signal: AbortSignal;
+    onScope: (scopeId: string) => void;
+    onUnconfirmed: (reason: string) => void;
+  }) => Promise<unknown>;
   /** The factory of the graph — the seam of the tests. */
   createGraph?: (input: {
     model: NonNullable<CreateDeepAgentParams['model']>;
@@ -96,10 +110,16 @@ async function loadDeepAgents(): Promise<typeof import('deepagents')> {
   }
 }
 
-/** The official checkpointer of LangGraph — it is loaded on demand. */
+/**
+ * The official checkpointer of LangGraph — it is loaded on demand.
+ *
+ * The checkpointer keeps its database in `db`: the connection of SQLite is
+ * closed through it, and a saver that is closed through another name leaves
+ * the file of the thread open.
+ */
 async function loadSaver(): Promise<{
   SqliteSaver: {
-    fromConnString(connection: string): { conn: { close: () => Promise<void> } };
+    fromConnString(connection: string): { db: { close: () => void } };
   };
 }> {
   try {
@@ -170,11 +190,140 @@ function eventsOf(messages: unknown[]): CodingAgentEvent[] {
 interface Running {
   /** The abort of the turn — it takes the graph and the command down with it. */
   readonly controller: AbortController;
-  /** The end of the turn — it is resolved when the turn is really over. */ readonly done: Promise<void>;
+  /** The end of the turn — it is resolved when the turn is really over. */
+  readonly done: Promise<void>;
   /** The resolver of the end of the turn. */
   readonly finish: () => void;
   /** The outcome of the turn. */
   outcome?: CodingAgentOutcome;
+  /** Whether the turn really started — a turn nobody read never did. */
+  started: boolean;
+  /**
+   * The generator of the turn — it is the way out of a turn that the consumer
+   * stopped reading.
+   */
+  generator?: AsyncGenerator<CodingAgentEvent, CodingAgentOutcome>;
+}
+
+/** The checkpointer of a thread and the way to release it. */
+interface SaverEntry {
+  /** The checkpointer itself. */
+  readonly saver: unknown;
+  /** The release of the checkpointer — it is released once. */
+  close(): Promise<void>;
+}
+
+/**
+ * The bindings of a thread, as they are kept on the disk.
+ *
+ * They are the identity of the run, and they are immutable: a thread that
+ * was bound to one worktree stays bound to it. The checkpointer of LangGraph
+ * keeps the HISTORY of the thread — it does not know the worktree the
+ * thread works in — so the bindings are kept beside it, and a resume that
+ * opens a thread of another worktree is refused.
+ */
+export interface StoredBinding {
+  readonly workflowId: string;
+  readonly repository: string;
+  readonly worktree: string;
+  readonly baseCommit: string;
+  readonly runtimeVersion: string;
+}
+
+/** The bindings of a run, as they are written down. */
+function storedOf(binding: CodingAgentBinding): StoredBinding {
+  return {
+    workflowId: binding.workflowId,
+    repository: binding.repository,
+    worktree: binding.worktree,
+    baseCommit: binding.baseCommit,
+    runtimeVersion: binding.runtimeVersion,
+  };
+}
+
+/**
+ * The reason why a binding may not be used for a thread — nothing when it may.
+ *
+ * Every field of the bindings is immutable: the workflow, the repository, the
+ * worktree, the commit the work started at and the version of the runtime.
+ * A thread that is opened with another one of them is a thread that moved.
+ */
+export function bindingRefusal(
+  stored: StoredBinding,
+  binding: CodingAgentBinding,
+): string | undefined {
+  const wanted = storedOf(binding);
+  for (const key of Object.keys(wanted) as (keyof StoredBinding)[]) {
+    if (stored[key] !== wanted[key]) {
+      return `The thread of the workflow '${binding.workflowId}' is bound to ${key} '${String(stored[key])}' — it cannot be opened with '${String(wanted[key])}'.`;
+    }
+  }
+  return undefined;
+}
+
+/**
+ * Release the checkpointer of a thread.
+ *
+ * The official `SqliteSaver` keeps its connection in `db`: the release of
+ * the checkpointer closes it there. A saver that is closed through another
+ * name leaves the file of the thread open, and the file of a thread is the
+ * history of the work of the agent.
+ */
+export function releaseSaver(saver: { db: { close: () => void } }): void {
+  saver.db.close();
+}
+
+/** The path of the file that keeps the bindings of a thread. */
+function bindingPath(threadId: CodingThreadId, dir: string): string {
+  return path.join(dir, `${threadId}.binding.json`);
+}
+
+/** The bindings of a thread — nothing when the thread was never bound. */
+async function readBinding(
+  threadId: CodingThreadId,
+  dir: string,
+): Promise<StoredBinding | undefined> {
+  let raw: string;
+  try {
+    raw = await readFile(bindingPath(threadId, dir), 'utf8');
+  } catch {
+    return undefined;
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    throw new Error(
+      `The bindings of the thread '${threadId}' cannot be read — the file is broken.`,
+    );
+  }
+  const binding = parsed as Partial<StoredBinding>;
+  for (const key of [
+    'workflowId',
+    'repository',
+    'worktree',
+    'baseCommit',
+    'runtimeVersion',
+  ] as const) {
+    if (typeof binding[key] !== 'string') {
+      throw new Error(
+        `The bindings of the thread '${threadId}' cannot be read — '${key}' is missing.`,
+      );
+    }
+  }
+  return binding as StoredBinding;
+}
+
+/** Write the bindings of a thread down — atomically, and only once. */
+async function writeBinding(
+  threadId: CodingThreadId,
+  dir: string,
+  binding: StoredBinding,
+): Promise<void> {
+  const target = bindingPath(threadId, dir);
+  const temporary = `${target}.${process.pid}.tmp`;
+  await writeFile(temporary, `${JSON.stringify(binding, null, 2)}\n`, { mode: 0o600 });
+  await rename(temporary, target);
 }
 
 /**
@@ -206,103 +355,205 @@ export async function createDeepAgentsCodingAgent(
       }) as unknown as DeepAgentGraph);
 
   /** The savers of the threads — one database per thread, closed with the runtime. */
-  const savers = new Map<CodingThreadId, { saver: unknown; close: () => Promise<void> }>();
+  const savers = new Map<CodingThreadId, SaverEntry>();
+  /**
+   * The turns that run now — the runtime owns them.
+   *
+   * The map is the one of the RUNTIME and not the one of a session: a close
+   * of the runtime releases the resources of every turn that runs, and a turn
+   * that runs in a session that was closed is a turn that nobody watches.
+   */
+  const running = new Map<CodingInvocationId, Running>();
+  /** Whether the runtime is closed — a closed runtime takes no new turn. */
+  let closed = false;
 
   /** The checkpointer of a thread — the official one, over SQLite. */
-  const saverOf = async (threadId: CodingThreadId) => {
+  const saverOf = async (threadId: CodingThreadId): Promise<SaverEntry> => {
     const existing = savers.get(threadId);
     if (existing) return existing;
     if (options.createSaver) {
-      const entry = { saver: options.createSaver(threadId), close: async (): Promise<void> => {} };
+      const entry: SaverEntry = {
+        saver: options.createSaver(threadId),
+        close: async (): Promise<void> => {},
+      };
       savers.set(threadId, entry);
       return entry;
     }
     const { SqliteSaver } = await loadSaver();
     const file = path.join(options.checkpointDir, `${threadId}.sqlite`);
     const saver = SqliteSaver.fromConnString(file);
-    const entry = { saver, close: async (): Promise<void> => saver.conn.close() };
+    // The connection of SQLite is in `db`: the release of the checkpointer
+    // closes it there. A close that is called twice is a close that is done
+    // once — the second one is not an error.
+    let released = false;
+    const entry: SaverEntry = {
+      saver,
+      close: async (): Promise<void> => {
+        if (released) return;
+        released = true;
+        releaseSaver(saver);
+      },
+    };
     savers.set(threadId, entry);
     return entry;
   };
 
   const sessionOf = (threadId: CodingThreadId, binding: CodingAgentBinding): CodingAgentSession => {
-    const running = new Map<CodingInvocationId, Running>();
     const outcomes = new Map<CodingInvocationId, CodingAgentOutcome>();
     return {
       threadId,
       binding,
 
-      async *run(turn: CodingAgentTurn): AsyncGenerator<CodingAgentEvent, CodingAgentOutcome> {
+      run(turn: CodingAgentTurn): AsyncGenerator<CodingAgentEvent, CodingAgentOutcome> {
         let finish: () => void = () => {};
         const done = new Promise<void>((resolve) => {
           finish = resolve;
         });
         const controller = new AbortController();
-        const state: Running = { controller, done, finish };
+        const state: Running = { controller, done, finish, started: false };
         running.set(turn.invocationId, state);
-        // The abort of the turn stops the graph and the command of the model.
-        const onAbort = (): void => controller.abort();
-        turn.signal?.addEventListener('abort', onAbort, { once: true });
-        let reached = false;
-        let outcome: CodingAgentOutcome = {
-          kind: 'unknown',
-          invocationId: turn.invocationId,
-          threadId,
-          submission: 'unknown',
-        };
-        try {
-          const backend = await createAgentAccountSandbox({
-            runner: options.runner,
-            worktree: binding.worktree,
-            signal: controller.signal,
-          });
-          const saver = await saverOf(threadId);
-          const graph = createGraph({
-            model: options.model,
-            backend,
-            checkpointer: saver.saver,
-            ...(options.systemPrompt ? { systemPrompt: options.systemPrompt } : {}),
-          });
-          const stream = await graph.stream(
-            { messages: [{ role: 'user', content: turn.prompt }] },
-            {
-              configurable: { thread_id: threadId },
-              streamMode: 'values',
+        // The generator of the turn is the way out of it: a close of the
+        // runtime releases a turn that the consumer stopped reading.
+        const generator = (async function* (): AsyncGenerator<
+          CodingAgentEvent,
+          CodingAgentOutcome
+        > {
+          state.started = true;
+          // The abort of the turn stops the graph and the command of the model.
+          const onAbort = (): void => controller.abort();
+          turn.signal?.addEventListener('abort', onAbort, { once: true });
+          // A signal that is ALREADY aborted never fires its event again: the
+          // turn would run against the wish of the caller. The check is made
+          // after the listener is there, and the signal is read again before
+          // anything is started.
+          if (turn.signal?.aborted) controller.abort();
+          /** The scopes of the runs of the agent — the units a stop reaches. */
+          const scopes = new Set<string>();
+          /** The scopes that were not reported to the workflow yet. */
+          const unreported = new Set<string>();
+          /** The cleanup of a run that could not be confirmed. */
+          let unconfirmed: string | undefined;
+          let reached = false;
+          let outcome: CodingAgentOutcome = {
+            kind: 'unknown',
+            invocationId: turn.invocationId,
+            threadId,
+            submission: 'unknown',
+          };
+          try {
+            if (closed) {
+              // A closed runtime takes no new turn: the turn is refused
+              // instead of running against a checkpointer that was released.
+              const refused: CodingAgentOutcome = {
+                kind: 'failed',
+                invocationId: turn.invocationId,
+                threadId,
+                submission: 'not_submitted',
+                message: 'the runtime of the coding agent is closed',
+              };
+              outcomes.set(turn.invocationId, refused);
+              return refused;
+            }
+            const backend = await (options.createSandbox ?? createAgentAccountSandbox)({
+              runner: options.runner,
+              worktree: binding.worktree,
               signal: controller.signal,
-            },
-          );
-          let seen = 0;
-          for await (const state_ of stream) {
-            const messages = state_?.messages ?? [];
-            const fresh = messages.slice(seen);
-            seen = messages.length;
-            if (fresh.length > 0) reached = true;
-            for (const event of eventsOf(fresh)) yield event;
+              onScope: (id: string): void => {
+                scopes.add(id);
+                unreported.add(id);
+              },
+              onUnconfirmed: (reason: string): void => {
+                unconfirmed ??= reason;
+              },
+            });
+            // The signal may have been aborted while the sandbox was made: the
+            // turn does not start a graph that nobody asked for any more.
+            if (controller.signal.aborted) {
+              outcome = {
+                kind: 'cancelled',
+                invocationId: turn.invocationId,
+                threadId,
+                submission: 'not_submitted',
+                scopes: [...scopes],
+              };
+              return outcome;
+            }
+            const saver = await saverOf(threadId);
+            const graph = createGraph({
+              model: options.model,
+              backend,
+              checkpointer: saver.saver,
+              ...(options.systemPrompt ? { systemPrompt: options.systemPrompt } : {}),
+            });
+            const stream = await graph.stream(
+              { messages: [{ role: 'user', content: turn.prompt }] },
+              {
+                configurable: { thread_id: threadId },
+                streamMode: 'values',
+                signal: controller.signal,
+              },
+            );
+            let seen = 0;
+            for await (const state_ of stream) {
+              const messages = state_?.messages ?? [];
+              const fresh = messages.slice(seen);
+              seen = messages.length;
+              if (fresh.length > 0) reached = true;
+              for (const event of eventsOf(fresh)) yield event;
+              // The scopes of the runs of the agent are reported as they
+              // appear: a stop that happens after the death of the CLI needs
+              // the scope to stop the tree of the agent.
+              for (const id of unreported) yield { kind: 'scope', id };
+              unreported.clear();
+            }
+            // The scopes that the graph did not report are reported here: a
+            // scope that nobody knows cannot be stopped.
+            for (const id of unreported) yield { kind: 'scope', id };
+            unreported.clear();
+            // The end of the stream is not the end of the work: a run of the
+            // agent whose cleanup could not be confirmed may still be there.
+            // The turn is `unknown` then — nobody may claim that the work of
+            // the agent is over.
+            if (unconfirmed !== undefined) {
+              outcome = {
+                kind: 'unknown',
+                invocationId: turn.invocationId,
+                threadId,
+                submission: reached ? 'submitted' : 'not_submitted',
+                message: unconfirmed,
+                scopes: [...scopes],
+              };
+            } else {
+              outcome = {
+                kind: controller.signal.aborted ? 'cancelled' : 'completed',
+                invocationId: turn.invocationId,
+                threadId,
+                submission: reached ? 'submitted' : 'not_submitted',
+                scopes: [...scopes],
+              };
+            }
+          } catch (error) {
+            // A turn that failed did not throw at the model: the failure is the
+            // outcome of the turn, and the work may have reached the model.
+            outcome = {
+              kind: controller.signal.aborted ? 'cancelled' : 'failed',
+              invocationId: turn.invocationId,
+              threadId,
+              submission: reached ? 'submitted' : 'unknown',
+              message: error instanceof Error ? error.message : String(error),
+              scopes: [...scopes],
+            };
+          } finally {
+            turn.signal?.removeEventListener('abort', onAbort);
+            state.outcome = outcome;
+            outcomes.set(turn.invocationId, outcome);
+            running.delete(turn.invocationId);
+            finish();
           }
-          outcome = {
-            kind: controller.signal.aborted ? 'cancelled' : 'completed',
-            invocationId: turn.invocationId,
-            threadId,
-            submission: reached ? 'submitted' : 'not_submitted',
-          };
-        } catch (error) {
-          // A turn that failed did not throw at the model: the failure is the
-          // outcome of the turn, and the work may have reached the model.
-          outcome = {
-            kind: controller.signal.aborted ? 'cancelled' : 'failed',
-            invocationId: turn.invocationId,
-            threadId,
-            submission: reached ? 'submitted' : 'unknown',
-            message: error instanceof Error ? error.message : String(error),
-          };
-        } finally {
-          turn.signal?.removeEventListener('abort', onAbort);
-          state.outcome = outcome;
-          outcomes.set(turn.invocationId, outcome);
-          running.delete(turn.invocationId);
-          finish();
-        }
-        return outcome;
+          return outcome;
+        })();
+        state.generator = generator;
+        return generator;
       },
 
       outcome(invocationId: CodingInvocationId): CodingAgentOutcome | undefined {
@@ -317,6 +568,14 @@ export async function createDeepAgentsCodingAgent(
           return outcomes.has(invocationId) ? 'stopped' : 'unknown';
         }
         state.controller.abort();
+        // A turn whose consumer stopped reading is suspended at its event:
+        // it would never end on its own. The generator is released, so the
+        // turn really ends and the answer of the stop is honest.
+        if (state.generator) {
+          await state.generator
+            .return(undefined as unknown as CodingAgentOutcome)
+            .catch(() => undefined);
+        }
         await state.done;
         const outcome = state.outcome;
         if (!outcome) return 'unknown';
@@ -325,6 +584,25 @@ export async function createDeepAgentsCodingAgent(
         return 'stopped';
       },
     };
+  };
+
+  /**
+   * Bind a thread to a worktree — the binding is written down once.
+   *
+   * A thread that is bound already is compared: a thread that was bound to
+   * another worktree is refused before anything runs.
+   */
+  const bindThread = async (
+    threadId: CodingThreadId,
+    binding: CodingAgentBinding,
+  ): Promise<void> => {
+    const stored = await readBinding(threadId, options.checkpointDir);
+    if (stored) {
+      const refusal = bindingRefusal(stored, binding);
+      if (refusal) throw new Error(refusal);
+      return;
+    }
+    await writeBinding(threadId, options.checkpointDir, storedOf(binding));
   };
 
   return {
@@ -336,6 +614,7 @@ export async function createDeepAgentsCodingAgent(
       if (task.trim() === '') {
         throw new Error('The task of a coding agent is not empty — the thread has no brief.');
       }
+      await bindThread(threadId, binding);
       return sessionOf(threadId, binding);
     },
 
@@ -350,14 +629,50 @@ export async function createDeepAgentsCodingAgent(
           `The thread '${threadId}' is not the thread of the workflow '${binding.workflowId}'.`,
         );
       }
+      // The binding of the thread is read and compared BEFORE the graph is
+      // made: a thread that moved to another worktree is refused before the
+      // sandbox and the model are touched.
+      await bindThread(threadId, binding);
       return sessionOf(threadId, binding);
     },
 
     async close(): Promise<void> {
+      closed = true;
+      // The turns that run are stopped and waited for: the checkpointer of a
+      // thread is released after the work of the agent is over, never while
+      // it still uses it.
+      const turns = [...running.values()];
+      for (const turn of turns) {
+        turn.controller.abort();
+        // A turn that the consumer stopped reading is released: the close of
+        // the runtime is one of the ways out of a turn, and a turn that is
+        // not released holds the checkpointer of its thread.
+        if (turn.generator) {
+          await turn.generator
+            .return(undefined as unknown as CodingAgentOutcome)
+            .catch(() => undefined);
+        }
+        // A turn that nobody read never started: there is nothing to wait
+        // for, and its end is the end of the runtime.
+        if (!turn.started) turn.finish();
+      }
+      await Promise.all(turns.map((turn) => turn.done));
+      // The checkpointer of every thread is released, and a release that
+      // fails is reported: a cleanup that is not confirmed is not a cleanup.
+      const failures: string[] = [];
       for (const entry of savers.values()) {
-        await entry.close().catch(() => undefined);
+        try {
+          await entry.close();
+        } catch (error) {
+          failures.push(error instanceof Error ? error.message : String(error));
+        }
       }
       savers.clear();
+      if (failures.length > 0) {
+        throw new Error(
+          `The checkpointer of the coding agent was not released: ${failures.join('; ')}`,
+        );
+      }
     },
   };
 }
