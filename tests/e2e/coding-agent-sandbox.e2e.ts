@@ -71,6 +71,20 @@ const hostSecret = root === '' ? '' : path.join(root, 'host-secret.txt');
 const visible = project === '' ? '' : path.join(project, 'visible.txt');
 
 /**
+ * The STDOUT of a command — without the diagnostics of the launcher.
+ *
+ * The answer of the sandbox holds the stdout of the command and its stderr
+ * together, and the launcher writes its own banners on the stderr of every
+ * run. A scenario that compares the whole answer with a path compares it
+ * with the banners of the launcher too, and fails for the wrong reason.
+ */
+function stdoutOf(output: string): string {
+  const lines = output.split('\n');
+  const first = lines.findIndex((line) => line.startsWith('[stderr] '));
+  return (first === -1 ? lines : lines.slice(0, first)).join('\n').trim();
+}
+
+/**
  * The manifest of the project of the suite.
  *
  * The policy of a project needs a manifest: a project without one has no
@@ -287,7 +301,7 @@ describe.skipIf(process.platform !== 'linux' || sandbox.sandbox === undefined)(
       expect(answer?.exitCode).toBe(0);
       // The CANONICAL path of the project — not its name: a directory of
       // the same name somewhere else is not the project of the run.
-      expect((answer?.output ?? '').trim()).toBe(await realpath(project));
+      expect(stdoutOf(answer?.output ?? '')).toBe(await realpath(project));
     });
 
     it('runs the command behind the policy of a project', async () => {
@@ -296,7 +310,7 @@ describe.skipIf(process.platform !== 'linux' || sandbox.sandbox === undefined)(
       // check of its own.
       const answer = await sandbox.sandbox?.execute('/usr/bin/id -u');
       expect(answer?.exitCode).toBe(0);
-      expect((answer?.output ?? '').trim()).not.toBe(String(process.getuid?.() ?? ''));
+      expect(stdoutOf(answer?.output ?? '')).not.toBe(String(process.getuid?.() ?? ''));
     });
 
     it('reads a file of the project', async () => {
@@ -306,7 +320,7 @@ describe.skipIf(process.platform !== 'linux' || sandbox.sandbox === undefined)(
       // pass every one of them.
       const answer = await sandbox.sandbox?.execute(`/bin/cat ${shellQuote(visible)}`);
       expect(answer?.exitCode).toBe(0);
-      expect(answer?.output).toContain('the file of the project');
+      expect(stdoutOf(answer?.output ?? '')).toContain('the file of the project');
     });
 
     it('cannot read a host file outside the project', async () => {

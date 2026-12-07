@@ -3099,6 +3099,13 @@ the commands of the transfers, in the fake and in the doctor:
   under it between the check and the read. The checkout of the developer is
   never written to: the scenarios work on the fixture project, and the names
   of the links are unique, so no test removes a file of somebody else.
+  The launcher binds ONE project at a time, so the policy of the project of
+  the scenarios is applied right before they run — the scenarios of the
+  account of the agent, which run against the checkout, are already done.
+  The answer of a command holds its stdout and its stderr together, and the
+  launcher writes its own banners on the stderr of every run: the scenarios
+  read the stdout of the answer, so a banner cannot fail a scenario for the
+  wrong reason.
 - **The upload creates its parents.** `mkdir -p` runs under the account of the
   agent, and the directory is checked before anything is written in it — a
   directory that is not there or that may not be written in is a refusal, not
