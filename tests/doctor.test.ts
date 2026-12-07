@@ -4,7 +4,14 @@ import path from 'node:path';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { AGENT_ACCOUNT_BIN_ENV } from '../src/backend/launcher-client.js';
 import type { ProcessRunner } from '../src/backend/process-runner.js';
-import { type DoctorCheck, isVersionSupported, runDoctor } from '../src/core/doctor.js';
+import {
+  CODING_AGENT_CHECK_ID,
+  codingAgentRuntimeCheckOf,
+  type DoctorCheck,
+  doctorReportOk,
+  isVersionSupported,
+  runDoctor,
+} from '../src/core/doctor.js';
 
 /**
  * The uid and the gid the fake account of the agent answers with.
@@ -319,6 +326,63 @@ afterAll(async () => {
   await rm(plainDir, { recursive: true, force: true });
 });
 
+describe('the runtime of the coding agent', () => {
+  it('is configured when the version that was tested is installed', async () => {
+    const check = codingAgentRuntimeCheckOf({ state: 'installed', version: '1.17.1' });
+
+    expect(check.id).toBe(CODING_AGENT_CHECK_ID);
+    expect(check.status).toBe('ok');
+    expect(check.version).toBe('1.17.1');
+    // The check names the boundary that is verified elsewhere: the account
+    // of the agent is what confines the sandbox.
+    expect(check.detail).toContain('agent-account');
+  });
+
+  it('is missing when the runtime is not installed, and the doctor is not broken', async () => {
+    const check = codingAgentRuntimeCheckOf({ state: 'missing' });
+
+    expect(check.status).toBe('missing');
+    expect(check.hint).toContain('deepagents@1.17.1');
+    // The runtime is optional: the chat and the review do not need it, so
+    // the report of the doctor stays healthy.
+    expect(
+      doctorReportOk([
+        { id: 'chatgpt-use:toolchain', title: 'x', status: 'ok', detail: 'y' },
+        check,
+      ]),
+    ).toBe(true);
+  });
+
+  it('refuses a version outside the tested line', async () => {
+    const check = codingAgentRuntimeCheckOf({ state: 'installed', version: '1.16.0' });
+
+    expect(check.status).toBe('unsupported');
+    expect(check.detail).toContain('1.17.1');
+  });
+
+  it('tells a broken installation apart from a missing one', async () => {
+    // The package is installed and its manifest cannot be read: the answer
+    // is not "install it", and the doctor says so.
+    const unreachable = codingAgentRuntimeCheckOf({ state: 'unreachable' });
+    expect(unreachable.status).toBe('unreachable');
+    expect(unreachable.hint).toContain('Reinstall');
+    const malformed = codingAgentRuntimeCheckOf({ state: 'malformed' });
+    expect(malformed.status).toBe('malformed');
+    expect(malformed.detail).toContain('broken');
+  });
+
+  it('fails the doctor when a check that is not optional fails', () => {
+    const failed = {
+      id: 'chatgpt-use:toolchain',
+      title: 'x',
+      status: 'missing' as const,
+      detail: 'y',
+    };
+
+    expect(doctorReportOk([failed])).toBe(false);
+  });
+});
+
 describe('the doctor of 10x-chat', () => {
   it('passes on a healthy machine', async () => {
     const { runner } = fakeRunner();
@@ -327,7 +391,13 @@ describe('the doctor of 10x-chat', () => {
 
     expect(report.ok).toBe(true);
     expect(report.checks.length).toBeGreaterThan(0);
-    expect(report.checks.every((check) => check.status === 'ok')).toBe(true);
+    // Every check counts, except the runtime of the coding agent: it is
+    // optional, and a machine without it is not a broken machine.
+    expect(
+      report.checks
+        .filter((check) => check.id !== CODING_AGENT_CHECK_ID)
+        .every((check) => check.status === 'ok'),
+    ).toBe(true);
   });
 
   it('names the CLI of the backend that nobody may replace', async () => {

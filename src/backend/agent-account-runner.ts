@@ -172,6 +172,26 @@ export interface AgentAccountRunnerOptions {
 }
 
 /**
+ * The runner of the agent-controlled programs, with the boundary it declares.
+ *
+ * The declaration is what a caller of the runner can check before it
+ * trusts a run: an ordinary `ProcessRunner` says nothing about the boundary
+ * it runs behind, and a caller that needs a certain boundary (the sandbox
+ * of a coding agent needs the policy of a project) has to be able to say so.
+ *
+ * The declaration is not the proof of the boundary: the proof is the run
+ * itself — the result of a run carries the level of the isolation it really
+ * had (`isolationLevel`) and the level of the lifecycle it really had
+ * (`lifecycleLevel`), and both are measured, never promised.
+ */
+export interface AgentAccountRunner extends ProcessRunner {
+  /** The isolation every run of this runner has. */
+  readonly isolation: AgentAccountIsolation;
+  /** The lifecycle every run of this runner has. */
+  readonly lifecycle: AgentAccountLifecycle;
+}
+
+/**
  * The runner of the agent-controlled processes.
  *
  * Every program runs under the account of the agent:
@@ -195,7 +215,9 @@ export interface AgentAccountRunnerOptions {
  * answers is the one of the shared toolchain, and the caller checks the
  * contents of the file around the run.
  */
-export function createAgentAccountRunner(options: AgentAccountRunnerOptions = {}): ProcessRunner {
+export function createAgentAccountRunner(
+  options: AgentAccountRunnerOptions = {},
+): AgentAccountRunner {
   const host = options.hostRunner ?? nodeProcessRunner;
   /** The launcher that was resolved and checked — the program that opens the account. */
   let launcher: string | undefined;
@@ -318,6 +340,13 @@ export function createAgentAccountRunner(options: AgentAccountRunnerOptions = {}
     // The descriptor of the program does not survive the handover: the
     // program is started by its path under the account.
     descriptorExecution: false,
+    // The boundary this runner declares: a caller that needs a run behind
+    // a certain boundary (the sandbox of a coding agent needs the policy
+    // of a project) can ask before it trusts a run. The DECLARATION is
+    // not the proof — the run itself carries the level it really had
+    // (`isolationLevel` of the result).
+    isolation,
+    lifecycle,
     run(command, args, runOptions = {}) {
       return (async () => {
         const program = await resolveLauncherPath();

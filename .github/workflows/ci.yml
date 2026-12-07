@@ -188,6 +188,36 @@ jobs:
         # provisions the worktree of the checkout it runs in.
         run: sudo agent-account apply /workspace/10x-chat
 
+      - name: Provision the project of the sandbox
+        # The scenarios of the sandbox need a project of their own: the
+        # checkout of the developer is never written to, and the fixtures of
+        # the scenarios live OUTSIDE the temporary directory of the host.
+        # The namespace of the launcher has a PRIVATE /tmp, and a fixture
+        # that lived there would be invisible for the wrong reason — the
+        # private /tmp would hide it, not the boundary of the project.
+        #
+        # Three trees are provisioned next to each other:
+        #
+        # - the project of the run — the only one the launcher is told
+        #   about, and the only one the agent may write in (the policy of it
+        #   is applied BELOW, right before the scenarios of the sandbox: the
+        #   launcher binds ONE project, so applying it here would take the
+        #   policy of the checkout away);
+        # - another project, a worktree with a manifest of its own, which is
+        #   NEVER applied: the tree of another project is not bound into the
+        #   namespace of the run;
+        # - a file of the host, outside every project.
+        run: |
+          set -euo pipefail
+          sudo install -d -m 0755 -o "$(id -un)" -g "$(id -gn)" /workspace/fixtures
+          git init -q /workspace/fixtures/project
+          printf 'version: 1\ncapabilities: []\n' > /workspace/fixtures/project/.agent-isolation.yaml
+          printf 'the file of the project\n' > /workspace/fixtures/project/visible.txt
+          git init -q /workspace/fixtures/other-project
+          printf 'version: 1\ncapabilities: []\n' > /workspace/fixtures/other-project/.agent-isolation.yaml
+          printf 'the secret of the other project\n' > /workspace/fixtures/other-project/secret.txt
+          printf 'the secret of the developer\n' > /workspace/fixtures/host-secret.txt
+
       - name: The heavy of the shared pool is installed
         # The launcher refuses a host that counts every heavy BUILD the agent
         # runs and has no `heavy` the agent can run: the budget would count
@@ -335,3 +365,41 @@ jobs:
               HOME="$HOME" \
               PATH="$(dirname "$bun_bin"):$(dirname "$node_bin"):/usr/local/bin:/usr/local/sbin:/usr/bin:/usr/sbin:/bin:/sbin" \
               "$bun_bin" run test:e2e tests/e2e/agent-account.e2e.ts
+
+      - name: End-to-end (the sandbox of the coding agent)
+        # The sandbox of the coding agent is the boundary of a run of a model:
+        # the project isolation and the lifecycle of a session are what keep
+        # a command of the model inside its worktree and bring its tree down
+        # when the run ends. The unit tests prove that the adapter REFUSES a
+        # runner without those guarantees — they cannot prove that the
+        # launcher keeps them.
+        #
+        # The step is therefore MANDATORY and it FAILS when the machine
+        # cannot provide the isolation: the flag of the suite turns the
+        # missing launcher, the missing policy and the missing lifecycle
+        # into a failure of the job instead of a skipped test. A security
+        # job that goes green because it skipped what it had to check is not
+        # a security job.
+        #
+        # The scenarios of the sandbox need the same fresh session as the
+        # ones above: the group of the agent is read when the session starts.
+        #
+        # The policy of the PROJECT of the scenarios is applied HERE, right
+        # before they run: the launcher binds ONE project at a time, so
+        # applying the project of the scenarios takes the policy of the
+        # checkout away — and the scenarios of the account of the agent,
+        # which run against the checkout, are already done.
+        run: |
+          set -euo pipefail
+          sudo agent-account apply /workspace/fixtures/project
+          sudo agent-account check /workspace/fixtures/project
+          bun_bin="$(mise which bun)"
+          node_bin="$(mise which node)"
+          cd /workspace/10x-chat
+          exec /usr/bin/sudo --non-interactive --user="$(id -un)" -- \
+            /usr/bin/env TEN_X_CHAT_AGENT_ACCOUNT_SANDBOX_E2E=1 \
+              TEN_X_CHAT_SANDBOX_E2E_PROJECT=/workspace/fixtures/project \
+              HOME="$HOME" \
+              PATH="$(dirname "$bun_bin"):$(dirname "$node_bin"):/usr/local/bin:/usr/local/sbin:/usr/bin:/usr/sbin:/bin:/sbin" \
+              "$bun_bin" run test:e2e tests/e2e/coding-agent-sandbox.e2e.ts
+

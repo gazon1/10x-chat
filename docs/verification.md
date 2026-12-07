@@ -2869,3 +2869,293 @@ degraded mode named for the group), and every row names a test that exists.
 description of a contract that the code of round 17 already holds.
 
 
+## 51. The port of a coding agent and its sandbox
+
+Two changes landed together: the **port** that the workflow speaks to a coding
+agent ([#87](https://github.com/gazon1/10x-chat/issues/87)) and the **sandbox**
+that gives the agent a tree to work in
+([#161](https://github.com/gazon1/10x-chat/issues/161)). The documentation of both is
+[docs/coding-agent.md](coding-agent.md).
+
+- The port (`src/coding-agent/contract.ts`) imports no DeepAgents, no
+  LangGraph, no Orca and no ACP — the runtime stays behind the seam. The
+  identities (a durable thread, one invocation, the immutable bindings of a
+  run), the outcomes (`completed`/`failed`/`cancelled`/`interrupted`/`unknown`)
+  and the states of a stop (`requested`/`stopped`/`unknown`) are named, and the
+  deterministic fake (`src/coding-agent/fake.ts`) answers the tests of the
+  workflow without a clock and without a model.
+- The sandbox (`src/coding-agent/sandbox.ts`) is the **official `BaseSandbox` of
+  DeepAgents** over the account of the agent: exactly three primitives are
+  implemented (`execute`, `uploadFiles`, `downloadFiles`), no filesystem helper
+  of the package is reimplemented and `LocalShellBackend`/`FilesystemBackend`
+  are never instantiated. The paths of the model are resolved against the root
+  of the worktree (an absolute escape, a traversal and a symlink out of the
+  tree are refused), the root is fixed for the life of the adapter, and
+  everything fails closed — a missing launcher, a policy that is not in force
+  and an unconfirmed cleanup have no fallback to the host.
+- The runtime (`deepagents@1.17.1`) is a **devDependency** and is loaded on
+  demand: the CLI of a chat must not carry the langchain stack, and the chat
+  and the review do not need the runtime of a coding agent. The doctor reads
+  the manifest of the package (never the package) and the check is optional:
+  it does not fail the doctor, it says what is **configured**, while the
+  boundary is **verified** by the check of the account of the agent.
+
+**The check run** (2026-12-07, Fedora 44, Node v22):
+
+| # | Command | Result | Notes |
+|---|---------|--------|-------|
+| 1 | `npm run typecheck` | **PASS** | `tsc --noEmit` |
+| 2 | `npm run lint` | **PASS** | `biome check .` — the 49 warnings of the repository are the ones of the earlier rounds |
+| 3 | `npm test` | **PASS** | 74 files, **1675 tests** (33 of them new: the port, the fake, the sandbox and the optional check of the doctor) |
+| 4 | `npm run test:e2e` (the sandbox) | **PASS** | 5 scenarios: the identity of the account, the worktree of the run, the boundary of the paths and the cleanup of the tree of a command |
+| 5 | `npm run knip` | **PASS** | no unused dependency |
+| 6 | `npm run build` | **PASS** | `tsc -p tsconfig.build.json` |
+
+**Not covered:** the **network visibility** of a sandbox and the reads outside
+the tree are the launcher, not the adapter — the launcher that is installed on
+this machine runs in the mode `uid-only` (it has no `session` verb and no
+`--project`), so the isolation of the tree of the project is **unverified**
+here and the e2e measures it in the degraded mode it says out loud. The
+symlink check and the use of the path are not one atomic act, and a download
+that does not fit the bound of the capture (8 MiB) is refused rather than
+handed over half. The wiring of the runtime into the commands is the work of
+[#89](https://github.com/gazon1/10x-chat/issues/89).
+## 52. The review of pull request #165 — the sandbox runs behind the policy of a project
+
+The review of [#165](https://github.com/gazon1/10x-chat/pull/165) found two major
+and three medium gaps between the guarantees of the documentation and what the
+adapter enforced. The architecture was kept; the boundary was corrected:
+
+- **The isolation of a project is mandatory now.** The sandbox refuses a
+  runner that does not declare it (before anything runs) and refuses every
+  answer of a run whose level really was not `project` — the declaration of
+  the runner is the intent, the `isolationLevel` of the result is the proof.
+  There is no downgrade to `uid-only`, and the lifecycle of a session is
+  required as well, because the cleanup of a run cannot be confirmed without
+  the scope of the launcher.
+- **The transfers are honest now.** The base64 of a file is read without a
+  pipeline (a pipeline answers with the exit code of its last command, and a
+  file that is not there looked like an empty file); the kind of the path is
+  asked first (`file_not_found`, `is_directory`); a write goes to a file of
+  the same directory that is **moved** onto the path, so a link is replaced and
+  never written through; and a transfer that did not really finish — a
+  timeout, a cancellation, a cut output, an unconfirmed cleanup, a process
+  that outlived the run — is a failure and never a success.
+- **The scenarios of the sandbox need the policy of a project.** A machine
+  that cannot provide it **skips** them and says why; the scenarios of the
+  account (the identity of the account and the cleanup of a run) stay, and
+  they say what they prove. The cleanup scenario looks for the **descendant**
+  of the command — the marker is in the arguments of the descendant — so a
+  descendant that outlives its parent is found.
+- The fake refuses an invocation id that is already known: the identity of an
+  invocation is unique, and a reused id overwrote the outcome of the first
+  turn.
+
+**The check run** (2026-12-07, Fedora 44, Node v22):
+
+| # | Command | Result | Notes |
+|---|---------|--------|-------|
+| 1 | `npm run typecheck` | **PASS** | `tsc --noEmit` |
+| 2 | `npm run lint` | **PASS** | `biome check .` — the 49 warnings of the repository are the ones of the earlier rounds |
+| 3 | `npm test` | **PASS** | 74 files, **1687 tests** |
+| 4 | `npm run test:e2e` | **PASS** | 52 passed, 27 skipped — the 5 scenarios of the sandbox among the skipped ones: the launcher of this machine has neither the session API nor `--project`, so the policy of a project cannot be applied here |
+| 5 | `npm run knip` | **PASS** | no unused dependency |
+| 6 | `npm run build` | **PASS** | `tsc -p tsconfig.build.json` |
+
+**Not covered:** the sandbox itself is **unverified on this machine** — the
+launcher that is installed has no session API and no `--project`, so the
+scenarios of the isolation of a project are skipped with their reason. The
+unit tests prove the refusals (a runner without the policy of a project, an
+answer of a run that did not have it) and the semantics of the transfers with
+a real shell; the isolation itself is proved on a machine whose launcher can
+apply the policy of a project.
+
+## 53. The second review of pull request #165 — the transfers are bounded, the answers are honest
+
+The second review of [#165](https://github.com/gazon1/10x-chat/pull/165) found
+three medium gaps in the adapter of the sandbox. The architecture was kept
+again — the changes are in `src/coding-agent/sandbox.ts` and its tests:
+
+- **A transfer is bounded in time and in size.** Only a **regular file** is
+  read: a FIFO without a writer held the read until it came, and a socket or
+  a device is not a file at all. The content is copied into a file of its own
+  and the copy stops one byte after the bound of a transfer (four mebibytes
+  by default) — the size is measured by the copy and not by a `stat`, because
+  a stat is a moment of the past and a file that grows while it is read would
+  slip through it. A file that does not fit the bound is refused and is not
+  read to its end. Every transfer has its **own** bound in time (a minute by
+  default, never longer than the bound of a command), and every command has a
+  bound too: a sandbox without a bound of a command would let a download wait
+  forever.
+- **A cut stderr is a cut answer.** The flag `truncated` of the answer of a
+  command said only that the **stdout** was cut, while the diagnostics of the
+  command are part of the answer the model reads. Both streams now mark the
+  answer as cut, and the answer says which one it was. The tests of it run a
+  **real** runner: the capture of the runner is what cuts the output.
+- **The name of a path is the name as it is.** A space at the beginning or at
+  the end of a name is a part of the name in POSIX, and trimming the path
+  read one file and wrote another. A path that cannot be resolved — a
+  component that is not a directory, a link that loops, a null byte — is the
+  error of **that** path, and the other paths of the batch are not lost by it.
+
+**The check run** (2026-12-07, Fedora 44, Node v22):
+
+| # | Command | Result | Notes |
+|---|---------|--------|-------|
+| 1 | `npm run typecheck` | **PASS** | `tsc --noEmit` |
+| 2 | `npm run lint` | **PASS** | `biome check .` — the 49 warnings of the repository are the ones of the earlier rounds |
+| 3 | `npm test` | **PASS** | 74 files, **1695 tests** (8 new) |
+| 4 | `npm run test:e2e` | **PASS** | 52 passed, 27 skipped — the 5 scenarios of the sandbox among the skipped ones: the launcher of this machine has neither the session API nor `--project`, so the policy of a project cannot be applied here |
+| 5 | `npm run knip` | **PASS** | no unused dependency |
+| 6 | `npm run build` | **PASS** | `tsc -p tsconfig.build.json` |
+
+**Not covered:** the isolation of a project is still **unverified on this
+machine** — the launcher that is installed has no session API and no
+`--project`. The bounds of the transfers and the honesty of the answers are
+proved with a **real** shell and a **real** runner, because the semantics of
+the shell are the thing under test. The bound of a file is the bound of the
+transfer (four mebibytes) and the bound of the capture (eight mebibytes): a
+file between them is refused as a cut file rather than handed over half.
+
+## 54. The third review of pull request #165 — the proof of the boundary is a job
+
+The third review of [#165](https://github.com/gazon1/10x-chat/pull/165) found one
+major gap and a set of medium ones. The architecture was kept again; the
+changes are in the sandbox, in the fake and in the contract:
+
+- **The boundary of the sandbox is proved by a real run, in the CI.** The
+  unit tests prove that the adapter *refuses* a runner without the policy of a
+  project; they cannot prove that the launcher *keeps* it. The scenarios of
+  the sandbox now check what the boundary really does — a command of the
+  model cannot read a host file outside the project, cannot read the files of
+  another project and cannot follow a symlink out of the tree — and they run
+  in the job that installs the launcher, with the flag of the requirement:
+  `TEN_X_CHAT_AGENT_ACCOUNT_SANDBOX_E2E=1`. The flag turns a machine that
+  cannot provide the policy of a project into a **failure of the job**
+  instead of a skipped test. A security job that goes green because it
+  skipped what it had to check is not a security job.
+- **The cleanup is checked on both ways out of a run:** the bound of the
+  command and the cancellation of the run. The marker of the scenario is in
+  the arguments of the descendant, and the worktree is compared by its
+  canonical path — not by the name of its directory.
+- **The status of the encoding is the status of a transfer.** The shell of the
+  download ends with the status of its `base64`, and the removal of the
+  temporary file cannot hide a failed encoding behind its own zero. A file
+  that cannot be read is a read that failed, not a file that is missing, and
+  the temporary file of a transfer is the one of the shell (`mktemp`, a trap
+  on every way out). The bounds of the sandbox are refused at the
+  construction when they are not positive whole numbers.
+- **The fake confirms a stop.** The invocation carries a completion promise:
+  `stopped` is returned only when the turn really ended — the outcome was
+  recorded and the invocation left the running map. `close()` stops the turns
+  that run, drives them to their end and waits for them, and a close that
+  comes twice is safe.
+- **The bindings are a snapshot.** The runtime copies and freezes them at its
+  boundary, so a caller that mutates its own object cannot change the
+  bindings of a thread that exists. The commit the work *ended* at left the
+  bindings: an immutable object cannot hold the end of a work it does not
+  know yet, and it is the `headCommit` of the outcome of the turn.
+- **The doctor says `configured`.** The check of the runtime says that the
+  runtime is installed and its version is the tested one — it is not a proof
+  of the OS isolation, and it points at the checks that measure it.
+
+**The check run** (2026-12-07, Fedora 44, Node v22):
+
+| # | Command | Result | Notes |
+|---|---------|--------|-------|
+| 1 | `npm run typecheck` | **PASS** | `tsc --noEmit` |
+| 2 | `npm run lint` | **PASS** | `biome check .` — the 49 warnings of the repository are the ones of the earlier rounds |
+| 3 | `npm test` | **PASS** | 74 files, **1706 tests** (11 new) |
+| 4 | `npm run test:e2e` | **PASS** | 52 passed, 32 skipped — the 10 scenarios of the sandbox among the skipped ones: the launcher of this machine has neither the session API nor `--project`, so the policy of a project cannot be applied here. The proof of the isolation is the job `agent-account` of the CI, and it FAILS when the machine cannot provide it |
+| 5 | `npm run knip` | **PASS** | no unused dependency |
+| 6 | `npm run build` | **PASS** | `tsc -p tsconfig.build.json` |
+
+**Not covered:** the isolation of a project is still **unverified on this
+machine** — the launcher that is installed here has no session API and no
+`--project`, so the scenarios of the sandbox are skipped with their reason.
+The scenarios that prove the boundary run in the CI job that installs the
+pinned launcher, and that job fails when the machine cannot provide the
+policy of a project.
++
+## 55. The fourth review of pull request #165 — the fixture is the proof, not the private /tmp
+
+The fourth review of [#165](https://github.com/gazon1/10x-chat/pull/165) did not
+ask for a new architecture. It asked that the PROOF of the boundary be real
+and that the remaining gaps of the file operations and of the fake be closed.
+The architecture was kept again; the changes are in the fixtures of the CI, in
+the commands of the transfers, in the fake and in the doctor:
+
+- **The proof of the isolation lives outside the private /tmp.** The namespace
+  of the launcher has its own /tmp, so a fixture that lived there would be
+  invisible for the wrong reason — the private /tmp would hide it, not the
+  boundary of the project. The CI now provisions THREE trees next to each
+  other (`/workspace/fixtures/project`, `/workspace/fixtures/other-project`
+  and the file `host-secret.txt` of the host), tells the launcher about ONE of
+  them, and the scenarios of the sandbox check the real thing: a command of
+  the model READS a file of the project (the positive control — a boundary
+  that hides everything would pass the other checks), cannot read the file of
+  the host, cannot read the files of the neighbouring project and cannot
+  follow a symlink out of the tree — not even when the symlink is swapped
+  under it between the check and the read. The checkout of the developer is
+  never written to: the scenarios work on the fixture project, and the names
+  of the links are unique, so no test removes a file of somebody else.
+  The launcher binds ONE project at a time, so the policy of the project of
+  the scenarios is applied right before they run — the scenarios of the
+  account of the agent, which run against the checkout, are already done.
+  The answer of a command holds its stdout and its stderr together, and the
+  launcher writes its own banners on the stderr of every run: the scenarios
+  read the stdout of the answer, so a banner cannot fail a scenario for the
+  wrong reason.
+  MEASURED in the CI (the job `agent-account`, the run 47823702287 of the
+  7th of December of 2026): the 12 scenarios of the project pass behind the
+  policy of the fixture project — the positive control of the file of the
+  project included.
+- **The upload creates its parents.** `mkdir -p` runs under the account of the
+  agent, and the directory is checked before anything is written in it — a
+  directory that is not there or that may not be written in is a refusal, not
+  a half written file. One file of a batch that cannot be written does not
+  cancel the others.
+- **The upload keeps its temporary file in the directory of the file.** The
+  fallback to /tmp is gone: the move onto the path has to be a rename on one
+  filesystem, and a move across a filesystem is a COPY — a copy is not atomic.
+  A directory that cannot hold the temporary file is a refusal, never a
+  fallback. The download keeps its fallback: it replaces nothing.
+- **The runtime is an optional peer.** `deepagents` is declared as an optional
+  peer dependency, so a production installation does NOT pull the LangChain
+  runtime of the agent into the CLI of the chat. MEASURED: `bun install
+  --production` in a clean copy installs no `deepagents` and no `langchain`,
+  the CLI starts and the doctor says that the runtime is missing. The coding
+  agent is NOT production ready until #89 delivers the runtime.
+- **A consumer that stops reading stops the turn.** The contract says what
+  the early end of a stream means, and the fake does it: a `break` or a
+  `return()` leaves no invocation in the running map — the turn is stopped,
+  driven to its end and waited for, and the outcome of a turn that may have
+  reached the model stays `unknown`. A consumer that SIMPLY STOPS ASKING is
+  a case the runtime cannot see — the generator is suspended at the event it
+  yielded — so such a consumer owes the runtime one of the ways out that
+  can be confirmed: a `return()`, a `cancel()` or a `close()`. There is no
+  timer of inactivity: a turn that is quiet is a turn that works.
+- **The doctor tells the states of a runtime apart.** A package that is not
+  there (`missing`), a manifest that cannot be read (`unreachable`) and a
+  manifest without a version (`malformed`) are three different answers, and
+  only the first one is answered with an installation. The check still says
+  `configured` — the version of the runtime is not a proof of the isolation.
+
+**The check run** (2026-12-07, Fedora 44, Node v22):
+
+| # | Command | Result | Notes |
+|---|---------|--------|-------|
+| 1 | `npm run typecheck` | **PASS** | `tsc --noEmit` |
+| 2 | `npm run lint` | **PASS** | `biome check .` — the 49 warnings of the repository are the ones of the earlier rounds |
+| 3 | `npm test` | **PASS** | 74 files, **1715 tests** (9 new) |
+| 4 | `npm run test:e2e` | **PASS** | 52 passed, 34 skipped — the 12 scenarios of the sandbox among the skipped ones: the launcher of this machine has neither the session API nor `--project`, so the policy of a project cannot be applied here. The proof of the isolation is the job `agent-account` of the CI, and it FAILS when the machine cannot provide the policy |
+| 5 | `npm run knip` | **PASS** | no unused dependency |
+| 6 | `npm run build` | **PASS** | `tsc -p tsconfig.build.json` |
+| 7 | `bun install --production` (a clean copy) | **PASS** | no `deepagents`, no `langchain`; the CLI starts; the doctor says that the runtime is missing |
+
+**Not covered:** the isolation of a project is still **unverified on this
+machine** — the launcher that is installed here has no session API and no
+`--project`, so the 12 scenarios of the sandbox are skipped with their reason.
+The scenarios that prove the boundary run in the CI job that installs the
+pinned launcher, on the fixture project that the job itself provisions, and
+that job fails when the machine cannot provide the policy of a project.
