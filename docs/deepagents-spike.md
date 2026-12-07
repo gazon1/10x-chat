@@ -252,6 +252,9 @@ measurement are listed [below](#limits-of-this-spike).
   small: the official `BaseSandbox` over three primitives. It must also carry the abort wiring of
   the `ProcessRunner` and the operation id of
   [#157](https://github.com/gazon1/10x-chat/issues/157).
+  The adapter is now implemented (`src/coding-agent/sandbox.ts`) over the account of the agent, and
+  the operator documentation of it is [docs/coding-agent.md](coding-agent.md) — the spike is not the
+  production shape, and the helpers of the spike were not copied.
 - **[#157](https://github.com/gazon1/10x-chat/issues/157)** — now evidence-backed: the operation id
   must be derived by the application, not by the text of the command. The state of an operation
   (`started` / `completed` / `unknown`) and the reconciliation after a crash belong to it.

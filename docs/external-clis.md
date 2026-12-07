@@ -22,6 +22,14 @@ truth.
 The ranges live in `TESTED_VERSIONS` in `src/core/doctor.ts` — the doctor
 reads the same table, so the document and the code cannot drift apart.
 
+The **runtime of a coding agent** (`deepagents`) is a **package** and not a CLI:
+nothing of it is on a command line, and the doctor reads the version out of its
+manifest instead of running it — the runtime is heavy and a diagnostic must not
+load it. The version that was tested is `1.17.1` and the range is
+`>=1.17.0 <1.18.0` (`CODING_AGENT_RUNTIME` in `src/core/doctor.ts`). It is a
+devDependency and it is loaded on demand: the CLI of a chat must not carry the
+langchain stack. See [docs/coding-agent.md](coding-agent.md).
+
 The **toolchain of the repository** — node, bun and uv — is pinned in `.mise.toml`
 and installed with one command (`mise install`). The CI installs it from the same
 file, so the developer and the checks run the same versions.

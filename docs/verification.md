@@ -2869,3 +2869,54 @@ degraded mode named for the group), and every row names a test that exists.
 description of a contract that the code of round 17 already holds.
 
 
+## 51. The port of a coding agent and its sandbox
+
+Two changes landed together: the **port** that the workflow speaks to a coding
+agent ([#87](https://github.com/gazon1/10x-chat/issues/87)) and the **sandbox**
+that gives the agent a tree to work in
+([#161](https://github.com/gazon1/10x-chat/issues/161)). The documentation of both is
+[docs/coding-agent.md](coding-agent.md).
+
+- The port (`src/coding-agent/contract.ts`) imports no DeepAgents, no
+  LangGraph, no Orca and no ACP — the runtime stays behind the seam. The
+  identities (a durable thread, one invocation, the immutable bindings of a
+  run), the outcomes (`completed`/`failed`/`cancelled`/`interrupted`/`unknown`)
+  and the states of a stop (`requested`/`stopped`/`unknown`) are named, and the
+  deterministic fake (`src/coding-agent/fake.ts`) answers the tests of the
+  workflow without a clock and without a model.
+- The sandbox (`src/coding-agent/sandbox.ts`) is the **official `BaseSandbox` of
+  DeepAgents** over the account of the agent: exactly three primitives are
+  implemented (`execute`, `uploadFiles`, `downloadFiles`), no filesystem helper
+  of the package is reimplemented and `LocalShellBackend`/`FilesystemBackend`
+  are never instantiated. The paths of the model are resolved against the root
+  of the worktree (an absolute escape, a traversal and a symlink out of the
+  tree are refused), the root is fixed for the life of the adapter, and
+  everything fails closed — a missing launcher, a policy that is not in force
+  and an unconfirmed cleanup have no fallback to the host.
+- The runtime (`deepagents@1.17.1`) is a **devDependency** and is loaded on
+  demand: the CLI of a chat must not carry the langchain stack, and the chat
+  and the review do not need the runtime of a coding agent. The doctor reads
+  the manifest of the package (never the package) and the check is optional:
+  it does not fail the doctor, it says what is **configured**, while the
+  boundary is **verified** by the check of the account of the agent.
+
+**The check run** (2026-12-07, Fedora 44, Node v22):
+
+| # | Command | Result | Notes |
+|---|---------|--------|-------|
+| 1 | `npm run typecheck` | **PASS** | `tsc --noEmit` |
+| 2 | `npm run lint` | **PASS** | `biome check .` — the 49 warnings of the repository are the ones of the earlier rounds |
+| 3 | `npm test` | **PASS** | 74 files, **1675 tests** (33 of them new: the port, the fake, the sandbox and the optional check of the doctor) |
+| 4 | `npm run test:e2e` (the sandbox) | **PASS** | 5 scenarios: the identity of the account, the worktree of the run, the boundary of the paths and the cleanup of the tree of a command |
+| 5 | `npm run knip` | **PASS** | no unused dependency |
+| 6 | `npm run build` | **PASS** | `tsc -p tsconfig.build.json` |
+
+**Not covered:** the **network visibility** of a sandbox and the reads outside
+the tree are the launcher, not the adapter — the launcher that is installed on
+this machine runs in the mode `uid-only` (it has no `session` verb and no
+`--project`), so the isolation of the tree of the project is **unverified**
+here and the e2e measures it in the degraded mode it says out loud. The
+symlink check and the use of the path are not one atomic act, and a download
+that does not fit the bound of the capture (8 MiB) is refused rather than
+handed over half. The wiring of the runtime into the commands is the work of
+[#89](https://github.com/gazon1/10x-chat/issues/89).

@@ -1,3 +1,6 @@
+import { readFile } from 'node:fs/promises';
+import { createRequire } from 'node:module';
+
 import {
   AGENT_ACCOUNT_ENV,
   AGENT_ACCOUNT_ISOLATION_ENV,
@@ -144,6 +147,18 @@ export const TESTED_VERSIONS: Record<string, TestedVersion> = {
   'chatgpt-use': { tested: '0.1.0', range: '>=0.1.0 <0.2.0' },
   'chrome-use': { tested: '1.5.296', range: '>=1.5.0 <1.6.0' },
   notebooklm: { tested: '0.8.6', range: '>=0.8.0 <0.9.0' },
+};
+
+/**
+ * The runtime of the coding agent and the version of it that was tested.
+ *
+ * It is a package and not a CLI: nothing of it is on the command line, and
+ * the doctor reads the version out of its manifest instead of running it —
+ * the runtime of the agent is heavy, and the doctor does not load it.
+ */
+export const CODING_AGENT_RUNTIME: TestedVersion = {
+  tested: '1.17.1',
+  range: '>=1.17.0 <1.18.0',
 };
 
 /** The flags of `chatgpt-use` that 10x-chat uses. */
@@ -739,13 +754,115 @@ export async function runDoctor(options: DoctorOptions = {}): Promise<DoctorRepo
   // the project.
   checks.push(...(await agentAccountChecks(options, host)));
 
+  // The runtime of the coding agent: it is optional (the chat and the
+  // review do not need it), and the check says whether it is installed —
+  // configured — and points at the check that measures its boundary.
+  checks.push(await codingAgentRuntimeCheck());
+
   // The catalog of the review definitions and the skills of the repository:
   // the configuration a review of this machine runs on. Both are read, and
   // neither asks a model anything.
   checks.push(await reviewCatalogCheck(options));
   checks.push(projectSkillsCheck(options));
 
-  return { checks, ok: checks.every((check) => check.status === 'ok') };
+  return { checks, ok: doctorReportOk(checks) };
+}
+
+/**
+ * The id of the check of the runtime of the coding agent.
+ *
+ * The check is optional: the chat and the review do not need the runtime of
+ * a coding agent, so a machine without it is not a broken machine.
+ */
+export const CODING_AGENT_CHECK_ID = 'coding-agent';
+
+/**
+ * Whether the report of the doctor is a healthy one.
+ *
+ * Every check counts, except the runtime of the coding agent: it is
+ * optional, and a machine that does not have it can chat and can review.
+ * The check still says what is missing — it just does not fail the doctor.
+ */
+export function doctorReportOk(checks: DoctorCheck[]): boolean {
+  return checks
+    .filter((check) => check.id !== CODING_AGENT_CHECK_ID)
+    .every((check) => check.status === 'ok');
+}
+
+/**
+ * The version of an installed package — the file of its manifest.
+ *
+ * The manifest is read, not the package: the runtime of the coding agent
+ * is heavy, and a diagnostic must not load it.
+ */
+async function packageVersion(name: string): Promise<string | undefined> {
+  try {
+    const manifest = createRequire(import.meta.url).resolve(`${name}/package.json`);
+    const parsed = JSON.parse(await readFile(manifest, 'utf8')) as { version?: unknown };
+    return typeof parsed.version === 'string' ? parsed.version : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * The check of the runtime of the coding agent.
+ *
+ * The three states are told apart:
+ *
+ * - CONFIGURED — the runtime is installed and its version is the one that
+ *   was tested;
+ * - VERIFIED — the boundary of its sandbox holds on this machine, which
+ *   the check of the account of the agent measures;
+ * - UNVERIFIED — the runtime is not there, or its boundary could not be
+ *   measured.
+ *
+ * The check never says `ok` for a boundary it did not measure: it says
+ * what is configured and points at the check that verifies the rest.
+ */
+export async function codingAgentRuntimeCheck(): Promise<DoctorCheck> {
+  return codingAgentRuntimeCheckOf(await packageVersion('deepagents'));
+}
+
+/**
+ * The check of the runtime of the coding agent, for a known version.
+ *
+ * The version is a value and not a lookup, so the three states of the check
+ * can be told apart without a package on the disk.
+ */
+export function codingAgentRuntimeCheckOf(version: string | undefined): DoctorCheck {
+  if (version === undefined) {
+    return {
+      id: CODING_AGENT_CHECK_ID,
+      title: 'The runtime of the coding agent is installed',
+      status: 'missing',
+      detail:
+        'The runtime of the coding agent (the deepagents package) is not installed — ' +
+        'the workflow that uses it cannot run on this machine. The chat and the review do not need it.',
+      hint: `Install deepagents@${CODING_AGENT_RUNTIME.tested} — the version that was tested.`,
+    };
+  }
+  if (!isVersionSupported(version, CODING_AGENT_RUNTIME.range)) {
+    return {
+      id: CODING_AGENT_CHECK_ID,
+      title: 'The runtime of the coding agent is installed',
+      status: 'unsupported',
+      version,
+      detail:
+        `The runtime of the coding agent is version ${version}, and the version that was tested is ${CODING_AGENT_RUNTIME.tested}. ` +
+        'The class of the sandbox is a part of the contract of the runtime: a version outside the tested line is not used.',
+      hint: `Install deepagents@${CODING_AGENT_RUNTIME.tested}.`,
+    };
+  }
+  return {
+    id: CODING_AGENT_CHECK_ID,
+    title: 'The runtime of the coding agent is installed',
+    status: 'ok',
+    version,
+    detail:
+      `The runtime of the coding agent is installed (deepagents ${version}). ` +
+      'The boundary of its sandbox is the account of the agent — the check "agent-account" says whether that boundary holds on this machine.',
+  };
 }
 
 /**
