@@ -3106,6 +3106,10 @@ the commands of the transfers, in the fake and in the doctor:
   launcher writes its own banners on the stderr of every run: the scenarios
   read the stdout of the answer, so a banner cannot fail a scenario for the
   wrong reason.
+  MEASURED in the CI (the job `agent-account`, the run 47823702287 of the
+  7th of December of 2026): the 12 scenarios of the project pass behind the
+  policy of the fixture project — the positive control of the file of the
+  project included.
 - **The upload creates its parents.** `mkdir -p` runs under the account of the
   agent, and the directory is checked before anything is written in it — a
   directory that is not there or that may not be written in is a refusal, not
