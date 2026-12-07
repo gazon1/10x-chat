@@ -3710,7 +3710,7 @@ a second agent in a worktree that another agent may still work in.
 | 6 | `bun run build` | PASS |
 | 7 | `bun run test:e2e` | PASS locally, except `tests/e2e/agent-account.e2e.ts` — it fails **on this machine only**: the launcher installed here is an old one without the session API, and the same file fails on the commits before too (the launcher of the CI has the API) |
 | 8 | the scenario of the lifecycle, run locally against a **fake launcher** that emulates the session API (the launcher of the machine has none) | PASS — 6 tests, twice in a row: the crash-recovery, the scope that cannot be confirmed, the turn in the sandbox, the reopening of the checkpoint, the second agent and the stop |
-| 9 | the CI of the head | the run of the head is named in the description of the pull request |
+| 9 | the CI of the head `d400aaa` (run 47937282329) | **PASS** — the job `ci` (typecheck, lint, knip, test, test on node, end-to-end, build) and the job `agent-account` (the launcher, the sandbox, the lifecycle) are **green**. The joint scenario ran there against the **real** launcher: `tests/e2e/coding-agent-lifecycle.e2e.ts` — **6 tests passed**, and the crash-recovery of the production workflow is among them |
 
 **Not covered:** the scenario of the lifecycle is proven by the **job of the
 account of the agent** — the launcher of the machine has no `session`
