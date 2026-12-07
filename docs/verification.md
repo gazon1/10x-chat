@@ -2572,6 +2572,16 @@ only in the CI job, with the pinned launcher.
 6 infos — all of them pre-existing) · knip ✅ · unit ✅ **72 files / 1623
 tests** (the round added none) · e2e ✅ 50 passed / 21 skipped · build ✅.
 The log of the run is `build/diagnostics/round14-checks.log`.
+**The CI of the round is green on the head of the round** (`bf72d52`): the run
+[47756102471](https://github.com/gazon1/10x-chat/actions/runs/47756102471) — the job `ci`
+(72 files, 1623 unit tests, the CLI flows) and the job `agent-account` (the e2e
+under the account of the agent, with the launcher of the pin). The job installed
+the launcher of `be286f92` and the new step "The launcher offers the hard stop of
+the scope" **passed** — the launcher of the pin advertises `--kill` — and the
+**strong** scenario ran and passed: `the scope of the session ends the descendant
+that left the group` ✅ (4.5 s), 25 passed / 2 skipped. The strong e2e is not
+conditional any more: with the pin it is the scenario that runs, and a launcher
+without the verb would fail the job before it.
 
 **The docs follow the delivery**: `AGENTS.md` (the verb **is** upstream, the
 job pins it and fails without it), `docs/threat-model.md` (the criterion),
