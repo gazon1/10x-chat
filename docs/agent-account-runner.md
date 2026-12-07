@@ -153,6 +153,25 @@ check that passed — it is a check that could not be made, and the doctor says
   with `agent-account apply` — and 10x-chat never grants it and never
   enforces it. An unknown verdict is never `ok`.
 
+### The doctor reports the configuration of the runner
+
+The doctor answers one question: **can 10x-chat do its ordinary work on this
+machine?** The answer is the configuration of the runner, not a wish — a check
+that says `ok` for a machine whose runs are refused hides the refusal.
+
+| situation | the doctor says |
+|-----------|----------------|
+| the launcher has no session API, the lifecycle is `session` (the default) | `unsupported` — the runs of an agent-controlled program are **refused** |
+| the launcher has no session API, the lifecycle is `group` (the explicit opt-out) | `ok`, with the **degraded** mode named: the stop of a run reaches the group of the processes only |
+| the project has no manifest, the isolation is `project` (the default) | `unsupported` — the runs of that directory are **refused** |
+| the project has no manifest, the isolation is `uid-only` (the explicit opt-out) | `ok`, with the **UID-only** warning of the mode |
+| the manifest is in force and the worktree is approved | `ok` |
+| a check of the launcher did not end normally | `unreachable` — a check that did not end is not a check that passed |
+
+The two opt-outs are told apart: the isolation says what the agent may reach,
+the lifecycle says what the stop of a run reaches, and a machine that has
+neither says both out loud.
+
 ### The session of the launcher, and the lifecycle of a run
 
 The **session API** of the launcher is the handle of the lifecycle of a run:
@@ -198,6 +217,40 @@ agent-account session <id> --kill    → the state AFTER the hard stop (the laun
   `sessionApi`. Without it the group of the processes is the only handle
   there is — and it is **not** a substitute for the scope: the run of an
   agent-controlled program is **refused** (see the next section).
+
+### The launch and the scope: two units of the cleanup
+
+The **launch** is the launcher of the account — a host-side program of the
+developer — and the **scope** is the unit of the session that owns the tree of
+the run. They are two different things, and the id of the session is published
+**between** them: the launcher creates the scope and publishes its id before
+the program of the agent starts.
+
+So a run has two states of the launch (`LaunchState` in
+`src/backend/agent-account-runner.ts`):
+
+| state | what it is | how a stop reaches it |
+|-------|------------|---------------------|
+| `starting` | the launcher has not published the id of its scope yet — the launch has **not** reached a scope | the runner stops the **launcher** itself: it is a program of the developer, and the developer may signal it |
+| `running` | the scope exists — the id of the session is known | the stop goes through the **scope**, through the session API of the launcher |
+
+- The runner stops the launcher through `stopTheChild` of the lifecycle hook:
+  the lifecycle owns the **tree** of the run (the processes of the account),
+  the runner owns the **launch** (the program it started). A launch that is
+  not stopped never ends, and the timeout of a run has to end the run — a
+  launcher that hangs before it publishes the id of its session does not keep
+  the promise of the run pending for ever.
+- Only the **launcher** is signalled — never the group: the group of the
+  invocation may hold the processes of the account, and the developer may not
+  signal those.
+- The **cleanup of the scope is not confirmed** while the launch is still
+  `starting`: a scope that the launcher created and never named is a scope
+  nobody can stop. The run says so (`cleanupError` and `orphaned`) — it never
+  claims a cleanup it could not confirm.
+- The **graceful stop waits a bounded moment** for the id (a second): a launch
+  that hands over a moment after the stop was asked can still be stopped
+  through its scope, and a scope that can be named is a scope that can be
+  stopped. The hard stop does not wait at all.
 
 ### The lifecycle of a run: the scope or the group
 

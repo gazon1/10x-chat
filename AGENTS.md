@@ -178,10 +178,29 @@ A provider is a **name** and a **backend**:
   whole tree down. **Nothing of
   the stop is taken from the output of a program under the account** — a controlled program
   cannot forge the stop, and it does not depend on the directory of the invocation. The
+  **launch and the scope are two different units too**: the launcher of the account is a
+  **host-side program of the developer**, and it is the only handle of a launch that has
+  not handed its control over to a scope yet — the id of the session comes **before** the
+  program of the agent starts, so a stop in that window has no scope to name. The runner
+  stops the **launcher** itself in that case (`stopTheChild` of the lifecycle hook: the
+  launcher is ours, the tree of the run is not), so a timeout or a cancellation always
+  ends the run in the bound of the runner — a launcher that hangs before it publishes the
+  id of its session does not keep the promise of the run pending for ever. The cleanup of
+  the scope is **not** confirmed in that window (a scope that was created without an id is
+  a scope nobody can name): the run says so (`cleanupError` and `orphaned`), and the
+  graceful stop **waits a bounded moment** for the id, so a launcher that hands over a
+  moment after the stop was asked is still stopped through its scope. The
   capabilities of the launcher are **measured** (`probeAgentAccount()`), never declared: the
   doctor names the path, the trust verdict and the level of the isolation, and never reports
   `ok` for a guarantee it could not verify — a check that did not end normally (a timeout, a
-  cancellation, a cut answer) is **not** a check that passed. The **two levels** of the
+  cancellation, a cut answer) is **not** a check that passed. The doctor reports the
+  **configuration of the runner**, not a wish: a launcher without the session API under
+  the default lifecycle is `unsupported` (the runs of an agent-controlled program are
+  refused), the same launcher under the explicit `group` mode is a **degraded** mode that
+  says so out loud, a project without a manifest under the default isolation is
+  `unsupported` (the runs of it are refused), the same project under the explicit
+  `uid-only` mode is `ok` with the warning of the mode, and a project whose policy is in
+  force and whose worktree is approved is `ok`. The **two levels** of the
   isolation are told apart everywhere: the **account of the agent** (a separate uid) and the
   **policy of the project** (the manifest of the project, applied by the launcher). The
   capability of `--project` is confirmed by a **real run** of the launcher, never by its

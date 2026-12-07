@@ -129,6 +129,27 @@ export interface SessionCapability {
  */
 export type ScopeState = 'starting' | 'running' | 'stopping' | 'stopped' | 'unknown';
 
+/**
+ * The state of the launch of a run.
+ *
+ * The launch and the scope of a session are two different things, and the
+ * stop of a run depends on which one it is:
+ *
+ * - `starting` — the launcher has not published the id of its scope yet:
+ *   the launch has not reached a scope, and there is no scope to name.
+ *   The launcher itself is stopped — it is a host-side program of the
+ *   developer — and the scope, if there is one, is not confirmed.
+ * - `running` — the scope exists: the id of the session is known, and the
+ *   stop of the run goes through the scope of the session.
+ */
+export type LaunchState = { kind: 'starting' } | { kind: 'running'; sessionId: string };
+
+/** How long the id of the scope of a launch is waited for after a stop. */
+const LAUNCH_WAIT_MS = 1_000;
+
+/** How often the id of the scope of a launch is polled while it is waited for. */
+const LAUNCH_POLL_MS = 50;
+
 /** The options of the runner of the agent account. */
 export interface AgentAccountRunnerOptions {
   /**
@@ -459,6 +480,32 @@ export function createAgentAccountRunner(options: AgentAccountRunnerOptions = {}
          */
         const currentScope = (): ScopeState => scopeState;
         const sessionIdOf = (): string | undefined => sessionId;
+        /**
+         * The state of the launch, as it is NOW.
+         *
+         * The id of the session is published by the launcher while the run
+         * is alive, and the read goes through a function: a read that the
+         * compiler could narrow would believe a state that the run has
+         * already moved on from.
+         */
+        const launchState = (): LaunchState =>
+          sessionId === undefined ? { kind: 'starting' } : { kind: 'running', sessionId };
+        /**
+         * The state of the launch, waited for a moment.
+         *
+         * The launcher publishes the id of its scope before it starts the
+         * program of the agent, and a launch that is slow to publish it
+         * can still be stopped through its scope. The wait is bounded: a
+         * launcher that never publishes the id does not hold the stop of
+         * the run for ever.
+         */
+        const waitForLaunch = async (): Promise<LaunchState> => {
+          const deadline = Date.now() + LAUNCH_WAIT_MS;
+          while (sessionId === undefined && Date.now() < deadline) {
+            await new Promise((resolve) => setTimeout(resolve, LAUNCH_POLL_MS));
+          }
+          return launchState();
+        };
         // The lines of the stderr that are not a whole line yet: the id
         // of the session is published on a line of its own, and a chunk
         // of a stream may cut it in half.
@@ -536,6 +583,12 @@ export function createAgentAccountRunner(options: AgentAccountRunnerOptions = {}
         // own, not a repetition of the first one.
         const sent = new Set<string>();
         const lifecycleHook: ProcessLifecycle = {
+          // The child of the runner is the launcher of the account: a
+          // host-side program of the developer, and the only handle of a
+          // launch that is still going on. The runner may stop it — a
+          // launch that is not stopped never ends — while the tree of the
+          // run stays the business of the scope of the session.
+          stopTheChild: true,
           stop: async (invocation): Promise<void> => {
             const name = KILL_SIGNAL[invocation.signal];
             if (name === undefined) {
@@ -547,17 +600,32 @@ export function createAgentAccountRunner(options: AgentAccountRunnerOptions = {}
               // The scope of the session owns the whole tree of the
               // invocation: the stop goes through it, and the state AFTER
               // the stop is the evidence — `unknown` is never a cleanup.
-              const id = sessionIdOf();
-              if (id === undefined) {
-                // The protocol of the launcher is broken: it has the verb
-                // of the session, but it published no id. The lifecycle of
-                // the run cannot be bound to a scope, and the group of the
-                // processes is not a substitute for one — the stop of the
-                // group does not reach a descendant that left it.
+              let launch = launchState();
+              if (launch.kind === 'starting' && name === 'TERM') {
+                // The graceful stop gives the launcher a moment to publish
+                // the id of its scope: a launch that hands over a moment
+                // after the stop was asked can still be stopped through
+                // its scope, and a scope that can be named is a scope that
+                // can be stopped. The hard stop does not wait at all — the
+                // launcher is about to be killed, and nothing it publishes
+                // after that is worth waiting for.
+                launch = await waitForLaunch();
+              }
+              if (launch.kind === 'starting') {
+                // The launch has NOT reached a scope yet: the launcher
+                // publishes the id of the session before it starts the
+                // program of the agent, so there is no scope to name and
+                // nothing to stop through the session API. The launcher
+                // itself is stopped — it is a host-side program of the
+                // developer — and the scope, if the launcher created one
+                // before it hung, is NOT confirmed: nobody can name it.
+                // The run says so instead of pretending the cleanup
+                // happened.
                 throw new Error(
-                  'the launcher published no session id — the lifecycle of the run cannot be bound to a scope of the launcher, and the group of the processes is not a substitute for it',
+                  'the launch of the run has not reached a scope of the launcher yet — the launcher published no session id, so the scope of the session is not confirmed and the cleanup of the invocation is not confirmed',
                 );
               }
+              const id = launch.sessionId;
               if (name === 'TERM') {
                 // The SIGTERM is the graceful stop of the scope. The stop of
                 // a scope waits for the unit's own timeout before the

@@ -2611,4 +2611,72 @@ is closed, the two others stay open).
   grace of the runner with a launcher that has no verb: that launcher keeps
   the limit, and the run reports it honestly.
 
+## 47. Round 15 — the launch and the scope are two units of the cleanup
+
+**The two findings.** The P1 of the round: a timeout or a cancellation that
+came **before** the launcher published the id of its scope could not stop the
+launcher — the stop of the lifecycle found no id, the error was swallowed by
+the runner, and the launcher kept running (and could keep the promise of the
+run pending for ever). The P2: the doctor reported `ok` for a machine whose
+runs are **refused** (a launcher with no session API under the default
+lifecycle, a project with no manifest under the default isolation).
+
+**The fix of P1 is a state, not a flag.** `LaunchState` (`starting` /
+`running` with the id of the session) is now the state of the launch, and the
+two states have two different stops. A launch that is `running` is stopped
+through the scope of the session, as before. A launch that is `starting` is
+stopped by the runner itself: the launcher is a **host-side** program of the
+developer (`stopTheChild` of the lifecycle), and the developer may signal it.
+The graceful stop waits a **bounded** moment (1 s) for an id that may arrive
+late — a launch that hands over just after the stop was asked is still stopped
+through its scope — and the hard stop waits not at all. A launch that never
+reached a scope leaves a cleanup that is **not confirmed**, and the run says
+so (`cleanupError` and `orphaned`) instead of pretending.
+
+**The fix of P2 is that the doctor reports the configuration of the runner.**
+
+| Situation | Status of the doctor |
+| --- | --- |
+| No session API, lifecycle `session` (the default) | `unsupported` — the runs are refused |
+| No session API, lifecycle `group` (explicit) | `ok`, with the degraded lifecycle named in the detail and in a hint |
+| No manifest, isolation `project` (the default) | `unsupported` — the runs of the directory are refused |
+| No manifest, isolation `uid-only` (explicit) | `ok`, with the opt-out named out loud |
+| Manifest active, worktree approved | `ok` |
+| A check of the launcher that did not end normally | `unreachable` |
+
+The runner keeps its fail-closed behaviour: the doctor was changed to tell the
+truth about it, and not the other way round.
+
+**The check run** (2026-12-07, Fedora 44, Node v26, the launcher of the
+machine is the old one — no session API, no `--project` — so the e2e runs in
+the `group` lifecycle and the `uid-only` isolation):
+
+| # | Command | Result | Notes |
+|---|---------|--------|-------|
+| 1 | `npm run typecheck` | **PASS** | `tsc --noEmit` |
+| 2 | `npm run lint` | **PASS** | `biome check .` — the warnings of the repository are the ones of the other rounds |
+| 3 | `npm test` | **PASS** | 72 files, **1631 tests** |
+| 4 | `npm run test:e2e` (agent account) | **PASS** | 16 scenarios passed, 11 skipped (the scenarios that need the session API of the launcher) |
+| 5 | `npm run build` | **PASS** | `tsc -p tsconfig.build.json` |
+
+**The new scenarios of the round** (unit, with a real launcher script and a
+real process): the timeout that comes before the id of the scope ends the run
+and reports the cleanup as unconfirmed; the cancellation that comes before the
+id does the same; the id that arrives **while** the run is being stopped is
+used, and the scope ends `stopped` — a confirmed cleanup. The doctor gained a
+scenario per situation of the table above.
+
+**Not covered:**
+
+- A scope that the launcher created and **never named** cannot be confirmed
+  and cannot be stopped by name — nobody outside the launcher knows its id.
+  The run reports it (`cleanupError`, `orphaned`); the fix of this limit is
+  upstream: the launcher should be able to **cancel a launch that has not
+  reached a scope** and to say what it left behind (the request is in
+  `docs/external-clis.md`, "The cancel of a launch that has not reached a
+  scope").
+- The **machine protocol** of the launcher is still human-readable, and the
+  fix of P1 works with the contract of today: the id of the session is still
+  read from the stderr, and no second parser was added.
+
 

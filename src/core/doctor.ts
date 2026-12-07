@@ -1,8 +1,10 @@
 import {
   AGENT_ACCOUNT_ENV,
   AGENT_ACCOUNT_ISOLATION_ENV,
+  AGENT_ACCOUNT_LIFECYCLE_ENV,
   agentAccountDisabled,
   isolationFromEnv,
+  lifecycleFromEnv,
   maintenanceProcessRunner,
 } from '../backend/agent-account-runner.js';
 import { resolveTrustedToolchainProgram, toolchainDirsFromEnv } from '../backend/chatgpt-use.js';
@@ -821,7 +823,7 @@ async function agentAccountChecks(
     'the lifecycle of a run is the ' +
     (probe.sessionApi
       ? 'scope of the session of the launcher, stopped through the account.'
-      : 'process group of the invocation only — the launcher has no session API, so a descendant that left the group outlives the stop, and the agent-controlled runs are refused.');
+      : 'process group of the invocation only — the launcher has no session API, so a descendant that left the group outlives the stop of a run.');
   // The three reasons a run is not under the policy of a project are told
   // apart: the policy of the project (the default), the explicit opt-out
   // of a developer, and the fixed commands of the operator — the login of a
@@ -924,14 +926,53 @@ async function agentAccountChecks(
   // second guarantee, and it is told apart: a project without a manifest
   // has no policy, and a project whose policy could not be confirmed is a
   // project whose policy is NOT in force.
-  const project = await resolveProjectIsolation({
-    runner: host,
-    ...(options.cwd !== undefined ? { cwd: options.cwd } : {}),
-  });
+  //
+  // The doctor reports the configuration of the RUNNER, not a wish: a
+  // check that says `ok` for a machine whose runs are refused is a check
+  // that hides the refusal.
+  const lifecycleMode = lifecycleFromEnv();
+  if (!probe.sessionApi && lifecycleMode !== 'group') {
+    // The lifecycle of a run is the scope of the session of the launcher,
+    // and this launcher has no session API: a run that cannot be bound to
+    // a scope is REFUSED, because the group of the processes does not hold
+    // a descendant that left it. The doctor says so instead of saying ok.
+    return [
+      {
+        id: 'agent-account',
+        title,
+        status: 'unsupported',
+        detail:
+          measured +
+          ' The launcher has no session API and the lifecycle of a run is the scope of a session: the agent-controlled runs are refused.',
+        hint:
+          'Install a launcher of the agent isolation that has the session API, or set ' +
+          AGENT_ACCOUNT_LIFECYCLE_ENV +
+          '=group to run with the group of the processes only — it says so out loud, and every run says which lifecycle it had.',
+      },
+    ];
+  }
+  const accountCheck: DoctorCheck = {
+    id: 'agent-account',
+    title,
+    status: 'ok',
+    detail:
+      measured +
+      (probe.sessionApi
+        ? ''
+        : ' The launcher has no session API and the lifecycle of a run is the group of the processes (' +
+          AGENT_ACCOUNT_LIFECYCLE_ENV +
+          '=group) — the runs go, but the stop of a run does not reach a descendant that left the group.'),
+    ...(probe.sessionApi
+      ? {}
+      : {
+          hint: 'Install a launcher of the agent isolation that has the session API: the scope of a session holds the whole tree of a run.',
+        }),
+  };
+  const optOut = isolationFromEnv() === 'uid-only';
   const projectTitle = 'The policy of the project is in force';
   if (options.cwd === undefined) {
     return [
-      { id: 'agent-account', title, status: 'ok', detail: measured },
+      accountCheck,
       {
         id: 'agent-account:project',
         title: projectTitle,
@@ -942,25 +983,63 @@ async function agentAccountChecks(
       },
     ];
   }
+  if (optOut) {
+    // The explicit opt-out of the policy of a project: the runs of this
+    // machine are UID-only, and the runner does not look for a project at
+    // all. The doctor says so out loud — the opt-out is loud everywhere.
+    return [
+      accountCheck,
+      {
+        id: 'agent-account:project',
+        title: projectTitle,
+        status: 'ok',
+        detail:
+          'the runs of this machine are UID-only by the explicit opt-out (' +
+          AGENT_ACCOUNT_ISOLATION_ENV +
+          '=uid-only) — the agent is not limited to the tree of a project, and the worktree of this project is not asked about.',
+        hint:
+          'Unset ' +
+          AGENT_ACCOUNT_ISOLATION_ENV +
+          ' to run under the policy of the project of the run.',
+      },
+    ];
+  }
+  const project = await resolveProjectIsolation({
+    runner: host,
+    ...(options.cwd !== undefined ? { cwd: options.cwd } : {}),
+  });
+  if (project.state === 'none') {
+    // The project has no manifest: there is no policy of a project, and the
+    // default isolation is the policy of a project. The runs of this
+    // directory are REFUSED — the doctor does not call that a healthy
+    // machine.
+    return [
+      accountCheck,
+      {
+        id: 'agent-account:project',
+        title: projectTitle,
+        status: 'unsupported',
+        detail:
+          project.reason +
+          ' — the policy of a project is not in force, and the agent-controlled runs of this directory are refused.',
+        hint:
+          'Give the project a manifest (.agent-isolation.yaml), or set ' +
+          AGENT_ACCOUNT_ISOLATION_ENV +
+          '=uid-only to run without the policy of a project — it says so out loud, and every run says which isolation it had.',
+      },
+    ];
+  }
   // The verdict of the launcher on the worktree is a DIAGNOSTIC: it says
   // what the launcher thinks of the tree. It is never a check of 10x-chat
   // that could give a guarantee, and an unknown verdict is never 'ok'.
   const verdict = await diagnoseWorktree(options.cwd, { runner: host });
-  // The reason of a UID-only run is named: the manifest of the project is
-  // missing, or a developer asked for it in so many words. The two are not
-  // the same thing, and the fixed commands of the operator are a third one.
-  const optOut = isolationFromEnv() === 'uid-only';
   const level =
     project.state === 'active'
       ? 'the manifest of the project decides what the agent may run'
-      : project.state === 'none'
-        ? optOut
-          ? `the runs of this machine are UID-only by the explicit opt-out (${AGENT_ACCOUNT_ISOLATION_ENV}=uid-only) — the agent is not limited to the tree of a project`
-          : 'the project holds no manifest — the runs of this machine are UID-only: the agent is not limited to the tree of a project'
-        : `the policy of the project is NOT in force — ${project.reason}`;
+      : `the policy of the project is NOT in force — ${project.reason}`;
   if (project.state === 'unavailable') {
     return [
-      { id: 'agent-account', title, status: 'ok', detail: measured },
+      accountCheck,
       {
         id: 'agent-account:project',
         title: projectTitle,
@@ -972,7 +1051,7 @@ async function agentAccountChecks(
   }
   if (verdict.unknown) {
     return [
-      { id: 'agent-account', title, status: 'ok', detail: measured },
+      accountCheck,
       {
         id: 'agent-account:project',
         title: projectTitle,
@@ -988,7 +1067,7 @@ async function agentAccountChecks(
   }
   if (!verdict.approved) {
     return [
-      { id: 'agent-account', title, status: 'ok', detail: measured },
+      accountCheck,
       {
         id: 'agent-account:project',
         title: projectTitle,
@@ -1006,7 +1085,7 @@ async function agentAccountChecks(
     ];
   }
   return [
-    { id: 'agent-account', title, status: 'ok', detail: measured },
+    accountCheck,
     {
       id: 'agent-account:project',
       title: projectTitle,

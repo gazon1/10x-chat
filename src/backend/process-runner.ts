@@ -130,6 +130,20 @@ export interface ProcessResult {
  */
 export interface ProcessLifecycle {
   /**
+   * The runner may stop the child of the invocation itself.
+   *
+   * The child of a run with a lifecycle is the LAUNCHER of the account: a
+   * host-side program of the developer, and the only handle of a launch
+   * that is still going on. A launch that is not stopped never ends — the
+   * timeout of a run has to end the run — so the runner stops the child,
+   * and the lifecycle keeps the tree of the run: that one belongs to the
+   * account, and the developer may not signal the processes of the account.
+   *
+   * The default is false: a runner whose child belongs to another account
+   * may not signal it.
+   */
+  stopTheChild?: boolean;
+  /**
    * Stop the invocation.
    *
    * The runner AWAITS the operation: the report of the run may not say that
@@ -424,6 +438,27 @@ export const nodeProcessRunner: ProcessRunner = {
         }
       };
       /**
+       * Stop the launcher of the invocation — the host-side program that
+       * owns it.
+       *
+       * The launcher of the account runs as the developer: the developer
+       * may signal it, and it is the handle of a launch that is still going
+       * on. Only the launcher itself is signalled — the group of the
+       * invocation may hold the processes of the account, and the
+       * developer may not signal those.
+       *
+       * The descendants the launcher spawned are the business of the
+       * launcher: they are the tree of the run, and the scope of the
+       * session (or the account that owns the group) stops them.
+       */
+      const stopLauncher = (signal: NodeJS.Signals): void => {
+        try {
+          child.kill(signal);
+        } catch {
+          // The launcher may be gone already.
+        }
+      };
+      /**
        * Stop the whole tree of the invocation.
        *
        * The child leads a group of its own, so stopping the group takes down
@@ -445,6 +480,22 @@ export const nodeProcessRunner: ProcessRunner = {
         // runner that hands its processes over hands the stop over too.
         const lifecycle = options.lifecycle;
         if (lifecycle) {
+          // The child of a runner with a lifecycle is the LAUNCHER of the
+          // account: a host-side program of the developer, and the only
+          // handle of a launch that is still going on. The tree of the run
+          // belongs to the account and to the scope of its session — the
+          // lifecycle owns it, and the developer may not signal the
+          // processes of the account.
+          //
+          // The launch is stopped here, and it is stopped even when the
+          // lifecycle refuses: a launcher that never handed its control
+          // over to a scope (it hangs before it publishes the id of the
+          // session) would keep the run pending for ever, and the timeout
+          // of a run has to end the run. It is stopped BEFORE the tree: a
+          // launcher that is on its way out may still publish the id of
+          // its scope, and a scope that can be named is a scope that can be
+          // stopped.
+          if (lifecycle.stopTheChild === true) stopLauncher(signal);
           // The operation of the stop is kept, so the report of the run is
           // not written before the stop is over: a report that claims a
           // confirmed cleanup while the stop is on its way is a wrong report.

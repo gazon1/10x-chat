@@ -1,5 +1,5 @@
 import { spawn } from 'node:child_process';
-import { chmod, mkdir, mkdtemp, rm, symlink, writeFile } from 'node:fs/promises';
+import { chmod, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 import {
@@ -1519,4 +1519,145 @@ describe('the state of the scope of a session', () => {
     expect(result.cleanupError).toMatch(/not confirmed/);
     expect(result.orphaned).toBe(true);
   }, 20_000);
+});
+
+/**
+ * A launcher of the test that is really run.
+ *
+ * The fake of the unit test answers a call; this one is a program: it can
+ * hang, and it can publish the id of its scope while it is being stopped.
+ * The body of the `run` is the scenario, and the file lives in the
+ * directory of the test — the trust check refuses a directory that anybody
+ * may write.
+ */
+async function launcherOf(name: string, body: string): Promise<string> {
+  const file = path.join(DIRECTORY, `agent-account-${name}`);
+  // The state of the scope of the launcher: the file remembers that the
+  // scope was stopped, so the state asked after the stop says so.
+  const state = path.join(DIRECTORY, `session-${name}.state`);
+  await writeFile(
+    file,
+    `#!/bin/sh
+case "$1" in
+  run)
+    if [ "$2" = "--help" ]; then
+      echo "usage: agent-account run [--] PROGRAM [ARGS...]"
+      exit 0
+    fi
+${body}
+    ;;
+  session)
+    if [ "$2" = "--help" ]; then
+      echo "usage: agent-account session <id> [--stop] [--kill]"
+      exit 0
+    fi
+    if [ "$3" = "--stop" ] || [ "$3" = "--kill" ]; then
+      touch ${state}
+      echo stopped
+    elif [ -f ${state} ]; then
+      echo stopped
+    else
+      echo running
+    fi
+    ;;
+esac
+exit 0
+`,
+  );
+  await chmod(file, 0o755);
+  return file;
+}
+
+/** Whether a process is still there. */
+function alive(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code === 'EPERM';
+  }
+}
+
+describe('the launch that has not reached a scope', () => {
+  afterEach(() => {
+    delete process.env[AGENT_ACCOUNT_ENV];
+    vi.restoreAllMocks();
+  });
+
+  it('ends the run when the timeout comes before the id of the scope', async () => {
+    // The launcher hangs before it publishes the id of its scope: the
+    // launch has not reached a scope, and there is no scope to name. The
+    // timeout of a run has to end the run — the launcher is a host-side
+    // program of the developer, and the developer may stop it.
+    const pidFile = path.join(DIRECTORY, 'hang.pid');
+    const launcher = await launcherOf('hang', `echo $$ > ${pidFile}\nexec sleep 300`);
+    const runner = createAgentAccountRunner({
+      command: launcher,
+      hostRunner: nodeProcessRunner,
+      isolation: 'uid-only',
+    });
+
+    const started = Date.now();
+    const result = await runner.run('chatgpt-use', ['ask'], { timeoutMs: 300 });
+
+    expect(result.timedOut).toBe(true);
+    expect(Date.now() - started).toBeLessThan(30_000);
+    // The scope of the session is not confirmed, and the run says so: an
+    // unconfirmed cleanup is never reported as a clean one.
+    expect(result.cleanupError).toBeDefined();
+    expect(result.orphaned).toBe(true);
+    // The launch is over: the launcher is not left behind.
+    const pid = Number.parseInt((await readFile(pidFile, 'utf8')).trim(), 10);
+    expect(alive(pid)).toBe(false);
+  }, 30_000);
+
+  it('ends the run when the cancellation comes before the id of the scope', async () => {
+    const pidFile = path.join(DIRECTORY, 'abort.pid');
+    const launcher = await launcherOf('abort', `echo $$ > ${pidFile}\nexec sleep 300`);
+    const runner = createAgentAccountRunner({
+      command: launcher,
+      hostRunner: nodeProcessRunner,
+      isolation: 'uid-only',
+    });
+    const controller = new AbortController();
+
+    const run = runner.run('chatgpt-use', ['ask'], { signal: controller.signal });
+    setTimeout(() => controller.abort(), 200);
+    const result = await run;
+
+    expect(result.cancelled).toBe(true);
+    expect(result.cleanupError).toBeDefined();
+    const pid = Number.parseInt((await readFile(pidFile, 'utf8')).trim(), 10);
+    expect(alive(pid)).toBe(false);
+  }, 30_000);
+
+  it('stops the scope when the id of the session arrives while the run is stopped', async () => {
+    // The handover and the stop happen at the same moment: the launcher
+    // publishes the id of its scope while it is being stopped. The scope
+    // can be named, so it can be stopped — the cleanup is confirmed.
+    const pidFile = path.join(DIRECTORY, 'late.pid');
+    const launcher = await launcherOf(
+      'late',
+      `sleep 300 &
+CHILD=$!
+trap 'kill $CHILD 2>/dev/null; echo "agent-account: session: ${SESSION_ID}" >&2; exit 0' TERM
+echo $$ > ${pidFile}
+wait $CHILD`,
+    );
+    const runner = createAgentAccountRunner({
+      command: launcher,
+      hostRunner: nodeProcessRunner,
+      isolation: 'uid-only',
+    });
+
+    const result = await runner.run('chatgpt-use', ['ask'], { timeoutMs: 300 });
+
+    expect(result.timedOut).toBe(true);
+    expect(result.sessionId).toBe(SESSION_ID);
+    expect(result.sessionState).toBe('stopped');
+    expect(result.cleanupError).toBeUndefined();
+    expect(result.orphaned).toBeUndefined();
+    const pid = Number.parseInt((await readFile(pidFile, 'utf8')).trim(), 10);
+    expect(alive(pid)).toBe(false);
+  }, 30_000);
 });

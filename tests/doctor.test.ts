@@ -116,6 +116,8 @@ interface FakeOptions {
     gid?: string;
     /** The exit code of a run that names a project. */
     projectExit?: number;
+    /** The launcher answers the session API. */
+    sessionApi?: boolean;
   };
   /** The help calls that did not answer in time — `command subcommand` is the key. */
   helpTimeout?: string[];
@@ -199,6 +201,18 @@ function fakeRunner(options: FakeOptions = {}): { runner: ProcessRunner; calls: 
               : (options.agentAccount?.uid ?? String(AGENT_UID)),
           );
         }
+        if (args[0] === 'session') {
+          // The session API of the launcher: the verb answers with the
+          // state of the scope, and the help of it is the contract it
+          // offers. A launcher without the verb has no scope to stop.
+          if (args[1] === '--help') {
+            if (options.agentAccount?.sessionApi === false) {
+              return { code: 2, stdout: '', stderr: 'no such command', timedOut: false };
+            }
+            return ok('usage: agent-account session <id> [--stop] [--kill]');
+          }
+          return ok('stopped');
+        }
         if (args[0] === 'run') {
           return ok('', options.agentAccount?.diagnostics ?? '');
         }
@@ -249,6 +263,8 @@ let toolchainDir = '';
  */
 let homeDir = '';
 let workDir = '';
+/** A directory without the manifest of a project. */
+let plainDir = '';
 
 /**
  * The launcher of the account — a file of the test.
@@ -272,6 +288,11 @@ beforeAll(async () => {
   await writeFile(path.join(toolchainDir, 'chatgpt-use'), '#!/bin/sh\nexit 0\n', { mode: 0o755 });
   homeDir = await mkdtemp(path.join(os.tmpdir(), 'ten-x-chat-doctor-home-'));
   workDir = await mkdtemp(path.join(os.tmpdir(), 'ten-x-chat-doctor-work-'));
+  // The project of the run: the manifest of it is what puts the policy of
+  // a project in force. A directory without one is a project without a
+  // policy — the runs of it are refused, and the doctor says so.
+  await writeFile(path.join(workDir, '.agent-isolation.yaml'), 'capabilities: []\n');
+  plainDir = await mkdtemp(path.join(os.tmpdir(), 'ten-x-chat-doctor-plain-'));
   launcherDir = await mkdtemp(path.join(process.cwd(), 'build', 'doctor-launcher-'));
   launcherPath = path.join(launcherDir, 'agent-account');
   await writeFile(launcherPath, '#!/bin/sh\nexit 0\n');
@@ -287,6 +308,7 @@ afterAll(async () => {
   else process.env[AGENT_ACCOUNT_BIN_ENV] = previousLauncher;
   await rm(launcherDir, { recursive: true, force: true });
   await rm(toolchainDir, { recursive: true, force: true });
+  await rm(plainDir, { recursive: true, force: true });
 });
 
 describe('the doctor of 10x-chat', () => {
@@ -320,9 +342,9 @@ describe('the doctor of 10x-chat', () => {
     // The path of the launcher and the account it enforces are named.
     expect(check.detail).toContain(launcherPath);
     expect(check.detail).toContain(`uid ${AGENT_UID}`);
-    // No launcher exposes a lifecycle of its own: the unit of a cleanup is
-    // the group of the invocation.
-    expect(check.detail).toContain('the process group of the invocation only');
+    // The lifecycle of a run is the scope of the session of the launcher:
+    // the scope holds the whole tree of the run.
+    expect(check.detail).toContain('the scope of the session of the launcher');
   });
 
   it('tells the account of the agent and the policy of the project apart', async () => {
@@ -334,7 +356,7 @@ describe('the doctor of 10x-chat', () => {
     // second guarantee, and it has a check of its own.
     const project = checkOf(report, 'agent-account:project');
     expect(project.status).toBe('ok');
-    expect(project.detail).toContain('no manifest');
+    expect(project.detail).toContain('the manifest of the project decides');
     expect(project.detail).toContain('worktree of this project is approved');
   });
 
@@ -458,6 +480,95 @@ describe('the doctor of 10x-chat', () => {
       expect(report.ok).toBe(false);
     } finally {
       delete process.env.TEN_X_CHAT_AGENT_ACCOUNT;
+    }
+  });
+
+  it('reports a launcher without the session API as unsupported', async () => {
+    // The lifecycle of a run is the scope of the session of the launcher,
+    // and a launcher without the session API cannot bind a run to a scope:
+    // the agent-controlled runs are refused. The doctor must not call that
+    // a healthy machine.
+    const { runner } = fakeRunner({ agentAccount: { sessionApi: false } });
+
+    const report = await runDoctor({ runner, toolchainDirs: [toolchainDir], cwd: workDir });
+
+    const check = checkOf(report, 'agent-account');
+    expect(check.status).toBe('unsupported');
+    expect(check.detail).toContain('no session API');
+    expect(check.hint).toContain('TEN_X_CHAT_AGENT_ACCOUNT_LIFECYCLE');
+    expect(report.ok).toBe(false);
+  });
+
+  it('reports the group of the processes as a degraded mode', async () => {
+    // The explicit opt-out of a developer whose launcher has no session
+    // API: the runs go, and they say out loud that the stop of a run does
+    // not reach a descendant that left the group.
+    const { runner } = fakeRunner({ agentAccount: { sessionApi: false } });
+    process.env.TEN_X_CHAT_AGENT_ACCOUNT_LIFECYCLE = 'group';
+
+    try {
+      const report = await runDoctor({ runner, toolchainDirs: [toolchainDir], cwd: workDir });
+
+      const check = checkOf(report, 'agent-account');
+      expect(check.status).toBe('ok');
+      expect(check.detail).toContain('the group of the processes');
+      expect(check.detail).toContain('a descendant that left the group');
+    } finally {
+      delete process.env.TEN_X_CHAT_AGENT_ACCOUNT_LIFECYCLE;
+    }
+  });
+
+  it('reports a project without a manifest as unsupported', async () => {
+    // The default isolation is the policy of a project: a project without
+    // a manifest has no policy, and the runs of it are refused. The doctor
+    // must not report that as a healthy machine.
+    const { runner } = fakeRunner();
+
+    const report = await runDoctor({ runner, toolchainDirs: [toolchainDir], cwd: plainDir });
+
+    const project = checkOf(report, 'agent-account:project');
+    expect(project.status).toBe('unsupported');
+    expect(project.detail).toContain('no manifest');
+    expect(project.detail).toContain('refused');
+    expect(report.ok).toBe(false);
+  });
+
+  it('reports the UID-only mode of a developer with a warning', async () => {
+    // The explicit opt-out of the policy of a project: the runs of the
+    // machine are UID-only, and the doctor says so out loud.
+    const { runner } = fakeRunner();
+    process.env.TEN_X_CHAT_AGENT_ACCOUNT_ISOLATION = 'uid-only';
+
+    try {
+      const report = await runDoctor({ runner, toolchainDirs: [toolchainDir], cwd: plainDir });
+
+      const project = checkOf(report, 'agent-account:project');
+      expect(project.status).toBe('ok');
+      expect(project.detail).toContain('UID-only');
+      expect(project.detail).toContain('not limited to the tree of a project');
+    } finally {
+      delete process.env.TEN_X_CHAT_AGENT_ACCOUNT_ISOLATION;
+    }
+  });
+
+  it('reports both opt-outs of a machine without the guarantees of the defaults', async () => {
+    // The UID-only mode and the group of the processes: the runs of the
+    // machine go, and neither guarantee of the defaults is there. The
+    // doctor says both out loud.
+    const { runner } = fakeRunner({ agentAccount: { sessionApi: false } });
+    process.env.TEN_X_CHAT_AGENT_ACCOUNT_ISOLATION = 'uid-only';
+    process.env.TEN_X_CHAT_AGENT_ACCOUNT_LIFECYCLE = 'group';
+
+    try {
+      const report = await runDoctor({ runner, toolchainDirs: [toolchainDir], cwd: plainDir });
+
+      expect(checkOf(report, 'agent-account').status).toBe('ok');
+      const project = checkOf(report, 'agent-account:project');
+      expect(project.status).toBe('ok');
+      expect(project.detail).toContain('UID-only');
+    } finally {
+      delete process.env.TEN_X_CHAT_AGENT_ACCOUNT_ISOLATION;
+      delete process.env.TEN_X_CHAT_AGENT_ACCOUNT_LIFECYCLE;
     }
   });
 

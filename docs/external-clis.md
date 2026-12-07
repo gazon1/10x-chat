@@ -212,7 +212,7 @@ The contract of the boundary is in
 
 ### What the launcher owes us (upstream)
 
-Two things the launcher does not offer yet, and 10x-chat does not work around.
+Three things the launcher does not offer yet, and 10x-chat does not work around.
 
 1. **A versioned machine protocol.** The answers of the launcher are human-readable
    text: the id of the session arrives on the **stderr** of the run (the first line
@@ -317,6 +317,36 @@ Two things the launcher does not offer yet, and 10x-chat does not work around.
    10x-chat does not write a cgroup supervisor of its own to hide the gap, and
    the guarantee of the lifecycle of a run is **not counted as met** with that
    launcher.
+3. **The cancel of a launch that has not reached a scope.** The launcher
+   publishes the id of its scope **before** it starts the program of the agent,
+   so there is a window in which a run is **launching** and not yet bound to a
+   scope: the id is not published, there is no scope to name, and the stop of
+   the run has no handle through the session API. 10x-chat stops the launcher
+   itself in that window (the launcher is a **host-side** program of the
+   developer, and the developer may signal it), waits a **bounded** moment for
+   an id that may arrive late, and then reports the truth: a launch that never
+   reached a scope leaves a cleanup that is **not confirmed** (`cleanupError`
+   and `orphaned`) — a scope the launcher may have created and never named
+   cannot be confirmed, and cannot be stopped by name.
+
+   The contract we ask for is a verb of the same family, for the launch itself:
+
+   ```
+   agent-account run -- <argv>          → publishes the id, then hands over
+   agent-account session <id> --stop    → the state AFTER the graceful stop
+   ```
+
+   and, for the case of a launch that has not published an id: a way to
+   **cancel the launch and say what it left behind** — the launcher knows
+   whether it created a scope before it hung, and 10x-chat does not. The answer
+   has to be a state, not a silence: `no scope was created` (a confirmed
+   cleanup) or `scope <id>` (a scope that can be named and stopped) or
+   `unknown` (never a confirmed cleanup).
+
+   Until that verb exists, the window is handled on the host side and the limit
+   is reported: the timeout and the cancellation of a run always **end** the
+   run, and the run says plainly that the cleanup of a launch that never
+   reached a scope is not confirmed.
 ## What each CLI can actually do
 
 The inventory was taken from the CLIs themselves, not from their documentation.
