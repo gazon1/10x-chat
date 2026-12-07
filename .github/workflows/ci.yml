@@ -413,14 +413,60 @@ jobs:
               HOME="$HOME" \
               PATH="$(dirname "$bun_bin"):$(dirname "$node_bin"):/usr/local/bin:/usr/local/sbin:/usr/bin:/usr/sbin:/bin:/sbin" \
               "$bun_bin" run test:e2e tests/e2e/coding-agent-sandbox.e2e.ts
-          # The LIFECYCLE of a run of the agent — the runtime, the checkpointer,
-          # the launcher and the recovery of an interrupted turn, together.
-          # The checkpointer of the thread is over SQLite, and SQLite is a
-          # native module that Bun cannot load: the scenario runs on Node —
-          # the runtime the CLI of the user runs on.
+
+      - name: End-to-end (the lifecycle of a run of the agent)
+        # The LIFECYCLE of a run of the agent: the runtime of DeepAgents, the
+        # checkpointer of SQLite, the launcher and the recovery of an
+        # interrupted turn — TOGETHER. Every piece of the protocol has a unit
+        # test of its own, and a unit test with a fake for every piece proves
+        # that every piece works ALONE. The scenario runs the real ones
+        # together, with a deterministic model: no LLM, no network.
+        #
+        # The step is MANDATORY: a lifecycle that was never run together is a
+        # lifecycle nobody has run. The flag of the suite turns a machine that
+        # cannot provide the launcher into a failure of the job instead of a
+        # skipped test.
+        #
+        # The checkpointer of the thread is over SQLite, and SQLite is a
+        # native module that Bun cannot load: the scenario runs on Node — the
+        # runtime the CLI of the user runs on.
+        #
+        # The trees of the scenarios are provisioned here, and they are trees
+        # of the SUITE: the checkout of the developer is never written to.
+        #
+        # - the checkout of the scenarios — a repository with the manifest of
+        #   a project and a file that the git ignores;
+        # - the worktree of the workflow — a LINKED worktree of that checkout,
+        #   because the workflow of an Issue never works in the checkout of
+        #   the user, and the git of the repository owns the worktrees.
+        #
+        # The worktree is applied to the account of the agent HERE, right
+        # before the scenarios run: a tree the launcher does not approve is a
+        # tree nobody prepared for the account, and the launcher binds ONE
+        # project at a time — the sandbox of the coding agent, which ran
+        # above, is already done.
+        run: |
+          set -euo pipefail
+          # The paths of the toolchain are resolved HERE, in the checkout of the
+          # job: the toolchain is a mise bin of THAT directory, and a directory
+          # without a configuration of the repository has no mise bin at all.
+          bun_bin="$(mise which bun)"
+          node_bin="$(mise which node)"
+          sudo install -d -m 0755 -o "$(id -un)" -g "$(id -gn)" /workspace/fixtures
+          git init -q /workspace/fixtures/lifecycle-checkout
+          cd /workspace/fixtures/lifecycle-checkout
+          printf 'version: 1\ncapabilities: []\n' > .agent-isolation.yaml
+          printf 'build/\n' > .gitignore
+          git add -A
+          git -c user.name=10x-chat -c user.email=10x-chat@example.invalid commit -q -m 'the base of the scenarios of the lifecycle'
+          git worktree add -q -b 10x-chat/issue-59-lifecycle /workspace/fixtures/lifecycle-worktree HEAD
+          sudo agent-account apply /workspace/fixtures/lifecycle-worktree
+          sudo agent-account check /workspace/fixtures/lifecycle-worktree
+          cd /workspace/10x-chat
           /usr/bin/sudo --non-interactive --user="$(id -un)" -- \
-            /usr/bin/env TEN_X_CHAT_AGENT_ACCOUNT_SANDBOX_E2E=1 \
-              TEN_X_CHAT_SANDBOX_E2E_PROJECT=/workspace/fixtures/project \
+            /usr/bin/env TEN_X_CHAT_AGENT_ACCOUNT_LIFECYCLE_E2E=1 \
+              TEN_X_CHAT_LIFECYCLE_E2E_CHECKOUT=/workspace/fixtures/lifecycle-checkout \
+              TEN_X_CHAT_LIFECYCLE_E2E_WORKTREE=/workspace/fixtures/lifecycle-worktree \
               HOME="$HOME" \
               PATH="$(dirname "$bun_bin"):$(dirname "$node_bin"):/usr/local/bin:/usr/local/sbin:/usr/bin:/usr/sbin:/bin:/sbin" \
               "$node_bin" ./node_modules/vitest/vitest.mjs run --config vitest.e2e.config.ts tests/e2e/coding-agent-lifecycle.e2e.ts

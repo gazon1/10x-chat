@@ -469,6 +469,17 @@ that could not confirm the work of the agent is `blocked`, and the agent may
 still work in the worktree: a cancelled workflow that lied about it is worse
 than a blocked one.
 
+**The protocol is checked together.** The runtime, the checkpointer of SQLite,
+the launcher and the recovery have a fake each, and a fake for every one of
+them proves that every one of them works **alone**. The scenario of the CI
+(`tests/e2e/coding-agent-lifecycle.e2e.ts`, in the job of the account of the
+agent) runs the real ones **together**: a turn, the durable handoff of its
+scope, the interruption of the turn, the reopening of the checkpoint of the
+thread, the recovery that does not start a second agent before the first scope
+is confirmed stopped, and the stop that confirms every scope. It is a mandatory
+step: a machine that cannot provide the launcher is a failure of the job, not a
+skipped test.
+
 **A stopped turn is not a failed turn.** The outcome of a turn that was stopped
 is `stopped`, and it is not `failed`: a workflow that a user stopped on purpose
 does not block itself with the reason "the agent did not finish the task". The

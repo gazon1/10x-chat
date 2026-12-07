@@ -3550,6 +3550,35 @@ closed here.
 | 5 | `node ./node_modules/vitest/vitest.mjs run --config vitest.node.config.ts` | **PASS** | 1 file, **3 tests** — the real checkpointer |
 | 6 | `bun run build` | **PASS** | `tsc -p tsconfig.build.json` |
 
+**The fix-up of the joint scenario.** The first run of the joint scenario in
+the CI failed, and the reason was in the **geometry**, not in the protocol: the
+launcher approves a tree it has prepared for the account of the agent, and the
+worktree of the workflow was never applied — so every run of it was refused
+before the program of the model started, and the scope of the run was never
+published. The scenario has its own **step** of the job now, with its own
+trees: a checkout of the suite (a repository with the manifest of a project and
+a file that the git ignores) and a **linked worktree** of it — the workflow of an
+Issue never works in the checkout of the user, and the git of the repository
+owns the worktrees. The worktree is **applied** to the account of the agent
+right before the scenarios run (`agent-account apply`), and the verdict of the
+launcher about it is asked right after it (`agent-account check`). The flag of
+the step is its own (`TEN_X_CHAT_AGENT_ACCOUNT_LIFECYCLE_E2E=1`), so the two
+scenarios of the machine are told apart.
+
+The second run of the job failed on a **path**: the toolchain of the job is a
+mise bin of the **checkout of the job**, and the step had changed the directory
+to the checkout of the scenarios before it asked for it — so the answer was
+"bun is a mise bin however it is not currently active". The paths of the
+toolchain are resolved **before** the step changes the directory now.
+
+**The CI of the head** (run `47922625454`, 2026-12-07): the job `ci` (typecheck,
+lint, knip, test, test on node, end-to-end, build) and the job `agent-account`
+(the launcher, the sandbox of the coding agent, the lifecycle of a run of the
+agent) are **green**. The joint scenario ran there:
+`tests/e2e/coding-agent-lifecycle.e2e.ts` — **4 tests passed** in 3 seconds:
+the real runtime, the real `SqliteSaver`, the real launcher, the real sandbox of
+the worktree and the real git of it.
+
 **Not covered:** the joint scenario of the lifecycle could **not** be run on
 this machine — the launcher of the account of the agent that is installed here
 has no `session` subcommand, so the scopes of the runs cannot be asked and the

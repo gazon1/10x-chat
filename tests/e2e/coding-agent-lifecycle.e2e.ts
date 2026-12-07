@@ -10,6 +10,7 @@ import { describe, expect, it } from 'vitest';
 import { createAgentAccountRunner } from '../../src/backend/agent-account-runner.js';
 import { createAgentAccountScopes } from '../../src/backend/agent-account-scopes.js';
 import { probeAgentAccount } from '../../src/backend/launcher-client.js';
+import type { CodingAgentOutcome } from '../../src/coding-agent/contract.js';
 import {
   createDeepAgentsCodingAgent,
   DEEPAGENTS_RUNTIME,
@@ -40,9 +41,9 @@ import type { WorkflowRecord } from '../../src/workflow/types.js';
  * It runs on Node and not on Bun: the checkpointer is over SQLite, and
  * SQLite is a native module that Bun cannot load. The machine of the
  * scenarios is the one of the job of the account of the agent: the launcher
- * is installed there, and the policy of the project of the scenarios is
- * applied to it. The suite does not skip itself when the machine cannot
- * provide it: the job wants the guarantee, not the attempt.
+ * is installed there, and the policy of the project is applied to it. The
+ * suite does not skip itself when the machine cannot provide it: the job
+ * wants the guarantee, not the attempt.
  */
 
 /** The launcher of the account, when the machine has one. */
@@ -50,20 +51,21 @@ const probe = process.platform === 'linux' ? await probeAgentAccount() : undefin
 const launcher = probe?.installed === true ? probe.path : undefined;
 
 /** Whether the scenarios of the lifecycle are REQUIRED. */
-const required = (process.env.TEN_X_CHAT_AGENT_ACCOUNT_SANDBOX_E2E ?? '') === '1';
-
-/** The PROJECT of the scenarios — the tree the run of the agent works in. */
-const project = (process.env.TEN_X_CHAT_SANDBOX_E2E_PROJECT ?? '').trim();
+const required = (process.env.TEN_X_CHAT_AGENT_ACCOUNT_LIFECYCLE_E2E ?? '') === '1';
 
 /**
- * The WORKTREE of the scenarios — the checkout the agent works in.
+ * The CHECKOUT of the user of the scenarios — the repository that owns the
+ * worktree of the workflow.
  *
- * It is a LINKED worktree of the project of the scenarios and not the
- * project itself: the workflow of an Issue never works in the checkout of
- * the user, and the scenarios are the workflow of an Issue.
+ * The workflow of an Issue never works in the checkout of the user: it works
+ * in a worktree of it. The two trees are provisioned by the job — the
+ * operator authorizes the worktree, because the launcher approves a worktree
+ * it has prepared for the account of the agent.
  */
-const worktreePath =
-  project === '' ? '' : path.join(path.dirname(project), 'worktree-of-the-scenario');
+const checkout = (process.env.TEN_X_CHAT_LIFECYCLE_E2E_CHECKOUT ?? '').trim();
+
+/** The WORKTREE of the workflow of the scenarios — a linked worktree of it. */
+const worktree = (process.env.TEN_X_CHAT_LIFECYCLE_E2E_WORKTREE ?? '').trim();
 
 /** The runner of the account with the policy of a project — the production one. */
 const projectRunner =
@@ -78,7 +80,7 @@ process.env.TEN_X_CHAT_HOME = home;
 /** The id of the workflow of the scenarios. */
 const workflowId = 'issue-59-lifecycle';
 
-/** The repository of the Issue — the remote of the project of the scenarios. */
+/** The repository of the Issue — the remote of the checkout of the user. */
 const repository = 'gazon1/10x-chat';
 
 const exec = promisify(execFile);
@@ -128,12 +130,17 @@ function textOf(message: unknown): string {
   return typeof content === 'string' ? content : JSON.stringify(content);
 }
 
+/** The answer of a turn that ended — the words of its outcome. */
+function wordsOf(outcome: CodingAgentOutcome): string {
+  return `${outcome.kind}${outcome.message === undefined ? '' : `: ${outcome.message}`}`;
+}
+
 describe.skipIf(!required || process.platform !== 'linux')(
   'the lifecycle of a run of the agent (the real launcher)',
   () => {
     /** The commit the work of the workflow started at. */
     let baseSha = '';
-    /** The branch of the worktree of the scenarios. */
+    /** The branch of the worktree of the workflow. */
     let branch = '';
     /** The directory of the checkpoints of the runtime. */
     let checkpointDir = '';
@@ -149,39 +156,29 @@ describe.skipIf(!required || process.platform !== 'linux')(
         projectRunner,
         'the machine has no launcher of the agent account with the policy of a project',
       ).toBeDefined();
-      expect(project, 'the suite has no project of its own').not.toBe('');
+      expect(checkout, 'the suite has no checkout of its own').not.toBe('');
+      expect(worktree, 'the suite has no worktree of its own').not.toBe('');
+      expect(existsSync(worktree), `the worktree ${worktree} is not there`).toBe(true);
       expect(probe?.sessionApi, probe?.problems.join('; ')).toBe(true);
       expect(probe?.hardStop, probe?.problems.join('; ')).toBe(true);
 
-      // The project of the scenarios is a repository of the developer: the
-      // git of the workflow is the REAL one, and it has to have a head and a
-      // remote — the workflow proves the worktree with them.
-      await git(['remote', 'add', 'origin', `https://github.com/${repository}.git`], project);
-      await writeFile(path.join(project, '.gitignore'), 'build/\n', { mode: 0o644 });
-      await git(['add', '-A'], project);
-      await git(
-        [
-          '-c',
-          'user.name=10x-chat',
-          '-c',
-          'user.email=10x-chat@example.invalid',
-          'commit',
-          '-q',
-          '-m',
-          'the base of the scenarios',
-        ],
-        project,
-      );
-      baseSha = await git(['rev-parse', 'HEAD'], project);
-      branch = '10x-chat/issue-59-lifecycle';
-      await git(['worktree', 'add', '--quiet', '-b', branch, worktreePath, baseSha], project);
+      // The remote of the checkout of the user: the workflow proves the
+      // worktree with it, and the repository of the Issue is the remote.
+      const remotes = await git(['remote'], checkout);
+      if (!remotes.split('\n').includes('origin')) {
+        await git(['remote', 'add', 'origin', `https://github.com/${repository}.git`], checkout);
+      }
+
+      // The worktree of the workflow is a LINKED worktree of the checkout of
+      // the user: the workflow of an Issue never works in the checkout of the
+      // user itself, and the git of the repository owns the worktrees.
+      baseSha = await git(['rev-parse', 'HEAD'], worktree);
+      branch = await git(['rev-parse', '--abbrev-ref', 'HEAD'], worktree);
       checkpointDir = await mkdtemp(path.join(os.tmpdir(), '10x-chat-checkpoints-'));
       scopeFile = path.join(home, 'the-scope-of-the-run.json');
     }, 120_000);
 
     afterAll(async () => {
-      await git(['worktree', 'remove', '--force', worktreePath], project).catch(() => undefined);
-      await rm(worktreePath, { recursive: true, force: true });
       await rm(home, { recursive: true, force: true });
       await rm(checkpointDir, { recursive: true, force: true });
     });
@@ -197,7 +194,11 @@ describe.skipIf(!required || process.platform !== 'linux')(
             {
               name: 'execute',
               args: {
-                command: 'mkdir -p build && printf residue > build/residue.txt && sleep 300',
+                // The paths are absolute: the PATH of the agent is the one
+                // of the launcher, and a scenario that depends on the PATH
+                // of a machine is a scenario that fails for the wrong reason.
+                command:
+                  '/bin/mkdir -p build && echo residue > build/residue.txt && /bin/sleep 300',
               },
               id: 'call-of-the-scenario',
             },
@@ -213,7 +214,7 @@ describe.skipIf(!required || process.platform !== 'linux')(
         {
           workflowId,
           repository,
-          worktree: worktreePath,
+          worktree,
           baseCommit: baseSha,
           runtimeVersion: DEEPAGENTS_RUNTIME,
         },
@@ -238,15 +239,35 @@ describe.skipIf(!required || process.platform !== 'linux')(
         },
       });
 
+      // The turn is read in the background: the end of it is the answer of the
+      // scenario when the scope never comes.
+      const iterator = turn[Symbol.asyncIterator]();
+      const ended = (async (): Promise<CodingAgentOutcome> => {
+        for (;;) {
+          const step = await iterator.next();
+          if (step.done) return step.value as CodingAgentOutcome;
+        }
+      })();
+
       // The scope of the run is published by the launcher BEFORE the command
-      // of the model starts.
-      scopeId = await scopeArrived;
+      // of the model starts. A turn that ends before it is a turn that never
+      // reached the launcher — and the words of its outcome say why.
+      const first = await Promise.race([
+        scopeArrived.then((id) => ({ scope: id })),
+        ended.then((outcome) => ({ outcome })),
+      ]);
+      if ('outcome' in first) {
+        throw new Error(
+          `the turn ended before the scope of the run arrived: ${wordsOf(first.outcome)}`,
+        );
+      }
+      scopeId = first.scope;
       expect(scopeId).not.toBe('');
       expect((await readFile(scopeFile, 'utf-8')).trim()).toBe(scopeId);
 
       // The residue of the turn is on the disk before the turn is cut off:
       // the turn is interrupted WHILE it works, not before it starts.
-      const residue = path.join(worktreePath, 'build', 'residue.txt');
+      const residue = path.join(worktree, 'build', 'residue.txt');
       const deadline = Date.now() + 60_000;
       while (!existsSync(residue) && Date.now() < deadline) {
         await new Promise((resolve) => setTimeout(resolve, 100));
@@ -256,9 +277,7 @@ describe.skipIf(!required || process.platform !== 'linux')(
       // The interruption: the turn is cut off while its command runs, and
       // the runtime is closed — the checkpointer of the thread is released.
       controller.abort();
-      for await (const _event of turn) {
-        // The turn ends: the outcome is the last value of the stream.
-      }
+      await ended;
       await runtime.close();
     }, 300_000);
 
@@ -272,13 +291,15 @@ describe.skipIf(!required || process.platform !== 'linux')(
       const session = await runtime.resume(threadId, {
         workflowId,
         repository,
-        worktree: worktreePath,
+        worktree,
         baseCommit: baseSha,
         runtimeVersion: DEEPAGENTS_RUNTIME,
       });
       const turn = session.run({ invocationId: `${threadId}-i2`, prompt: 'the second task' });
-      for await (const _event of turn) {
-        // The turn ends.
+      const iterator = turn[Symbol.asyncIterator]();
+      for (;;) {
+        const step = await iterator.next();
+        if (step.done) break;
       }
       await runtime.close();
 
@@ -306,7 +327,7 @@ describe.skipIf(!required || process.platform !== 'linux')(
           hash: 'hash-of-the-issue',
           observedAt: now,
         },
-        worktree: { path: worktreePath, branch, baseRef: branch, baseSha },
+        worktree: { path: worktree, branch, baseRef: branch, baseSha },
         threadId,
         agent: DEEPAGENTS_RUNTIME,
         backend: 'fake',
@@ -346,7 +367,7 @@ describe.skipIf(!required || process.platform !== 'linux')(
       const scopes = createAgentAccountScopes({ command: launcher });
       const ctx = createWorkflowContext({
         agent: runtime,
-        cwd: project,
+        cwd: checkout,
         scopes,
         runtimeVersion: DEEPAGENTS_RUNTIME,
       });
@@ -389,7 +410,7 @@ describe.skipIf(!required || process.platform !== 'linux')(
           hash: 'hash-of-the-issue',
           observedAt: now,
         },
-        worktree: { path: worktreePath, branch, baseRef: branch, baseSha },
+        worktree: { path: worktree, branch, baseRef: branch, baseSha },
         threadId,
         agent: DEEPAGENTS_RUNTIME,
         backend: 'fake',
@@ -419,7 +440,7 @@ describe.skipIf(!required || process.platform !== 'linux')(
       await saveWorkflow(record);
 
       const scopes = createAgentAccountScopes({ command: launcher });
-      const ctx = createWorkflowContext({ cwd: project, scopes });
+      const ctx = createWorkflowContext({ cwd: checkout, scopes });
 
       const stopped = await stopWorkflow(id, ctx);
 
