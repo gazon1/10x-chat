@@ -363,14 +363,21 @@ export async function createAgentAccountSandbox(
       let pending = '';
       /** The handoffs of the scopes — they are waited for before the run ends. */
       const handoffs = new Map<Promise<void>, string>();
+      /** The failure of a durable write — a scope that is nowhere. */
+      let scopeFailure: string | undefined;
       const noteScope = (id: string): void => {
         const handover = this.#options.onScope?.(id);
         if (!handover) return;
-        // The promise is kept as it is: the failure of the durable write is
-        // the failure of the run. The catch marks it as handled — the run
-        // raises the failure itself, and nobody else waits for it.
+        // The promise STAYS in the map: a promise that is rejected before the
+        // run ends must not be forgotten — the run looks at the handoffs when
+        // it ends, and a rejection that is not there any more is a failure
+        // that nobody sees. The catch marks it as handled (nobody else waits
+        // for it) and remembers it: the end of the runner is not the proof
+        // that the scope is on the disk.
         handoffs.set(handover, id);
-        void handover.catch(() => undefined).then(() => handoffs.delete(handover));
+        void handover.catch((error: unknown) => {
+          scopeFailure = `the scope ${id} of the run of the agent could not be written down — ${error instanceof Error ? error.message : String(error)}`;
+        });
       };
       const result = await this.#options.runner.run('/bin/sh', ['-c', command], {
         cwd: this.#root,
@@ -393,10 +400,18 @@ export async function createAgentAccountSandbox(
       // this one is not written down.
       const waited = await Promise.allSettled([...handoffs.keys()]);
       const failedAt = waited.findIndex((one) => one.status === 'rejected');
-      if (failedAt >= 0) {
-        const failure = waited[failedAt] as PromiseRejectedResult;
-        const reason =
-          failure.reason instanceof Error ? failure.reason.message : String(failure.reason);
+      if (failedAt >= 0 || scopeFailure !== undefined) {
+        // A handoff that failed is a failure of the run, and it is raised
+        // whether the promise is still in the map or not: a rejection that
+        // came before the end of the runner is the failure of the run too.
+        const failure = failedAt >= 0 ? (waited[failedAt] as PromiseRejectedResult) : undefined;
+        const reason = failure
+          ? failure.reason instanceof Error
+            ? failure.reason.message
+            : String(failure.reason)
+          : (scopeFailure as string);
+        // The scope is lost: the agent does not run another command, and the
+        // turn of it is not a turn that succeeded.
         this.#scopeLost = `The scope of the run of the agent could not be written down — the run is refused: ${reason}`;
         throw new Error(this.#scopeLost);
       }

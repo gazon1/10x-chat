@@ -195,6 +195,53 @@ describe('the sandbox of the coding agent', () => {
     expect(calls).toHaveLength(1);
   });
 
+  it('refuses the run when the scope could not be written down before the runner ended', async () => {
+    // The window of the review: the launcher publishes the scope while the
+    // command of the model is still running, and the durable write of it
+    // fails at once. The end of the runner is not the proof that the scope is
+    // on the disk — a failure that is forgotten with its promise is a
+    // failure that nobody sees, and the agent would go on working in a tree
+    // of processes that nobody could stop.
+    const scope = 'a'.repeat(32);
+    let runs = 0;
+    const runner: AgentAccountRunner = {
+      isolation: 'project',
+      lifecycle: 'session',
+      async run(_command, _args, options) {
+        runs += 1;
+        options.stderrObserver?.(`agent-account: session: ${scope}\n`);
+        // The command of the model runs on: the failure of the handoff comes
+        // before the end of the runner.
+        await new Promise((resolve) => setTimeout(resolve, 30));
+        return {
+          code: 0,
+          stdout: '',
+          stderr: '',
+          timedOut: false,
+          isolationLevel: 'project',
+          lifecycleLevel: 'session',
+        };
+      },
+    };
+    const sandbox = await createAgentAccountSandbox({
+      runner,
+      worktree,
+      onScope: () => Promise.reject(new Error('the disk is full')),
+    });
+
+    const first = await sandbox.execute('the command of the model');
+
+    expect(first.exitCode).toBeNull();
+    expect(first.output).toMatch(/could not be written down/);
+    expect(first.output).toMatch(/the disk is full/);
+
+    // The second command does not run at all: the runner is not called.
+    const second = await sandbox.execute('another command of the model');
+    expect(second.exitCode).toBeNull();
+    expect(second.output).toMatch(/could not be written down/);
+    expect(runs).toBe(1);
+  });
+
   it('says that the diagnostics were cut off', async () => {
     // The diagnostics of the command are part of the answer: a command that
     // wrote more diagnostics than the capture holds has an answer that is
