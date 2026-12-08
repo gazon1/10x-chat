@@ -323,6 +323,33 @@ describe('the DeepAgents runtime of the coding agent', () => {
     await agent.close();
   });
 
+  it('records the refusal of a turn that a closed runtime does not take', async () => {
+    // A closed runtime takes no new turn: the turn is refused, and the
+    // refusal is the outcome of the turn — an unknown outcome would say
+    // that nobody knows what happened to it.
+    const worktree = await mkdtemp(path.join(os.tmpdir(), '10x-chat-agent-'));
+    const checkpointDir = await mkdtemp(path.join(os.tmpdir(), '10x-chat-checkpoints-'));
+    const agent = await createDeepAgentsCodingAgent({
+      model: {} as never,
+      runner: aRunner,
+      checkpointDir,
+      createSaver: () => ({}),
+      createGraph: () => aGraph(),
+    });
+    const session = await agent.start(aBinding(worktree), 'the task');
+    await agent.close();
+
+    const stream = session.run({ invocationId: 'inv-closed', prompt: 'the task' });
+    const step = await stream.next();
+
+    expect(step.done).toBe(true);
+    expect(step.value?.kind).toBe('failed');
+    // The outcome that the workflow reads is the refusal too.
+    const outcome = session.outcome('inv-closed');
+    expect(outcome?.kind).toBe('failed');
+    expect(outcome?.submission).toBe('not_submitted');
+  });
+
   it('does not call the model when the signal of the turn is already aborted', async () => {
     const worktree = await mkdtemp(path.join(os.tmpdir(), '10x-chat-agent-'));
     const checkpointDir = await mkdtemp(path.join(os.tmpdir(), '10x-chat-checkpoints-'));

@@ -547,15 +547,14 @@ export async function createDeepAgentsCodingAgent(
             if (closed) {
               // A closed runtime takes no new turn: the turn is refused
               // instead of running against a checkpointer that was released.
-              const refused: CodingAgentOutcome = {
+              outcome = {
                 kind: 'failed',
                 invocationId: turn.invocationId,
                 threadId,
                 submission: 'not_submitted',
                 message: 'the runtime of the coding agent is closed',
               };
-              outcomes.set(turn.invocationId, refused);
-              return refused;
+              return outcome;
             }
             if (state.cancelled) {
               // The turn was cancelled before it began: nothing of it ran,
