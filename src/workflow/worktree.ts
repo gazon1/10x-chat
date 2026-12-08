@@ -105,7 +105,11 @@ function parseWorktreeLines(listing: string): GitWorktree[] {
   for (const line of listing.split('\n')) {
     if (line.startsWith('worktree ')) {
       if (current) worktrees.push(current);
-      current = { path: line.slice('worktree '.length).trim(), branch: '', head: '' };
+      // The path is the rest of the line as it is: a space at the end of
+      // a path belongs to the path, and the git does not quote it. A path
+      // with a newline in it cannot be read in lines at all — the NUL
+      // separated listing is the one that names it.
+      current = { path: line.slice('worktree '.length), branch: '', head: '' };
       continue;
     }
     if (!current) continue;
@@ -225,11 +229,13 @@ function lockedPathsOfLines(listing: string): Set<string> {
   let current = '';
   for (const line of listing.split('\n')) {
     if (line.startsWith('worktree ')) {
-      current = line.slice('worktree '.length).trim();
+      // The path is the rest of the line as it is: a space at the end of a
+      // path belongs to the path, and the git does not quote it.
+      current = line.slice('worktree '.length);
       continue;
     }
-    if ((line.trim() === 'locked' || line.startsWith('locked ')) && current !== '')
-      locked.add(current);
+    // The field carries the reason of the lock, when there is one.
+    if ((line === 'locked' || line.startsWith('locked ')) && current !== '') locked.add(current);
   }
   return locked;
 }
@@ -254,41 +260,70 @@ async function forgetWorktree(repoPath: string, worktreePath: string): Promise<v
       `the registration of the worktree ${worktreePath} was not dropped — the git refused it (${reason}). It is left as it is.`,
     );
   });
+  // The git confirmed it — the worktree is not listed any more. A git that
+  // holds it still is a doubt, and a doubt is not a removal.
+  const listed = await listWorktrees(repoPath);
+  if (listed.some((entry) => samePath(entry.path, worktreePath))) {
+    throw new Error(
+      `the registration of the worktree ${worktreePath} was not dropped — the git still holds it`,
+    );
+  }
 }
 
 /**
- * Drop the registration of a worktree and say what happened.
+ * Keep the quarantine of a worktree that is not removed.
  *
- * The registration is a record of the git: the directory of the worktree
- * is gone (or moved aside), and the record of it may be dropped by the git
- * itself. A git that refuses it is a doubt, and the doubt is told — the
- * files of the developer are kept either way.
+ * The registration of the worktree is dropped FIRST: the pointer of the git
+ * is a link to a record of the git, and it is a link only while the git
+ * holds the record. A git that refuses to drop the registration keeps the
+ * pointer and the quarantine — the state of it can be repaired by hand
+ * (`git worktree repair`).
  */
-async function dropRegistration(repoPath: string, worktreePath: string): Promise<string> {
+async function keepQuarantine(
+  repoPath: string,
+  worktreePath: string,
+  quarantine: string,
+): Promise<string> {
   try {
     await forgetWorktree(repoPath, worktreePath);
-    return '';
   } catch (error: unknown) {
     const reason = error instanceof Error ? error.message : String(error);
-    return ` (the registration of the worktree is not dropped: ${reason})`;
+    return `; the registration of the worktree is not dropped: ${reason} — the pointer of the git and the files are kept in ${quarantine}`;
   }
+  await unlink(path.join(quarantine, '.git')).catch(() => undefined);
+  return '';
+}
+
+/** Whether two paths are the same checkout. */
+function samePath(left: string, right: string): boolean {
+  return path.resolve(left) === path.resolve(right);
+}
+
+/**
+ * The worktrees of the repository — the listing, read as names.
+ *
+ * The NUL separated listing names the paths as they are: a path of a
+ * worktree may hold a space, a quote or a newline. A git that does not know
+ * the option is a git of 2.35 and older: the listing of it is read in lines,
+ * and a path with a newline in it cannot be read there.
+ */
+async function listWorktrees(repoPath: string): Promise<GitWorktree[]> {
+  const listing = await git(['worktree', 'list', '--porcelain', '-z'], repoPath, true).catch(
+    async (error: unknown) => {
+      const reason = error instanceof Error ? error.message : String(error);
+      // A git that does not know the option is a git of 2.35 and older: the
+      // listing of it is read in lines.
+      if (!reason.includes('unknown option')) throw error;
+      return { lines: await git(['worktree', 'list', '--porcelain'], repoPath) };
+    },
+  );
+  if (typeof listing === 'object') return parseWorktreeLines(listing.lines);
+  return parseWorktrees(listing);
 }
 
 export const nodeWorkflowWorktrees: WorkflowWorktrees = {
   async list(repoPath) {
-    // The NUL separated listing names the paths as they are: the path of a
-    // worktree may hold a space, a quote or a newline.
-    const listing = await git(['worktree', 'list', '--porcelain', '-z'], repoPath, true).catch(
-      async (error: unknown) => {
-        const reason = error instanceof Error ? error.message : String(error);
-        // A git that does not know the option is a git of 2.35 and older: the
-        // listing of it is read in lines.
-        if (!reason.includes('unknown option')) throw error;
-        return { lines: await git(['worktree', 'list', '--porcelain'], repoPath) };
-      },
-    );
-    if (typeof listing === 'object') return parseWorktreeLines(listing.lines);
-    return parseWorktrees(listing);
+    return listWorktrees(repoPath);
   },
 
   async create(repoPath, options) {
@@ -345,61 +380,74 @@ export const nodeWorkflowWorktrees: WorkflowWorktrees = {
     // quarantine is a name that nobody else writes.
     const quarantine = quarantinePathOf(worktreePath);
     await rename(worktreePath, quarantine);
-    // The tracked files are recoverable from the commit: they go. The git
-    // refuses to remove a file that was changed, and a change is the work
-    // of the developer — it is not thrown away.
-    const removed = await git(['rm', '-r', '--quiet', '--', '.'], quarantine).then(
-      () => true,
-      () => false,
-    );
-    // What is left in the quarantine is what the git does not know: the
-    // files of the developer. They are never deleted, and they are the
-    // reason the quarantine is kept. A directory that cannot be read is a
-    // doubt, and a doubt keeps the quarantine too.
-    const left = await readdir(quarantine).catch(() => undefined);
-    const extra = left === undefined ? [] : left.filter((name) => name !== '.git');
-    if (!removed || extra.length > 0 || left === undefined) {
-      // The tracked files are put back, so the quarantine is a worktree
-      // again: the git refused the removal of a file that was changed, so
-      // the put-back throws away nothing of the developer.
-      if (removed) {
-        await git(['reset', '--hard', '--quiet'], quarantine).catch(() => undefined);
-      }
-      // The registration of the worktree is dropped: the branch of the
-      // workflow is free, and the files of the developer stay where they
-      // are — in the quarantine, whose path is in the message.
-      const dropped = await dropRegistration(repoPath, worktreePath);
-      await unlink(path.join(quarantine, '.git')).catch(() => undefined);
-      const kept = !removed
-        ? 'the change of a tracked file'
-        : left === undefined
-          ? 'what is in it could not be read'
-          : `what is in it (${extra.join(', ')})`;
+    // The state is read AGAIN, in the quarantine: what appeared in the
+    // window between the check and the move is here now, and it is the work
+    // of the developer.
+    const appeared = await residueOf(quarantine);
+    if (appeared !== '') {
+      const kept = await keepQuarantine(repoPath, worktreePath, quarantine);
       throw new Error(
-        `the worktree ${worktreePath} was not removed — it was moved aside to ${quarantine}, and ${kept} is kept there${dropped}`,
+        `the worktree ${worktreePath} was not removed — it was moved aside to ${quarantine}, and what is in it (${appeared}) is kept there${kept}`,
       );
     }
-    // The quarantine is empty now but for the pointer of the git. The
-    // pointer is moved out of the way and the EMPTY directory goes — the
-    // only thing this removal ever deletes. A directory that is not empty
-    // is not removed at all: what appeared in it while the removal ran is
-    // kept, and the pointer is put back.
+    // The quarantine holds the tracked files and nothing else: they are
+    // recoverable from the commit, so they go. The git refuses to remove a
+    // tracked file that was changed — and it removes nothing at all then, so
+    // the quarantine keeps the work of the developer whole. NOTHING is put
+    // back: a `reset --hard` would overwrite a file that appeared while the
+    // removal ran, and the work of the developer is not worth that.
+    //
+    // A worktree without a tracked file has nothing to remove, and the git
+    // refuses the removal of nothing: the list of the tracked files is read
+    // first.
+    const tracked = await git(['ls-files'], quarantine).catch(() => '');
+    if (tracked !== '') {
+      const removed = await git(['rm', '-r', '--quiet', '--', '.'], quarantine).then(
+        () => true,
+        () => false,
+      );
+      if (!removed) {
+        const kept = await keepQuarantine(repoPath, worktreePath, quarantine);
+        throw new Error(
+          `the worktree ${worktreePath} was not removed — it was moved aside to ${quarantine}, and the change of a tracked file is kept there${kept}`,
+        );
+      }
+    }
+    // Nothing is left but the pointer of the git.
+    const left = await readdir(quarantine).catch(() => undefined);
+    const extra = left === undefined ? undefined : left.filter((name) => name !== '.git');
+    if (extra === undefined || extra.length > 0) {
+      const kept = await keepQuarantine(repoPath, worktreePath, quarantine);
+      throw new Error(
+        `the worktree ${worktreePath} was not removed — it was moved aside to ${quarantine}, and what appeared in it is kept there${kept}`,
+      );
+    }
+    // The registration of the worktree is dropped BEFORE the pointer of the
+    // git is unlinked: the pointer is a link to a record of the git, and it
+    // is a link only while the git holds the record. A git that refuses to
+    // drop the registration leaves the pointer and the quarantine alone, and
+    // the state of it can be repaired by hand.
+    try {
+      await forgetWorktree(repoPath, worktreePath);
+    } catch (error: unknown) {
+      const reason = error instanceof Error ? error.message : String(error);
+      throw new Error(`${reason} — the files and the pointer of the git are kept in ${quarantine}`);
+    }
     const pointer = path.join(quarantine, '.git');
     const aside = `${quarantine}.git`;
     await rename(pointer, aside);
     try {
       await rmdir(quarantine);
     } catch {
+      // Something appeared in the quarantine while the removal ran: the
+      // quarantine is kept WHOLE — the pointer of the git goes back into it,
+      // so the state of it can be inspected and repaired by hand.
       await rename(aside, pointer).catch(() => undefined);
-      const dropped = await dropRegistration(repoPath, worktreePath);
       throw new Error(
-        `the worktree ${worktreePath} was not removed — it was moved aside to ${quarantine}, and what appeared in it is kept there${dropped}`,
+        `the worktree ${worktreePath} was not removed — it was moved aside to ${quarantine}, and what appeared in it is kept there`,
       );
     }
     await unlink(aside).catch(() => undefined);
-    // The directory is gone: the git has nothing to remove but its own
-    // record of the worktree.
-    await forgetWorktree(repoPath, worktreePath);
   },
 };
 

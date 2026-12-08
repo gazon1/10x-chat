@@ -107,6 +107,111 @@ async function gitThatCreatesAfterTheStatus(file: string, content: string): Prom
 }
 
 /**
+ * A git that writes a file right after the tracked files were removed.
+ *
+ * The window between the removal of the tracked files of a worktree and the
+ * last look at the directory: a file that appears there is the work of the
+ * developer, and a restore of the tracked files would overwrite it. The
+ * function that is returned puts the PATH of the machine back.
+ */
+async function gitThatCreatesAfterTheRm(file: string, content: string): Promise<() => void> {
+  const { stdout: found } = await execFileAsync('which', ['git']);
+  const real = String(found).trim();
+  const dir = await mkdtemp(path.join(os.tmpdir(), '10x-chat-fake-git-'));
+  const bin = path.join(dir, 'git');
+  await writeFile(
+    bin,
+    [
+      '#!/bin/sh',
+      'if [ "$1" = "rm" ] && [ "$2" = "-r" ]; then',
+      `  ${real} "$@"`,
+      `  mkdir -p "$(dirname "$PWD/${file}")"`,
+      `  printf '%s' '${content}' > "$PWD/${file}"`,
+      '  exit 0',
+      'fi',
+      `exec ${real} "$@"`,
+      '',
+    ].join('\n'),
+    'utf-8',
+  );
+  await chmod(bin, 0o755);
+  const before = process.env.PATH;
+  process.env.PATH = `${dir}:${before ?? ''}`;
+  return () => {
+    process.env.PATH = before;
+  };
+}
+
+/**
+ * A git that refuses to drop the registration of a worktree.
+ *
+ * The registration of the worktree and the pointer of the git are one
+ * state: a git that keeps the registration keeps the pointer too, and the
+ * state of it can be repaired by hand. The function that is returned puts
+ * the PATH of the machine back.
+ */
+async function gitThatRefusesToRemoveAWorktree(): Promise<() => void> {
+  const { stdout: found } = await execFileAsync('which', ['git']);
+  const real = String(found).trim();
+  const dir = await mkdtemp(path.join(os.tmpdir(), '10x-chat-fake-git-'));
+  const bin = path.join(dir, 'git');
+  await writeFile(
+    bin,
+    [
+      '#!/bin/sh',
+      'if [ "$1" = "worktree" ] && [ "$2" = "remove" ]; then',
+      '  echo "fatal: the worktree is locked" >&2',
+      '  exit 1',
+      'fi',
+      `exec ${real} "$@"`,
+      '',
+    ].join('\n'),
+    'utf-8',
+  );
+  await chmod(bin, 0o755);
+  const before = process.env.PATH;
+  process.env.PATH = `${dir}:${before ?? ''}`;
+  return () => {
+    process.env.PATH = before;
+  };
+}
+
+/**
+ * A git of 2.35 and older — it does not know the NUL separated listing.
+ *
+ * The listing of such a git is read in lines, and a path with a space at its
+ * end is a part of the path. The function that is returned puts the PATH of
+ * the machine back.
+ */
+async function gitThatNamesThePathsInLines(): Promise<() => void> {
+  const { stdout: found } = await execFileAsync('which', ['git']);
+  const real = String(found).trim();
+  const dir = await mkdtemp(path.join(os.tmpdir(), '10x-chat-fake-git-'));
+  const bin = path.join(dir, 'git');
+  await writeFile(
+    bin,
+    [
+      '#!/bin/sh',
+      'for a in "$@"; do',
+      '  if [ "$a" = "-z" ]; then',
+      '    echo "error: unknown option: worktree list -z" >&2',
+      '    exit 129',
+      '  fi',
+      'done',
+      `exec ${real} "$@"`,
+      '',
+    ].join('\n'),
+    'utf-8',
+  );
+  await chmod(bin, 0o755);
+  const before = process.env.PATH;
+  process.env.PATH = `${dir}:${before ?? ''}`;
+  return () => {
+    process.env.PATH = before;
+  };
+}
+
+/**
  * The tests of the development workflow.
  *
  * Nothing here touches GitHub, a model or the runtime of the agent: the
@@ -4164,7 +4269,7 @@ describe('the development workflow', () => {
     const quarantine = /moved aside to (.+?), and /.exec(message)?.[1] ?? '';
     expect(quarantine).not.toBe('');
     // The name of what is kept is in the message too.
-    expect(message).toMatch(/what is in it \(build\) is kept there/);
+    expect(message).toMatch(/what is in it \(.*build.*\) is kept there/);
     // The file of the developer is still there, with its content.
     expect(await readFile(path.join(quarantine, 'build', 'out.txt'), 'utf-8')).toBe(
       'the build of the developer\n',
@@ -4206,11 +4311,108 @@ describe('the development workflow', () => {
     const quarantine = /moved aside to (.+?), and /.exec(message)?.[1] ?? '';
     expect(quarantine).not.toBe('');
     // The name of what is kept is in the message too.
-    expect(message).toMatch(/the change of a tracked file is kept there/);
-    // The change of the developer is still there, and the tracked files of
-    // the worktree are put back: the quarantine is a worktree again.
+    expect(message).toMatch(/what is in it \(M src\.txt\) is kept there/);
+    // The change of the developer is still there: NOTHING is put back — a
+    // restore would overwrite a file that appeared while the removal ran,
+    // and the work of the developer is not worth that.
     expect(await readFile(path.join(quarantine, 'src.txt'), 'utf-8')).toBe(
       'the change of the developer\n',
     );
+  });
+
+  it('keeps the file that appeared after the tracked files were removed', async () => {
+    // The last window of the removal: the tracked files are gone, and a file
+    // appears at the path of one of them. A restore of the tracked files
+    // would overwrite it — the git does that with `reset --hard` — and the
+    // work of the developer is not worth that. Nothing is restored here.
+    const dir = await mkdtemp(path.join(os.tmpdir(), '10x-chat-workflow-worktree-'));
+    const repo = path.join(dir, 'repo');
+    await mkdir(repo, { recursive: true });
+    await gitIn(repo, 'init', '--initial-branch=main');
+    await writeFile(path.join(repo, 'src.txt'), 'one\n', 'utf-8');
+    await gitIn(repo, 'add', '.');
+    await gitIn(repo, 'commit', '-m', 'first');
+    const worktree = path.join(dir, 'the-worktree');
+    await gitIn(repo, 'worktree', 'add', '--quiet', '-b', 'the-branch', worktree);
+
+    const restore = await gitThatCreatesAfterTheRm('src.txt', 'the new file of the developer\n');
+    let failure: unknown;
+    try {
+      await nodeWorkflowWorktrees.remove(repo, worktree);
+    } catch (error: unknown) {
+      failure = error;
+    } finally {
+      restore();
+    }
+
+    const message = failure instanceof Error ? failure.message : String(failure);
+    expect(message).toMatch(/was not removed/);
+    const quarantine = /moved aside to (.+?), and /.exec(message)?.[1] ?? '';
+    expect(quarantine).not.toBe('');
+    // The bytes of the file of the developer are untouched: nothing is put
+    // back over them.
+    expect(await readFile(path.join(quarantine, 'src.txt'), 'utf-8')).toBe(
+      'the new file of the developer\n',
+    );
+  });
+
+  it('keeps the pointer of the git when the git refuses to drop the registration', async () => {
+    // The registration of the worktree and the pointer of the git are one
+    // state: a git that keeps the registration keeps the pointer too, and
+    // the state of it can be repaired by hand (`git worktree repair`).
+    const dir = await mkdtemp(path.join(os.tmpdir(), '10x-chat-workflow-worktree-'));
+    const repo = path.join(dir, 'repo');
+    await mkdir(repo, { recursive: true });
+    await gitIn(repo, 'init', '--initial-branch=main');
+    await writeFile(path.join(repo, 'src.txt'), 'one\n', 'utf-8');
+    await gitIn(repo, 'add', '.');
+    await gitIn(repo, 'commit', '-m', 'first');
+    const worktree = path.join(dir, 'the-worktree');
+    await gitIn(repo, 'worktree', 'add', '--quiet', '-b', 'the-branch', worktree);
+
+    const restore = await gitThatRefusesToRemoveAWorktree();
+    let failure: unknown;
+    try {
+      await nodeWorkflowWorktrees.remove(repo, worktree);
+    } catch (error: unknown) {
+      failure = error;
+    } finally {
+      restore();
+    }
+
+    // The refusal names the place where the state of it is: the pointer of
+    // the git and the files are kept there.
+    const message = failure instanceof Error ? failure.message : String(failure);
+    expect(message).toMatch(/was not dropped/);
+    const quarantine = /are kept in (.+)$/.exec(message)?.[1] ?? '';
+    expect(quarantine).not.toBe('');
+    // The pointer of the git is there: it is a link to a record of the git,
+    // and the git still holds the record.
+    expect((await stat(path.join(quarantine, '.git'))).isFile()).toBe(true);
+  });
+
+  it('reads a path with a space at its end through the listing of lines', async () => {
+    // A git of 2.35 and older names the paths in lines, and it does not
+    // quote them: a space at the end of a path is a part of the path, and it
+    // is not trimmed away.
+    const dir = await mkdtemp(path.join(os.tmpdir(), '10x-chat-workflow-worktree-'));
+    const repo = path.join(dir, 'repo');
+    await mkdir(repo, { recursive: true });
+    await gitIn(repo, 'init', '--initial-branch=main');
+    await writeFile(path.join(repo, 'src.txt'), 'one\n', 'utf-8');
+    await gitIn(repo, 'add', '.');
+    await gitIn(repo, 'commit', '-m', 'first');
+    const worktree = path.join(dir, 'the-worktree ');
+    await gitIn(repo, 'worktree', 'add', '--quiet', '-b', 'the-branch', worktree);
+
+    const restore = await gitThatNamesThePathsInLines();
+    let listed: { path: string; branch: string; head: string }[] = [];
+    try {
+      listed = await nodeWorkflowWorktrees.list(repo);
+    } finally {
+      restore();
+    }
+
+    expect(listed.map((entry) => entry.path)).toContain(worktree);
   });
 });
