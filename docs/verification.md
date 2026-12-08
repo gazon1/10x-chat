@@ -4206,3 +4206,80 @@ resolution of it is manual — the launcher is asked by hand. A **review that ma
 have reached the backend** is not recovered automatically either: the backend
 of the review cannot be asked about a run by its id, so the doubt is resolved by
 the user (`resume --new-review`) and not by the workflow.
+
+## 69. The thirteenth review of pull request #166 — the removal of a worktree is not forced
+
+**The force is gone.** The removal of a worktree used to be
+`git worktree remove --force`. The workflow checks the state of the worktree
+before it removes it (`lossy()` of `src/workflow/git.ts`: the changes that are
+not committed, the files that are not tracked and the files that the git
+ignores), but the check and the removal are two acts, and a file that appeared
+between them went with the directory — the force takes everything the
+directory holds. The work of the developer is not thrown away, so the force is
+not used any more: `nodeWorkflowWorktrees.remove()` runs `git worktree remove`
+and nothing else.
+
+**The state is read again in the moment of the removal.** The check of the
+orchestrator is a check of the workflow, and it is not the last moment: the
+state of the worktree is read once more inside `remove()`, right before the
+removal, with the same notion of what a removal would take with it
+(`git status --porcelain --ignored --untracked-files=all`, run in the worktree
+itself). A worktree that holds anything is not removed, and a state that
+cannot be read is a doubt — the removal is refused, not forced through.
+
+**A refusal of the git is the end of the removal.** The git refuses the removal
+of a worktree that holds modified or untracked files, and of a worktree that is
+locked. The refusal is reported with its reason, the worktree is left as it is,
+and the removal is **never** asked again with a force: there is no second
+attempt anywhere in the code that could turn the refusal into a removal. The
+orchestrator turns the refusal of the removal into an error of the workflow with
+the path of the worktree in it, so the user knows which directory was kept.
+
+**The premise of the review was half right, and the check of the round proved
+it.** The git without a force refuses a worktree that holds modified or
+untracked files — but it does **not** refuse a worktree that holds only
+**ignored** files: it removes it, the ignored file and all (checked with the
+git of the machine: `git worktree remove` on a worktree with a `build/` that
+the git ignores — exit code 0, the directory is gone). The force was therefore
+not the only thing that protected the ignored files — the **check** was, and
+the check is now made in the moment of the removal. That is why the removal
+reads the state itself and does not rely on the refusal of the git alone.
+
+**The tests of the round**
+
+| # | Test | What it proves |
+|---|------|----------------|
+| 1 | `does not remove a worktree that holds an ignored file` | the file the git ignores and the worktree are still there after the refusal (the real git, in a real repository) |
+| 2 | `does not remove a worktree that holds an untracked file` | the same for a file that is not tracked — the state is read in the moment of the removal, so the removal never starts |
+| 3 | `leaves a worktree as it is when the git refuses the removal of it` (the real git) | the refusal of the git is reported (`was not removed — the git refused it`) and the worktree stays — the case of a locked worktree, where the state is clean and only the git refuses |
+| 4 | `removes a worktree that holds nothing` | the removal still works — the refusal is not a refusal of every removal |
+| 5 | `leaves a worktree as it is when the git refuses the removal of it` (the test of the workflow) | the orchestrator turns the refusal into an error of the workflow, removes nothing and creates nothing — the worktree of the workflow is left as it is |
+
+**The checks of the round**
+
+| # | Command | Result |
+|---|---------|--------|
+| 1 | `bun run typecheck` | PASS |
+| 2 | `bunx biome check . --diagnostic-level=error` | PASS |
+| 3 | `bun run knip` | PASS |
+| 4 | `bunx vitest run` | PASS — 77 files, 1654 tests |
+| 5 | `node ./node_modules/vitest/vitest.mjs run --config vitest.node.config.ts` | PASS — 1 file, 3 tests (the real checkpointer) |
+| 6 | `bun run build` | PASS |
+| 7 | the scenario of the lifecycle, run locally against a **fake launcher** that emulates the session API | PASS — 10 tests |
+| 8 | the CI of the head of the tree | the run of the head is named in the description of the pull request |
+
+**Not covered:** the window between the last check and the removal of the git
+itself is not closed: the git reads the state of the worktree once more on its
+own, and a file that appears in the microseconds between the two reads is
+removed with the directory. The alternative — the renaming of the directory of
+the worktree before the removal, so that the files of the developer would land
+in a directory that nobody removes — was refused on purpose: it renames the
+worktree of the workflow under the git, leaves the files of the developer in a
+directory of a name that the workflow does not know, and turns a refusal into a
+mess. The **handshake of the scope** does not exist upstream yet (a separate
+task of `agent-isolation`): a scope that was published and never written down
+is a tree of processes that the workflow cannot reach, and the resolution of it
+is manual. A **review that may have reached the backend** is not recovered
+automatically either: the doubt is resolved by the user (`resume --new-review`).
+The local run of the scenarios of the lifecycle was made against a **fake
+launcher**: it proves the protocol of the workflow and not the isolation.

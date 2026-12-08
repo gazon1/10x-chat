@@ -130,9 +130,13 @@ is removed, its state is read: the changes that are not committed, the files
 that are not tracked and the files that the git ignores (`git status
 --porcelain --ignored`) are what the removal would take away. A worktree that
 holds any of them is left alone, and so is a worktree whose state cannot be
-read. The workflow never cleans, resets, stashes or moves the work of the
-developer — those are operations on the data of somebody else, and they need a
-policy of their own.
+read. The state is read **again in the moment of the removal**, and the
+removal is **not forced**: `git worktree remove` refuses a worktree that holds
+modified or untracked files, and a refusal is the end of the removal — the
+worktree stays as it is and the reason is reported. The removal is never asked
+again with a force. The workflow never cleans, resets, stashes or moves the
+work of the developer — those are operations on the data of somebody else, and
+they need a policy of their own.
 
 **The identity of a checkout is the directory it really is.** A path and the
 checkout it names are two different things: a symbolic link to the checkout of
