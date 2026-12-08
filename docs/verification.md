@@ -4697,3 +4697,41 @@ recovery that finds a worktree that did not move.
 | 4 | `bunx vitest run` | PASS — 77 files, 1683 tests |
 | 5 | `node ./node_modules/vitest/vitest.mjs run --config vitest.node.config.ts` | PASS — 1 file, 3 tests (the real checkpointer) |
 | 6 | `bun run build` | PASS |
+
+## 76. The twentieth review of pull request #166 — the close of the runtime is bounded
+
+The first reviewer of the nineteenth round, asked about the head `3ac38e9`, found
+one MAJOR: the bounded stop of the workflow was not the bounded close of the
+**runtime**. The `close()` of the runtime waited for `turn.generator.return()`
+and for the end of the turn without a bound, and a graph that ignores the abort
+of a turn holds the close — and with it the command of the user — for ever.
+The workflow gives the turn up after its own bound, and the CLI then waits for
+the close of the runtime in its `finally`.
+
+| # | The finding | Severity | The place |
+|---|------------|----------|-----------|
+| 1 | the close of the runtime waited for a turn that does not end without a bound | MAJOR | `src/coding-agent/deepagents.ts` |
+
+**The close of the runtime is bounded.** The wait for a turn that does not end
+has a bound (five seconds, and the bound of the runtime in the tests). A turn
+that does not end in time is **named**, and the checkpointer of its thread is
+**not** released: the generator of the turn may still use it, and a checkpointer
+that is closed under a running thread is a broken thread. The release that is
+not confirmed is reported — the caller of the close sees it.
+
+**The test of the round**
+
+| # | Test | What it proves |
+|---|------|----------------|
+| 1 | `does not hold the close of the runtime for a turn that does not end` | a graph that ignores the abort does not hold the close of the runtime, and the close says that the turn did not end |
+
+**The checks of the round**
+
+| # | Command | Result |
+|---|---------|--------|
+| 1 | `bun run typecheck` | PASS |
+| 2 | `bunx biome check . --diagnostic-level=error` | PASS |
+| 3 | `bun run knip` | PASS |
+| 4 | `bunx vitest run` | PASS — 77 files, 1684 tests |
+| 5 | `node ./node_modules/vitest/vitest.mjs run --config vitest.node.config.ts` | PASS — 1 file, 3 tests (the real checkpointer) |
+| 6 | `bun run build` | PASS |

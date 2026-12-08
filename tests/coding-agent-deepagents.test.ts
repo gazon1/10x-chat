@@ -56,6 +56,20 @@ function aGraph(): DeepAgentGraph {
   };
 }
 
+/** A graph that never answers — it ignores the abort of the turn. */
+function aHangingGraph(): DeepAgentGraph {
+  return {
+    async stream() {
+      return (async function* () {
+        // The stream never gives a value and never ends: the turn hangs in
+        // it, and the abort of the turn changes nothing.
+        await new Promise(() => {});
+        yield { messages: [] };
+      })();
+    },
+  };
+}
+
 describe('the DeepAgents runtime of the coding agent', () => {
   it('runs the turn of the thread and answers with its outcome', async () => {
     const worktree = await mkdtemp(path.join(os.tmpdir(), '10x-chat-agent-'));
@@ -645,5 +659,40 @@ describe('the DeepAgents runtime of the coding agent', () => {
     // gone: the answer of the stop is `unknown`.
     expect(await session.cancel('inv-unknown')).toBe('unknown');
     await agent.close();
+  });
+  it('does not hold the close of the runtime for a turn that does not end', async () => {
+    // The graph of the turn ignores the abort: the turn never ends, and a
+    // close that waits for it for ever holds the command of the user. The
+    // close is bounded, and it says that the turn did not end — the
+    // checkpointer of its thread is not released, because the generator may
+    // still use it.
+    const worktree = await mkdtemp(path.join(os.tmpdir(), '10x-chat-agent-'));
+    const checkpointDir = await mkdtemp(path.join(os.tmpdir(), '10x-chat-checkpoints-'));
+    const agent = await createDeepAgentsCodingAgent({
+      model: {} as never,
+      runner: aRunner,
+      checkpointDir,
+      createSaver: () => ({}),
+      createGraph: () => aHangingGraph(),
+      closeTimeoutMs: 100,
+    });
+    const session = await agent.start(aBinding(worktree), 'the task');
+    const stream = session.run({ invocationId: 'inv-hanging', prompt: 'the task' });
+    // The turn starts and hangs in the stream of the graph.
+    void stream.next();
+    await new Promise((resolve) => setTimeout(resolve, 20));
+
+    const started = Date.now();
+    let refusal: unknown;
+    await agent.close().catch((error: unknown) => {
+      refusal = error;
+    });
+    const elapsed = Date.now() - started;
+
+    // The close ends in a bounded time.
+    expect(elapsed).toBeLessThan(5_000);
+    // And it says that the turn did not end.
+    expect(refusal).toBeInstanceOf(Error);
+    expect((refusal as Error).message).toMatch(/did not end/);
   });
 });

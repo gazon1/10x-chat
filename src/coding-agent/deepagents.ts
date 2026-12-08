@@ -33,6 +33,34 @@ import { createAgentAccountSandbox } from './sandbox.js';
 /** The version of the runtime — it is a part of the bindings of a thread. */
 export const DEEPAGENTS_RUNTIME = 'deepagents';
 
+/** How long the close of the runtime waits for a turn that does not end. */
+const DEFAULT_CLOSE_TIMEOUT_MS = 5_000;
+
+/**
+ * Wait for a promise, but not for ever.
+ *
+ * The answer says whether the promise settled: a runtime whose graph
+ * ignores the abort of a turn must not hold the command of the user for
+ * ever, and a wait with a bound is the difference between a warning and a
+ * hang. The promise itself is not cancelled — a generator that lets go of
+ * the turn late is still released.
+ */
+async function within(promise: Promise<unknown>, ms: number): Promise<boolean> {
+  return new Promise<boolean>((resolve) => {
+    const timer = setTimeout(() => resolve(false), ms);
+    promise.then(
+      () => {
+        clearTimeout(timer);
+        resolve(true);
+      },
+      () => {
+        clearTimeout(timer);
+        resolve(true);
+      },
+    );
+  });
+}
+
 /**
  * The graph of the runtime.
  *
@@ -96,6 +124,14 @@ export interface DeepAgentsOptions {
     checkpointer: unknown;
     systemPrompt?: string;
   }) => DeepAgentGraph;
+  /**
+   * How long the close of the runtime waits for a turn that does not end.
+   *
+   * The close of the runtime stops the turns that run and waits for them: a
+   * runtime that ignores the abort of a turn must not hold the command of
+   * the user for ever. Five seconds by default.
+   */
+  closeTimeoutMs?: number;
 }
 
 /** The runtime of DeepAgents — it is loaded on demand. */
@@ -190,6 +226,8 @@ function eventsOf(messages: unknown[]): CodingAgentEvent[] {
 
 /** One running turn of a thread. */
 interface Running {
+  /** The thread of the turn — the checkpointer of it belongs to the thread. */
+  readonly threadId: CodingThreadId;
   /** The abort of the turn — it takes the graph and the command down with it. */
   readonly controller: AbortController;
   /** The end of the turn — it is resolved when the turn is really over. */
@@ -466,7 +504,14 @@ export async function createDeepAgentsCodingAgent(
           finish = resolve;
         });
         const controller = new AbortController();
-        const state: Running = { controller, done, finish, started: false, cancelled: false };
+        const state: Running = {
+          threadId,
+          controller,
+          done,
+          finish,
+          started: false,
+          cancelled: false,
+        };
         running.set(turn.invocationId, state);
         // The generator of the turn is the way out of it: a close of the
         // runtime releases a turn that the consumer stopped reading.
@@ -812,32 +857,58 @@ export async function createDeepAgentsCodingAgent(
       // thread is released after the work of the agent is over, never while
       // it still uses it.
       const turns = [...running.entries()];
-      for (const [invocationId, turn] of turns) {
+      // The wait is BOUNDED: a runtime whose graph ignores the abort of the
+      // turn must not hold the command of the user for ever. A turn that does
+      // not end in time is named, and the checkpointer of its thread is NOT
+      // released — the generator of the turn may still use it.
+      const bound = options.closeTimeoutMs ?? DEFAULT_CLOSE_TIMEOUT_MS;
+      for (const [, turn] of turns) {
         turn.controller.abort();
         // The mark of the cancellation: a turn that starts in this very
         // moment must not run the work of the agent.
         turn.cancelled = true;
-        // A turn that the consumer stopped reading is released: the close of
-        // the runtime is one of the ways out of a turn, and a turn that is
-        // not released holds the checkpointer of its thread.
-        if (turn.generator) {
-          await turn.generator
-            .return(undefined as unknown as CodingAgentOutcome)
-            .catch(() => undefined);
-        }
-        // A turn that nobody read never started: there is nothing to wait
-        // for, and its end is the end of the runtime. The invocation leaves
-        // the running map with it.
+      }
+      // A turn that the consumer stopped reading is released: the close of
+      // the runtime is one of the ways out of a turn, and a turn that is not
+      // released holds the checkpointer of its thread. A generator that does
+      // not let go of the turn in time is a turn that did not end.
+      const released = await Promise.all(
+        turns.map(async ([, turn]) => {
+          if (!turn.generator) return true;
+          return within(
+            turn.generator
+              .return(undefined as unknown as CodingAgentOutcome)
+              .catch(() => undefined),
+            bound,
+          );
+        }),
+      );
+      // A turn that nobody read never started: there is nothing to wait for,
+      // and its end is the end of the runtime. The invocation leaves the
+      // running map with it.
+      const stuck: string[] = [];
+      turns.forEach(([invocationId, turn], index) => {
         if (!turn.started) {
           running.delete(invocationId);
           turn.finish();
         }
-      }
-      await Promise.all(turns.map(([, turn]) => turn.done));
+        if (!released[index]) stuck.push(invocationId);
+      });
       // The checkpointer of every thread is released, and a release that
       // fails is reported: a cleanup that is not confirmed is not a cleanup.
       const failures: string[] = [];
-      for (const entry of savers.values()) {
+      const busy = new Set(
+        turns
+          .filter(([invocationId]) => stuck.includes(invocationId))
+          .map(([, turn]) => turn.threadId),
+      );
+      for (const [threadId, entry] of savers.entries()) {
+        if (busy.has(threadId)) {
+          failures.push(
+            `the turn of the thread '${threadId}' did not end — its checkpointer was not released`,
+          );
+          continue;
+        }
         try {
           await entry.close();
         } catch (error) {

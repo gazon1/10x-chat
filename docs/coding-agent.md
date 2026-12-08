@@ -509,6 +509,15 @@ is closed **after** that — the connection of SQLite is in `db` of the official
 runtime that is closed takes no new turn, and a release that fails is reported
 instead of being swallowed: a cleanup that is not confirmed is not a cleanup.
 
+**The close of the runtime is bounded.** A graph that ignores the abort of a
+turn would hold the close of the runtime — and with it the command of the
+user — for ever. The wait for a turn that does not end has a bound (five
+seconds, and the bound of the runtime in the tests): a turn that does not end
+in time is **named**, and the checkpointer of its thread is **not** released —
+the generator of the turn may still use it, and a checkpointer that is closed
+under a running thread is a broken thread. The release that is not confirmed
+is reported, and the caller of the close sees it.
+
 ### The composition root
 
 `src/coding-agent/production.ts` names the model, the boundary of the commands
