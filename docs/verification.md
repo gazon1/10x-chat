@@ -3792,7 +3792,7 @@ after it.
 | 5 | `node ./node_modules/vitest/vitest.mjs run --config vitest.node.config.ts` | PASS — 1 file, 3 tests (the real checkpointer) |
 | 6 | `bun run build` | PASS |
 | 7 | the scenario of the lifecycle, run locally against a **fake launcher** that emulates the session API (the launcher of the machine has none) | PASS — 7 tests: the crash-recovery of the production workflow, the scope that cannot be confirmed, the cleanup of a run that is still working, the turn in the sandbox, the reopening of the checkpoint, the second agent and the stop |
-| 8 | the CI of the head of the tree | the run of the head is named in the description of the pull request |
+| 8 | the CI of the head `637813a` (run 48022981843) | **PASS** — the job `ci` (typecheck, lint, knip, test, test on node, end-to-end, build) and the job `agent-account` (the launcher, the sandbox, the lifecycle) are **green**; the lifecycle ran there against the **real** launcher — 8 tests passed |
 
 **Not covered:** the scenario of the lifecycle is proven by the **job of the
 account of the agent** — the launcher of the machine has no `session`
