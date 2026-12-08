@@ -1940,6 +1940,168 @@ describe('the development workflow', () => {
     expect(resumed.blocked).toMatch(/no scope down/);
   });
 
+  it('does not start a second agent when the interrupted turn is unknown and wrote no scope down', async () => {
+    // The turn that was given back is not a turn that is over: it may have
+    // reached the model, and nobody can say that the agent of the workflow
+    // is stopped. The absence of a scope is not a proof — the launcher may
+    // have started a command whose scope nobody holds.
+    const id = 'issue-59-known';
+    const record = aRecord(id, 'implementation-running');
+    record.worktree = {
+      path: worktreePathOf(id),
+      branch: branchOf(id),
+      baseRef: 'main',
+      baseSha: 'base-sha',
+    };
+    record.iterations = [
+      {
+        index: 1,
+        startedAt: '2026-01-01T00:00:00.000Z',
+        baseSha: 'base-sha',
+        invocationId: `${id}-i1`,
+      },
+    ];
+    record.operations = [
+      {
+        id: `${id}:agent-turn:1:1`,
+        kind: 'agent-turn',
+        iteration: 1,
+        sequence: 1,
+        // The turn is in doubt: nobody can say how far it got, and it wrote
+        // no scope down.
+        state: 'unknown',
+      },
+    ];
+    await saveWorkflow(record);
+
+    const git = new FakeGit();
+    const worktrees = new FakeWorktrees();
+    worktrees.worktrees.push({
+      path: record.worktree.path,
+      branch: record.worktree.branch,
+      head: 'base-sha',
+    });
+    const asked: string[] = [];
+    const scopes: WorkflowScopes = {
+      state: async (scopeId: string) => {
+        asked.push(scopeId);
+        return 'running';
+      },
+      stop: async (scopeId: string) => {
+        asked.push(scopeId);
+        return 'running';
+      },
+    };
+    const agent = agentOf({
+      turns: [{ events: [{ kind: 'text', text: 'the work is done' }] }],
+    });
+    await agent.start(bindingOf(record), 'the task of the run');
+    const ctx = contextOf(agent, git, worktrees, { scopes });
+
+    const resumed = await resumeWorkflow(id, ctx);
+
+    // The second agent did not start, and the launcher was not even asked:
+    // a turn that may still be running is in doubt, and the doubt is not a
+    // proof.
+    expect(agent.prompts).toHaveLength(0);
+    expect(asked).toEqual([]);
+    expect(resumed.state).toBe('blocked');
+    expect(resumed.blocked).toMatch(/no scope down/);
+  });
+
+  it('asks the agent again when the turn in doubt is proven over', async () => {
+    // The runtime confirmed that the turn is over: the proof of it is on the
+    // disk, and the absence of a scope is then the absence of a command of
+    // the account. The turn may be asked again.
+    const id = 'issue-59-known';
+    const record = interruptedRecord(id);
+    record.operations = [
+      {
+        id: `${id}:agent-turn:1:1`,
+        kind: 'agent-turn',
+        iteration: 1,
+        sequence: 1,
+        state: 'unknown',
+        // The runtime confirmed the end of the turn.
+        turnEnded: true,
+      },
+    ];
+    await saveWorkflow(record);
+
+    const git = new FakeGit();
+    const worktrees = new FakeWorktrees();
+    worktrees.worktrees.push({
+      path: record.worktree?.path ?? '',
+      branch: record.worktree?.branch ?? '',
+      head: 'base-sha',
+    });
+    const agent = agentOf({
+      turns: [{ events: [{ kind: 'text', text: 'the work is done' }] }],
+    });
+    await agent.start(bindingOf(record), 'the task of the run');
+    const ctx = contextOf(agent, git, worktrees, { scopes: stoppedScopes() });
+
+    const resumed = await resumeWorkflow(id, ctx);
+
+    expect(agent.prompts).toHaveLength(1);
+    const turns = (resumed.operations ?? []).filter(
+      (operation) => operation.kind === 'agent-turn' && operation.iteration === 1,
+    );
+    expect(turns.map((operation) => operation.sequence)).toEqual([1, 2]);
+  });
+
+  it('asks the launcher about every scope of a turn that is in doubt', async () => {
+    // A turn that may still be running holds many scopes: every run of the
+    // agent has its own, and the proof of the end of the work of the agent
+    // is the proof of EVERY one of them.
+    const id = 'issue-59-known';
+    const record = interruptedRecord(id);
+    record.operations = [
+      {
+        id: `${id}:agent-turn:1:1`,
+        kind: 'agent-turn',
+        iteration: 1,
+        sequence: 1,
+        state: 'unknown',
+        scopes: ['scope-a', 'scope-b'],
+      },
+    ];
+    await saveWorkflow(record);
+
+    const git = new FakeGit();
+    const worktrees = new FakeWorktrees();
+    worktrees.worktrees.push({
+      path: record.worktree?.path ?? '',
+      branch: record.worktree?.branch ?? '',
+      head: 'base-sha',
+    });
+    const asked: string[] = [];
+    const scopes: WorkflowScopes = {
+      state: async (scopeId: string) => {
+        asked.push(scopeId);
+        return 'running';
+      },
+      stop: async (scopeId: string) => {
+        asked.push(scopeId);
+        return 'stopped';
+      },
+    };
+    const agent = agentOf({
+      turns: [{ events: [{ kind: 'text', text: 'the work is done' }] }],
+    });
+    await agent.start(bindingOf(record), 'the task of the run');
+    const ctx = contextOf(agent, git, worktrees, { scopes });
+
+    const resumed = await resumeWorkflow(id, ctx);
+
+    // BOTH scopes were asked and BOTH were stopped: the proof of one scope
+    // is never the proof of another one.
+    expect(asked).toEqual(['scope-a', 'scope-a', 'scope-b', 'scope-b']);
+    expect(agent.prompts).toHaveLength(1);
+    const stored = resumed.operations?.find((operation) => operation.id === `${id}:agent-turn:1:1`);
+    expect(stored?.stoppedScopes).toEqual(['scope-a', 'scope-b']);
+  });
+
   it('asks the agent again when the worktree is clean and the head did not move', async () => {
     // The agent is stopped, the head of the worktree did not move and the
     // worktree is clean: the turn may be asked again — as a new operation,

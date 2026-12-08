@@ -97,6 +97,12 @@ const unknownId = 'issue-59-lifecycle-unknown';
 /** The id of the workflow whose interrupted turn wrote no scope down. */
 const noScopeId = 'issue-59-lifecycle-no-scope';
 
+/** The id of the workflow whose turn is in doubt and wrote no scope down. */
+const doubtId = 'issue-59-lifecycle-doubt';
+
+/** The id of the workflow whose CLI died in the handoff of the scope. */
+const lostScopeId = 'issue-59-lifecycle-lost-scope';
+
 /** The id of the workflow of the stop. */
 const stopId = 'issue-59-lifecycle-stop';
 
@@ -104,7 +110,16 @@ const stopId = 'issue-59-lifecycle-stop';
 const cleanupId = 'issue-59-lifecycle-cleanup';
 
 /** The id of every workflow of the scenarios — the ledgers of the cleanup. */
-const workflowIds = [workflowId, crashId, unknownId, noScopeId, stopId, cleanupId];
+const workflowIds = [
+  workflowId,
+  crashId,
+  unknownId,
+  noScopeId,
+  doubtId,
+  lostScopeId,
+  stopId,
+  cleanupId,
+];
 
 /**
  * The scope that the scenario made up — there is no such session in the
@@ -275,6 +290,17 @@ describe.skipIf(!required || process.platform !== 'linux')(
     const running = new Set<ChildProcess>();
 
     /**
+     * The scopes that the ledgers do not hold — the runs whose scope was
+     * published by the launcher and never written down.
+     *
+     * A scope that nobody wrote down is a tree of processes that the
+     * workflow cannot reach: the recovery of the workflow asks no second
+     * turn because of it. The suite knows that it is there, and the cleanup
+     * asks the launcher about it — a human stops it the same way.
+     */
+    const lostScopes = new Set<string>();
+
+    /**
      * Spawn the coordinator of a run — the CLI of the workflow, as a process
      * of its own.
      *
@@ -380,14 +406,30 @@ describe.skipIf(!required || process.platform !== 'linux')(
           for (const scope of operation.scopes ?? []) ids.add(scope);
         }
       }
+      for (const id of lostScopes) ids.add(id);
+      // The scope of the run that was lost in the handoff: the ledger of
+      // the workflow does not hold it, and the file of the scenario does.
+      const lost = await readFile(path.join(home, 'the-scope-of-the-lost-run.txt'), 'utf-8')
+        .then((text) => text.trim())
+        .catch(() => '');
+      if (lost !== '') ids.add(lost);
       for (const id of ids) {
         // A scope the scenario made up is a scope that is not there: there
         // is nothing to stop, and nobody is to blame for it.
         if (id === madeUpScope) continue;
-        // A scope that is not running is not a tree of the agent: `stopped`
-        // is over, and `unknown` is a session the launcher does not know —
-        // the launcher may not remember a session that ended long ago.
-        if ((await scopes.state(id)) !== 'running') continue;
+        // A scope that is over is not a tree of the agent: `stopped` is
+        // over. A scope in an UNKNOWN state is another thing: the launcher
+        // could not say, and nobody may treat that as the end of a tree of
+        // processes. The cleanup fails then — and the directories of the
+        // suite stay in place, because a tree that nobody stopped may be
+        // writing in them.
+        const state = await scopes.state(id);
+        if (state === 'stopped') continue;
+        if (state === 'unknown') {
+          known = false;
+          problems.push(`the scope ${id} of a run of the agent is in an unknown state`);
+          continue;
+        }
         const stopped = await scopes.stop(id);
         if (stopped !== 'stopped') {
           known = false;
@@ -733,6 +775,213 @@ describe.skipIf(!required || process.platform !== 'linux')(
       // may still work in.
       expect(report.calls).toBe(0);
       expect(report.observed).toEqual([]);
+    }, 300_000);
+
+    it('does not start a second agent when the turn in doubt wrote no scope down', async () => {
+      // The turn that nobody can say anything about: it may have reached the
+      // model, and nobody can say that the agent of the workflow is stopped.
+      // The ABSENCE of a scope is not a proof — the launcher may have
+      // started a command whose scope nobody holds.
+      const id = doubtId;
+      const now = new Date().toISOString();
+      const record: WorkflowRecord = {
+        version: 1,
+        id,
+        state: 'implementation-running',
+        repository,
+        issue: {
+          number: 59,
+          url: 'https://github.com/gazon1/10x-chat/issues/59',
+          title: 'The issue of the workflow',
+          body: 'The body of the issue.',
+          hash: 'hash-of-the-issue',
+          observedAt: now,
+        },
+        worktree: { path: worktree, branch, baseRef: branch, baseSha },
+        agent: DEEPAGENTS_RUNTIME,
+        backend: 'fake',
+        backendName: 'fake',
+        maxIterations: 3,
+        iterations: [
+          {
+            index: 1,
+            startedAt: now,
+            baseSha,
+            invocationId: `${id}-i1`,
+          },
+        ],
+        operations: [
+          {
+            id: `${id}:agent-turn:1:1`,
+            kind: 'agent-turn',
+            iteration: 1,
+            sequence: 1,
+            // The turn is in doubt: nobody can say how far it got, and it
+            // wrote no scope down.
+            state: 'unknown',
+          },
+        ],
+        createdAt: now,
+        updatedAt: now,
+      };
+      await saveWorkflow(record);
+
+      const resume = spawnCoordinator({
+        mode: 'resume',
+        home,
+        launcher: launcher as string,
+        checkout,
+        worktree,
+        checkpoints: checkpointDir,
+        workflow: id,
+        repository,
+        baseSha,
+        branch,
+      });
+      const report = await resume.report();
+      expect(report.error ?? '', `the coordinator said: ${resume.noise()}`).toBe('');
+
+      // The workflow is blocked: it cannot prove that the agent of the turn
+      // in doubt is stopped.
+      expect(report.state).toBe('blocked');
+      expect(report.blocked ?? '').toMatch(/no scope down/);
+
+      // The SECOND AGENT DID NOT START: the model of the recovery was never
+      // called.
+      expect(report.calls).toBe(0);
+      expect(report.observed).toEqual([]);
+    }, 300_000);
+
+    it('does not start a second agent when the scope of the run was never written down', async () => {
+      // The WINDOW between the side effect and its receipt: the launcher
+      // created the scope of the run and published its id, and the CLI of the
+      // workflow died BEFORE the durable write of the record. The scope is
+      // REAL — the launcher holds it — and the ledger of the workflow holds
+      // no scope: the recovery has nothing to stop, and it asks no second
+      // turn.
+      //
+      // The scope comes from the REAL launcher and the handoff is the
+      // PRODUCTION one: the workflow hands its own `onScope` to the runtime,
+      // and the coordinator dies in it. The scenario writes no record of its
+      // own — it reads the ledger of the workflow.
+      const id = lostScopeId;
+      const now = new Date().toISOString();
+      const record: WorkflowRecord = {
+        version: 1,
+        id,
+        state: 'implementation-running',
+        repository,
+        issue: {
+          number: 59,
+          url: 'https://github.com/gazon1/10x-chat/issues/59',
+          title: 'The issue of the workflow',
+          body: 'The body of the issue.',
+          hash: 'hash-of-the-issue',
+          observedAt: now,
+        },
+        worktree: { path: worktree, branch, baseRef: branch, baseSha },
+        agent: DEEPAGENTS_RUNTIME,
+        backend: 'fake',
+        backendName: 'fake',
+        maxIterations: 3,
+        iterations: [
+          {
+            index: 1,
+            startedAt: now,
+            baseSha,
+            invocationId: `${id}-i1`,
+          },
+        ],
+        operations: [
+          {
+            id: `${id}:agent-turn:1:1`,
+            kind: 'agent-turn',
+            iteration: 1,
+            sequence: 1,
+            // The turn is an INTENT: the CLI is about to ask the agent.
+            state: 'intent',
+          },
+        ],
+        createdAt: now,
+        updatedAt: now,
+      };
+      await saveWorkflow(record);
+
+      // The file where the coordinator writes the id of the scope before it
+      // dies: the scenario reads it there, and the launcher is asked about
+      // that scope.
+      const scopeFile = path.join(home, 'the-scope-of-the-lost-run.txt');
+      const cli = spawnCoordinator({
+        mode: 'run',
+        home,
+        launcher: launcher as string,
+        checkout,
+        worktree,
+        checkpoints: checkpointDir,
+        workflow: id,
+        repository,
+        baseSha,
+        branch,
+        crashOnScope: scopeFile,
+      });
+
+      // The launcher published the scope of the run, and the CLI of the
+      // workflow died in the handoff of it.
+      const lostScope = await waitFor(
+        async () => readFile(scopeFile, 'utf-8').catch(() => ''),
+        `the workflow ${id} published no scope`,
+        cli.child,
+      );
+      expect(lostScope).not.toBe('');
+      await ended(cli.child);
+      // The scope is registered in the cleanup of the suite: the ledger of
+      // the workflow does not hold it, and the suite knows that it is there.
+      lostScopes.add(lostScope.trim());
+
+      // The LEDGER holds no scope: the durable write never happened.
+      const stored = await loadWorkflow(id);
+      const scopes = (stored.operations ?? []).flatMap((operation) => operation.scopes ?? []);
+      expect(scopes).toEqual([]);
+
+      // The scope of the lost run is ALIVE: the launcher started the command
+      // of the agent, and nobody wrote the id of its scope down. The
+      // protocol of the launcher has no handshake for this — the launcher
+      // starts the program right after it publishes the id — so the tree of
+      // the agent is out of the reach of the workflow.
+      const scopesOfTheLauncher = createAgentAccountScopes({ command: launcher });
+      expect(await scopesOfTheLauncher.state(lostScope.trim())).toBe('running');
+
+      // The recovery is a NEW process: it opens the same workflow of the
+      // same store, and it knows nothing of the process that died.
+      const resume = spawnCoordinator({
+        mode: 'resume',
+        home,
+        launcher: launcher as string,
+        checkout,
+        worktree,
+        checkpoints: checkpointDir,
+        workflow: id,
+        repository,
+        baseSha,
+        branch,
+      });
+      const report = await resume.report();
+      expect(report.error ?? '', `the coordinator said: ${resume.noise()}`).toBe('');
+
+      // The workflow is BLOCKED: the turn may still be running, and nobody
+      // wrote its scope down.
+      expect(report.state).toBe('blocked');
+      expect(report.blocked ?? '').toMatch(/no scope down/);
+
+      // The SECOND AGENT DID NOT START: nobody may ask a second turn while
+      // the fate of the first one is unknown.
+      expect(report.calls).toBe(0);
+      expect(report.observed).toEqual([]);
+
+      // The tree of the agent is stopped by HAND: the workflow cannot reach
+      // it — nobody wrote its scope down. The launcher is the only thing
+      // that can stop it, and a human asks it.
+      expect(await scopesOfTheLauncher.stop(lostScope.trim())).toBe('stopped');
     }, 300_000);
 
     it('cleans a run of the agent that is still working', async () => {

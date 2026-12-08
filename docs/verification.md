@@ -3899,3 +3899,96 @@ receipt: the resolution is manual, and the workflow never guesses. The
 **files that the git ignores** are an operational trade-off that is accepted on
 purpose: the recovery blocks on them and names them, a human removes or commits
 them, and the workflow never cleans a worktree by itself.
+
+## 66. The tenth review of pull request #166 — the state of an operation is not the state of the process
+
+**`unknown` is not a finished turn.** The rule of the ninth review covered a
+turn that **started** and wrote no scope down. A turn in the state `unknown`
+slipped through it: `awaitWorker()` writes `unknown` when the runtime gives
+the turn back, and the comment there says in so many words that a turn that
+was given back is not a proof that it ended. The filter of the doubtful turns
+looked at `state === 'started'` only, so an `unknown` turn without scopes was
+read as an agent that is stopped — `confirmAgentStopped()` answered
+`stopped: true`, and a clean worktree let the recovery start a second agent.
+
+The state of an operation says what **may** have happened; the ledger says
+what is known to be **over**. The two are now apart:
+
+- the record of an operation holds `turnEnded` — the proof that the turn of
+  the agent is over, written by the runtime that waited for it (a turn that
+  completed, and a turn that was stopped whose cleanup it confirmed);
+- `mayStillBeRunning()` (in `src/workflow/orchestrator.ts`) is the one
+  predicate that answers the question: a turn that is `intent` is not there, a
+  turn that is `completed` is not there, a turn that is `started` may be
+  there, and a turn that is `unknown` may be there too unless the proof of
+  the end says otherwise.
+
+The predicate is **shared**: the recovery of an interrupted turn, the stop of
+a workflow that is over and the takeover of a worktree ask the same question
+and answer it the same way — a turn in doubt without a scope blocks all three.
+
+**The end of a turn is written down with its scopes.** A turn that the
+workflow ends itself — a deadline, an Issue that changed, a turn that failed —
+is not a turn in doubt: the runtime knows the scopes it holds, and the
+workflow writes them down (`outcome.scopes`) together with the proof of the
+end. Before this round those turns became `unknown` without scopes, and a
+turn that the workflow stopped on purpose was read as a turn that may still
+be running.
+
+**The cleanup of the scenarios does not treat an unknown scope as an absent
+one.** The teardown of the suite asked the launcher about a scope and skipped
+every answer that was not `running` — so an `unknown` (the launcher could not
+say) was read as the end of a tree of processes, and the suite reported a
+successful cleanup of a run that was maybe still working. The three answers
+are now apart: `stopped` is over, `unknown` is a **failure** of the cleanup,
+and anything else is asked to stop and must answer `stopped`. The
+directories of the suite go away only when every run of the agent is
+confirmed stopped.
+
+**The window between the scope and its record is a real window.** The launcher
+publishes the id of the scope and starts the program of the agent right after
+it — there is no handshake of the host in the protocol of the launcher. A CLI
+of the workflow that dies in that window leaves a scope that the launcher
+holds and that the record of the workflow does not: the workflow cannot stop
+it, and nobody may pretend otherwise. The behaviour stays **fail-closed** (the
+recovery blocks, the second agent does not start), and the claim of the
+round is narrowed on purpose: such a tree is stopped **by hand**, through the
+launcher. The handshake that would close the window — the launcher waits for
+the confirmation of the host before it starts the program of the agent, or it
+stores the scope under a stable invocation id the host may ask for after the
+restart — is a **request to the launcher** and is written down in
+[agent-account-runner.md](agent-account-runner.md).
+
+**The checks of the round**
+
+| # | Command | Result |
+|---|---------|--------|
+| 1 | `bun run typecheck` | PASS |
+| 2 | `bunx biome check . --diagnostic-level=error` | PASS |
+| 3 | `bun run knip` | PASS |
+| 4 | `bunx vitest run` | PASS — 76 files, 1626 tests |
+| 5 | `node ./node_modules/vitest/vitest.mjs run --config vitest.node.config.ts` | PASS — 1 file, 3 tests (the real checkpointer) |
+| 6 | `bun run build` | PASS |
+| 7 | the scenario of the lifecycle, run locally against a **fake launcher** that emulates the session API (the launcher of the machine has none) | PASS — 10 tests |
+| 8 | the CI of the head of the tree | the run of the head is named in the description of the pull request |
+
+**Not covered:** the rule of the round is proven by the tests of the workflow
+(three of them fail without it: a turn in doubt without a scope started a
+second agent, and the scopes of a turn in doubt were not asked one by one)
+and by the two scenarios of the lifecycle — the turn in doubt without a scope
+blocks the recovery and the model of the recovery is never called, and the
+CLI of the workflow that dies **in the handoff** of the scope (through the
+real launcher and the production handoff) leaves a scope that is really
+running, a ledger that holds no scope, a recovery that starts no second agent,
+and a tree of the agent that only a human can stop through the launcher. The
+launcher of the machine has no `session` subcommand, so the local run of the
+scenarios was made against a **fake launcher** that emulates the session API
+and the hard stop of a scope: it proves the **protocol** of the workflow and
+not the **isolation** — the tree of the agent was not really the tree of the
+account of the agent. No **live** round trip of the DeepAgents runtime was
+made: the model of the scenarios is a deterministic fake, so no model was
+asked. The workflow was not run against a real Issue of a real repository.
+The **handshake of the scope** does not exist upstream yet: a scope that was
+published and never written down is a tree of processes that the workflow
+cannot reach, and the resolution of it is manual — the launcher is asked by
+hand.

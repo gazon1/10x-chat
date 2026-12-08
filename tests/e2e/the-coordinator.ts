@@ -2,6 +2,11 @@ import { readFile, writeFile } from 'node:fs/promises';
 import { AIMessage } from '@langchain/core/messages';
 import { createAgentAccountRunner } from '../../src/backend/agent-account-runner.js';
 import { createAgentAccountScopes } from '../../src/backend/agent-account-scopes.js';
+import type {
+  CodingAgent,
+  CodingAgentSession,
+  CodingAgentTurn,
+} from '../../src/coding-agent/contract.js';
 import {
   createDeepAgentsCodingAgent,
   DEEPAGENTS_RUNTIME,
@@ -59,6 +64,16 @@ interface CoordinatorConfig {
   branch: string;
   /** The scope of the dead run — the mode `resume` asks the launcher about it. */
   scope?: string;
+  /**
+   * Die in the handoff of the scope — the window between the scope of the
+   * run and its durable record.
+   *
+   * The value is the file where the id of the scope is written before the
+   * death: the scenario reads it there, and the launcher is asked about that
+   * scope. The presence of the file is the signal that the coordinator dies
+   * in the handoff.
+   */
+  crashOnScope?: string;
   /** The file of the report of the coordinator. */
   report: string;
 }
@@ -120,6 +135,51 @@ const model = new ScriptedModel(async (call) => {
 
 const report: CoordinatorReport = { observed, calls: 0 };
 
+/**
+ * The agent of the coordinator — the runtime of the production, wrapped.
+ *
+ * The wrap is the WINDOW between the side effect and its receipt: the
+ * workflow hands its own `onScope` to the runtime, and the wrap sees it at
+ * the moment the launcher published the scope of the run. The coordinator
+ * dies THERE — before the durable write of the record — and the ledger of
+ * the workflow holds no scope: the id of a scope that the launcher holds and
+ * that nobody wrote down.
+ *
+ * The wrap changes nothing else: the runtime of the production, the sandbox,
+ * the launcher and the workflow are the ones of the scenario.
+ */
+function dyingAgent(agent: CodingAgent, scopeFile: string): CodingAgent {
+  const session = (inner: CodingAgentSession): CodingAgentSession => ({
+    threadId: inner.threadId,
+    binding: inner.binding,
+    run(turn: CodingAgentTurn) {
+      const onScope = turn.onScope;
+      if (!onScope) return inner.run(turn);
+      return inner.run({
+        ...turn,
+        onScope: async (scopeId: string) => {
+          // The scope of the run is published by the launcher: the id is
+          // written down for the scenario, and the coordinator dies before
+          // the record of the workflow carries it.
+          await writeFile(scopeFile, scopeId, 'utf-8');
+          process.kill(process.pid, 'SIGKILL');
+          // The kill is the end of the process: the write of the record
+          // never happens, and the process waits for it when the signal is
+          // late.
+          await new Promise<void>(() => {});
+        },
+      });
+    },
+    outcome: (invocationId) => inner.outcome(invocationId),
+    cancel: (invocationId) => inner.cancel(invocationId),
+  });
+  return {
+    start: async (binding, task) => session(await agent.start(binding, task)),
+    resume: async (threadId, binding) => session(await agent.resume(threadId, binding)),
+    close: () => agent.close(),
+  };
+}
+
 try {
   const runner = createAgentAccountRunner({
     command: config.launcher,
@@ -132,7 +192,7 @@ try {
     checkpointDir: config.checkpoints,
   });
   const ctx = createWorkflowContext({
-    agent: runtime,
+    agent: config.crashOnScope ? dyingAgent(runtime, config.crashOnScope) : runtime,
     cwd: config.checkout,
     scopes,
     runtimeVersion: DEEPAGENTS_RUNTIME,

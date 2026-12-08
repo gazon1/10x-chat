@@ -460,6 +460,24 @@ workflow does not is a tree of processes that nobody can stop. The price of
 the rule is a workflow that stays `blocked` after such a crash — a human
 looks at the sessions of the launcher and decides; the workflow never guesses.
 
+**The turn that may still be running is the one in doubt.** The state of an
+operation says what may have happened; the ledger says what is known to be
+**over** (`turnEnded`). The runtime confirms the end of a turn when it ends
+the turn itself: a turn that completed, and a turn that was stopped whose
+cleanup it confirmed. A turn that the workflow gave back — or one that was
+cut off before the runtime could say — is not confirmed, and it is in doubt
+like a turn that started:
+
+| The turn of the operation | The absence of a scope means |
+|---|---|
+| it may still be running (`started`, `unknown` without a proof) | nothing — the launcher may have started a command whose scope nobody holds, and the workflow blocks |
+| it is proven over (`completed`, or `turnEnded`) | the agent ran no command of the account |
+
+The proof is on the disk, and a resume reads it: the recovery of an
+interrupted turn, the stop of a workflow that is over and the takeover of a
+worktree all ask the same question — may this turn still be running — and
+they answer it the same way.
+
 **The stop of a workflow that nobody works on reaches the tree of the agent.**
 The process that worked on a workflow may die, and the tree of the agent may be
 there still. The **scopes** of the runs of the agent are the units of that
@@ -528,6 +546,25 @@ same scenario: a launcher that cannot answer about the scope of an interrupted
 turn leaves the workflow `blocked`, and the agent of the retry does not start.
 `unknown` is never `stopped`, and a workflow in doubt does not start a second
 agent in a worktree that another agent may still work in.
+
+**The window between the scope and its record is a real window.** The launcher
+publishes the id of the scope and starts the program of the agent right after
+it — the protocol of the launcher has no handshake for the host. The CLI of
+the workflow can therefore die with a scope that the launcher holds and that
+the record of the workflow does not: the command of the agent is running, and
+nobody wrote the id of its scope down. The workflow does not guess then — the
+recovery blocks, the second agent does not start, and the tree of the agent is
+stopped **by hand**, through the launcher. The scenario of the CI proves it
+with the real launcher and the production handoff: the CLI of the workflow
+dies in the handoff of the scope, the ledger of the workflow holds no scope,
+the recovery starts no second agent, and the scope of the lost run is stopped
+through the launcher.
+
+The handshake that would close the window — the launcher waits for the
+confirmation of the host before it starts the program of the agent — belongs
+to the launcher, and not to this repository: it is a request to the launcher
+itself, and it is written down in
+[agent-account-runner.md](agent-account-runner.md).
 
 **A stopped turn is not a failed turn.** The outcome of a turn that was stopped
 is `stopped`, and it is not `failed`: a workflow that a user stopped on purpose

@@ -163,6 +163,22 @@ export interface WorkflowOperation {
   sequence: number;
   /** The state of the operation. */
   state: WorkflowOperationState;
+  /**
+   * Whether the turn of the agent is proven over.
+   *
+   * The state of the operation says what MAY have happened; this says what
+   * is known to be OVER. The runtime confirms the end of a turn when it ends
+   * the turn itself: a turn that completed, and a turn that was stopped
+   * whose cleanup it confirmed. A turn that the workflow gave back, or one
+   * whose cleanup could not be confirmed, is not over: nobody can say that
+   * the agent of the workflow is stopped, and the absence of a scope proves
+   * nothing.
+   *
+   * The proof is written down with the operation: a resume reads it from the
+   * disk, and the recovery of an interrupted turn knows then that the
+   * absence of a scope is the absence of a command of the account.
+   */
+  turnEnded?: boolean;
   /** Whether the operation reached its side effect. */
   submission?: 'not_submitted' | 'submitted' | 'unknown';
   /** Why the operation ended, when it did not end well. */

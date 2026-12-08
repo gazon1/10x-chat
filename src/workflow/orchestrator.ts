@@ -1439,12 +1439,9 @@ function stateAfterOutcome(outcome: CodingAgentOutcome): WorkflowOperationState 
  * is unknown, a stop that nobody confirmed, a turn that failed — confirms
  * nothing: its scopes are asked again, one by one.
  */
-function turnConfirmsScopes(
-  result: { cancellation?: CodingAgentCancellation },
-  outcome: CodingAgentOutcome,
-): boolean {
+function turnIsOver(outcome: CodingAgentOutcome, cancellation?: CodingAgentCancellation): boolean {
   if (outcome.kind === 'completed') return true;
-  if (outcome.kind === 'cancelled') return result.cancellation === 'stopped';
+  if (outcome.kind === 'cancelled') return cancellation === 'stopped';
   return false;
 }
 
@@ -1491,6 +1488,16 @@ async function waitForAgent(
   report: string;
   stopped: boolean;
   gaveBack: boolean;
+  /**
+   * Whether the turn of the agent is proven over.
+   *
+   * The runtime confirms the end of a turn when it ends the turn itself: a
+   * turn that completed, and a turn that was stopped whose cleanup it
+   * confirmed. A turn that the workflow gave back, or one whose cleanup
+   * could not be confirmed, is not over: nobody can say that the agent of
+   * the workflow is stopped.
+   */
+  ended: boolean;
   /** The answer of the stop of the turn — the proof that the work is over. */
   cancellation?: CodingAgentCancellation;
   /** The Issue changed under the agent — the work is judged against another version. */
@@ -1514,6 +1521,23 @@ async function waitForAgent(
   let gaveBack = false;
   /** The answer of the stop of the turn — the proof that the work is over. */
   let cancellation: CodingAgentCancellation | undefined;
+  /**
+   * The end of the turn as the runtime sees it — the scopes of the turn and
+   * the proof that it is over.
+   *
+   * The workflow ends some turns itself: a deadline, an Issue that changed,
+   * a turn that failed. The runtime knows the scopes the turn holds and
+   * whether the turn is over, and the workflow writes both down — a scope
+   * that the runtime knows and the workflow does not is a tree of processes
+   * that nobody could stop.
+   */
+  const endOfTheTurn = (
+    answer: CodingAgentCancellation | undefined,
+  ): { scopes?: readonly string[]; ended: boolean } => {
+    const ended = session.outcome(turn.invocationId);
+    if (!ended) return { ended: false };
+    return { scopes: ended.scopes, ended: turnIsOver(ended, answer) };
+  };
   // The Issue is read while the agent works: a requirement that changed
   // during the implementation invalidates the context the agent works on.
   let lastRead = 0;
@@ -1531,6 +1555,7 @@ async function waitForAgent(
         const cancellation = await session
           .cancel(turn.invocationId)
           .catch((): CodingAgentCancellation => 'unknown');
+        const end = endOfTheTurn(cancellation);
         return {
           outcome: {
             kind: 'unknown',
@@ -1538,10 +1563,12 @@ async function waitForAgent(
             threadId: session.threadId,
             submission: 'unknown',
             message: `the issue #${record.issue.number} could not be read — ${error instanceof Error ? error.message : String(error)}`,
+            scopes: end.scopes,
           },
           report: reportOf(texts),
           stopped: false,
           gaveBack: false,
+          ended: end.ended,
           cancellation,
           pending: true,
         };
@@ -1554,6 +1581,7 @@ async function waitForAgent(
         const cancellation = await session
           .cancel(turn.invocationId)
           .catch((): CodingAgentCancellation => 'unknown');
+        const end = endOfTheTurn(cancellation);
         return {
           outcome: {
             kind: 'unknown',
@@ -1561,10 +1589,12 @@ async function waitForAgent(
             threadId: session.threadId,
             submission: 'unknown',
             message: `the issue #${record.issue.number} changed while the agent was working`,
+            scopes: end.scopes,
           },
           report: reportOf(texts),
           stopped: false,
           gaveBack: false,
+          ended: end.ended,
           cancellation,
           stale: `the issue #${record.issue.number} changed while the agent was working — the change was judged against another version of the requirements`,
         };
@@ -1596,6 +1626,10 @@ async function waitForAgent(
       if (Date.now() >= abandon) {
         // The turn did not end: the workflow gives it up.
         await stream.return(undefined as unknown as CodingAgentOutcome).catch(() => undefined);
+        // The turn may still be running: nobody can say that the agent of
+        // the workflow is stopped, and the scopes the runtime knows are the
+        // ones a stop can reach.
+        const end = endOfTheTurn(cancellation);
         return {
           outcome: {
             kind: 'unknown',
@@ -1603,10 +1637,12 @@ async function waitForAgent(
             threadId: session.threadId,
             submission: 'unknown',
             message: 'the turn of the agent did not end when it was stopped',
+            scopes: end.scopes,
           },
           report: reportOf(texts),
           stopped: false,
           gaveBack,
+          ended: end.ended,
           cancellation,
         };
       }
@@ -1614,6 +1650,7 @@ async function waitForAgent(
     }
     if ('error' in step) {
       const reason = step.error instanceof Error ? step.error.message : String(step.error);
+      const end = endOfTheTurn(cancellation);
       return {
         outcome: {
           kind: 'unknown',
@@ -1621,10 +1658,12 @@ async function waitForAgent(
           threadId: session.threadId,
           submission: 'unknown',
           message: `the turn of the agent failed: ${reason}`,
+          scopes: end.scopes,
         },
         report: reportOf(texts),
         stopped: false,
         gaveBack,
+        ended: end.ended,
         cancellation,
       };
     }
@@ -1635,6 +1674,7 @@ async function waitForAgent(
         report: reportOf(texts),
         stopped: false,
         gaveBack,
+        ended: turnIsOver(result.value, cancellation),
         cancellation,
       };
     }
@@ -1929,11 +1969,16 @@ async function awaitWorker(record: WorkflowRecord, ctx: WorkflowContext): Promis
   // that confirms that its runs are over confirms every one of them — the
   // proof of the end of the work of the agent is the proof of EVERY scope.
   operation.scopes = [...new Set([...(operation.scopes ?? []), ...(outcome.scopes ?? [])])];
-  if (turnConfirmsScopes(result, outcome)) {
+  if (result.ended) {
     operation.stoppedScopes = [
       ...new Set([...(operation.stoppedScopes ?? []), ...operation.scopes]),
     ];
   }
+  // The end of the turn is written down with it: the proof that the turn is
+  // over is what tells a resume that the absence of a scope is the absence
+  // of a command of the account. A turn that nobody could end is in doubt,
+  // and the absence of a scope proves nothing.
+  operation.turnEnded = result.ended;
   // A turn that the workflow gave back is not a turn that is over: it may
   // have reached the model, and the resume inspects the worktree before it
   // asks again.
@@ -2843,24 +2888,46 @@ function scopesOf(record: WorkflowRecord): string[] {
 }
 
 /**
- * The turns of the agent that never ended and wrote no scope down.
+ * Whether the turn of an operation may still be running.
  *
- * The launcher publishes the id of the scope before the program of the agent
- * starts, but the id reaches the workflow only when the process that works
- * on the turn reads it. A turn that never ended may have started a command
- * whose scope nobody holds: the absence of a scope is NOT a proof that the
- * agent is stopped.
+ * The state of the operation says what MAY have happened; this says what may
+ * still BE there:
+ *
+ * - a turn that was never asked (`intent`) is not there;
+ * - a turn that ended (`completed`) is not there — the runtime confirmed it;
+ * - a turn that started (`started`) may be there;
+ * - a turn that nobody can say anything about (`unknown`) may be there too,
+ *   unless the runtime confirmed that it is over (`turnEnded`).
+ *
+ * The absence of a scope is NEVER a proof: the launcher publishes the id of
+ * a scope before the program of the agent starts, and the id reaches the
+ * workflow only when the process that works on the turn reads it. A turn
+ * that is in doubt and wrote no scope down may have reached the launcher, and
+ * the tree of that command is nobody's to stop.
+ */
+function mayStillBeRunning(operation: WorkflowOperation): boolean {
+  if (operation.kind !== 'agent-turn') return false;
+  if (operation.state === 'intent') return false;
+  if (operation.state === 'completed') return false;
+  if (operation.turnEnded === true) return false;
+  return true;
+}
+
+/**
+ * The turns of the agent that may still be running and wrote no scope down.
+ *
+ * A turn that is in doubt — one that started, and one that nobody can say
+ * anything about — may have reached the launcher: the process of the command
+ * is there, and nobody holds the id of its scope. The absence of a scope is
+ * NOT a proof that the agent is stopped.
  *
  * A turn that ENDED is another thing: the runtime reports the scopes of the
  * turn with its outcome, and a turn that ended without a scope ran no command
- * of the account. Only a turn that never ended is in doubt.
+ * of the account. Only a turn that may still be running is in doubt.
  */
-function unfinishedTurnsWithoutScope(record: WorkflowRecord): WorkflowOperation[] {
+function turnsInDoubtWithoutScope(record: WorkflowRecord): WorkflowOperation[] {
   return (record.operations ?? []).filter(
-    (operation) =>
-      operation.kind === 'agent-turn' &&
-      operation.state === 'started' &&
-      (operation.scopes ?? []).length === 0,
+    (operation) => mayStillBeRunning(operation) && (operation.scopes ?? []).length === 0,
   );
 }
 
@@ -2876,17 +2943,17 @@ async function confirmAgentStopped(
   record: WorkflowRecord,
   ctx: WorkflowContext,
 ): Promise<{ stopped: boolean; reason?: string }> {
-  // A turn that never ended and wrote no scope down may have reached the
-  // launcher: the process of the command is there, and nobody holds the id
-  // of its scope. The absence of a scope is not a proof that the agent is
+  // A turn that may still be running and wrote no scope down may have reached
+  // the launcher: the process of the command is there, and nobody holds the
+  // id of its scope. The absence of a scope is not a proof that the agent is
   // stopped — a workflow in that doubt asks no second turn and claims no
   // stop.
-  const unfinished = unfinishedTurnsWithoutScope(record);
-  if (unfinished.length > 0) {
+  const doubted = turnsInDoubtWithoutScope(record);
+  if (doubted.length > 0) {
     return {
       stopped: false,
       reason:
-        `The turn of the agent of the workflow never ended and wrote no scope down (${unfinished.map((operation) => operation.id).join(', ')}) — the launcher may have started a command of the account whose scope nobody holds. ` +
+        `The turn of the agent of the workflow may still be running and wrote no scope down (${doubted.map((operation) => operation.id).join(', ')}) — the launcher may have started a command of the account whose scope nobody holds. ` +
         'Nobody can say that the agent is stopped: no second turn is asked, and a stop cannot claim one.',
     };
   }

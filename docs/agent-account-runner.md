@@ -479,6 +479,28 @@ third gap of the last rounds — the **hard stop of a scope** — is **delivered
   strong property — and the launcher of the CI job is the **pinned commit** that is
   audited there. The job **FAILS** when the pin does not offer the verb, so the
   guarantee is never measured as a limit by mistake.
+- **A handshake of the scope.** The launcher publishes the id of the scope on the
+  shared stderr **before** the program of the agent starts, and 10x-chat writes
+  that id into the ledger of the workflow — but the two steps are apart: the
+  publication is a line of text on a pipe, the write is a file, and a
+  coordinator that dies between them leaves a scope that the workflow **cannot
+  stop** — there is no id in the ledger and there is a running tree in the
+  launcher. The launcher should close the window itself: it creates the scope,
+  it publishes the id, it **waits for the confirmation of the host** (the write
+  of the ledger, acknowledged over the control channel of the run), and only
+  then it starts the program of the agent. The alternative is a launcher that
+  stores the scope under a **stable invocation id** the host may ask for after
+  the restart of the coordinator, so that the id of a scope never has to travel
+  through the crash window.
+
+  Until the handshake exists, 10x-chat keeps the **fail-closed** behaviour and
+  does **not** claim the opposite: a turn that may still be running and wrote no
+  scope down **blocks** the recovery (the workflow does not start a second
+  agent), and the scope of such a run is stopped by a **human** through the
+  launcher — the e2e scenario `does not start a second agent when the scope of
+  the run was never written down` proves exactly that: the process of the agent
+  is alive, the ledger holds no scope, the recovery blocks, and the scope is
+  stopped through the launcher by hand.
 
 Until then, 10x-chat **measures** both limits. The e2e scenario `measures the limit
 of a launcher that has no hard stop of a scope` runs them at once (a descendant that
