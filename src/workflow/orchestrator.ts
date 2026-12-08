@@ -1088,31 +1088,6 @@ async function refusalOfForeign(
   return undefined;
 }
 
-/**
- * Why the workflow may not remove the worktree — nothing when it may.
- *
- * The removal of a worktree is the removal of a directory: the changes that
- * are not committed, the files that are not tracked and the files that the
- * git ignores go with it. The state of the worktree is read BEFORE the
- * removal, and a worktree that holds anything — or whose state cannot be
- * read — is left alone: the work of the developer is not thrown away.
- */
-async function refusalOfRemoval(
-  ctx: WorkflowContext,
-  worktreePath: string,
-): Promise<string | undefined> {
-  let lossy: string[];
-  try {
-    lossy = await ctx.git.lossy(worktreePath);
-  } catch (error) {
-    const reason = error instanceof Error ? error.message : String(error);
-    return `The state of the worktree ${worktreePath} cannot be read — the workflow does not remove a worktree whose contents it cannot see: ${reason}`;
-  }
-  if (lossy.length === 0) return undefined;
-  const shown = lossy.slice(0, 10).join('; ');
-  return `The worktree ${worktreePath} holds something that a removal would take with it (${shown}${lossy.length > 10 ? ` (+${lossy.length - 10} more)` : ''}) — the workflow does not throw away the work of the developer.`;
-}
-
 /** The step that creates the worktree of the Issue — with the git of the checkout. */
 async function createWorktree(record: WorkflowRecord, ctx: WorkflowContext): Promise<void> {
   const repository = await ctx.git.repository(ctx.cwd);
@@ -1157,22 +1132,14 @@ async function createWorktree(record: WorkflowRecord, ctx: WorkflowContext): Pro
     if (candidate) {
       const refusal = await refusalOfForeign(ctx, candidate, record);
       if (refusal) throw new WorkflowError(refusal);
-      // Nothing that the removal would take with it may be lost: the
-      // worktree of a run that is over may hold the work of the developer,
-      // and it is checked BEFORE the removal, not after it.
-      const loss = await refusalOfRemoval(ctx, candidate.path);
-      if (loss) throw new WorkflowError(loss);
-      // The worktree of this workflow at another path is replaced by the one
-      // of this run: the branch of the workflow is its own, and it starts at
-      // the commit the workflow asked for. The removal is NOT forced and it
-      // never deletes a file the git does not know: the work of the
-      // developer is not thrown away, and the removal is not asked again
-      // with a force. The reason of the refusal names the place the files
-      // are kept in.
-      await ctx.worktrees.remove(repoPath, candidate.path).catch((error: unknown) => {
-        const reason = error instanceof Error ? error.message : String(error);
-        throw new WorkflowError(`The worktree of the workflow was not removed: ${reason}`);
-      });
+      // The worktree of this workflow at another path is NOT removed by the
+      // workflow. A removal takes a directory with it, and the workflow does
+      // not throw away the work of the developer on its own accord — the
+      // removal is a request of a human, and the command of the worktree
+      // does it while it keeps every file the git does not know.
+      throw new WorkflowError(
+        `The worktree ${candidate.path} works on the branch ${branch} of this workflow and is at another path — the workflow does not remove a worktree on its own accord. Remove it by hand (\`10x-chat workflow worktree remove ${candidate.path}\`) and start the workflow again.`,
+      );
     } else {
       // The name of the worktree belongs to the workflow: a worktree of that
       // name on another branch is not the worktree of this workflow, and a

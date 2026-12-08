@@ -397,5 +397,41 @@ export function createWorkflowCommand(): Command {
       }
     });
 
+  const worktree = cmd
+    .command('worktree')
+    .description('The worktree of a workflow — the workflow never removes it on its own accord');
+
+  worktree
+    .command('remove')
+    .description(
+      'Remove a worktree of the repository by its path — the files the git does not know are kept, and a worktree that holds something is left alone',
+    )
+    .argument('<path>', 'The path of the worktree')
+    .action(async (target: string) => {
+      try {
+        const ctx = createWorkflowContext({ cwd: process.cwd() });
+        // The repository of the worktree is the one of the checkout of the
+        // developer, and the one of the worktree itself: the worktree of
+        // another repository is not a worktree of it.
+        const repoPath =
+          (await ctx.git.mainWorktree(target)) || (await ctx.git.root(process.cwd()));
+        if (repoPath === '') {
+          throw new WorkflowError(
+            'The checkout is not a repository — there is no worktree of the git to remove.',
+          );
+        }
+        // The removal of a worktree is the removal of a directory: the
+        // command refuses a worktree that holds something the git does not
+        // know, and it never removes anything with a force.
+        await ctx.worktrees.remove(repoPath, target);
+        console.log(`The worktree ${target} was removed.`);
+      } catch (error) {
+        console.error(
+          chalk.red(`Error: ${error instanceof Error ? error.message : String(error)}`),
+        );
+        process.exit(1);
+      }
+    });
+
   return cmd;
 }

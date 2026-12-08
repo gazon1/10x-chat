@@ -357,6 +357,23 @@ export const nodeWorkflowWorktrees: WorkflowWorktrees = {
       await forgetWorktree(repoPath, worktreePath);
       return;
     }
+    // The path must be a worktree of THIS repository: the checkout of the
+    // repository is the first entry of the listing, and it is not a worktree
+    // that may be removed — it is the repository itself. A checkout of
+    // another repository is not in the listing at all, and the removal of it
+    // would take the files of another repository with it.
+    const listed = await listWorktrees(repoPath);
+    const main = listed[0];
+    if (main && samePath(main.path, worktreePath)) {
+      throw new Error(
+        `the path ${worktreePath} is the checkout of the repository — it is not a worktree that may be removed.`,
+      );
+    }
+    if (!listed.some((entry) => samePath(entry.path, worktreePath))) {
+      throw new Error(
+        `the path ${worktreePath} is not a worktree of the repository ${repoPath} — it is not removed.`,
+      );
+    }
     // The state of the worktree is read HERE, in the moment of the removal:
     // the changes that are not committed, the files that are not tracked and
     // the files that the git ignores are what the removal would take away.

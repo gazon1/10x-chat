@@ -1,4 +1,5 @@
 import { execFile } from 'node:child_process';
+import { existsSync } from 'node:fs';
 import { chmod, mkdir, mkdtemp, readFile, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
@@ -62,6 +63,7 @@ describe('the command of the workflow (CLI)', () => {
     expect(res.stdout).toContain('resume');
     expect(res.stdout).toContain('stop');
     expect(res.stdout).toContain('report');
+    expect(res.stdout).toContain('worktree');
   });
 
   it('offers the new review of a review that may have reached the backend', async () => {
@@ -592,5 +594,77 @@ esac
       if (original === undefined) delete process.env.TEN_X_CHAT_HOME;
       else process.env.TEN_X_CHAT_HOME = original;
     }
+  });
+
+  it('removes a worktree when the user asks for it', async () => {
+    // The workflow never removes a worktree on its own accord — the removal
+    // is a request of a human, and the command of the worktree does it.
+    const home = await mkdtemp(path.join(os.tmpdir(), '10x-chat-workflow-cli-'));
+    const checkout = path.join(home, 'checkout');
+    await mkdir(checkout, { recursive: true });
+    await exec('git', ['init', '-b', 'main', checkout]);
+    await exec('git', ['-C', checkout, 'commit', '--allow-empty', '-m', 'the first commit'], {
+      env: {
+        ...process.env,
+        GIT_AUTHOR_NAME: 'Test',
+        GIT_AUTHOR_EMAIL: 'test@example.com',
+        GIT_COMMITTER_NAME: 'Test',
+        GIT_COMMITTER_EMAIL: 'test@example.com',
+      },
+    });
+    const worktree = path.join(home, 'the-worktree');
+    await exec('git', ['-C', checkout, 'worktree', 'add', '--quiet', '-b', 'the-branch', worktree]);
+
+    const res = await runCli(
+      ['workflow', 'worktree', 'remove', worktree],
+      { TEN_X_CHAT_HOME: home },
+      undefined,
+      {
+        cwd: checkout,
+      },
+    );
+
+    expect(res.code).toBe(0);
+    expect(res.stdout).toContain('was removed');
+    expect(existsSync(worktree)).toBe(false);
+    // The git does not hold the worktree any more.
+    const { stdout } = await exec('git', ['-C', checkout, 'worktree', 'list', '--porcelain']);
+    expect(stdout).not.toContain(worktree);
+  });
+
+  it('leaves a worktree that holds something as it is', async () => {
+    // The removal of a worktree is the removal of a directory: the work of
+    // the developer is never taken with it, and the command says where the
+    // files are kept instead of deleting them.
+    const home = await mkdtemp(path.join(os.tmpdir(), '10x-chat-workflow-cli-'));
+    const checkout = path.join(home, 'checkout');
+    await mkdir(checkout, { recursive: true });
+    await exec('git', ['init', '-b', 'main', checkout]);
+    await exec('git', ['-C', checkout, 'commit', '--allow-empty', '-m', 'the first commit'], {
+      env: {
+        ...process.env,
+        GIT_AUTHOR_NAME: 'Test',
+        GIT_AUTHOR_EMAIL: 'test@example.com',
+        GIT_COMMITTER_NAME: 'Test',
+        GIT_COMMITTER_EMAIL: 'test@example.com',
+      },
+    });
+    const worktree = path.join(home, 'the-worktree');
+    await exec('git', ['-C', checkout, 'worktree', 'add', '--quiet', '-b', 'the-branch', worktree]);
+    await writeFile(path.join(worktree, 'notes.md'), 'the notes of the developer\n', 'utf-8');
+
+    const res = await runCli(
+      ['workflow', 'worktree', 'remove', worktree],
+      { TEN_X_CHAT_HOME: home },
+      undefined,
+      {
+        cwd: checkout,
+      },
+    );
+
+    expect(res.code).toBe(1);
+    expect(res.output).toContain('holds something that a removal would take with it');
+    // The work of the developer is still there.
+    expect(existsSync(path.join(worktree, 'notes.md'))).toBe(true);
   });
 });

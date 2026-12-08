@@ -3017,7 +3017,7 @@ describe('the development workflow', () => {
     expect(worktrees.removed).toEqual([]);
   });
 
-  it('stops the scope of a workflow that is over before it takes its worktree', async () => {
+  it('stops the scope of a workflow that is over before it refuses its worktree', async () => {
     const id = 'issue-59-known';
     await saveWorkflow(aRecord(id, 'issue-loaded'));
     const other = aRecord('issue-59-other', 'completed');
@@ -3050,11 +3050,21 @@ describe('the development workflow', () => {
       },
     });
 
-    await resumeWorkflow(id, ctx);
+    // The worktree of the workflow that is over is NOT taken: the workflow
+    // does not remove a worktree on its own accord, and it says how the
+    // removal is done by hand.
+    await expect(resumeWorkflow(id, ctx)).rejects.toThrow(
+      /does not remove a worktree on its own accord/,
+    );
     // The scope of the agent of the workflow that is over is stopped and
-    // confirmed before its worktree is taken.
+    // confirmed before its worktree is refused.
     expect(stopped).toEqual(['scope-of-the-agent']);
-    expect(worktrees.removed).toEqual([worktreePathOf('issue-59-other')]);
+    // Nothing is removed: the removal is a request of a human.
+    expect(worktrees.removed).toEqual([]);
+    expect(worktrees.created).toEqual([]);
+    expect(worktrees.worktrees.map((entry) => entry.path)).toContain(
+      worktreePathOf('issue-59-other'),
+    );
   });
 
   it('never removes a worktree that holds something a removal would take with it', async () => {
@@ -3079,7 +3089,7 @@ describe('the development workflow', () => {
     const ctx = contextOf(agentOf(), git, worktrees);
 
     await expect(resumeWorkflow(id, ctx)).rejects.toThrow(
-      /holds something that a removal would take with it/,
+      /does not remove a worktree on its own accord/,
     );
     expect(worktrees.removed).toEqual([]);
     expect(worktrees.created).toEqual([]);
@@ -3099,7 +3109,12 @@ describe('the development workflow', () => {
     });
     const ctx = contextOf(agentOf(), git, worktrees);
 
-    await expect(resumeWorkflow(id, ctx)).rejects.toThrow(/cannot be read/);
+    // The state of the worktree is a doubt, and the doubt is not a reason
+    // to remove it: the workflow does not remove a worktree in any case —
+    // the removal is a request of a human.
+    await expect(resumeWorkflow(id, ctx)).rejects.toThrow(
+      /does not remove a worktree on its own accord/,
+    );
     expect(worktrees.removed).toEqual([]);
   });
 
@@ -3114,17 +3129,17 @@ describe('the development workflow', () => {
       branch: branchOf(id),
       head: 'base-sha',
     });
-    // The check of the state of the worktree passed and a file appeared in it
-    // a moment later: the git refuses the removal of a worktree that holds
-    // something, and the refusal is the end of the removal. The worktree is
-    // left as it is and is never removed with a force behind the back of the
-    // user.
+    // The worktree is left as it is: the workflow does not remove a
+    // worktree on its own accord, and it never removes one with a force
+    // behind the back of the user.
     worktrees.removeError = new Error(
       'git worktree remove failed: fatal: contains modified or untracked files, use --force to delete it',
     );
     const ctx = contextOf(agentOf(), git, worktrees);
 
-    await expect(resumeWorkflow(id, ctx)).rejects.toThrow(/was not removed/);
+    await expect(resumeWorkflow(id, ctx)).rejects.toThrow(
+      /does not remove a worktree on its own accord/,
+    );
     expect(worktrees.removed).toEqual([]);
     expect(worktrees.created).toEqual([]);
     expect(worktrees.worktrees.map((entry) => entry.path)).toContain(
@@ -4188,6 +4203,51 @@ describe('the development workflow', () => {
     // and the registration of it is gone with it.
     const listed = await nodeWorkflowWorktrees.list(repo);
     expect(listed.map((entry) => entry.path)).not.toContain(worktree);
+  });
+
+  it('refuses to remove the checkout of the repository', async () => {
+    // The checkout of the repository is not a worktree that may be removed:
+    // it is the repository itself, and the removal of it would take the
+    // files of the developer with it.
+    const dir = await mkdtemp(path.join(os.tmpdir(), '10x-chat-workflow-worktree-'));
+    const repo = path.join(dir, 'repo');
+    await mkdir(repo, { recursive: true });
+    await gitIn(repo, 'init', '--initial-branch=main');
+    await writeFile(path.join(repo, 'src.txt'), 'one\n', 'utf-8');
+    await gitIn(repo, 'add', '.');
+    await gitIn(repo, 'commit', '-m', 'first');
+
+    await expect(nodeWorkflowWorktrees.remove(repo, repo)).rejects.toThrow(
+      /is the checkout of the repository/,
+    );
+
+    // The checkout of the developer is still there.
+    expect(await readFile(path.join(repo, 'src.txt'), 'utf-8')).toBe('one\n');
+  });
+
+  it('refuses to remove a path that is not a worktree of the repository', async () => {
+    // A checkout of another repository is not a worktree of this one, and
+    // the removal of it would take the files of another repository with it.
+    const dir = await mkdtemp(path.join(os.tmpdir(), '10x-chat-workflow-worktree-'));
+    const repo = path.join(dir, 'repo');
+    const other = path.join(dir, 'other');
+    await mkdir(repo, { recursive: true });
+    await mkdir(other, { recursive: true });
+    await gitIn(repo, 'init', '--initial-branch=main');
+    await writeFile(path.join(repo, 'src.txt'), 'one\n', 'utf-8');
+    await gitIn(repo, 'add', '.');
+    await gitIn(repo, 'commit', '-m', 'first');
+    await gitIn(other, 'init', '--initial-branch=main');
+    await writeFile(path.join(other, 'notes.txt'), 'the notes\n', 'utf-8');
+    await gitIn(other, 'add', '.');
+    await gitIn(other, 'commit', '-m', 'first');
+
+    await expect(nodeWorkflowWorktrees.remove(repo, other)).rejects.toThrow(
+      /is not a worktree of the repository/,
+    );
+
+    // The checkout of the other repository is still there, with its file.
+    expect(await readFile(path.join(other, 'notes.txt'), 'utf-8')).toBe('the notes\n');
   });
 
   it('leaves a locked worktree as it is even when the lock has a reason', async () => {
