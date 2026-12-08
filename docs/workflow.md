@@ -131,11 +131,35 @@ that are not tracked and the files that the git ignores (`git status
 --porcelain --ignored`) are what the removal would take away. A worktree that
 holds any of them is left alone, and so is a worktree whose state cannot be
 read. The state is read **again in the moment of the removal**, and the
-removal is **not forced**: `git worktree remove` refuses a worktree that holds
-modified or untracked files, and a refusal is the end of the removal — the
-worktree stays as it is and the reason is reported. The removal is never asked
-again with a force. A worktree whose directory is gone holds nothing: the
-removal only cleans the registration of the git, and the git does it by itself.
+removal is **never forced**.
+
+**The git cannot be trusted to keep the work of the developer.** `git worktree
+remove` refuses a worktree that holds modified or untracked files, and it
+deletes a worktree that holds the files the git **ignores** — the `build/` of
+a build, the `node_modules/` of a project — **without a force**. The absence
+of a force is therefore no protection at all, and the check of the state of
+the worktree is a check of a moment: a file may appear behind the back of it.
+The removal of a worktree is therefore done by the workflow itself:
+
+| Step | What it does | What it deletes |
+|------|--------------|----------------|
+| the state is read in the moment of the removal | `git status --porcelain --ignored --untracked-files=all` | nothing |
+| the directory is moved aside | an **atomic rename** to a hidden quarantine name beside it — a rename cannot cross a file system, and everything that is in the directory — including what appears in it while the removal runs — goes with it | nothing |
+| the tracked files are taken away | `git rm -r` — they are recoverable from the commit, and the git refuses to remove a file that was **changed** | the tracked files, and only them |
+| the pointer of the git is moved out of the way and the directory is removed | `rmdir` of an **empty** directory | an empty directory — the only thing this removal ever deletes |
+
+What the git does not know stays where it is: the quarantine is kept, the
+registration of the worktree is dropped (the branch of the workflow is free),
+the pointer of the git is unlinked, and the **path of the quarantine is in the
+error** — the files of the developer are there, and a human decides what
+happens to them. A directory that is not empty when the `rmdir` comes is not
+removed at all: what appeared in it while the removal ran is kept, and the
+pointer is put back. A worktree that is **locked** is refused before any of
+it: the developer keeps it on purpose. A worktree whose directory is gone
+holds nothing: the removal only cleans the registration of the git, and the
+git does it by itself. The removal is never asked again with a force, and it
+never falls back to `rm -rf`.
+
 The workflow never cleans, resets, stashes or moves the
 work of the developer — those are operations on the data of somebody else, and
 they need a policy of their own.

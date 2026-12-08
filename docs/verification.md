@@ -4286,3 +4286,95 @@ is manual. A **review that may have reached the backend** is not recovered
 automatically either: the doubt is resolved by the user (`resume --new-review`).
 The local run of the scenarios of the lifecycle was made against a **fake
 launcher**: it proves the protocol of the workflow and not the isolation.
+
+## 70. The fourteenth review of pull request #166 — the removal of a worktree deletes nothing that the git does not know
+
+**The premise of the thirteenth round was wrong.** That round held that the
+check of the state of the worktree (the changes that are not committed, the
+files that are not tracked and the files that the git ignores) is what keeps the
+work of the developer, and that the refusal of the git is only the second half
+of it. Both halves are wrong: `git worktree remove` **without** a force
+removes a worktree that holds only **ignored** files (checked with the git of
+the machine: a `build/` that the git ignores — exit code 0, the directory is
+gone, the build with it), and the check and the removal are two acts, so a
+file that appears **between** them is taken with the directory. The absence of
+a force is no protection at all, and the check is a check of a moment.
+
+**The removal is therefore done by the workflow itself.** `remove()` of
+`src/workflow/worktree.ts` does not ask the git to remove a directory any more.
+It moves the directory **aside** first: an **atomic rename** to a hidden
+quarantine name beside the worktree (`.quarantine-<name>-<random>`) — a rename
+cannot cross a file system, it deletes nothing, and everything that is in the
+directory — **including what appears in it while the removal runs**, for the
+inode is the same one — goes with it. Then the tracked files are taken away by
+`git rm -r` (they are recoverable from the commit, and the git refuses to
+remove a file that was **changed** — the change of the developer is not thrown
+away). Then the pointer of the git is moved out of the way and the directory is
+removed by `rmdir` — the **only** thing this removal ever deletes is an
+**empty** directory. There is no `rm -rf` and no `--force` anywhere, and there
+is no fallback that weakens the guarantee.
+
+**What the git does not know stays where it is.** The quarantine is kept when
+it holds anything: the registration of the worktree is dropped (the branch of
+the workflow is free), the pointer of the git is unlinked, and the **path of
+the quarantine is in the error** — the files of the developer are there, and a
+human decides what happens to them. A directory that is not empty when the
+`rmdir` comes is not removed at all: what appeared in it while the removal ran
+is kept, and the pointer is put back. A **locked** worktree is refused before
+any of it — the developer keeps it on purpose. A worktree whose directory is
+gone holds nothing: the removal only cleans the registration of the git, and
+the git does it by itself.
+
+**The change of the mind of the round.** The thirteenth round refused the
+renaming on purpose: it renames the worktree of the workflow under the git,
+leaves the files of the developer in a directory of a name that the workflow
+does not know, and turns a refusal into a mess. The fourteenth round shows
+that the mess is the price of the data: the alternative — a removal that
+trusts the git — deletes the build of the developer in the window between the
+check and the removal. The mess is bounded and named: the quarantine sits
+beside the worktree, its path is in the error, and the registration of the git
+is cleaned.
+
+**The tests of the round**
+
+| # | Test | What it proves |
+|---|------|----------------|
+| 1 | `keeps the file that appeared between the check of the state and the removal` | the race of the review, reproduced: a git that creates an ignored file right after the status was read — the removal is refused, the file is still readable in the quarantine, and the git does not hold the worktree any more |
+| 2 | `keeps the file that appeared between the check of the state and the removal, tracked` | the same race with a **tracked** file: `git rm` refuses it, and the change of the developer is still there |
+| 3 | `leaves a locked worktree as it is even when the lock has a reason` | the field of the listing carries the reason of the lock (`locked <reason>`), and such a worktree is refused too |
+| 4 | `does not remove a worktree that holds an ignored file` | the check of the state still refuses the removal before anything is moved |
+| 5 | `does not remove a worktree that holds an untracked file` | the same for a file that is not tracked |
+| 6 | `leaves a worktree as it is when the git refuses the removal of it` | the case of a locked worktree, whose state is clean and only the git refuses |
+| 7 | `removes a worktree that holds nothing` | the removal still works — the refusal is not a refusal of every removal — and the registration of the git is gone with it |
+| 8 | `removes the registration of a worktree whose directory is gone` | the removal of a worktree that the developer removed by hand is not a doubt |
+| 9 | `leaves a worktree as it is when the git refuses the removal of it` (the test of the workflow) | the orchestrator turns the refusal into an error of the workflow that names the place the files are kept in |
+
+**The checks of the round**
+
+| # | Command | Result |
+|---|---------|--------|
+| 1 | `bun run typecheck` | PASS |
+| 2 | `bunx biome check . --diagnostic-level=error` | PASS |
+| 3 | `bun run knip` | PASS |
+| 4 | `bunx vitest run` | PASS — 77 files, 1658 tests |
+| 5 | `node ./node_modules/vitest/vitest.mjs run --config vitest.node.config.ts` | PASS — 1 file, 3 tests (the real checkpointer) |
+| 6 | `bun run build` | PASS |
+| 7 | the scenario of the lifecycle, run locally against a **fake launcher** that emulates the session API | PASS — 10 tests |
+| 8 | the CI of the head of the tree | the run of the head is named in the description of the pull request |
+
+**Not covered:** the window between the check of the state and the rename is
+closed — nothing is deleted by the move, and what appears in the worktree in
+that window rides into the quarantine — but the window between the rename and
+the `rmdir` is closed only by the emptiness of the directory: a file that
+appears there after the `git rm` is kept (the `rmdir` refuses a directory that
+is not empty) and the quarantine stays where it is. The **tracked** file that
+is changed in that window is refused by the `git rm`, and the change is still
+there. The **quarantine** is a directory of the workflow that nobody cleans up:
+it is named in the error, and a human removes it. The **handshake of the scope**
+does not exist upstream yet (a separate task of `agent-isolation`): a scope that
+was published and never written down is a tree of processes that the workflow
+cannot reach, and the resolution of it is manual. A **review that may have
+reached the backend** is not recovered automatically either: the doubt is
+resolved by the user (`resume --new-review`). The local run of the scenarios of
+the lifecycle was made against a **fake launcher**: it proves the protocol of
+the workflow and not the isolation.
