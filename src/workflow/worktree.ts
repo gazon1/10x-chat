@@ -155,7 +155,36 @@ export const nodeWorkflowWorktrees: WorkflowWorktrees = {
   },
 
   async remove(repoPath, worktreePath) {
-    await git(['worktree', 'remove', '--force', worktreePath], repoPath);
+    // The removal of a worktree is the removal of a directory: everything
+    // that is in it goes with it. The state of it is read HERE, in the
+    // moment of the removal, and a worktree that holds something is not
+    // removed: the files that the git ignores are not even named by the
+    // status of the git, and the work of the developer is not thrown away.
+    const residue = await git(
+      ['status', '--porcelain', '--ignored', '--untracked-files=all'],
+      worktreePath,
+    ).catch((error: unknown) => {
+      const reason = error instanceof Error ? error.message : String(error);
+      throw new Error(
+        `the state of the worktree ${worktreePath} cannot be read — it is not removed: ${reason}`,
+      );
+    });
+    if (residue !== '') {
+      const shown = residue.split('\n').slice(0, 10).join('; ');
+      throw new Error(
+        `the worktree ${worktreePath} holds something that a removal would take with it (${shown}) — it is not removed`,
+      );
+    }
+    // The git refuses the removal of a worktree that holds modified or
+    // untracked files: the force is NOT used, so a file that appeared after
+    // the check above is not deleted with the directory. A refusal of the
+    // git is the end of the removal: the worktree stays as it is.
+    await git(['worktree', 'remove', worktreePath], repoPath).catch((error: unknown) => {
+      const reason = error instanceof Error ? error.message : String(error);
+      throw new Error(
+        `the worktree ${worktreePath} was not removed — the git refused it (${reason}). It is left as it is.`,
+      );
+    });
   },
 };
 

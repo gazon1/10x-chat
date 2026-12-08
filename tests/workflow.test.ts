@@ -1,6 +1,16 @@
 import { execFile } from 'node:child_process';
 import { writeFileSync } from 'node:fs';
-import { chmod, mkdir, mkdtemp, readdir, readFile, rm, symlink, writeFile } from 'node:fs/promises';
+import {
+  chmod,
+  mkdir,
+  mkdtemp,
+  readdir,
+  readFile,
+  rm,
+  stat,
+  symlink,
+  writeFile,
+} from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { promisify } from 'node:util';
@@ -255,6 +265,8 @@ class FakeWorktrees {
   listError?: Error;
   /** The creation of a worktree fails. */
   createError?: Error;
+  /** The removal of a worktree is refused — the worktree stays as it is. */
+  removeError?: Error;
 
   async list(): Promise<{ path: string; branch: string; head: string }[]> {
     if (this.listError) throw this.listError;
@@ -271,6 +283,7 @@ class FakeWorktrees {
   }
 
   async remove(_repoPath: string, worktreePath: string): Promise<void> {
+    if (this.removeError) throw this.removeError;
     this.removed.push(worktreePath);
     this.worktrees = this.worktrees.filter((entry) => entry.path !== worktreePath);
   }
@@ -2948,6 +2961,35 @@ describe('the development workflow', () => {
     expect(worktrees.removed).toEqual([]);
   });
 
+  it('leaves a worktree as it is when the git refuses the removal of it', async () => {
+    const id = 'issue-59-known';
+    await saveWorkflow(aRecord(id, 'issue-loaded'));
+    await saveWorkflow(aRecord('issue-59-other', 'completed'));
+    const git = new FakeGit();
+    const worktrees = new FakeWorktrees();
+    worktrees.worktrees.push({
+      path: worktreePathOf('issue-59-other'),
+      branch: branchOf(id),
+      head: 'base-sha',
+    });
+    // The check of the state of the worktree passed and a file appeared in it
+    // a moment later: the git refuses the removal of a worktree that holds
+    // something, and the refusal is the end of the removal. The worktree is
+    // left as it is and is never removed with a force behind the back of the
+    // user.
+    worktrees.removeError = new Error(
+      'git worktree remove failed: fatal: contains modified or untracked files, use --force to delete it',
+    );
+    const ctx = contextOf(agentOf(), git, worktrees);
+
+    await expect(resumeWorkflow(id, ctx)).rejects.toThrow(/was not removed/);
+    expect(worktrees.removed).toEqual([]);
+    expect(worktrees.created).toEqual([]);
+    expect(worktrees.worktrees.map((entry) => entry.path)).toContain(
+      worktreePathOf('issue-59-other'),
+    );
+  });
+
   it('gives a second workflow of an Issue its own branch and the base commit', async () => {
     const git = new FakeGit();
     const worktrees = new FakeWorktrees();
@@ -3911,5 +3953,94 @@ describe('the development workflow', () => {
 
     expect(listed.map((entry) => entry.path)).toContain(worktree);
     expect(listed.find((entry) => entry.path === worktree)?.branch).toBe('the-branch');
+  });
+
+  it('does not remove a worktree that holds an ignored file', async () => {
+    // The build of the project is in the worktree and the git ignores it:
+    // the git removes such a worktree without asking, and the workflow does
+    // not throw the work of the developer away — the state of the worktree
+    // is read in the moment of the removal, and a worktree that holds
+    // something is not removed.
+    const dir = await mkdtemp(path.join(os.tmpdir(), '10x-chat-workflow-worktree-'));
+    const repo = path.join(dir, 'repo');
+    await mkdir(repo, { recursive: true });
+    await gitIn(repo, 'init', '--initial-branch=main');
+    await writeFile(path.join(repo, 'src.txt'), 'one\n', 'utf-8');
+    await writeFile(path.join(repo, '.gitignore'), 'build/\n', 'utf-8');
+    await gitIn(repo, 'add', '.');
+    await gitIn(repo, 'commit', '-m', 'first');
+    const worktree = path.join(dir, 'the-worktree');
+    await gitIn(repo, 'worktree', 'add', '--quiet', '-b', 'the-branch', worktree);
+    await mkdir(path.join(worktree, 'build'), { recursive: true });
+    await writeFile(path.join(worktree, 'build', 'out.txt'), 'two\n', 'utf-8');
+
+    await expect(nodeWorkflowWorktrees.remove(repo, worktree)).rejects.toThrow(
+      /holds something that a removal would take with it/,
+    );
+
+    // The file of the developer is still there, and so is the worktree.
+    expect(await readFile(path.join(worktree, 'build', 'out.txt'), 'utf-8')).toBe('two\n');
+    expect((await stat(worktree)).isDirectory()).toBe(true);
+  });
+
+  it('does not remove a worktree that holds an untracked file', async () => {
+    // The state of the worktree is read in the moment of the removal: a file
+    // that is not tracked is something that the removal would take with it,
+    // so the worktree is not removed and the file stays.
+    const dir = await mkdtemp(path.join(os.tmpdir(), '10x-chat-workflow-worktree-'));
+    const repo = path.join(dir, 'repo');
+    await mkdir(repo, { recursive: true });
+    await gitIn(repo, 'init', '--initial-branch=main');
+    await writeFile(path.join(repo, 'src.txt'), 'one\n', 'utf-8');
+    await gitIn(repo, 'add', '.');
+    await gitIn(repo, 'commit', '-m', 'first');
+    const worktree = path.join(dir, 'the-worktree');
+    await gitIn(repo, 'worktree', 'add', '--quiet', '-b', 'the-branch', worktree);
+    await writeFile(path.join(worktree, 'notes.md'), 'mine\n', 'utf-8');
+
+    await expect(nodeWorkflowWorktrees.remove(repo, worktree)).rejects.toThrow(
+      /holds something that a removal would take with it/,
+    );
+
+    expect(await readFile(path.join(worktree, 'notes.md'), 'utf-8')).toBe('mine\n');
+    expect((await stat(worktree)).isDirectory()).toBe(true);
+  });
+
+  it('leaves a worktree as it is when the git refuses the removal of it', async () => {
+    // The git refuses the removal of a worktree that is locked: the removal
+    // is not forced, so the refusal is the end of the removal — the worktree
+    // stays as it is and the reason is reported.
+    const dir = await mkdtemp(path.join(os.tmpdir(), '10x-chat-workflow-worktree-'));
+    const repo = path.join(dir, 'repo');
+    await mkdir(repo, { recursive: true });
+    await gitIn(repo, 'init', '--initial-branch=main');
+    await writeFile(path.join(repo, 'src.txt'), 'one\n', 'utf-8');
+    await gitIn(repo, 'add', '.');
+    await gitIn(repo, 'commit', '-m', 'first');
+    const worktree = path.join(dir, 'the-worktree');
+    await gitIn(repo, 'worktree', 'add', '--quiet', '-b', 'the-branch', worktree);
+    await gitIn(repo, 'worktree', 'lock', worktree);
+
+    await expect(nodeWorkflowWorktrees.remove(repo, worktree)).rejects.toThrow(
+      /was not removed — the git refused it/,
+    );
+
+    expect((await stat(worktree)).isDirectory()).toBe(true);
+  });
+
+  it('removes a worktree that holds nothing', async () => {
+    const dir = await mkdtemp(path.join(os.tmpdir(), '10x-chat-workflow-worktree-'));
+    const repo = path.join(dir, 'repo');
+    await mkdir(repo, { recursive: true });
+    await gitIn(repo, 'init', '--initial-branch=main');
+    await writeFile(path.join(repo, 'src.txt'), 'one\n', 'utf-8');
+    await gitIn(repo, 'add', '.');
+    await gitIn(repo, 'commit', '-m', 'first');
+    const worktree = path.join(dir, 'the-worktree');
+    await gitIn(repo, 'worktree', 'add', '--quiet', '-b', 'the-branch', worktree);
+
+    await nodeWorkflowWorktrees.remove(repo, worktree);
+
+    await expect(stat(worktree)).rejects.toThrow();
   });
 });

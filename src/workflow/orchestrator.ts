@@ -1164,8 +1164,16 @@ async function createWorktree(record: WorkflowRecord, ctx: WorkflowContext): Pro
       if (loss) throw new WorkflowError(loss);
       // The worktree of this workflow at another path is replaced by the one
       // of this run: the branch of the workflow is its own, and it starts at
-      // the commit the workflow asked for.
-      await ctx.worktrees.remove(repoPath, candidate.path);
+      // the commit the workflow asked for. The removal is NOT forced: the git
+      // refuses the removal of a worktree that holds something, and the
+      // refusal leaves the worktree as it is — the work of the developer is
+      // not thrown away, and the removal is not asked again with a force.
+      await ctx.worktrees.remove(repoPath, candidate.path).catch((error: unknown) => {
+        const reason = error instanceof Error ? error.message : String(error);
+        throw new WorkflowError(
+          `The worktree ${candidate.path} was not removed — it is left as it is: ${reason}`,
+        );
+      });
     } else {
       // The name of the worktree belongs to the workflow: a worktree of that
       // name on another branch is not the worktree of this workflow, and a
