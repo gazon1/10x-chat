@@ -253,7 +253,6 @@ export function createWorkflowCommand(): Command {
         const record = await startWorkflow(
           {
             issue: translated.issue,
-            cwd: process.cwd(),
             backend,
             backendLabel: label,
             backendName: translated.backendName,

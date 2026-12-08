@@ -807,10 +807,7 @@ describe('the development workflow', () => {
     });
     const ctx = contextOf(agent, git, worktrees, { review });
 
-    const record = await startWorkflow(
-      { issue: 59, cwd: '/repo', backend: createFakeBackend() },
-      ctx,
-    );
+    const record = await startWorkflow({ issue: 59, backend: createFakeBackend() }, ctx);
 
     expect(record.state).toBe('completed');
     expect(record.worktree?.branch).toBe(branchOf(record.id));
@@ -828,6 +825,26 @@ describe('the development workflow', () => {
     expect(record.operations?.every((operation) => operation.state === 'completed')).toBe(true);
     expect(seen).toHaveLength(1);
     expect(seen[0]?.cwd).toBe(record.worktree?.path);
+  });
+
+  it('takes the repository of the checkout of the context — one path, one place', async () => {
+    const git = new FakeGit();
+    // Two checkouts of two repositories: the checkout of the context names
+    // one of them, and the other one is not the checkout of the workflow.
+    git.repositories = { '/other-repo': 'gazon1/other-repo' };
+    const worktrees = new FakeWorktrees();
+    const agent = agentOf({
+      turns: [{ events: [{ kind: 'text', text: 'the work is done' }] }],
+    });
+    const ctx = contextOf(agent, git, worktrees, { cwd: '/repo' });
+
+    const record = await startWorkflow({ issue: 59, backend: createFakeBackend() }, ctx);
+
+    // The repository of the record is the repository of the checkout of the
+    // context: the lock of the Issue and the worktree of the agent belong to
+    // the same repository as the checkout.
+    expect(record.repository).toBe('gazon1/10x-chat');
+    expect(record.repository).not.toBe('gazon1/other-repo');
   });
 
   it('binds the thread of the agent to the workflow and to its worktree', async () => {
@@ -874,10 +891,7 @@ describe('the development workflow', () => {
     };
     const ctx = { ...seen, agent: wrapped };
 
-    const record = await startWorkflow(
-      { issue: 59, cwd: '/repo', backend: createFakeBackend() },
-      ctx,
-    );
+    const record = await startWorkflow({ issue: 59, backend: createFakeBackend() }, ctx);
 
     expect(bindings[0]?.workflowId).toBe(record.id);
     expect(bindings[0]?.worktree).toBe(record.worktree?.path);
@@ -904,10 +918,7 @@ describe('the development workflow', () => {
     });
     const ctx = contextOf(agent, git, worktrees, { review });
 
-    const record = await startWorkflow(
-      { issue: 59, cwd: '/repo', backend: createFakeBackend() },
-      ctx,
-    );
+    const record = await startWorkflow({ issue: 59, backend: createFakeBackend() }, ctx);
 
     expect(record.state).toBe('completed');
     expect(record.iterations).toHaveLength(2);
@@ -933,7 +944,7 @@ describe('the development workflow', () => {
     const ctx = contextOf(agent, git, worktrees, { review });
 
     const record = await startWorkflow(
-      { issue: 59, cwd: '/repo', backend: createFakeBackend(), maxIterations: 1 },
+      { issue: 59, backend: createFakeBackend(), maxIterations: 1 },
       ctx,
     );
 
@@ -961,10 +972,7 @@ describe('the development workflow', () => {
     });
     const ctx = contextOf(agent, git, worktrees, { review: moving });
 
-    const record = await startWorkflow(
-      { issue: 59, cwd: '/repo', backend: createFakeBackend() },
-      ctx,
-    );
+    const record = await startWorkflow({ issue: 59, backend: createFakeBackend() }, ctx);
 
     expect(record.state).toBe('blocked');
     expect(record.blocked).toMatch(/changed during the review/);
@@ -993,10 +1001,7 @@ describe('the development workflow', () => {
       },
     });
 
-    const record = await startWorkflow(
-      { issue: 59, cwd: '/repo', backend: createFakeBackend() },
-      ctx,
-    );
+    const record = await startWorkflow({ issue: 59, backend: createFakeBackend() }, ctx);
 
     expect(record.state).toBe('blocked');
     expect(record.blocked).toMatch(/changed while the agent was working/);
@@ -1014,10 +1019,7 @@ describe('the development workflow', () => {
     });
     const ctx = contextOf(agent, git, worktrees);
 
-    const record = await startWorkflow(
-      { issue: 59, cwd: '/repo', backend: createFakeBackend() },
-      ctx,
-    );
+    const record = await startWorkflow({ issue: 59, backend: createFakeBackend() }, ctx);
 
     expect(record.state).toBe('blocked');
     expect(record.blocked).toMatch(/not clean/);
@@ -1039,10 +1041,7 @@ describe('the development workflow', () => {
     });
     const ctx = contextOf(agent, git, worktrees, { review });
 
-    const record = await startWorkflow(
-      { issue: 59, cwd: '/repo', backend: createFakeBackend() },
-      ctx,
-    );
+    const record = await startWorkflow({ issue: 59, backend: createFakeBackend() }, ctx);
 
     expect(record.state).toBe('blocked');
     expect(record.blocked).toMatch(/not clean/);
@@ -1056,10 +1055,7 @@ describe('the development workflow', () => {
     });
     const ctx = contextOf(agent, git, worktrees);
 
-    const record = await startWorkflow(
-      { issue: 59, cwd: '/repo', backend: createFakeBackend() },
-      ctx,
-    );
+    const record = await startWorkflow({ issue: 59, backend: createFakeBackend() }, ctx);
 
     expect(record.state).toBe('blocked');
     expect(record.blocked).toMatch(/failed — the tests do not run/);
@@ -1074,10 +1070,7 @@ describe('the development workflow', () => {
     });
     const ctx = contextOf(agent, git, worktrees);
 
-    const record = await startWorkflow(
-      { issue: 59, cwd: '/repo', backend: createFakeBackend() },
-      ctx,
-    );
+    const record = await startWorkflow({ issue: 59, backend: createFakeBackend() }, ctx);
 
     expect(record.state).toBe('blocked');
     expect(record.blocked).toMatch(/outcome of the agent .* is unknown/);
@@ -1090,10 +1083,7 @@ describe('the development workflow', () => {
     const agent = agentOf({ turns: [{ events: [{ kind: 'text', text: 'nothing to do' }] }] });
     const ctx = contextOf(agent, git, worktrees);
 
-    const record = await startWorkflow(
-      { issue: 59, cwd: '/repo', backend: createFakeBackend() },
-      ctx,
-    );
+    const record = await startWorkflow({ issue: 59, backend: createFakeBackend() }, ctx);
 
     expect(record.state).toBe('blocked');
     expect(record.blocked).toMatch(/changed nothing/);
@@ -1111,10 +1101,7 @@ describe('the development workflow', () => {
       now: () => new Date(Date.UTC(2026, 0, 1, 0, 0, tick++)),
     });
 
-    const record = await startWorkflow(
-      { issue: 59, cwd: '/repo', backend: createFakeBackend() },
-      ctx,
-    );
+    const record = await startWorkflow({ issue: 59, backend: createFakeBackend() }, ctx);
 
     // The workflow waits for its agent: it is not blocked, and a `resume`
     // continues the iteration.
@@ -1143,10 +1130,7 @@ describe('the development workflow', () => {
     });
 
     const started = Date.now();
-    const record = await startWorkflow(
-      { issue: 59, cwd: '/repo', backend: createFakeBackend() },
-      ctx,
-    );
+    const record = await startWorkflow({ issue: 59, backend: createFakeBackend() }, ctx);
 
     // The workflow returned: it did not wait for the runtime for ever.
     expect(Date.now() - started).toBeLessThan(10_000);
@@ -1455,7 +1439,7 @@ describe('the development workflow', () => {
 
     // The workflow runs in the background: the process that works on it holds
     // the turn of the agent.
-    const running = startWorkflow({ issue: 59, cwd: '/repo', backend: createFakeBackend() }, ctx);
+    const running = startWorkflow({ issue: 59, backend: createFakeBackend() }, ctx);
     const id = await waitForWorkflow();
     // The stop must land while the agent holds the turn: a stop that lands
     // while the workflow is still starting its agent kills the run of the
@@ -1482,7 +1466,7 @@ describe('the development workflow', () => {
     const agent = agentOf({ turns: [{ waits: true, ambiguous: true }], onTurn: turn.began });
     const ctx = contextOf(agent, git, worktrees);
 
-    const running = startWorkflow({ issue: 59, cwd: '/repo', backend: createFakeBackend() }, ctx);
+    const running = startWorkflow({ issue: 59, backend: createFakeBackend() }, ctx);
     const id = await waitForWorkflow();
     // The stop must land while the agent holds the turn: a stop that lands
     // while the workflow is still starting its agent kills the run of the
@@ -2678,10 +2662,7 @@ describe('the development workflow', () => {
     });
     const ctx = contextOf(agent, git, worktrees, { review });
 
-    const record = await startWorkflow(
-      { issue: 59, cwd: '/repo', backend: createFakeBackend() },
-      ctx,
-    );
+    const record = await startWorkflow({ issue: 59, backend: createFakeBackend() }, ctx);
 
     expect(record.state).toBe('blocked');
     expect(record.blocked).toMatch(/the turn of the agent failed/);
@@ -2720,10 +2701,7 @@ describe('the development workflow', () => {
     });
     const ctx = contextOf(agent, git, worktrees, { review });
 
-    const record = await startWorkflow(
-      { issue: 59, cwd: '/repo', backend: createFakeBackend() },
-      ctx,
-    );
+    const record = await startWorkflow({ issue: 59, backend: createFakeBackend() }, ctx);
 
     // The handoff failed: the turn is refused and the workflow is blocked.
     expect(record.state).toBe('blocked');
@@ -2751,10 +2729,7 @@ describe('the development workflow', () => {
     });
     const ctx = contextOf(agent, git, worktrees, { review });
 
-    const record = await startWorkflow(
-      { issue: 59, cwd: '/repo', backend: createFakeBackend() },
-      ctx,
-    );
+    const record = await startWorkflow({ issue: 59, backend: createFakeBackend() }, ctx);
 
     expect(record.operations?.[0]?.scopes).toEqual(['scope-of-the-agent']);
   });
@@ -2778,10 +2753,7 @@ describe('the development workflow', () => {
     });
     const ctx = contextOf(agent, git, worktrees, { review });
 
-    const record = await startWorkflow(
-      { issue: 59, cwd: '/repo', backend: createFakeBackend() },
-      ctx,
-    );
+    const record = await startWorkflow({ issue: 59, backend: createFakeBackend() }, ctx);
 
     // The scope is the unit of the cleanup: it is written down while the
     // turn runs, and its state is the proof that the work of the agent is
@@ -3199,16 +3171,10 @@ describe('the development workflow', () => {
     });
     const ctx = contextOf(agent, git, worktrees, { review });
 
-    const first = await startWorkflow(
-      { issue: 59, cwd: '/repo', backend: createFakeBackend() },
-      ctx,
-    );
+    const first = await startWorkflow({ issue: 59, backend: createFakeBackend() }, ctx);
     // The first run of the Issue leaves a commit on its own branch.
     git.heads[first.worktree?.path ?? ''] = 'head-of-the-first-run';
-    const second = await startWorkflow(
-      { issue: 59, cwd: '/repo', backend: createFakeBackend() },
-      ctx,
-    );
+    const second = await startWorkflow({ issue: 59, backend: createFakeBackend() }, ctx);
 
     // The branch belongs to the workflow: the second run of the Issue does
     // not share the branch of the first one, and it does not start at the
@@ -3270,9 +3236,9 @@ describe('the development workflow', () => {
     const worktrees = new FakeWorktrees();
     const ctx = contextOf(agentOf(), git, worktrees);
 
-    await expect(
-      startWorkflow({ issue: 59, cwd: '/repo', backend: createFakeBackend() }, ctx),
-    ).rejects.toThrow(/already has a running workflow/);
+    await expect(startWorkflow({ issue: 59, backend: createFakeBackend() }, ctx)).rejects.toThrow(
+      /already has a running workflow/,
+    );
   });
 
   it('refuses to guess the base ref', async () => {
@@ -3370,7 +3336,7 @@ describe('the development workflow', () => {
         waitTimeoutMs: 30_000,
       });
 
-      const record = await startWorkflow({ issue: 59, cwd: repo, backend, baseRef: 'main' }, ctx);
+      const record = await startWorkflow({ issue: 59, backend, baseRef: 'main' }, ctx);
 
       expect(record.state).toBe('completed');
       // The worktree is a worktree of the git of the repository, and it lives
@@ -3450,10 +3416,7 @@ describe('the development workflow', () => {
     });
     const ctx = contextOf(agent, git, worktrees, { review });
 
-    const record = await startWorkflow(
-      { issue: 59, cwd: '/repo', backend: createFakeBackend() },
-      ctx,
-    );
+    const record = await startWorkflow({ issue: 59, backend: createFakeBackend() }, ctx);
     const report = renderWorkflowReport(record);
 
     expect(report).toContain(`- Thread: ${record.threadId}`);
@@ -3474,10 +3437,7 @@ describe('the development workflow', () => {
     });
     const ctx = contextOf(agent, git, worktrees, { review });
 
-    const record = await startWorkflow(
-      { issue: 59, cwd: '/repo', backend: createFakeBackend() },
-      ctx,
-    );
+    const record = await startWorkflow({ issue: 59, backend: createFakeBackend() }, ctx);
     const events = await readEvents(record.id);
 
     expect(events.map((event) => event.state)).toEqual([

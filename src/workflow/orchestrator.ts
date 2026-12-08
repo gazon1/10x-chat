@@ -196,8 +196,6 @@ export interface WorkflowContext {
 export interface WorkflowStartOptions {
   /** The Issue that is implemented. */
   issue: number;
-  /** The checkout of the repository. */
-  cwd: string;
   /** The agent that implements the change. */
   agent?: string;
   /** The backend that reviews the change. */
@@ -2941,7 +2939,11 @@ export async function startWorkflow(
   ctx: WorkflowContext,
 ): Promise<WorkflowRecord> {
   const now = ctx.now().toISOString();
-  const repository = await ctx.git.repository(options.cwd);
+  // The checkout of the context is the checkout of the workflow: the
+  // repository of the Issue, the lock of the Issue and the worktree of the
+  // agent are all read from this one path. A second path would let a caller
+  // lock the Issue of one repository and work in another one.
+  const repository = await ctx.git.repository(ctx.cwd);
   // The repository is the identity of the workflow: it names the record and the
   // paths of its files, and the store refuses a record that does not name it.
   assertRepositoryIdentity(repository);
