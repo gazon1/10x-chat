@@ -201,10 +201,35 @@ interface Running {
   /** Whether the turn really started — a turn nobody read never did. */
   started: boolean;
   /**
+   * Whether the turn was cancelled before its body began.
+   *
+   * The body of a turn that nobody read never runs: its `finally` — the
+   * place where a turn ends — is never reached. The flag is the mark of the
+   * cancellation, and the body reads it before it does anything: a turn
+   * that was cancelled must not start the work of the agent.
+   */
+  cancelled: boolean;
+  /**
    * The generator of the turn — it is the way out of a turn that the consumer
    * stopped reading.
    */
   generator?: AsyncGenerator<CodingAgentEvent, CodingAgentOutcome>;
+}
+
+/**
+ * What a cancellation of a turn answers.
+ *
+ * The answer is a PROOF that the work of the agent is over: a turn that
+ * ended is over, and a turn that was cancelled is over when the runtime
+ * confirmed the cleanup of its runs. A turn that failed, and a turn that
+ * nobody can say anything about, are NOT a proof: the tree of the agent may
+ * be there still, and a caller that reads `stopped` as a proof would stop
+ * asking the launcher about it.
+ */
+function cancellationOf(outcome: CodingAgentOutcome): CodingAgentCancellation {
+  if (outcome.kind === 'completed') return 'stopped';
+  if (outcome.kind === 'cancelled') return 'stopped';
+  return 'unknown';
 }
 
 /** The checkpointer of a thread and the way to release it. */
@@ -413,6 +438,24 @@ export async function createDeepAgentsCodingAgent(
 
   const sessionOf = (threadId: CodingThreadId, binding: CodingAgentBinding): CodingAgentSession => {
     const outcomes = new Map<CodingInvocationId, CodingAgentOutcome>();
+    /**
+     * End a turn that never started.
+     *
+     * The body of a turn that nobody read never runs: the `finally` of it —
+     * the place where a turn ends — is never reached, and a turn that waits
+     * for an end that never comes is a turn that hangs for ever. The turn is
+     * ended here: the outcome is recorded, the invocation leaves the running
+     * map, and the promise of the end is resolved — once.
+     */
+    const endUnstarted = (invocationId: CodingInvocationId, outcome: CodingAgentOutcome): void => {
+      const state = running.get(invocationId);
+      if (!state) return;
+      const ended = state.outcome ?? outcome;
+      state.outcome = ended;
+      outcomes.set(invocationId, ended);
+      running.delete(invocationId);
+      state.finish();
+    };
     return {
       threadId,
       binding,
@@ -423,7 +466,7 @@ export async function createDeepAgentsCodingAgent(
           finish = resolve;
         });
         const controller = new AbortController();
-        const state: Running = { controller, done, finish, started: false };
+        const state: Running = { controller, done, finish, started: false, cancelled: false };
         running.set(turn.invocationId, state);
         // The generator of the turn is the way out of it: a close of the
         // runtime releases a turn that the consumer stopped reading.
@@ -513,6 +556,19 @@ export async function createDeepAgentsCodingAgent(
               };
               outcomes.set(turn.invocationId, refused);
               return refused;
+            }
+            if (state.cancelled) {
+              // The turn was cancelled before it began: nothing of it ran,
+              // and the runs of the agent are none. The turn ends here — it
+              // never reaches the model and never touches the worktree.
+              outcome = {
+                kind: 'cancelled',
+                invocationId: turn.invocationId,
+                threadId,
+                submission: 'not_submitted',
+                scopes: [],
+              };
+              return outcome;
             }
             const backend = await (options.createSandbox ?? createAgentAccountSandbox)({
               runner: options.runner,
@@ -656,25 +712,47 @@ export async function createDeepAgentsCodingAgent(
       async cancel(invocationId: CodingInvocationId): Promise<CodingAgentCancellation> {
         const state = running.get(invocationId);
         if (!state) {
-          // The turn is gone — or it was never there. A turn that ended is
-          // stopped; a turn nobody knows about is unknown.
-          return outcomes.has(invocationId) ? 'stopped' : 'unknown';
+          // The turn is gone — or it was never there. The outcome of the turn
+          // is the proof of what happened to it: a turn that ended is over, a
+          // turn nobody knows about is unknown, and a turn that failed or
+          // that nobody can say anything about is NOT a proof that the work
+          // of the agent is over.
+          const ended = outcomes.get(invocationId);
+          if (!ended) return 'unknown';
+          return cancellationOf(ended);
         }
         state.controller.abort();
-        // A turn whose consumer stopped reading is suspended at its event:
-        // it would never end on its own. The generator is released, so the
-        // turn really ends and the answer of the stop is honest.
-        if (state.generator) {
-          await state.generator
-            .return(undefined as unknown as CodingAgentOutcome)
-            .catch(() => undefined);
+        // The mark of the cancellation is set BEFORE the state of the turn is
+        // read: a consumer that starts the turn in this very moment must not
+        // run the work of the agent.
+        state.cancelled = true;
+        if (state.started) {
+          // A turn whose consumer stopped reading is suspended at its event:
+          // it would never end on its own. The generator is released, so the
+          // turn really ends and the answer of the stop is honest.
+          if (state.generator) {
+            await state.generator
+              .return(undefined as unknown as CodingAgentOutcome)
+              .catch(() => undefined);
+          }
+        } else {
+          // A turn that nobody read never started: the body of it will never
+          // run, and its `finally` — the place where a turn ends — will never
+          // be reached. The turn is ended HERE, and it ends exactly once:
+          // the promise of the end is resolved, the outcome is recorded, and
+          // the invocation leaves the running map.
+          endUnstarted(invocationId, {
+            kind: 'cancelled',
+            invocationId,
+            threadId,
+            submission: 'not_submitted',
+            scopes: [],
+          });
         }
         await state.done;
         const outcome = state.outcome;
         if (!outcome) return 'unknown';
-        if (outcome.kind === 'cancelled') return 'stopped';
-        if (outcome.kind === 'failed') return 'unknown';
-        return 'stopped';
+        return cancellationOf(outcome);
       },
     };
   };
@@ -734,9 +812,12 @@ export async function createDeepAgentsCodingAgent(
       // The turns that run are stopped and waited for: the checkpointer of a
       // thread is released after the work of the agent is over, never while
       // it still uses it.
-      const turns = [...running.values()];
-      for (const turn of turns) {
+      const turns = [...running.entries()];
+      for (const [invocationId, turn] of turns) {
         turn.controller.abort();
+        // The mark of the cancellation: a turn that starts in this very
+        // moment must not run the work of the agent.
+        turn.cancelled = true;
         // A turn that the consumer stopped reading is released: the close of
         // the runtime is one of the ways out of a turn, and a turn that is
         // not released holds the checkpointer of its thread.
@@ -746,10 +827,14 @@ export async function createDeepAgentsCodingAgent(
             .catch(() => undefined);
         }
         // A turn that nobody read never started: there is nothing to wait
-        // for, and its end is the end of the runtime.
-        if (!turn.started) turn.finish();
+        // for, and its end is the end of the runtime. The invocation leaves
+        // the running map with it.
+        if (!turn.started) {
+          running.delete(invocationId);
+          turn.finish();
+        }
       }
-      await Promise.all(turns.map((turn) => turn.done));
+      await Promise.all(turns.map(([, turn]) => turn.done));
       // The checkpointer of every thread is released, and a release that
       // fails is reported: a cleanup that is not confirmed is not a cleanup.
       const failures: string[] = [];

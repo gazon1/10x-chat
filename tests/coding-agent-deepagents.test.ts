@@ -515,4 +515,108 @@ describe('the DeepAgents runtime of the coding agent', () => {
     expect(outcome?.scopes).toEqual(['scope-of-the-agent']);
     await agent.close();
   });
+
+  it('cancels a turn that nobody read', async () => {
+    // A turn that nobody read never started: the body of it — and the
+    // `finally` of it, where a turn ends — never run. The stop of such a
+    // turn ends it HERE: a stop that waits for an end that never comes is a
+    // stop that hangs for ever.
+    const worktree = await mkdtemp(path.join(os.tmpdir(), '10x-chat-agent-'));
+    const checkpointDir = await mkdtemp(path.join(os.tmpdir(), '10x-chat-checkpoints-'));
+    let asked = 0;
+    const agent = await createDeepAgentsCodingAgent({
+      model: {} as never,
+      runner: aRunner,
+      checkpointDir,
+      createSaver: () => ({}),
+      createGraph: () => ({
+        async stream() {
+          asked += 1;
+          return (async function* () {
+            yield { messages: [{ role: 'user', content: 'the task' }] };
+          })();
+        },
+      }),
+    });
+    const session = await agent.start(aBinding(worktree), 'the task');
+    const stream = session.run({ invocationId: 'inv-cancel', prompt: 'the task' });
+
+    // The turn is never read: nobody calls `next()`.
+    const answer = await Promise.race([
+      session.cancel('inv-cancel'),
+      new Promise<string>((resolve) =>
+        setTimeout(() => resolve('the stop of the turn hung'), 2_000),
+      ),
+    ]);
+
+    expect(answer).toBe('stopped');
+    // The invocation does not run any more, and its outcome is known.
+    expect(session.outcome('inv-cancel')?.kind).toBe('cancelled');
+    expect(await session.cancel('inv-cancel')).toBe('stopped');
+    // The turn that was cancelled before it began never reached the model.
+    const step = await stream.next();
+    expect(step.done).toBe(true);
+    expect(step.value?.kind).toBe('cancelled');
+    expect(asked).toBe(0);
+    await agent.close();
+  });
+
+  it('does not claim that the work of the agent is over when the turn is in doubt', async () => {
+    // The answer of a stop is a PROOF that the work of the agent is over: a
+    // turn that ended is over, and a turn that failed — or that nobody can
+    // say anything about — is not. A caller that reads `stopped` as a proof
+    // stops asking the launcher about the tree of the agent.
+    const worktree = await mkdtemp(path.join(os.tmpdir(), '10x-chat-agent-'));
+    const checkpointDir = await mkdtemp(path.join(os.tmpdir(), '10x-chat-checkpoints-'));
+    const agent = await createDeepAgentsCodingAgent({
+      model: {} as never,
+      runner: aRunner,
+      checkpointDir,
+      createSaver: () => ({}),
+      createGraph: () => ({
+        async stream() {
+          throw new Error('the model is not there');
+        },
+      }),
+    });
+    const session = await agent.start(aBinding(worktree), 'the task');
+    const stream = session.run({ invocationId: 'inv-failed', prompt: 'the task' });
+    const step = await stream.next();
+    expect(step.value?.kind).toBe('failed');
+
+    expect(await session.cancel('inv-failed')).toBe('unknown');
+    await agent.close();
+  });
+
+  it('does not claim that the work of the agent is over when its cleanup is in doubt', async () => {
+    const worktree = await mkdtemp(path.join(os.tmpdir(), '10x-chat-agent-'));
+    const checkpointDir = await mkdtemp(path.join(os.tmpdir(), '10x-chat-checkpoints-'));
+    const agent = await createDeepAgentsCodingAgent({
+      model: {} as never,
+      runner: aRunner,
+      checkpointDir,
+      createSaver: () => ({}),
+      createGraph: () => aGraph(),
+      createSandbox: async (input) => {
+        input.onUnconfirmed('the cleanup of the run of the agent was not confirmed');
+        return {};
+      },
+    });
+    const session = await agent.start(aBinding(worktree), 'the task');
+    const stream = session.run({ invocationId: 'inv-unknown', prompt: 'the task' });
+    let outcome: CodingAgentOutcome | undefined;
+    for (;;) {
+      const step = await stream.next();
+      if (step.done) {
+        outcome = step.value;
+        break;
+      }
+    }
+    expect(outcome?.kind).toBe('unknown');
+
+    // The turn is over, but nobody can say that the tree of the agent is
+    // gone: the answer of the stop is `unknown`.
+    expect(await session.cancel('inv-unknown')).toBe('unknown');
+    await agent.close();
+  });
 });

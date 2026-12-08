@@ -1674,12 +1674,34 @@ async function waitForAgent(
     }
     const result = step.value;
     if (result.done) {
+      // A turn that was released while nobody was reading it ends without a
+      // value: the runtime is asked for the outcome of the turn, and a turn
+      // that has no outcome at all is an unknown one — nobody can say that
+      // the work of the agent is over.
+      const ended = result.value ?? session.outcome(turn.invocationId);
+      if (!ended) {
+        return {
+          outcome: {
+            kind: 'unknown',
+            invocationId: turn.invocationId,
+            threadId: session.threadId,
+            submission: 'unknown',
+            message: 'the turn of the agent ended without an outcome',
+            scopes: [],
+          },
+          report: reportOf(texts),
+          stopped: false,
+          gaveBack,
+          ended: false,
+          cancellation,
+        };
+      }
       return {
-        outcome: result.value,
+        outcome: ended,
         report: reportOf(texts),
         stopped: false,
         gaveBack,
-        ended: turnIsOver(result.value, cancellation),
+        ended: turnIsOver(ended, cancellation),
         cancellation,
       };
     }
