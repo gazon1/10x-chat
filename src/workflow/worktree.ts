@@ -160,15 +160,30 @@ export const nodeWorkflowWorktrees: WorkflowWorktrees = {
     // moment of the removal, and a worktree that holds something is not
     // removed: the files that the git ignores are not even named by the
     // status of the git, and the work of the developer is not thrown away.
-    const residue = await git(
-      ['status', '--porcelain', '--ignored', '--untracked-files=all'],
-      worktreePath,
-    ).catch((error: unknown) => {
-      const reason = error instanceof Error ? error.message : String(error);
-      throw new Error(
-        `the state of the worktree ${worktreePath} cannot be read — it is not removed: ${reason}`,
-      );
-    });
+    // A worktree whose directory is gone holds nothing: the removal only
+    // cleans the registration of the git, and the git does it by itself.
+    const present = await stat(worktreePath).then(
+      (info) => info.isDirectory(),
+      (error: unknown) => {
+        const code = (error as NodeJS.ErrnoException).code;
+        if (code === 'ENOENT') return false;
+        const reason = error instanceof Error ? error.message : String(error);
+        throw new Error(
+          `the state of the worktree ${worktreePath} cannot be read — it is not removed: ${reason}`,
+        );
+      },
+    );
+    const residue = present
+      ? await git(
+          ['status', '--porcelain', '--ignored', '--untracked-files=all'],
+          worktreePath,
+        ).catch((error: unknown) => {
+          const reason = error instanceof Error ? error.message : String(error);
+          throw new Error(
+            `the state of the worktree ${worktreePath} cannot be read — it is not removed: ${reason}`,
+          );
+        })
+      : '';
     if (residue !== '') {
       const shown = residue.split('\n').slice(0, 10).join('; ');
       throw new Error(

@@ -134,7 +134,9 @@ read. The state is read **again in the moment of the removal**, and the
 removal is **not forced**: `git worktree remove` refuses a worktree that holds
 modified or untracked files, and a refusal is the end of the removal — the
 worktree stays as it is and the reason is reported. The removal is never asked
-again with a force. The workflow never cleans, resets, stashes or moves the
+again with a force. A worktree whose directory is gone holds nothing: the
+removal only cleans the registration of the git, and the git does it by itself.
+The workflow never cleans, resets, stashes or moves the
 work of the developer — those are operations on the data of somebody else, and
 they need a policy of their own.
 

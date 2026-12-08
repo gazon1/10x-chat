@@ -4043,4 +4043,25 @@ describe('the development workflow', () => {
 
     await expect(stat(worktree)).rejects.toThrow();
   });
+
+  it('removes the registration of a worktree whose directory is gone', async () => {
+    // The developer removed the directory of the worktree by hand: there is
+    // nothing in it to take with it, and the removal only cleans the
+    // registration of the git — it is not a doubt and not a refusal.
+    const dir = await mkdtemp(path.join(os.tmpdir(), '10x-chat-workflow-worktree-'));
+    const repo = path.join(dir, 'repo');
+    await mkdir(repo, { recursive: true });
+    await gitIn(repo, 'init', '--initial-branch=main');
+    await writeFile(path.join(repo, 'src.txt'), 'one\n', 'utf-8');
+    await gitIn(repo, 'add', '.');
+    await gitIn(repo, 'commit', '-m', 'first');
+    const worktree = path.join(dir, 'the-worktree');
+    await gitIn(repo, 'worktree', 'add', '--quiet', '-b', 'the-branch', worktree);
+    await rm(worktree, { recursive: true, force: true });
+
+    await nodeWorkflowWorktrees.remove(repo, worktree);
+
+    const listed = await nodeWorkflowWorktrees.list(repo);
+    expect(listed.map((entry) => entry.path)).not.toContain(worktree);
+  });
 });

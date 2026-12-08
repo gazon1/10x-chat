@@ -4225,7 +4225,9 @@ state of the worktree is read once more inside `remove()`, right before the
 removal, with the same notion of what a removal would take with it
 (`git status --porcelain --ignored --untracked-files=all`, run in the worktree
 itself). A worktree that holds anything is not removed, and a state that
-cannot be read is a doubt — the removal is refused, not forced through.
+cannot be read is a doubt — the removal is refused, not forced through. A
+worktree whose directory is gone holds nothing: the removal only cleans the
+registration of the git, and the git does it by itself.
 
 **A refusal of the git is the end of the removal.** The git refuses the removal
 of a worktree that holds modified or untracked files, and of a worktree that is
@@ -4253,7 +4255,8 @@ reads the state itself and does not rely on the refusal of the git alone.
 | 2 | `does not remove a worktree that holds an untracked file` | the same for a file that is not tracked — the state is read in the moment of the removal, so the removal never starts |
 | 3 | `leaves a worktree as it is when the git refuses the removal of it` (the real git) | the refusal of the git is reported (`was not removed — the git refused it`) and the worktree stays — the case of a locked worktree, where the state is clean and only the git refuses |
 | 4 | `removes a worktree that holds nothing` | the removal still works — the refusal is not a refusal of every removal |
-| 5 | `leaves a worktree as it is when the git refuses the removal of it` (the test of the workflow) | the orchestrator turns the refusal into an error of the workflow, removes nothing and creates nothing — the worktree of the workflow is left as it is |
+| 5 | `removes the registration of a worktree whose directory is gone` | the removal of a worktree that the developer removed by hand is not a doubt — the registration of the git is cleaned |
+| 6 | `leaves a worktree as it is when the git refuses the removal of it` (the test of the workflow) | the orchestrator turns the refusal into an error of the workflow, removes nothing and creates nothing — the worktree of the workflow is left as it is |
 
 **The checks of the round**
 
@@ -4262,7 +4265,7 @@ reads the state itself and does not rely on the refusal of the git alone.
 | 1 | `bun run typecheck` | PASS |
 | 2 | `bunx biome check . --diagnostic-level=error` | PASS |
 | 3 | `bun run knip` | PASS |
-| 4 | `bunx vitest run` | PASS — 77 files, 1654 tests |
+| 4 | `bunx vitest run` | PASS — 77 files, 1655 tests |
 | 5 | `node ./node_modules/vitest/vitest.mjs run --config vitest.node.config.ts` | PASS — 1 file, 3 tests (the real checkpointer) |
 | 6 | `bun run build` | PASS |
 | 7 | the scenario of the lifecycle, run locally against a **fake launcher** that emulates the session API | PASS — 10 tests |
