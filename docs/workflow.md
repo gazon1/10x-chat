@@ -423,10 +423,22 @@ The state of the agent is the truth, and it says three different things:
 | the turn does not work in the worktree any more — it finished on its own | the outcome is `stopped`, and the workflow does not claim that it stopped it |
 | the state is unknown | "The agent could not be stopped — it may still work in the worktree." — the workflow is `blocked` |
 
-The stop reaches a workflow that is **over** as well: a workflow that was
-blocked may still have an agent in its worktree. The state of a workflow that is
-over does not move: a stop is not the cancellation of it, and the reason of the
-stop is written into the history of the run and into the reason of the block.
+**The stop reaches a workflow that is over as well.** A workflow that was
+blocked may still have an agent in its worktree: it was blocked *because* a
+scope of the agent was in an unknown state, and the launcher may come back.
+A terminal state says nothing about the processes of the agent, and the stop
+of a workflow that is over reconciles its scopes: a scope that is running is
+stopped and confirmed, a scope that the record confirmed is not asked again,
+and a scope that is still unknown leaves the doubt in the record — `unknown`
+is never `stopped`.
+
+The state of a workflow that is over does not move: a stop is not the
+cancellation of it, and the reason of the stop is written into the history of
+the run and into the reason of the block. A `blocked` workflow stays `blocked`
+after a confirmed cleanup — the scopes that were stopped are written down
+(`stoppedScopes`), and a human decides what happens to the workflow itself.
+The stop is idempotent: a repeated stop of the same workflow confirms nothing
+twice and claims nothing twice.
 
 **The recovery reconciles the scopes before it asks again.** The worktree of an
 interrupted turn is looked at only after the scopes of its runs are confirmed:

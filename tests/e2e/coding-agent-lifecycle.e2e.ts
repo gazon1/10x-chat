@@ -1,6 +1,6 @@
 import { type ChildProcess, execFile, spawn } from 'node:child_process';
 import { existsSync, writeFileSync } from 'node:fs';
-import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { mkdtemp, readFile, rm, rmdir, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -81,6 +81,41 @@ process.env.TEN_X_CHAT_HOME = home;
 
 /** The id of the workflow of the scenarios. */
 const workflowId = 'issue-59-lifecycle';
+
+/** The id of the workflow whose CLI died while the agent was working. */
+const crashId = 'issue-59-lifecycle-crash';
+
+/** The id of the workflow whose scope nobody can answer about. */
+const unknownId = 'issue-59-lifecycle-unknown';
+
+/** The id of the workflow of the stop. */
+const stopId = 'issue-59-lifecycle-stop';
+
+/** The id of the workflow of the cleanup. */
+const cleanupId = 'issue-59-lifecycle-cleanup';
+
+/** The id of every workflow of the scenarios — the ledgers of the cleanup. */
+const workflowIds = [workflowId, crashId, unknownId, stopId, cleanupId];
+
+/**
+ * The scope that the scenario made up — there is no such session in the
+ * launcher, and there is nothing to stop.
+ */
+const madeUpScope = 'a-scope-nobody-can-answer-about';
+
+/**
+ * The residue of the turn of the scenario — a directory of THIS run.
+ *
+ * The suite never removes a directory it did not create: the worktree of the
+ * scenarios is a tree of the user, and a `build/` that was there before the
+ * suite is not its own to delete. The directory is named after the run, and
+ * the git ignores it (the `build/` of the fixture), so the residue of the
+ * turn is still a residue the git does not see.
+ */
+const residueName = `lifecycle-${process.pid}-${Date.now()}`;
+
+/** The residue of the turn of the scenario — the file the model leaves. */
+const residueDir = path.join(worktree, 'build', residueName);
 
 /** The repository of the Issue — the remote of the checkout of the user. */
 const repository = 'gazon1/10x-chat';
@@ -175,19 +210,37 @@ describe.skipIf(!required || process.platform !== 'linux')(
       branch = await git(['rev-parse', '--abbrev-ref', 'HEAD'], worktree);
       checkpointDir = await mkdtemp(path.join(os.tmpdir(), '10x-chat-checkpoints-'));
       scopeFile = path.join(home, 'the-scope-of-the-run.json');
+
+      // The `build/` of a previous run of the suite is an EMPTY directory
+      // when the suite cleaned up after itself: it goes away here, so that
+      // the worktree of the scenario is clean at its start. A `build/` that
+      // holds anything else is the data of the user, and it stays.
+      await rmdir(path.join(worktree, 'build')).catch(() => undefined);
     }, 120_000);
 
     afterAll(async () => {
-      // The residue of the interrupted turn is removed: the scenario that
-      // leaves it needs it, and the suite that runs twice needs a worktree
-      // that is clean at its start.
-      await rm(path.join(worktree, 'build'), { recursive: true, force: true });
+      const problems = await cleanupOfTheSuite();
+
+      // The residue of the interrupted turn is removed — the directory of
+      // THIS run, and nothing else. A `build/` that holds something else is
+      // the data of the user, and the suite does not touch it.
+      await rm(residueDir, { recursive: true, force: true });
+      await rmdir(path.join(worktree, 'build')).catch(() => undefined);
       await rm(home, { recursive: true, force: true });
       await rm(checkpointDir, { recursive: true, force: true });
+
+      // A cleanup that failed is a failure of the suite: it is said here,
+      // and not hidden behind a teardown that looks whole.
+      if (problems.length > 0) {
+        throw new Error(`the cleanup of the scenarios failed: ${problems.join('; ')}`);
+      }
     });
 
     /** The number of the coordinators of the scenarios. */
     let coordinators = 0;
+
+    /** The coordinators that were spawned — the registry of the cleanup. */
+    const running = new Set<ChildProcess>();
 
     /**
      * Spawn the coordinator of a run — the CLI of the workflow, as a process
@@ -214,6 +267,8 @@ describe.skipIf(!required || process.platform !== 'linux')(
         env: { ...process.env, TEN_X_CHAT_COORDINATOR_CONFIG: configPath },
         stdio: ['ignore', 'pipe', 'pipe'],
       });
+      running.add(child);
+      child.on('exit', () => running.delete(child));
       let noise = '';
       child.stdout?.on('data', (chunk: Buffer) => {
         noise += chunk.toString();
@@ -237,6 +292,58 @@ describe.skipIf(!required || process.platform !== 'linux')(
       return new Promise((resolve) => {
         child.on('exit', () => resolve());
       });
+    }
+
+    /**
+     * The cleanup of the suite — the coordinators and the scopes of the runs.
+     *
+     * A scenario that failed leaves the CLI of the workflow behind, and it
+     * holds a turn of the agent: the tree of the agent belongs to the
+     * launcher, and the launcher is the only thing that can stop it. The
+     * scopes are read out of the LEDGER of the workflows of the suite — the
+     * scope of a run is written down by the workflow itself — and the state
+     * AFTER the stop is the evidence of it.
+     *
+     * The problems are returned and not thrown: the caller says them in the
+     * result of the suite, and a cleanup that failed is never hidden behind a
+     * teardown that looks whole.
+     */
+    async function cleanupOfTheSuite(): Promise<string[]> {
+      const problems: string[] = [];
+
+      // The coordinators that are still alive.
+      for (const child of running) {
+        if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL');
+      }
+      for (const child of running) {
+        await ended(child).catch(() => undefined);
+      }
+      running.clear();
+
+      if (launcher === undefined) return problems;
+
+      const scopes = createAgentAccountScopes({ command: launcher });
+      const ids = new Set<string>();
+      for (const id of workflowIds) {
+        const stored = await loadWorkflow(id).catch(() => undefined);
+        for (const operation of stored?.operations ?? []) {
+          for (const scope of operation.scopes ?? []) ids.add(scope);
+        }
+      }
+      for (const id of ids) {
+        // A scope the scenario made up is a scope that is not there: there
+        // is nothing to stop, and nobody is to blame for it.
+        if (id === madeUpScope) continue;
+        // A scope that is not running is not a tree of the agent: `stopped`
+        // is over, and `unknown` is a session the launcher does not know —
+        // the launcher may not remember a session that ended long ago.
+        if ((await scopes.state(id)) !== 'running') continue;
+        const stopped = await scopes.stop(id);
+        if (stopped !== 'stopped') {
+          problems.push(`the scope ${id} of a run of the agent is still '${stopped}'`);
+        }
+      }
+      return problems;
     }
 
     /**
@@ -282,7 +389,7 @@ describe.skipIf(!required || process.platform !== 'linux')(
       // publishes it, the runtime hands it over, and the workflow writes it
       // in the ledger of its operations. The scenario reads that ledger and
       // writes no scope of its own.
-      const id = 'issue-59-lifecycle-crash';
+      const id = crashId;
       const now = new Date().toISOString();
       const record: WorkflowRecord = {
         version: 1,
@@ -426,9 +533,9 @@ describe.skipIf(!required || process.platform !== 'linux')(
       // The launcher of this scenario is not there: the answer of the
       // launcher is the only evidence that the tree of the agent is gone,
       // and a launcher that cannot answer proves nothing.
-      const id = 'issue-59-lifecycle-unknown';
+      const id = unknownId;
       const now = new Date().toISOString();
-      const unknownScope = 'a-scope-nobody-can-answer-about';
+      const unknownScope = madeUpScope;
       const record: WorkflowRecord = {
         version: 1,
         id,
@@ -500,6 +607,92 @@ describe.skipIf(!required || process.platform !== 'linux')(
       expect(report.observed).toEqual([]);
     }, 300_000);
 
+    it('cleans a run of the agent that is still working', async () => {
+      // The cleanup of the suite is the last thing that stands between a
+      // scenario that failed and a background agent: the CLI of the workflow
+      // is killed and the scope of its run is stopped through the launcher.
+      // A teardown that only removes the files of the scenario leaves a tree
+      // of the agent running in a tree that is gone.
+      const id = cleanupId;
+      const now = new Date().toISOString();
+      const record: WorkflowRecord = {
+        version: 1,
+        id,
+        state: 'implementation-running',
+        repository,
+        issue: {
+          number: 59,
+          url: `https://github.com/${repository}/issues/59`,
+          title: 'The issue of the workflow',
+          body: 'The body of the issue.',
+          hash: 'hash-of-the-issue',
+          observedAt: now,
+        },
+        worktree: { path: worktree, branch, baseRef: branch, baseSha },
+        agent: DEEPAGENTS_RUNTIME,
+        backend: 'fake',
+        backendName: 'fake',
+        maxIterations: 3,
+        iterations: [
+          {
+            index: 1,
+            startedAt: now,
+            baseSha,
+            invocationId: `${id}-i1`,
+          },
+        ],
+        operations: [
+          {
+            id: `${id}:agent-turn:1:1`,
+            kind: 'agent-turn',
+            iteration: 1,
+            sequence: 1,
+            state: 'intent',
+          },
+        ],
+        createdAt: now,
+        updatedAt: now,
+      };
+      await saveWorkflow(record);
+
+      const cli = spawnCoordinator({
+        mode: 'run',
+        home,
+        launcher: launcher as string,
+        checkout,
+        worktree,
+        checkpoints: checkpointDir,
+        workflow: id,
+        repository,
+        baseSha,
+        branch,
+      });
+
+      // The scope of the run is in the LEDGER of the workflow: the workflow
+      // wrote it down, and the cleanup reads it there.
+      const scope = await waitFor(
+        async () => {
+          const stored = await loadWorkflow(id).catch(() => undefined);
+          const scopes = (stored?.operations ?? []).flatMap((operation) => operation.scopes ?? []);
+          return scopes[0] ?? '';
+        },
+        `the workflow ${id} wrote no scope down`,
+        cli.child,
+      );
+      expect(scope).not.toBe('');
+
+      const scopes = createAgentAccountScopes({ command: launcher });
+      expect(await scopes.state(scope)).toBe('running');
+
+      // The cleanup: the CLI of the workflow is gone, and the scope of its
+      // run is stopped — the state AFTER the stop is the evidence.
+      const problems = await cleanupOfTheSuite();
+      expect(problems).toEqual([]);
+      expect(await scopes.state(scope)).toBe('stopped');
+      await ended(cli.child);
+      expect(cli.child.exitCode !== null || cli.child.signalCode !== null).toBe(true);
+    }, 300_000);
+
     it('runs a turn in the sandbox and hands the scope of the run over', async () => {
       const model = new ScriptedModel((call) => {
         if (call !== 1) return new AIMessage({ content: 'the work is done' });
@@ -514,8 +707,7 @@ describe.skipIf(!required || process.platform !== 'linux')(
                 // The paths are absolute: the PATH of the agent is the one
                 // of the launcher, and a scenario that depends on the PATH
                 // of a machine is a scenario that fails for the wrong reason.
-                command:
-                  '/bin/mkdir -p build && echo residue > build/residue.txt && /bin/sleep 300',
+                command: `/bin/mkdir -p build/${residueName} && echo residue > build/${residueName}/residue.txt && /bin/sleep 300`,
               },
               id: 'call-of-the-scenario',
             },
@@ -584,7 +776,7 @@ describe.skipIf(!required || process.platform !== 'linux')(
 
       // The residue of the turn is on the disk before the turn is cut off:
       // the turn is interrupted WHILE it works, not before it starts.
-      const residue = path.join(worktree, 'build', 'residue.txt');
+      const residue = path.join(residueDir, 'residue.txt');
       const deadline = Date.now() + 60_000;
       while (!existsSync(residue) && Date.now() < deadline) {
         await new Promise((resolve) => setTimeout(resolve, 100));
@@ -713,7 +905,7 @@ describe.skipIf(!required || process.platform !== 'linux')(
       // A second workflow with the same scope: the stop of a workflow that
       // nobody works on reaches the tree of the agent through the scopes.
       const now = new Date().toISOString();
-      const id = 'issue-59-lifecycle-stop';
+      const id = stopId;
       const record: WorkflowRecord = {
         version: 1,
         id,

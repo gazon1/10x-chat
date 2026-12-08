@@ -2684,16 +2684,22 @@ async function markStopping(
 /**
  * Note what the stop of a workflow did — the state of a workflow that is over
  * does not move.
+ *
+ * A `doubt` is a doubt about the processes of the agent, and it is written
+ * down whatever the state of the workflow is: a workflow that is over may
+ * still have an agent in its worktree, and the state of the workflow says
+ * nothing about it.
  */
 async function noteStop(
   record: WorkflowRecord,
   ctx: WorkflowContext,
   detail: string,
+  doubt = false,
 ): Promise<void> {
   await withStateLock(record.id, async () => {
     const stored = await storedRecord(record.id);
     const target = stored ? mergeRecords(stored, record) : record;
-    if (target.state === 'blocked') {
+    if (target.state === 'blocked' || doubt) {
       target.blocked = target.blocked ? `${target.blocked} ${detail}` : detail;
       target.updatedAt = ctx.now().toISOString();
       target.revision = (target.revision ?? 0) + 1;
@@ -2906,6 +2912,55 @@ function markScopeStopped(record: WorkflowRecord, id: string): void {
 }
 
 /**
+ * The cleanup of a workflow that is over — the scopes of the agent are the
+ * one thing a terminal state does not prove.
+ *
+ * A workflow can be blocked because a scope of the agent was in an unknown
+ * state: the launcher may come back, and a stop that only looked at the
+ * state of the workflow would leave the tree of the agent running in the
+ * worktree. The state of the workflow does not move here — the processes of
+ * the agent and the state of the workflow are two different things, and a
+ * terminal state says nothing about the first one.
+ *
+ * A scope that is confirmed stopped is written down (the proof is per scope),
+ * and a scope that cannot be confirmed leaves the workflow in doubt with the
+ * reason: `unknown` is never `stopped`.
+ */
+async function cleanupScopesOfOver(record: WorkflowRecord, ctx: WorkflowContext): Promise<void> {
+  const scopes = scopesOf(record);
+  // The agent ran no command of the account: there is nothing to stop.
+  if (scopes.length === 0) {
+    await noteStop(
+      record,
+      ctx,
+      'the workflow was over already — the agent of the workflow ran no command of the account',
+    );
+    return;
+  }
+  const confirmation = await confirmAgentStopped(record, ctx);
+  if (!confirmation.stopped) {
+    // The tree of the agent may still be there: the workflow stays as it is
+    // and says why the cleanup did not finish.
+    await noteStop(
+      record,
+      ctx,
+      confirmation.reason ?? 'the agent of the workflow could not be stopped',
+      true,
+    );
+    return;
+  }
+  // The scopes that were stopped are written down before the note: the next
+  // stop does not ask the launcher about a session that is over, and the
+  // proof of the end of the work of the agent is the proof of every scope.
+  await persistOperations(record, ctx);
+  await noteStop(
+    record,
+    ctx,
+    'the agent of the workflow is confirmed stopped — the runs of the agent are over',
+  );
+}
+
+/**
  * Stop a workflow — the state and the worktree stay for the inspection.
  *
  * The process that works on the workflow holds the turn of the agent, and it
@@ -2918,7 +2973,7 @@ export async function stopWorkflow(id: string, ctx: WorkflowContext): Promise<Wo
   // A workflow that is over may still have an agent in its worktree: the stop
   // reaches it even then. The state of a workflow that is over does not move.
   if (isTerminal(record.state)) {
-    await noteStop(record, ctx, 'the workflow was over already');
+    await cleanupScopesOfOver(record, ctx);
     return record;
   }
 

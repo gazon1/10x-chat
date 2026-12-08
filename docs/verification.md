@@ -3727,3 +3727,85 @@ operational trade-off that is accepted on purpose: the recovery blocks on them
 and names them, a human removes or commits them, and the workflow never cleans
 a worktree by itself — the data of the developer is worth more than a retry
 that nobody had to touch.
+
+## 64. The eighth review of pull request #166 — the stop reaches a workflow that is over
+
+The stop of a workflow said one thing and did another. The state of a workflow
+and the state of the processes of its agent are **three different things**
+(the state of the workflow, the state of an operation, the state of a scope),
+and the code treated the first one as a proof of the third: a terminal state
+returned from `stopWorkflow()` at once, and the scopes of the runs of the agent
+were never asked about.
+
+The dangerous case is the workflow that was blocked **because** a scope was in
+an unknown state: the launcher was not there, the workflow blocked, and the
+user could not do anything about it through the API of the application — the
+stop saw a terminal state and did nothing, and the resume returned the same
+terminal record without a second attempt. When the launcher came back, the tree
+of the agent was still there, in the worktree of the workflow.
+
+**What the stop does now.** The terminal branch of the stop reconciles the
+scopes of the record:
+
+1. a scope that the record confirmed is not asked again — the launcher may not
+   remember a session that ended long ago;
+2. a scope that is running is stopped, and the state **after** the stop is the
+   evidence;
+3. a scope that is still unknown leaves the doubt in the record — `unknown` is
+   never `stopped`, and the workflow says why;
+4. the scopes that were confirmed stopped are written down (`stoppedScopes`),
+   and the **state of the workflow does not move**: a `blocked` workflow stays
+   `blocked` after a confirmed cleanup, and a human decides what happens to it.
+
+The stop is idempotent: a repeated stop confirms nothing twice and claims
+nothing twice.
+
+**The teardown of the scenarios.** The suite of the lifecycle cleaned up more
+than it had to:
+
+- it removed a `build/` of the worktree **by assumption** — the directory was
+  removed whatever was in it, and the path of the worktree comes from the
+  outside. The residue of the turn is now a directory **of this run**
+  (`build/lifecycle-<pid>-<time>/`), and only that directory is removed; a
+  `build/` that holds anything else is the data of the user, and it stays;
+- it removed the files of the scenario and left the processes of it behind: a
+  scenario that failed before its `SIGKILL` left the CLI of the workflow and
+  the tree of its agent running. The cleanup of the suite now kills every
+  coordinator that is still alive, reads the scopes out of the **ledger** of the
+  workflows of the suite, stops every one of them through the launcher, and
+  says a failure of the cleanup in the result of the suite — a teardown that
+  looks whole is not a teardown that worked.
+
+The cleanup is a scenario of its own: *cleans a run of the agent that is still
+working* starts the CLI of the workflow, waits until the scope of its run is in
+the ledger, and calls the cleanup — the CLI is gone and the scope is `stopped`
+after it.
+
+**The checks of the round**
+
+| # | Command | Result |
+|---|---------|--------|
+| 1 | `bun run typecheck` | PASS |
+| 2 | `bunx biome check . --diagnostic-level=error` | PASS |
+| 3 | `bun run knip` | PASS |
+| 4 | `bunx vitest run` | PASS — 76 files, 1620 tests |
+| 5 | `node ./node_modules/vitest/vitest.mjs run --config vitest.node.config.ts` | PASS — 1 file, 3 tests (the real checkpointer) |
+| 6 | `bun run build` | PASS |
+| 7 | the scenario of the lifecycle, run locally against a **fake launcher** that emulates the session API (the launcher of the machine has none) | PASS — 7 tests: the crash-recovery of the production workflow, the scope that cannot be confirmed, the cleanup of a run that is still working, the turn in the sandbox, the reopening of the checkpoint, the second agent and the stop |
+| 8 | the CI of the head of the tree | the run of the head is named in the description of the pull request |
+
+**Not covered:** the scenario of the lifecycle is proven by the **job of the
+account of the agent** — the launcher of the machine has no `session`
+subcommand, so the scopes of the runs cannot be asked and the scenario refuses
+to skip itself. The local run of this round was made against a **fake
+launcher** that emulates the session API and the hard stop of a scope: it proves
+the **protocol** of the workflow (the handoff, the ledger, the recovery, the
+order, the cleanup), and it does **not** prove the **isolation** — the tree of
+the agent was not really the tree of the account of the agent. No **live** round
+trip of the DeepAgents runtime was made: the model of the scenarios is a
+deterministic fake, so no model was asked. The workflow was not run against a
+real Issue of a real repository. The **files that the git ignores** are an
+operational trade-off that is accepted on purpose: the recovery blocks on them
+and names them, a human removes or commits them, and the workflow never cleans
+a worktree by itself — the data of the developer is worth more than a retry
+that nobody had to touch.
