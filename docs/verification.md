@@ -3971,6 +3971,7 @@ restart — is a **request to the launcher** and is written down in
 | 6 | `bun run build` | PASS |
 | 7 | the scenario of the lifecycle, run locally against a **fake launcher** that emulates the session API (the launcher of the machine has none) | PASS — 10 tests |
 | 8 | the CI of the head of the tree | the run of the head is named in the description of the pull request |
+| 9 | `bunx vitest run` four times in a row | PASS — 77 files, 1649 tests every time (the race of the tests of the stop is fixed) |
 
 **Not covered:** the rule of the round is proven by the tests of the workflow
 (three of them fail without it: a turn in doubt without a scope started a
