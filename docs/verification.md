@@ -4478,3 +4478,78 @@ the workflow and not the isolation. The **removal of a worktree** is not a
 transaction: the window between the rename and the `rmdir` is closed by the
 emptiness of the directory, and the files that appear there are kept — not
 restored, and not deleted.
+
+## 72. The sixteenth review of pull request #166 — the stop of a turn that nobody read, and the worktree of a workflow
+
+**The premise of the round.** Four defects of the code of the head and three
+remarks about its architecture:
+
+| # | The finding | The place |
+|---|-------------|-----------|
+| 1 | **P1** — the `cancel()` of a turn that nobody read **hung for ever**: the `return()` of a generator that never started does not run its body, and the `finally` of it — the place where a turn ends — was never reached | `src/coding-agent/deepagents.ts` |
+| 2 | **P1** — the removal of a worktree **by hand** did not ask whether the agent of a workflow still worked in it: a clean tree is not a proof that the agent is stopped | `src/cli/workflow.ts`, `src/workflow/orchestrator.ts` |
+| 3 | **P2** — the `cancel()` of a turn that **failed** or that nobody could say anything about answered `stopped`: the answer of a stop is a proof, and it was not one | `src/coding-agent/deepagents.ts` |
+| 4 | **P2** — an environment variable that holds **nothing** (`TEN_X_CHAT_AGENT_API_KEY=""` or a value of spaces) kept the key of the store from being taken | `src/coding-agent/production.ts` |
+| 5 | the architecture — the lifecycle of one invocation was spread over the runtime, the sandbox and the workflow, and the workflow had no notion of "the worktree of this workflow" | `src/coding-agent/deepagents.ts`, `src/workflow/orchestrator.ts` |
+
+**The stop of a turn that nobody read.** The `cancel()` of a turn whose body
+never started ends the turn **there**: the outcome is recorded, the invocation
+leaves the running map, and the promise of the end is resolved — once. A turn
+that starts in the very moment of the cancellation sees the mark of it and
+does not run the work of the agent at all: the mark is set before the state of
+the turn is read. The `close()` of the runtime does the same.
+
+**The answer of a stop is a proof.** `cancelled` and `completed` are over, and
+they answer `stopped`. `failed` and `unknown` are **not** a proof that the tree
+of the agent is gone, and they answer `unknown` — a caller that reads
+`stopped` as a proof stops asking the launcher about the scopes.
+
+**The worktree of a workflow is removed only when its agent is over.** The
+command of the worktree finds the workflow that owns the path (a workflow that
+cannot be read is a refusal — it may be the owner). The worktree of a workflow
+is removed only when the workflow is **over** and every run of its agent is
+**confirmed stopped**: the scopes are asked, a running scope is stopped and
+confirmed, an unknown scope and a blocked workflow are a refusal. The check
+and the removal happen under the lock of the workflow (`workflow.lock`), so a
+resume that starts a second agent cannot race with the removal. The removal of
+a worktree that belongs to no workflow is the operation of the user: the git
+cannot prove that no process of somebody else uses its files, and the command
+does not pretend to.
+
+**The key of the model.** An environment variable that holds nothing does not
+win over the secrets store: an empty value and a value of spaces are the
+absence of a key, and the key that is stored is taken then.
+
+**The tests of the round**
+
+| # | Test | What it proves |
+|---|------|----------------|
+| 1 | `cancels a turn that nobody read` | the stop of a turn whose body never started **ends**: it answers `stopped` in a bounded time, the invocation leaves the running map, the outcome is known, and the model is never asked |
+| 2 | `does not claim that the work of the agent is over when the turn is in doubt` | a turn that **failed** answers `unknown` — the answer of a stop is a proof |
+| 3 | `does not claim that the work of the agent is over when its cleanup is in doubt` | a turn whose cleanup could not be confirmed answers `unknown` |
+| 4 | `takes the key of the store when the environment holds nothing` | an empty environment and an environment of spaces do not keep the store from being taken |
+| 5 | `does not remove the worktree of a workflow that is not over` | the state of the workflow is asked before the removal: a workflow that runs keeps its worktree |
+| 6 | `does not remove the worktree of a blocked workflow whose scope is not confirmed` | a blocked workflow is not a proof: an unknown scope is a refusal |
+| 7 | `removes the worktree of a workflow that is over and stopped` | the worktree of a workflow that is over and whose agent is confirmed stopped goes — and the proof of the stop is written down |
+| 8 | `does not remove the worktree of a workflow that works in it` (the CLI) | the path, the files and the registration of the git are untouched |
+| 9 | `does not remove the worktree of a blocked workflow whose agent is not confirmed` (the CLI) | the same through the command of the user |
+
+**The checks of the round**
+
+| # | Command | Result |
+|---|---------|--------|
+| 1 | `bun run typecheck` | PASS |
+| 2 | `bunx biome check . --diagnostic-level=error` | PASS |
+| 3 | `bun run knip` | PASS |
+| 4 | `bunx vitest run` | PASS — 77 files, 1677 tests |
+| 5 | `node ./node_modules/vitest/vitest.mjs run --config vitest.node.config.ts` | PASS — 1 file, 3 tests (the real checkpointer) |
+| 6 | `bun run build` | PASS |
+| 7 | the scenario of the lifecycle, run locally against a **fake launcher** that emulates the session API | PASS — 10 tests |
+
+**Not covered:** the removal of the worktree of a workflow is **Linux only**:
+the lock of the workflow is an abstract unix socket, and a removal without it
+cannot be sure that no agent works in the worktree. A **resume** that comes
+after the removal finds a workflow whose worktree is gone — the work of the
+agent is not lost, and the workflow says that it cannot start. The **handshake
+of the scope** does not exist upstream yet (a separate task of
+`agent-isolation`).

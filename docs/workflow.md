@@ -133,6 +133,26 @@ request of a human, and the command of the worktree does it
 workflow that is at another path is therefore refused: the workflow names the
 path and the command that removes it, and the run starts again.
 
+**The worktree of a workflow is removed only when its agent is over.** The
+state of the workflow proves nothing about the processes of its agent: a
+workflow that runs has an agent in its worktree for sure, and the tree of the
+agent is clean **between** the commands of the model — a clean tree is not a
+proof that the agent is stopped. The worktree of a workflow is therefore
+removed only when the workflow is **over** and every run of its agent is
+**confirmed stopped**: the scopes are asked, a running scope is stopped and
+confirmed, and a scope that the launcher cannot confirm — an unknown state —
+is a refusal. A **blocked** workflow is not a proof of anything: it is removed
+when its scopes are confirmed, and not before. The check and the removal
+happen under the lock of the workflow, so a resume that starts a second agent
+cannot race with the removal, and a workflow that another process works on is
+not removed at all.
+
+**The removal of a worktree that belongs to no workflow is the operation of
+the user.** The git cannot prove that no process of somebody else uses the
+files of it, and the command does not pretend to: it refuses a worktree that
+holds something and it never forces anything, and the rest is the will of the
+user who asked for it.
+
 **The removal of a worktree is a removal of a directory.** Before a worktree
 is removed, its state is read: the changes that are not committed, the files
 that are not tracked and the files that the git ignores (`git status
