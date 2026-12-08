@@ -4553,3 +4553,71 @@ after the removal finds a workflow whose worktree is gone — the work of the
 agent is not lost, and the workflow says that it cannot start. The **handshake
 of the scope** does not exist upstream yet (a separate task of
 `agent-isolation`).
+
+## 73. The seventeenth review of pull request #166 — the removal works on the directory it checked, and the stop is bounded
+
+The review of the head `f082e1a` was asked of two reviewers of the `chatgpt`
+provider, each in a conversation of its own. The first one read the change for
+correctness, the second one for architecture. Both read the repository on
+GitHub themselves, at the head SHA of the pull request.
+
+| # | The finding | Severity | The place |
+|---|------------|----------|-----------|
+| 1 | the removal of a worktree **followed a symbolic link**: the `git` commands of the removal ran in the directory the link named — the checkout of the developer — and `git rm` took the tracked files of the developer with it | BLOCKING | `src/workflow/worktree.ts` |
+| 2 | the **stop of a turn was waited for without a bound**: the deadline of the abandonment was set **after** the stop was answered, so a runtime that does not answer held the workflow and the lock with it | MAJOR | `src/workflow/orchestrator.ts` |
+| 3 | the refusal of a turn of a **closed** runtime was written to the map of the outcomes and then overwritten by the `unknown` of the `finally` | MINOR | `src/coding-agent/deepagents.ts` |
+| 4 | the path of a worktree was read against the **working directory of the process** and given to the `git` as it was — a relative path names two places | MINOR | `src/workflow/worktree.ts` |
+
+**The removal works on the directory it checked.** The path of the worktree
+is read **without following a link**: a path that is a link is refused, because
+the `git` commands of the removal would run in the directory the link names.
+The identity of the directory is read before the move and after it — a rename
+keeps the inode, and a path that was replaced in the window between the check
+and the move carries another one — and the **pointer of the git** of the
+quarantine must be the pointer of a worktree of this repository: the checkout
+of the developer holds a directory where the worktree holds a file. A
+quarantine that fails any of these is kept whole, with the registration of the
+worktree, and the path of it is in the error.
+
+**One path, one place.** The path of the worktree is resolved once, before
+anything is read or moved: the files of the disk are read against the working
+directory of the process, and the `git` reads its arguments against the
+repository.
+
+**A stop is bounded.** The workflow waits for the answer of the runtime — but
+not for ever. The wait has a bound (five seconds, and the bound of the
+context of the workflow in the tests), and when the bound is over the workflow
+**gives the turn up**: the outcome of the turn is `unknown`, the answer of the
+stop is `unknown`, and nobody can say that the agent of the workflow is
+stopped. The `stream.return()` of the turn is bounded the same way.
+
+**The refusal of a closed runtime is the outcome of the turn.** The outcome is
+assigned, and the `finally` writes it once: a turn that a closed runtime does
+not take is `failed` and `not_submitted` — and not an `unknown` that says that
+nobody knows what happened to it.
+
+**The tests of the round**
+
+| # | Test | What it proves |
+|---|------|----------------|
+| 1 | `refuses to remove a worktree whose path was replaced by a symbolic link` | a link is not a worktree: the checkout of the developer is whole, and the `git` of it still knows its own tracked files |
+| 2 | `removes a worktree whose path is relative to the working directory` | the removal works with a path that is relative — the path names one place |
+| 3 | `gives the turn back when the runtime does not answer the stop` | a runtime that hangs on the stop does not hold the workflow: the workflow returns and says that it knows nothing about the turn |
+| 4 | `records the refusal of a turn that a closed runtime does not take` | the outcome of a refused turn is the refusal, and not an `unknown` |
+
+**The checks of the round**
+
+| # | Command | Result |
+|---|---------|--------|
+| 1 | `bun run typecheck` | PASS |
+| 2 | `bunx biome check . --diagnostic-level=error` | PASS |
+| 3 | `bun run knip` | PASS |
+| 4 | `bunx vitest run` | PASS — 77 files, 1681 tests |
+| 5 | `node ./node_modules/vitest/vitest.mjs run --config vitest.node.config.ts` | PASS — 1 file, 3 tests (the real checkpointer) |
+| 6 | `bun run build` | PASS |
+
+**Not covered:** the removal of the worktree of a workflow is **Linux only**
+(the lock of the workflow is an abstract unix socket), a **resume** that comes
+after the removal finds a workflow whose worktree is gone, and the
+**handshake of the scope** does not exist upstream yet (a separate task of
+`agent-isolation`).

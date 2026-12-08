@@ -190,6 +190,25 @@ gone holds nothing: the removal only cleans the registration of the git, and
 the git does it by itself. The removal is never asked again with a force, and
 it never falls back to `rm -rf`.
 
+**The removal works on the directory it checked.** The git commands of a
+removal run in the directory of the worktree, and a **link** is not a
+directory: the commands would run in the directory the link names — the
+checkout of the developer, perhaps. The path of the worktree is therefore
+read **without following a link**, and a path that is a link is refused. The
+identity of the directory is read before the move and after it — a rename
+keeps the inode, and a path that was replaced by something else in the window
+between the check and the move carries another one — and the **pointer of the
+git** of the quarantine must be the pointer of a worktree of this repository:
+the checkout of the developer holds a directory where the worktree holds a
+file. A quarantine that fails any of these is kept whole, with the
+registration of the worktree: nothing is deleted, and the path of it is in
+the error.
+
+**One path, one place.** The path of the worktree is resolved once, before
+anything is read or moved: the files of the disk are read against the working
+directory of the process, and the git reads its arguments against the
+repository — a relative path names two places, and the removal must name one.
+
 **Nothing is ever restored.** There is no `reset --hard` and no `clean -f` in
 the removal: the git restores a tracked file with the blob of the commit, and
 it overwrites a file that appeared while the removal ran — the work of the
@@ -512,6 +531,15 @@ a review. The resolver is the only place that reads the outcome, the state of
 the operation and the proof of the end of the turn — the ordinary run of a
 turn and the recovery of an interrupted one get the same answer, and a turn
 that nobody can say anything about is never a success.
+
+**A stop is bounded.** The workflow asks the runtime to stop the turn of the
+agent and waits for the answer — but not for ever: a runtime that does not
+answer the stop would hold the lock of the workflow and the process of the
+user with it. The wait has a bound (five seconds), and when the bound is over
+the workflow **gives the turn up**: the outcome of the turn is `unknown`, the
+answer of the stop is `unknown`, and nobody can say that the agent of the
+workflow is stopped. The scopes of the turn are the ones a stop can reach, and
+the recovery of the workflow reconciles them.
 
 ## The agent works in the worktree of the workflow
 
