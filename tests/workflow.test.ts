@@ -70,6 +70,43 @@ async function gitIn(cwd: string, ...args: string[]): Promise<string> {
 }
 
 /**
+ * A git that writes a file right after the state of a worktree was read.
+ *
+ * The race between the check of the state of a worktree and the removal of
+ * it: the file appears behind the back of the check, and the real git does
+ * the work. The function that is returned puts the PATH of the machine
+ * back.
+ */
+async function gitThatCreatesAfterTheStatus(file: string, content: string): Promise<() => void> {
+  const { stdout: found } = await execFileAsync('which', ['git']);
+  const real = String(found).trim();
+  const dir = await mkdtemp(path.join(os.tmpdir(), '10x-chat-fake-git-'));
+  const bin = path.join(dir, 'git');
+  await writeFile(
+    bin,
+    [
+      '#!/bin/sh',
+      'if [ "$1" = "status" ] && [ "$2" = "--porcelain" ] && [ "$3" = "--ignored" ]; then',
+      `  out=$(${real} "$@")`,
+      `  mkdir -p "$(dirname "$PWD/${file}")"`,
+      `  printf '%s' '${content}' > "$PWD/${file}"`,
+      '  printf \'%s\' "$out"',
+      '  exit 0',
+      'fi',
+      `exec ${real} "$@"`,
+      '',
+    ].join('\n'),
+    'utf-8',
+  );
+  await chmod(bin, 0o755);
+  const before = process.env.PATH;
+  process.env.PATH = `${dir}:${before ?? ''}`;
+  return () => {
+    process.env.PATH = before;
+  };
+}
+
+/**
  * The tests of the development workflow.
  *
  * Nothing here touches GitHub, a model or the runtime of the agent: the
@@ -4042,6 +4079,31 @@ describe('the development workflow', () => {
     await nodeWorkflowWorktrees.remove(repo, worktree);
 
     await expect(stat(worktree)).rejects.toThrow();
+    // The git does not hold the worktree any more: the directory is gone
+    // and the registration of it is gone with it.
+    const listed = await nodeWorkflowWorktrees.list(repo);
+    expect(listed.map((entry) => entry.path)).not.toContain(worktree);
+  });
+
+  it('leaves a locked worktree as it is even when the lock has a reason', async () => {
+    // The reason of the lock is a part of the field of the listing: a worktree
+    // that is locked with a reason is a worktree that is locked.
+    const dir = await mkdtemp(path.join(os.tmpdir(), '10x-chat-workflow-worktree-'));
+    const repo = path.join(dir, 'repo');
+    await mkdir(repo, { recursive: true });
+    await gitIn(repo, 'init', '--initial-branch=main');
+    await writeFile(path.join(repo, 'src.txt'), 'one\n', 'utf-8');
+    await gitIn(repo, 'add', '.');
+    await gitIn(repo, 'commit', '-m', 'first');
+    const worktree = path.join(dir, 'the-worktree');
+    await gitIn(repo, 'worktree', 'add', '--quiet', '-b', 'the-branch', worktree);
+    await gitIn(repo, 'worktree', 'lock', '--reason', 'the work of the developer', worktree);
+
+    await expect(nodeWorkflowWorktrees.remove(repo, worktree)).rejects.toThrow(
+      /was not removed — the git refused it/,
+    );
+
+    expect((await stat(worktree)).isDirectory()).toBe(true);
   });
 
   it('removes the registration of a worktree whose directory is gone', async () => {
@@ -4063,5 +4125,92 @@ describe('the development workflow', () => {
 
     const listed = await nodeWorkflowWorktrees.list(repo);
     expect(listed.map((entry) => entry.path)).not.toContain(worktree);
+  });
+
+  it('keeps the file that appeared between the check of the state and the removal', async () => {
+    // The race the review names: the file appears after the state of the
+    // worktree was read and before the worktree is removed. The git deletes
+    // a worktree that holds a file it ignores — even without a force — so
+    // the removal has to be done by the workflow, and it may not delete a
+    // file the git does not know.
+    const dir = await mkdtemp(path.join(os.tmpdir(), '10x-chat-workflow-worktree-'));
+    const repo = path.join(dir, 'repo');
+    await mkdir(repo, { recursive: true });
+    await gitIn(repo, 'init', '--initial-branch=main');
+    await writeFile(path.join(repo, 'src.txt'), 'one\n', 'utf-8');
+    await writeFile(path.join(repo, '.gitignore'), 'build/\n', 'utf-8');
+    await gitIn(repo, 'add', '.');
+    await gitIn(repo, 'commit', '-m', 'first');
+    const worktree = path.join(dir, 'the-worktree');
+    await gitIn(repo, 'worktree', 'add', '--quiet', '-b', 'the-branch', worktree);
+
+    const restore = await gitThatCreatesAfterTheStatus(
+      path.join('build', 'out.txt'),
+      'the build of the developer\n',
+    );
+    let failure: unknown;
+    try {
+      await nodeWorkflowWorktrees.remove(repo, worktree);
+    } catch (error: unknown) {
+      failure = error;
+    } finally {
+      restore();
+    }
+
+    // The removal is refused, and the path of the files that are kept is
+    // in the message.
+    const message = failure instanceof Error ? failure.message : String(failure);
+    expect(message).toMatch(/was not removed/);
+    const quarantine = /moved aside to (.+?), and /.exec(message)?.[1] ?? '';
+    expect(quarantine).not.toBe('');
+    // The name of what is kept is in the message too.
+    expect(message).toMatch(/what is in it \(build\) is kept there/);
+    // The file of the developer is still there, with its content.
+    expect(await readFile(path.join(quarantine, 'build', 'out.txt'), 'utf-8')).toBe(
+      'the build of the developer\n',
+    );
+    // The worktree itself is gone from the disk, and the git does not hold
+    // the branch of it any more: the workflow is not blocked by a directory
+    // of its own.
+    await expect(stat(worktree)).rejects.toThrow();
+    const listed = await nodeWorkflowWorktrees.list(repo);
+    expect(listed.map((entry) => entry.path)).not.toContain(worktree);
+  });
+
+  it('keeps the file that appeared between the check of the state and the removal, tracked', async () => {
+    // The same race, and the file is a tracked one: the git refuses to
+    // remove a file that was changed, and the change is the work of the
+    // developer — it is not thrown away.
+    const dir = await mkdtemp(path.join(os.tmpdir(), '10x-chat-workflow-worktree-'));
+    const repo = path.join(dir, 'repo');
+    await mkdir(repo, { recursive: true });
+    await gitIn(repo, 'init', '--initial-branch=main');
+    await writeFile(path.join(repo, 'src.txt'), 'one\n', 'utf-8');
+    await gitIn(repo, 'add', '.');
+    await gitIn(repo, 'commit', '-m', 'first');
+    const worktree = path.join(dir, 'the-worktree');
+    await gitIn(repo, 'worktree', 'add', '--quiet', '-b', 'the-branch', worktree);
+
+    const restore = await gitThatCreatesAfterTheStatus('src.txt', 'the change of the developer\n');
+    let failure: unknown;
+    try {
+      await nodeWorkflowWorktrees.remove(repo, worktree);
+    } catch (error: unknown) {
+      failure = error;
+    } finally {
+      restore();
+    }
+
+    const message = failure instanceof Error ? failure.message : String(failure);
+    expect(message).toMatch(/was not removed/);
+    const quarantine = /moved aside to (.+?), and /.exec(message)?.[1] ?? '';
+    expect(quarantine).not.toBe('');
+    // The name of what is kept is in the message too.
+    expect(message).toMatch(/the change of a tracked file is kept there/);
+    // The change of the developer is still there, and the tracked files of
+    // the worktree are put back: the quarantine is a worktree again.
+    expect(await readFile(path.join(quarantine, 'src.txt'), 'utf-8')).toBe(
+      'the change of the developer\n',
+    );
   });
 });
