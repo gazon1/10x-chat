@@ -2341,6 +2341,43 @@ describe('the development workflow', () => {
     expect(turns.map((operation) => operation.sequence)).toEqual([1, 2]);
   });
 
+  it('does not review a worktree that holds an ignored file even when the head moved', async () => {
+    // The interrupted turn committed its change AND left a file that the git
+    // ignores. The change goes to the review — but the review reads the
+    // committed state only, and the next agent would start beside a file
+    // that nobody judged. The residue is a doubt before the head is read.
+    const id = 'issue-59-known';
+    const record = interruptedRecord(id);
+    await saveWorkflow(record);
+
+    const git = new FakeGit();
+    git.head = 'head-of-the-interrupted-turn';
+    git.lossyByPath[record.worktree?.path ?? ''] = ['!! build/output.js'];
+    const { review, seen } = fakeReview(git, [
+      { verdict: 'APPROVE', reason: 'the change is correct' },
+    ]);
+    const worktrees = new FakeWorktrees();
+    worktrees.worktrees.push({
+      path: record.worktree?.path ?? '',
+      branch: record.worktree?.branch ?? '',
+      head: 'base-sha',
+    });
+    const agent = agentOf({
+      turns: [{ events: [{ kind: 'text', text: 'the work is done' }] }],
+    });
+    await agent.start(bindingOf(record), 'the task of the run');
+    const ctx = contextOf(agent, git, worktrees, { review, scopes: stoppedScopes() });
+
+    const resumed = await resumeWorkflow(id, ctx);
+
+    expect(agent.prompts).toHaveLength(0);
+    // No review runs beside a residue: the file is not removed either.
+    expect(seen).toHaveLength(0);
+    expect(resumed.state).toBe('blocked');
+    expect(resumed.blocked).toMatch(/ignores/);
+    expect(git.lossyByPath[record.worktree?.path ?? '']).toEqual(['!! build/output.js']);
+  });
+
   it('does not ask the agent again when the head of the worktree moved', async () => {
     // The interrupted turn committed something: the change goes to the
     // review, and the turn is not asked again.

@@ -2006,7 +2006,11 @@ async function awaitWorker(record: WorkflowRecord, ctx: WorkflowContext): Promis
     // The residue of the turn: the changes that were never committed and the
     // files that the git ignores. `git status` without `--ignored` does not
     // name the second kind, and an ignored file of the turn is a state that
-    // no review reads — a retry that starts beside it inherits it.
+    // no review reads — a retry that starts beside it inherits it. The
+    // residue is read BEFORE the head is compared with the base: a head that
+    // moved does not make the residue safe — the change of the turn goes to
+    // the review, the review reads the committed state only, and the next
+    // agent would start beside the files that nobody judged.
     let residue: string[];
     try {
       residue = await ctx.git.lossy(worktree.path);
@@ -2027,16 +2031,6 @@ async function awaitWorker(record: WorkflowRecord, ctx: WorkflowContext): Promis
       );
       return true;
     }
-    if (head !== iteration.baseSha) {
-      await markDoubt(record, ctx, operation, iteration, 'the turn may have changed the worktree');
-      await move(
-        record,
-        'awaiting-review',
-        `the turn of the iteration ${iteration.index} may have changed the worktree — it is not asked again`,
-        ctx,
-      );
-      return true;
-    }
     if (residue.length > 0) {
       // The entries of `--porcelain` carry their status in the first two
       // columns: `!!` is a file that the git ignores.
@@ -2047,10 +2041,10 @@ async function awaitWorker(record: WorkflowRecord, ctx: WorkflowContext): Promis
       const what =
         changes.length > 0
           ? `The worktree of the workflow has uncommitted changes — the turn of the agent may have left them: ${shown}${more}. ` +
-            'The changes are not removed, and the workflow does not start a second agent in a worktree that may still be worked in. ' +
+            'The changes are not removed, and the workflow does not continue beside a worktree that holds a state nobody judged. ' +
             'Commit them (so that the review can judge them) or remove them, and resume the workflow.'
           : `The worktree of the workflow holds files that the git ignores — the turn of the agent may have left them: ${shown}${more}. ` +
-            'The files are not removed, and the workflow does not start a second agent in a worktree that may still be worked in. ' +
+            'The files are not removed, and the workflow does not continue beside a worktree that holds a state nobody judged. ' +
             'Remove them (the review reads the committed state only) and resume the workflow.';
       await markDoubt(
         record,
@@ -2062,6 +2056,16 @@ async function awaitWorker(record: WorkflowRecord, ctx: WorkflowContext): Promis
           : 'the turn may have left uncommitted changes in the worktree',
       );
       await block(record, what, ctx);
+      return true;
+    }
+    if (head !== iteration.baseSha) {
+      await markDoubt(record, ctx, operation, iteration, 'the turn may have changed the worktree');
+      await move(
+        record,
+        'awaiting-review',
+        `the turn of the iteration ${iteration.index} may have changed the worktree — it is not asked again`,
+        ctx,
+      );
       return true;
     }
     // The worktree did not move and the agent is stopped: the turn is safe to

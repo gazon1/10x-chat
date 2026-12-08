@@ -874,10 +874,10 @@ step of the review is the gate that says that the Issue did not drift.
 | The scope of the interrupted turn is still there | The scope is stopped through the launcher, and the state **after** the stop is the evidence. The turn is asked again only after that. |
 | The scope of the interrupted turn cannot be asked | The workflow blocks — nobody can say that the agent is stopped, and a second agent must not start in a worktree that another agent may still work in. |
 | The turn may have reached the model and the worktree is dirty | The workflow blocks — the changes that were never committed are work as well, and a head that did not move does not prove that the turn changed nothing. The changes are **not** removed: they are committed (so that the review can judge them) or removed by a human, and the workflow is resumed. |
-| The worktree holds files that the git ignores | The workflow blocks — a file that the git ignores is a change that **no review reads**, and a retry that starts beside it inherits a state nobody judged. The files are **not** removed: there may be the data of the user in them, and a human decides what happens to them. |
+| The worktree holds files that the git ignores | The workflow blocks — a file that the git ignores is a change that **no review reads**, and a retry that starts beside it inherits a state nobody judged. The check comes **before** the head is read: a head that moved does not make the residue safe. The files are **not** removed: there may be the data of the user in them, and a human decides what happens to them. |
 | The head of the worktree cannot be read | The workflow blocks — a state that cannot be read is not a clean worktree, and a second agent never starts in a worktree whose state nobody could prove. |
 | The state of the worktree cannot be read | The workflow blocks — the same rule: a failed read is a doubt, never a proof of a clean worktree. |
-| The turn may have reached the model and the worktree moved | The turn is **not** asked again: the workflow says that the turn may have changed the worktree. |
+| The turn may have reached the model and the worktree moved | The turn is **not** asked again: the workflow says that the turn may have changed the worktree, and the change goes to the review — when the worktree holds no residue. |
 | The command was interrupted while the review ran | The review of the interrupted run is read back when it judged the same change, and the review is a new operation with the next sequence. |
 | The agent changed nothing | The workflow blocks — there is no change to review. |
 | The state of the agent is unknown | The workflow blocks — an unknown outcome is not a success. |
@@ -918,7 +918,11 @@ the files (the entries of `git status --porcelain --ignored`). The way out is
 the way of the developer: remove them, or commit them so that the review
 judges them, and resume the workflow. The workflow never cleans the worktree
 by itself: the price of the fail-closed rule is a manual step, and the price
-of a cleanup that guessed would be the data of the user.
+of a cleanup that guessed would be the data of the user. The rule holds for a
+turn whose worktree **moved** as well: the commit of the agent goes to the
+review, the review reads the committed state only, and the next agent of the
+workflow would start beside the files that nobody judged — so the residue is
+read before the head, and it blocks the workflow either way.
 
 ## The seams
 

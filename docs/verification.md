@@ -4659,3 +4659,41 @@ are read from one place.
 | 4 | `bunx vitest run` | PASS — 77 files, 1682 tests |
 | 5 | `node ./node_modules/vitest/vitest.mjs run --config vitest.node.config.ts` | PASS — 1 file, 3 tests (the real checkpointer) |
 | 6 | `bun run build` | PASS |
+
+## 75. The nineteenth review of pull request #166 — the residue of a worktree is a doubt before the head is read
+
+The second reviewer of the seventeenth round, asked again about the head
+`f77768f`, found one MAJOR: the recovery compared the head of the worktree
+with the base of the iteration **before** it looked at the residue, and a head
+that moved went straight to the review. The residue — the changes that were
+never committed and the files that the git ignores — was therefore read and
+thrown away in that case.
+
+| # | The finding | Severity | The place |
+|---|------------|----------|-----------|
+| 1 | the recovery reviewed a worktree that held an ignored file, because the head of the worktree moved | MAJOR | `src/workflow/orchestrator.ts` |
+
+**The residue is read before the head.** A head that moved does not make the
+residue safe: the change of the turn goes to the review, the review reads the
+committed state only, and the **next** agent of the workflow would start beside
+the files that nobody judged. The residue is read before the head is compared
+with the base of the iteration, and a non-empty residue blocks the workflow —
+the same rule, the same message and the same manual way out as the rule of the
+recovery that finds a worktree that did not move.
+
+**The test of the round**
+
+| # | Test | What it proves |
+|---|------|----------------|
+| 1 | `does not review a worktree that holds an ignored file even when the head moved` | a turn that committed its change and left an ignored file blocks the workflow: no review runs and the file is not removed |
+
+**The checks of the round**
+
+| # | Command | Result |
+|---|---------|--------|
+| 1 | `bun run typecheck` | PASS |
+| 2 | `bunx biome check . --diagnostic-level=error` | PASS |
+| 3 | `bun run knip` | PASS |
+| 4 | `bunx vitest run` | PASS — 77 files, 1683 tests |
+| 5 | `node ./node_modules/vitest/vitest.mjs run --config vitest.node.config.ts` | PASS — 1 file, 3 tests (the real checkpointer) |
+| 6 | `bun run build` | PASS |
