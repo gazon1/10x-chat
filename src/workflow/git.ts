@@ -236,9 +236,18 @@ export const nodeWorkflowGit: WorkflowGit = {
   },
 
   async mainWorktree(cwd) {
-    // The first entry of the list of the worktrees is the main one.
-    const listed = await git(['worktree', 'list', '--porcelain'], cwd).catch(() => '');
-    const line = listed.split('\n').find((entry) => entry.startsWith('worktree '));
+    // The first entry of the list of the worktrees is the main one. The NUL
+    // separated listing names the paths as they are: the path of the main
+    // worktree may hold a space, a quote or a newline.
+    const listed = await git(['worktree', 'list', '--porcelain', '-z'], cwd, true).catch(() => '');
+    if (listed !== '') {
+      const field = listed.split('\0').find((entry) => entry.startsWith('worktree '));
+      if (field !== undefined) return field.slice('worktree '.length);
+    }
+    // A git of 2.35 and older does not know the NUL listing: the paths are
+    // named in lines there.
+    const lines = await git(['worktree', 'list', '--porcelain'], cwd).catch(() => '');
+    const line = lines.split('\n').find((entry) => entry.startsWith('worktree '));
     return line ? line.slice('worktree '.length).trim() : '';
   },
 };

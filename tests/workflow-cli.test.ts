@@ -64,6 +64,13 @@ describe('the command of the workflow (CLI)', () => {
     expect(res.stdout).toContain('report');
   });
 
+  it('offers the new review of a review that may have reached the backend', async () => {
+    const res = await runCli(['workflow', 'resume', '--help']);
+
+    expect(res.code).toBe(0);
+    expect(res.stdout).toContain('--new-review');
+  });
+
   it('reports a workflow that is not there', async () => {
     const home = await mkdtemp(path.join(os.tmpdir(), '10x-chat-workflow-cli-'));
 

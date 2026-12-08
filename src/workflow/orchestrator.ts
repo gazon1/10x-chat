@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { constants } from 'node:fs';
-import { chmod, lstat, mkdir, open, readFile, writeFile } from 'node:fs/promises';
+import { chmod, mkdir, open, readFile, writeFile } from 'node:fs/promises';
 import net from 'node:net';
 import path from 'node:path';
 import type { AiBackend } from '../backend/contract.js';
@@ -29,6 +29,7 @@ import {
   writeWorkflowFile,
 } from './store.js';
 import { assertTransition, isTerminal } from './transitions.js';
+import { outcomeOfResolution, resolutionOfOutcome, resolveTurn } from './turn.js';
 import type {
   WorkflowFinding,
   WorkflowIteration,
@@ -172,6 +173,15 @@ export interface WorkflowContext {
    * a particular one has to be able to say so.
    */
   ghEnv?: NodeJS.ProcessEnv;
+  /**
+   * Whether a new review of the change is allowed.
+   *
+   * A review that may have reached the backend is never asked again: nobody
+   * can say what it answered. A new review is a new operation with the next
+   * sequence, and only a human may ask for one — the flag of the command line
+   * is that authorization.
+   */
+  allowNewReview?: boolean;
 }
 
 /** The options of a new workflow. */
@@ -519,6 +529,7 @@ export function createWorkflowContext(options: {
   readInstructions?: (cwd: string) => Promise<string>;
   assertAuthenticated?: (cwd: string) => Promise<void>;
   ghEnv?: NodeJS.ProcessEnv;
+  allowNewReview?: boolean;
 }): WorkflowContext {
   return {
     ...(options.agent ? { agent: options.agent } : {}),
@@ -539,6 +550,7 @@ export function createWorkflowContext(options: {
     ...(options.readInstructions ? { readInstructions: options.readInstructions } : {}),
     ...(options.assertAuthenticated ? { assertAuthenticated: options.assertAuthenticated } : {}),
     ...(options.ghEnv ? { ghEnv: options.ghEnv } : {}),
+    ...(options.allowNewReview ? { allowNewReview: options.allowNewReview } : {}),
   };
 }
 
@@ -1335,6 +1347,20 @@ function intentOf(
     (operation) => operation.state === 'intent',
   );
   if (existing) return existing;
+  return newOperation(record, kind, iteration);
+}
+
+/**
+ * A new operation — the next sequence of the invocation.
+ *
+ * The identity of an operation that may have run belongs to it: a retry is a
+ * new operation, and it never borrows the identity of the attempt before it.
+ */
+function newOperation(
+  record: WorkflowRecord,
+  kind: WorkflowOperation['kind'],
+  iteration: number,
+): WorkflowOperation {
   const sequence = operationsOf(record, kind, iteration).length + 1;
   const operation: WorkflowOperation = {
     id: operationId(record, kind, iteration, sequence),
@@ -1345,6 +1371,15 @@ function intentOf(
   };
   record.operations = [...(record.operations ?? []), operation];
   return operation;
+}
+
+/** The operation of the review of the iteration — the last one of them. */
+function lastReviewOperation(
+  record: WorkflowRecord,
+  iteration: number,
+): WorkflowOperation | undefined {
+  const operations = operationsOf(record, 'review', iteration);
+  return operations[operations.length - 1];
 }
 
 /** The bindings of the thread of the workflow — they do not change. */
@@ -1446,16 +1481,6 @@ function turnIsOver(outcome: CodingAgentOutcome, cancellation?: CodingAgentCance
 }
 
 /** The outcome of the iteration — the words of the record of the workflow. */
-function outcomeAfterOutcome(
-  outcome: CodingAgentOutcome,
-): 'succeeded' | 'failed' | 'stopped' | 'unknown' {
-  if (outcome.kind === 'completed') return 'succeeded';
-  if (outcome.kind === 'failed') return 'failed';
-  // A turn that was cancelled was stopped on purpose: it did not fail.
-  if (outcome.kind === 'cancelled') return 'stopped';
-  return 'unknown';
-}
-
 /** The report of the agent — the text of its turn, cut when it is too long. */
 function reportOf(texts: string[]): string {
   const report = texts.join('\n').trim();
@@ -1751,6 +1776,17 @@ async function persistOperations(record: WorkflowRecord, ctx: WorkflowContext): 
 }
 
 /**
+ * Whether the turn of the iteration changed nothing.
+ *
+ * There is no change to review when the worktree is at the commit it started
+ * at: a review of nothing approves nothing, and the workflow says so instead
+ * of asking the reviewers about an empty diff.
+ */
+function changedNothingOf(iteration: WorkflowIteration): boolean {
+  return iteration.headSha !== undefined && iteration.headSha === iteration.baseSha;
+}
+
+/**
  * The step that starts the agent of the iteration.
  *
  * The intent of the turn is written down before the side effect starts: a
@@ -1801,9 +1837,22 @@ async function awaitWorker(record: WorkflowRecord, ctx: WorkflowContext): Promis
     throw new WorkflowError(`The iteration ${iteration.index} has no operation of the agent.`);
   }
 
-  // The turn is over already: the workflow was interrupted between the turn
-  // and the move that follows it.
-  if (operation.state === 'completed' && iteration.agentOutcome) {
+  // The result of the turn that is on the disk.
+  //
+  // The state of the operation says what MAY have happened; the outcome of the
+  // iteration says what DID happen. A turn that failed is over, and a turn
+  // that is over is not a turn that succeeded: the resolution is the one
+  // place that reads both and says what the workflow does next. The ordinary
+  // run of a turn and the recovery of an interrupted one ask the same
+  // question and get the same answer.
+  const resolution = resolveTurn(operation, iteration);
+  if (resolution.kind === 'succeeded') {
+    // The turn is over and it succeeded: the workflow was interrupted
+    // between the turn and the move that follows it.
+    if (changedNothingOf(iteration)) {
+      await block(record, 'The agent changed nothing — there is no change to review.', ctx);
+      return true;
+    }
     await move(
       record,
       'awaiting-review',
@@ -1812,11 +1861,29 @@ async function awaitWorker(record: WorkflowRecord, ctx: WorkflowContext): Promis
     );
     return true;
   }
+  if (resolution.kind === 'failed') {
+    // A turn that failed is not a change to review: the workflow blocks and
+    // says why.
+    await block(record, resolution.reason, ctx);
+    return true;
+  }
+  if (resolution.kind === 'stopped') {
+    // The stop of the workflow owns the outcome of a stopped turn: a workflow
+    // that is on its way out is finished by its stop, not by the turn that
+    // was stopped in it.
+    const stored = await storedRecord(record.id);
+    if (stored && (stored.state === 'stopping' || stored.state === 'cancelled')) {
+      await persistOperations(record, ctx);
+      return true;
+    }
+    await block(record, resolution.reason, ctx);
+    return true;
+  }
 
   // The reconciliation of an interrupted turn: a turn that may have reached
   // the model is never asked again without a proof that it changed nothing.
   // The worktree is the proof.
-  if (operation.state === 'started' || operation.state === 'unknown') {
+  if (resolution.kind === 'reconcile') {
     // The reconciliation of the interrupted turn comes FIRST: the agent may
     // still work in the worktree, and a clean worktree does not prove that
     // it is stopped. The scopes of its runs are asked, the running ones are
@@ -1965,6 +2032,10 @@ async function awaitWorker(record: WorkflowRecord, ctx: WorkflowContext): Promis
     },
   });
   const outcome = result.outcome;
+  // The resolution of the turn: the runtime says how it ended, and the
+  // workflow believes it. A turn that failed is over, and a turn that is over
+  // is not a turn that succeeded.
+  const ended = resolutionOfOutcome(outcome, iteration.index);
   // The scopes of the runs of the agent: the units a stop reaches. A turn
   // that confirms that its runs are over confirms every one of them — the
   // proof of the end of the work of the agent is the proof of EVERY scope.
@@ -1985,7 +2056,7 @@ async function awaitWorker(record: WorkflowRecord, ctx: WorkflowContext): Promis
   operation.submission = result.gaveBack ? 'unknown' : outcome.submission;
   operation.state = result.gaveBack ? 'unknown' : stateAfterOutcome(outcome);
   if (outcome.message) operation.detail = outcome.message;
-  iteration.agentOutcome = result.gaveBack ? 'unknown' : outcomeAfterOutcome(outcome);
+  iteration.agentOutcome = result.gaveBack ? 'unknown' : outcomeOfResolution(ended);
   iteration.agentReport = result.report;
   if (!result.gaveBack && !result.pending && !result.stale) {
     iteration.finishedAt = ctx.now().toISOString();
@@ -2001,9 +2072,8 @@ async function awaitWorker(record: WorkflowRecord, ctx: WorkflowContext): Promis
     !result.gaveBack &&
     !result.pending &&
     !result.stale &&
-    outcome.kind === 'completed' &&
-    iteration.headSha !== undefined &&
-    iteration.headSha === iteration.baseSha;
+    ended.kind === 'succeeded' &&
+    changedNothingOf(iteration);
 
   // The state on the disk may have moved while the turn ran — a stop of
   // another process moves it — and the evidence of the turn is not lost.
@@ -2047,7 +2117,7 @@ async function awaitWorker(record: WorkflowRecord, ctx: WorkflowContext): Promis
     return false;
   }
 
-  if (outcome.kind === 'completed') {
+  if (ended.kind === 'succeeded') {
     if (changedNothing) {
       await block(record, 'The agent changed nothing — there is no change to review.', ctx);
       return true;
@@ -2060,17 +2130,14 @@ async function awaitWorker(record: WorkflowRecord, ctx: WorkflowContext): Promis
     );
     return true;
   }
-  if (outcome.kind === 'failed') {
-    await block(
-      record,
-      `the agent of the iteration ${iteration.index} failed — ${outcome.message ?? 'it reported no reason'}`,
-      ctx,
-    );
+  if (ended.kind === 'failed' || ended.kind === 'stopped') {
+    await block(record, ended.reason, ctx);
     return true;
   }
   await block(
     record,
-    `the outcome of the agent of the iteration ${iteration.index} is unknown — ${outcome.message ?? 'the runtime cannot say what happened'}`,
+    ended.reason ??
+      `the outcome of the agent of the iteration ${iteration.index} is unknown — the runtime cannot say what happened`,
     ctx,
   );
   return true;
@@ -2094,41 +2161,178 @@ async function sendFindings(record: WorkflowRecord, ctx: WorkflowContext): Promi
   );
 }
 
-/** The review of an interrupted run — the evidence the pipeline left behind. */
-async function persistedReview(runDir: string): Promise<ReviewRun | undefined> {
-  let raw: string;
+/**
+ * The read of a file of the run of a review.
+ *
+ * A file that is not there is an absence; a file that cannot be read is a
+ * doubt. The difference matters: the absence of the result of a review means
+ * that the review may be asked again — when the ledger says that the request
+ * never left — and a file that cannot be read means that nobody can say what
+ * it holds.
+ */
+type ArtifactRead =
+  | { kind: 'read'; text: string }
+  | { kind: 'absent' }
+  | { kind: 'broken'; reason: string };
+
+/** Read a file of the run of a review — and say what happened. */
+async function readArtifact(file: string): Promise<ArtifactRead> {
   try {
-    raw = await readFile(path.join(runDir, 'review.json'), 'utf-8');
-  } catch {
-    // The run of the interrupted review is not there: the review runs again.
-    return undefined;
-  }
-  try {
-    const parsed = JSON.parse(raw) as Partial<ReviewRun>;
-    if (!parsed || typeof parsed !== 'object') return undefined;
-    if (!Array.isArray(parsed.steps) || typeof parsed.verdict !== 'string') return undefined;
-    // The report of the run is written after the JSON of it: the run that was
-    // interrupted between the two writes cannot be reused, because the report
-    // it names does not exist.
-    if (!(await reportExists(path.join(runDir, 'report.md')))) return undefined;
-    return parsed as ReviewRun;
-  } catch {
-    // A run that cannot be read is not a run: the review runs again.
-    return undefined;
+    return { kind: 'read', text: await readFile(file, 'utf-8') };
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException | undefined)?.code;
+    // Only the absence of the file is an absence: a permission that is
+    // refused, a directory that is in the way and a broken disk are doubts.
+    if (code === 'ENOENT') return { kind: 'absent' };
+    return {
+      kind: 'broken',
+      reason: error instanceof Error ? error.message : String(error),
+    };
   }
 }
 
-/** Whether the report of a review run is there and carries something. */
-async function reportExists(file: string): Promise<boolean> {
-  try {
-    const info = await lstat(file);
-    if (!info.isFile() || info.size === 0) return false;
-    // A report is the text of the review: a file of whitespace alone is the
-    // same absence as a file that was never written.
-    return (await readFile(file, 'utf-8')).trim() !== '';
-  } catch {
-    return false;
+/**
+ * The result of the reconciliation of a review.
+ *
+ * The three answers are told apart, because they are three different
+ * guarantees:
+ *
+ * - `completed` — there is a result on the disk, and it is the result of THIS
+ *   review: it is reused;
+ * - `not_submitted` — the ledger proves that the request never left: the
+ *   review may be asked again;
+ * - `unknown` — the request may have left, and nobody can say what the backend
+ *   answered: the review is NOT asked again.
+ */
+type ReviewReconciliation =
+  | { kind: 'completed'; run: ReviewRun }
+  | { kind: 'not_submitted' }
+  | { kind: 'unknown'; reason: string };
+
+/**
+ * What the ledger says about the review of the iteration.
+ *
+ * The operation of the review is the ledger of the request: an operation in
+ * the state `intent` never left the workflow, and the review may be asked
+ * again. An operation that started may have reached the backend, and nobody
+ * may say what it answered.
+ */
+function submissionOfReview(
+  record: WorkflowRecord,
+  iteration: WorkflowIteration,
+): ReviewReconciliation {
+  const operations = operationsOf(record, 'review', iteration.index);
+  const last = operations[operations.length - 1];
+  if (!last) return { kind: 'not_submitted' };
+  if (last.state === 'intent') return { kind: 'not_submitted' };
+  return {
+    kind: 'unknown',
+    reason: `The review of the iteration ${iteration.index} may have reached the backend — the operation ${last.id} is '${last.state}' and its result is not on the disk.`,
+  };
+}
+
+/**
+ * The reconciliation of the review of the iteration.
+ *
+ * The artifacts of the run and the ledger of the request are read together:
+ * a result that is there is reused, a request that never left is asked again,
+ * and everything else is a doubt that nobody may turn into a second request.
+ */
+async function reconcileReview(
+  record: WorkflowRecord,
+  iteration: WorkflowIteration,
+  runDir: string,
+  expected: ReviewBinding,
+): Promise<ReviewReconciliation> {
+  const json = await readArtifact(path.join(runDir, 'review.json'));
+  if (json.kind === 'broken') {
+    return {
+      kind: 'unknown',
+      reason: `The run of the review cannot be read: ${json.reason}.`,
+    };
   }
+  if (json.kind === 'absent') {
+    // No result on the disk: the ledger says whether the request ever left.
+    return submissionOfReview(record, iteration);
+  }
+  let run: ReviewRun;
+  try {
+    const parsed = JSON.parse(json.text) as Partial<ReviewRun>;
+    if (
+      !parsed ||
+      typeof parsed !== 'object' ||
+      !Array.isArray(parsed.steps) ||
+      typeof parsed.verdict !== 'string'
+    ) {
+      return {
+        kind: 'unknown',
+        reason: 'The run of the review on the disk is damaged — it names no steps and no verdict.',
+      };
+    }
+    run = parsed as ReviewRun;
+  } catch (error) {
+    return {
+      kind: 'unknown',
+      reason: `The run of the review on the disk is not valid JSON: ${error instanceof Error ? error.message : String(error)}.`,
+    };
+  }
+  // The report of the run is written after the JSON of it: a run that was
+  // interrupted between the two writes cannot be reused, because the report it
+  // names does not exist.
+  const report = await readArtifact(path.join(runDir, 'report.md'));
+  if (report.kind === 'absent' || (report.kind === 'read' && report.text.trim() === '')) {
+    return {
+      kind: 'unknown',
+      reason: 'The report of the review is not on the disk — the run of the review cannot be read.',
+    };
+  }
+  if (report.kind === 'broken') {
+    return {
+      kind: 'unknown',
+      reason: `The report of the review cannot be read: ${report.reason} — the run of the review cannot be read.`,
+    };
+  }
+  // The binding ties the run to THIS review: the change it judges and the
+  // reviewer that wrote it.
+  const binding = await readArtifact(path.join(runDir, BINDING_FILE));
+  if (binding.kind === 'absent') {
+    return {
+      kind: 'unknown',
+      reason:
+        'The binding of the run of the review is not on the disk — the run cannot be tied to this review.',
+    };
+  }
+  if (binding.kind === 'broken') {
+    return {
+      kind: 'unknown',
+      reason: `The binding of the run of the review cannot be read: ${binding.reason} — the run cannot be tied to this review.`,
+    };
+  }
+  const parsed = parseBinding(binding.text);
+  if (!parsed) {
+    return {
+      kind: 'unknown',
+      reason:
+        'The binding of the run of the review is damaged — the run cannot be tied to this review.',
+    };
+  }
+  if (!sameBinding(parsed, expected)) {
+    return {
+      kind: 'unknown',
+      reason: 'The run of the review on the disk is of another change or another reviewer.',
+    };
+  }
+  if (
+    run.context?.headSha !== expected.headSha ||
+    run.context?.baseSha !== expected.baseSha ||
+    run.context?.requirements?.hash !== expected.requirementsHash
+  ) {
+    return {
+      kind: 'unknown',
+      reason: 'The run of the review on the disk judges another version of the change.',
+    };
+  }
+  return { kind: 'completed', run };
 }
 
 /**
@@ -2163,14 +2367,8 @@ export async function writeReviewBinding(runDir: string, binding: ReviewBinding)
   if (process.platform !== 'win32') await chmod(file, 0o600);
 }
 
-/** The binding of a run that is on the disk — the one of another reviewer is not the binding of this one. */
-async function persistedBinding(runDir: string): Promise<ReviewBinding | undefined> {
-  let raw: string;
-  try {
-    raw = await readFile(path.join(runDir, BINDING_FILE), 'utf-8');
-  } catch {
-    return undefined;
-  }
+/** The binding of a run that is on the disk — nothing when it is damaged. */
+function parseBinding(raw: string): ReviewBinding | undefined {
   try {
     const parsed = JSON.parse(raw) as Partial<ReviewBinding>;
     if (!parsed || typeof parsed !== 'object') return undefined;
@@ -2179,9 +2377,21 @@ async function persistedBinding(runDir: string): Promise<ReviewBinding | undefin
     if (typeof parsed.backend !== 'string' || typeof parsed.model !== 'string') return undefined;
     return parsed as ReviewBinding;
   } catch {
-    // A binding that cannot be read is no binding: the review runs again.
+    // A binding that cannot be read is no binding: nobody may tie the run to
+    // this review with it.
     return undefined;
   }
+}
+
+/** Whether the binding of a run is the binding of THIS review. */
+function sameBinding(binding: ReviewBinding, expected: ReviewBinding): boolean {
+  return (
+    binding.backend === expected.backend &&
+    binding.model === expected.model &&
+    binding.headSha === expected.headSha &&
+    binding.baseSha === expected.baseSha &&
+    binding.requirementsHash === expected.requirementsHash
+  );
 }
 
 /** The step that runs the review of the change. */
@@ -2219,23 +2429,27 @@ async function startReview(record: WorkflowRecord, ctx: WorkflowContext): Promis
   }
 
   const review = ctx.review ?? ((request: WorkflowReviewRequest) => defaultReview(ctx, request));
-  const binding = await persistedBinding(runDir);
   const reviewer = ctx.backendName ?? record.backendName ?? record.backend;
   const model = ctx.model ?? record.model ?? '';
-  const persisted = await persistedReview(runDir);
-  const operation = intentOf(record, 'review', iteration.index);
-  if (
-    persisted &&
-    binding &&
-    binding.backend === reviewer &&
-    binding.model === model &&
-    binding.headSha === headSha &&
-    binding.baseSha === worktree.baseSha &&
-    binding.requirementsHash === record.issue.hash &&
-    persisted.context?.headSha === headSha &&
-    persisted.context?.baseSha === worktree.baseSha &&
-    persisted.context?.requirements?.hash === record.issue.hash
-  ) {
+  // The binding of the review: the change it judges and the reviewer that
+  // writes it. It is written down before the review starts, and the run of
+  // the pipeline is read back the next time.
+  const binding: ReviewBinding = {
+    version: 1,
+    headSha,
+    baseSha: worktree.baseSha,
+    requirementsHash: record.issue.hash,
+    backend: reviewer,
+    model,
+  };
+  // The reconciliation of the review: what is on the disk, and what the ledger
+  // says about the request. A review that may have reached the backend is
+  // never asked again: nobody can say what the backend answered.
+  const reconciliation = await reconcileReview(record, iteration, runDir, binding);
+  if (reconciliation.kind === 'completed') {
+    const persisted = reconciliation.run;
+    const operation =
+      lastReviewOperation(record, iteration.index) ?? intentOf(record, 'review', iteration.index);
     iteration.review = reviewOf(persisted, path.join(runDir, 'report.md'));
     operation.state = 'completed';
     operation.submission = 'submitted';
@@ -2248,17 +2462,26 @@ async function startReview(record: WorkflowRecord, ctx: WorkflowContext): Promis
     );
     return;
   }
+  if (reconciliation.kind === 'unknown' && !ctx.allowNewReview) {
+    await block(
+      record,
+      `${reconciliation.reason} The review is not asked again: nobody can say whether the backend answered. ` +
+        'Resume the workflow with --new-review to ask it again — the new review is an operation of its own.',
+      ctx,
+    );
+    return;
+  }
+  // The operation of the attempt: a new one when the user allowed a new
+  // review, the intent of the old one otherwise. A review that may have run
+  // never borrows the identity of an attempt that reached the backend.
+  const operation =
+    reconciliation.kind === 'unknown'
+      ? newOperation(record, 'review', iteration.index)
+      : intentOf(record, 'review', iteration.index);
   // The binding is written down before the review starts: a process that dies
   // between the run and the record of it leaves it behind, and the run of the
   // pipeline is read back the next time.
-  await writeReviewBinding(runDir, {
-    version: 1,
-    headSha,
-    baseSha: worktree.baseSha,
-    requirementsHash: record.issue.hash,
-    backend: reviewer,
-    model,
-  });
+  await writeReviewBinding(runDir, binding);
   // The intent of the review is written down before it starts: a review that
   // may have run is never taken for a review that did not.
   await persist(record, ctx);
@@ -2907,9 +3130,15 @@ function scopesOf(record: WorkflowRecord): string[] {
  */
 function mayStillBeRunning(operation: WorkflowOperation): boolean {
   if (operation.kind !== 'agent-turn') return false;
+  // A turn that was never asked is not there.
   if (operation.state === 'intent') return false;
-  if (operation.state === 'completed') return false;
+  // The proof that the turn is over is `turnEnded` — and nothing else. The
+  // state of the operation says what MAY have happened: a turn that FAILED is
+  // over as a turn, and its processes are not. The runtime confirms the end of
+  // a turn, and the state of the operation never does.
   if (operation.turnEnded === true) return false;
+  // A record without the proof is read the conservative way: nobody may say
+  // that the tree of the agent is gone.
   return true;
 }
 

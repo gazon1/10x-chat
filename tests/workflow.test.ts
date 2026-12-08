@@ -45,7 +45,7 @@ import {
 } from '../src/workflow/store.js';
 import { isTerminal } from '../src/workflow/transitions.js';
 import type { WorkflowRecord } from '../src/workflow/types.js';
-import { workspaceRoot, worktreePathOf } from '../src/workflow/worktree.js';
+import { nodeWorkflowWorktrees, workspaceRoot, worktreePathOf } from '../src/workflow/worktree.js';
 
 const execFileAsync = promisify(execFile);
 
@@ -484,6 +484,8 @@ describe('the development workflow', () => {
       runtimeVersion?: string;
       /** The scopes of the runs of the agent — the units a stop reaches. */
       scopes?: WorkflowScopes;
+      /** Whether a new review of the change is allowed. */
+      allowNewReview?: boolean;
     } = {},
   ): WorkflowContext {
     let tick = 0;
@@ -502,6 +504,7 @@ describe('the development workflow', () => {
       ...(options.runtimeVersion ? { runtimeVersion: options.runtimeVersion } : {}),
       ...(options.scopes ? { scopes: options.scopes } : {}),
       ...(options.review ? { review: options.review } : {}),
+      ...(options.allowNewReview ? { allowNewReview: options.allowNewReview } : {}),
       ...(options.readInstructions ? { readInstructions: options.readInstructions } : {}),
       ...(options.ghEnv ? { ghEnv: options.ghEnv } : {}),
       ...(options.useRealGh
@@ -3223,5 +3226,331 @@ describe('the development workflow', () => {
       'completed',
     ]);
     expect(isTerminal(record.state)).toBe(true);
+  });
+
+  /**
+   * The record of a workflow whose turn ended and whose process died before
+   * the workflow could move on.
+   *
+   * The outcome of the turn is on the disk, and the state of the workflow is
+   * not: the recovery reads the outcome of the turn and says what happens
+   * next. A turn that is over is not a turn that succeeded.
+   */
+  function crashedAfterTurn(
+    id: string,
+    outcome: 'succeeded' | 'failed' | 'stopped' | 'unknown',
+    options: { turnEnded?: boolean; scopes?: string[] } = {},
+  ): WorkflowRecord {
+    const record = aRecord(id, 'implementation-running');
+    record.worktree = {
+      path: worktreePathOf(id),
+      branch: branchOf(id),
+      baseRef: 'main',
+      baseSha: 'base-sha',
+    };
+    record.iterations = [
+      {
+        index: 1,
+        startedAt: '2026-01-01T00:00:00.000Z',
+        baseSha: 'base-sha',
+        headSha: 'head-sha-1',
+        agentOutcome: outcome,
+      },
+    ];
+    record.operations = [
+      {
+        id: `${id}:agent-turn:1:1`,
+        kind: 'agent-turn',
+        iteration: 1,
+        sequence: 1,
+        state: 'completed',
+        ...(options.turnEnded !== undefined ? { turnEnded: options.turnEnded } : {}),
+        ...(options.scopes ? { scopes: options.scopes } : {}),
+        ...(outcome === 'failed' ? { detail: 'the tests do not run' } : {}),
+      },
+    ];
+    return record;
+  }
+
+  /**
+   * The record of a workflow whose review may have reached the backend.
+   *
+   * The operation of the review is `started`: the request left the workflow,
+   * and the process died before the result was written down. Nothing on the
+   * disk says what the backend answered.
+   */
+  function crashedAfterReview(id: string): WorkflowRecord {
+    const record = aRecord(id, 'awaiting-review');
+    record.worktree = {
+      path: worktreePathOf(id),
+      branch: branchOf(id),
+      baseRef: 'main',
+      baseSha: 'base-sha',
+    };
+    record.iterations = [
+      {
+        index: 1,
+        startedAt: '2026-01-01T00:00:00.000Z',
+        baseSha: 'base-sha',
+        headSha: 'head-sha-1',
+      },
+    ];
+    record.operations = [
+      {
+        id: `${id}:review:1:1`,
+        kind: 'review',
+        iteration: 1,
+        sequence: 1,
+        state: 'started',
+        submission: 'submitted',
+      },
+    ];
+    return record;
+  }
+
+  /** The git and the worktrees of a workflow whose head moved. */
+  function gitOf(record: WorkflowRecord): { git: FakeGit; worktrees: FakeWorktrees } {
+    const git = new FakeGit();
+    const worktrees = new FakeWorktrees();
+    const worktree = record.worktree;
+    if (!worktree) throw new Error('The record of the test has no worktree.');
+    git.heads[worktree.path] = 'head-sha-1';
+    git.head = 'head-sha-1';
+    worktrees.worktrees.push({
+      path: worktree.path,
+      branch: worktree.branch,
+      head: 'head-sha-1',
+    });
+    return { git, worktrees };
+  }
+
+  it('does not review a turn that failed before the process of the workflow died', async () => {
+    // The turn is over and it failed: the change is not a change to review,
+    // and the workflow says why.
+    const id = 'issue-59-known';
+    const record = crashedAfterTurn(id, 'failed', { turnEnded: false });
+    await saveWorkflow(record);
+
+    const { git, worktrees } = gitOf(record);
+    const { review, seen } = fakeReview(git, [
+      { verdict: 'APPROVE', reason: 'the change is correct' },
+    ]);
+    const agent = agentOf();
+    const ctx = contextOf(agent, git, worktrees, { review, scopes: stoppedScopes() });
+
+    const resumed = await resumeWorkflow(id, ctx);
+
+    expect(resumed.state).toBe('blocked');
+    expect(resumed.blocked).toMatch(/failed — the tests do not run/);
+    expect(seen).toHaveLength(0);
+    expect(agent.prompts).toHaveLength(0);
+  });
+
+  it('does not review a turn that was stopped before the process of the workflow died', async () => {
+    // A stopped turn is not a change to review either: the stop of the
+    // workflow owns the outcome of a turn that was stopped in it.
+    const id = 'issue-59-known';
+    const record = crashedAfterTurn(id, 'stopped', { turnEnded: true });
+    await saveWorkflow(record);
+
+    const { git, worktrees } = gitOf(record);
+    const { review, seen } = fakeReview(git, [
+      { verdict: 'APPROVE', reason: 'the change is correct' },
+    ]);
+    const agent = agentOf();
+    const ctx = contextOf(agent, git, worktrees, { review, scopes: stoppedScopes() });
+
+    const resumed = await resumeWorkflow(id, ctx);
+
+    expect(resumed.state).toBe('blocked');
+    expect(resumed.blocked).toMatch(/was stopped/);
+    expect(seen).toHaveLength(0);
+    expect(agent.prompts).toHaveLength(0);
+  });
+
+  it('reviews a turn that succeeded before the process of the workflow died', async () => {
+    // The other side of the same door: a turn that succeeded is a change to
+    // review, and the review reads the commit the agent left behind.
+    const id = 'issue-59-known';
+    const record = crashedAfterTurn(id, 'succeeded', { turnEnded: true });
+    await saveWorkflow(record);
+
+    const { git, worktrees } = gitOf(record);
+    const { review, seen } = fakeReview(git, [
+      { verdict: 'APPROVE', reason: 'the change is correct' },
+    ]);
+    const agent = agentOf();
+    const ctx = contextOf(agent, git, worktrees, { review, scopes: stoppedScopes() });
+
+    const resumed = await resumeWorkflow(id, ctx);
+
+    expect(resumed.state).toBe('completed');
+    expect(seen).toHaveLength(1);
+  });
+
+  it('does not take a turn that is over for a turn that is stopped', async () => {
+    // The operation is `completed` and nobody proved that the tree of the
+    // agent is gone: the state of the operation is not the proof, and the
+    // workflow does not start a second agent in the worktree.
+    const id = 'issue-59-known';
+    const record = crashedAfterTurn(id, 'unknown', { turnEnded: false });
+    // A record of another version: the outcome of the turn was not written
+    // down at all.
+    record.iterations[0]!.agentOutcome = undefined;
+    await saveWorkflow(record);
+
+    const { git, worktrees } = gitOf(record);
+    const { review, seen } = fakeReview(git, [
+      { verdict: 'APPROVE', reason: 'the change is correct' },
+    ]);
+    const agent = agentOf();
+    const ctx = contextOf(agent, git, worktrees, { review, scopes: stoppedScopes() });
+
+    const resumed = await resumeWorkflow(id, ctx);
+
+    expect(resumed.state).toBe('blocked');
+    expect(resumed.blocked).toMatch(/may still be running and wrote no scope down/);
+    expect(agent.prompts).toHaveLength(0);
+    expect(seen).toHaveLength(0);
+  });
+
+  it('does not run the review again when the review may have reached the backend', async () => {
+    // The request of the review left the workflow, and the result is not on
+    // the disk: nobody can say what the backend answered, and a second review
+    // would ask it twice.
+    const id = 'issue-59-known';
+    const record = crashedAfterReview(id);
+    await saveWorkflow(record);
+
+    const { git, worktrees } = gitOf(record);
+    const { review, seen } = fakeReview(git, [
+      { verdict: 'APPROVE', reason: 'the change is correct' },
+    ]);
+    const agent = agentOf();
+    const ctx = contextOf(agent, git, worktrees, { review, scopes: stoppedScopes() });
+
+    const resumed = await resumeWorkflow(id, ctx);
+
+    expect(resumed.state).toBe('blocked');
+    expect(resumed.blocked).toMatch(/may have reached the backend/);
+    expect(seen).toHaveLength(0);
+  });
+
+  it('does not run the review again when the run of the review is damaged', async () => {
+    // The run of the review is on the disk, and it is not a run: a file that
+    // cannot be read is not an absence, and it is not a reason to ask again.
+    const id = 'issue-59-known';
+    const record = crashedAfterReview(id);
+    await saveWorkflow(record);
+
+    const runDir = path.join(getWorkflowDir(id), 'reviews', 'iteration-1');
+    await mkdir(runDir, { recursive: true, mode: 0o700 });
+    await writeFile(path.join(runDir, 'review.json'), '{ not json at all', 'utf-8');
+
+    const { git, worktrees } = gitOf(record);
+    const { review, seen } = fakeReview(git, [
+      { verdict: 'APPROVE', reason: 'the change is correct' },
+    ]);
+    const agent = agentOf();
+    const ctx = contextOf(agent, git, worktrees, { review, scopes: stoppedScopes() });
+
+    const resumed = await resumeWorkflow(id, ctx);
+
+    expect(resumed.state).toBe('blocked');
+    expect(resumed.blocked).toMatch(/not valid JSON/);
+    expect(seen).toHaveLength(0);
+  });
+
+  it('does not run the review again when the binding of the run cannot be read', async () => {
+    // The binding ties the run to this review: a binding that cannot be read
+    // is not a binding, and the review is not asked again behind the back of
+    // the user.
+    const id = 'issue-59-known';
+    const record = crashedAfterReview(id);
+    await saveWorkflow(record);
+
+    const runDir = path.join(getWorkflowDir(id), 'reviews', 'iteration-1');
+    await mkdir(runDir, { recursive: true, mode: 0o700 });
+    await writeFile(
+      path.join(runDir, 'review.json'),
+      JSON.stringify({ steps: [], verdict: 'APPROVE' }),
+      'utf-8',
+    );
+    await writeFile(path.join(runDir, 'report.md'), '# The report of the review', 'utf-8');
+    const binding = path.join(runDir, 'binding.json');
+    await writeFile(
+      binding,
+      JSON.stringify({
+        version: 1,
+        headSha: 'head-sha-1',
+        baseSha: 'base-sha',
+        requirementsHash: 'hash-of-the-issue',
+        backend: 'fake',
+        model: '',
+      }),
+      'utf-8',
+    );
+    await chmod(binding, 0o000);
+
+    const { git, worktrees } = gitOf(record);
+    const { review, seen } = fakeReview(git, [
+      { verdict: 'APPROVE', reason: 'the change is correct' },
+    ]);
+    const agent = agentOf();
+    const ctx = contextOf(agent, git, worktrees, { review, scopes: stoppedScopes() });
+
+    const resumed = await resumeWorkflow(id, ctx);
+
+    expect(resumed.state).toBe('blocked');
+    expect(seen).toHaveLength(0);
+    await chmod(binding, 0o600);
+  });
+
+  it('runs a new review when the user allows one', async () => {
+    // The new review is an operation of its own: the attempt that may have
+    // reached the backend keeps its identity on the disk.
+    const id = 'issue-59-known';
+    const record = crashedAfterReview(id);
+    await saveWorkflow(record);
+
+    const { git, worktrees } = gitOf(record);
+    const { review, seen } = fakeReview(git, [
+      { verdict: 'APPROVE', reason: 'the change is correct' },
+    ]);
+    const agent = agentOf();
+    const ctx = contextOf(agent, git, worktrees, {
+      review,
+      scopes: stoppedScopes(),
+      allowNewReview: true,
+    });
+
+    const resumed = await resumeWorkflow(id, ctx);
+
+    expect(seen).toHaveLength(1);
+    expect(resumed.operations?.map((operation) => operation.id)).toEqual([
+      `${id}:review:1:1`,
+      `${id}:review:1:2`,
+    ]);
+    expect(resumed.state).toBe('completed');
+  });
+
+  it('names a worktree whose path holds a newline', async () => {
+    // The real git of a real checkout: the listing of the worktrees is NUL
+    // separated, and a path with a newline in it is a path and not a line of
+    // a text.
+    const dir = await mkdtemp(path.join(os.tmpdir(), '10x-chat-workflow-worktree-'));
+    const repo = path.join(dir, 'repo');
+    await mkdir(repo, { recursive: true });
+    await gitIn(repo, 'init', '--initial-branch=main');
+    await writeFile(path.join(repo, 'src.txt'), 'one\n', 'utf-8');
+    await gitIn(repo, 'add', '.');
+    await gitIn(repo, 'commit', '-m', 'first');
+    const worktree = path.join(dir, 'a worktree\nwith a newline');
+    await gitIn(repo, 'worktree', 'add', '--quiet', '-b', 'the-branch', worktree);
+
+    const listed = await nodeWorkflowWorktrees.list(repo);
+
+    expect(listed.map((entry) => entry.path)).toContain(worktree);
+    expect(listed.find((entry) => entry.path === worktree)?.branch).toBe('the-branch');
   });
 });

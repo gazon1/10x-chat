@@ -3992,3 +3992,122 @@ The **handshake of the scope** does not exist upstream yet: a scope that was
 published and never written down is a tree of processes that the workflow
 cannot reach, and the resolution of it is manual — the launcher is asked by
 hand.
+
+## 67. The eleventh review of pull request #166 — the result of a turn, the proof of its end and the review are three things
+
+**A turn that is over is not a turn that succeeded.** `stateAfterOutcome()` wrote
+`completed` for a turn that completed, for a turn that **failed** and for a turn
+that was **cancelled** — and `awaitWorker()` read `state === 'completed'` with an
+outcome as the proof that the change waits for its review. A crash between the
+writing of the result of the turn and the transition of the workflow therefore
+sent a failed or a stopped turn to the review: the outcome of the turn was on
+the disk, and nobody looked at it.
+
+The result of a turn is now read by **one resolver** (`src/workflow/turn.ts`):
+
+| Answer | What the workflow does |
+|---|---|
+| `succeeded` | the change waits for its review |
+| `failed` | the workflow blocks with the reason of the failure |
+| `stopped` | the stop of the workflow owns the outcome — a workflow that is stopping hands the outcome to the stop, a workflow that runs blocks with the reason |
+| `reconcile` | the worktree and the scopes are reconciled before anything else |
+| `retryable` | the turn never reached its side effect and may be asked again |
+
+The ordinary run of a turn and the recovery of an interrupted one ask the same
+question and get the same answer: `resolutionOfOutcome()` reads the answer of
+the runtime, `resolveTurn()` reads the record of the disk. A record of an older
+version — no outcome at all — is read **conservatively**: it is reconciled, and
+never reviewed.
+
+**The proof of the end of the turn is the proof of the end of the turn.**
+`mayStillBeRunning()` treated `state === 'completed'` as the proof that the
+processes are gone, while `turnIsOver()` asked for `turnEnded` — two predicates
+that read the same record and disagreed. The predicate now asks the one
+question that means it: a turn of the agent is in doubt unless the record holds
+the **proof of its end** (`turnEnded`), whatever the state of the operation is.
+A `completed` operation without that proof — a record of an older version — is
+in doubt too, and the doubt is resolved by the reconciliation of the scopes.
+The predicate is still the one predicate: the recovery, the stop and the
+takeover of a worktree ask it and answer it the same way.
+
+**A missing result of the review is not a proof that the backend was never
+asked.** `persistedReview()` returned nothing when the result was not there,
+when it was broken, when the report was empty and when the read failed — and
+the recovery read that as a review that was never submitted and asked the
+backend again. A request that reached the reviewer and a result that was
+never written down look the same on the disk, and the second one must not be
+answered with a second call.
+
+The artifacts of the review are now read apart (`reconcileReview()`):
+
+| Situation | What the workflow says |
+|---|---|
+| the binding, the result and the report are there, and the binding is the one of this run | the review is **over** — it is reused |
+| the artifacts are not there and the operation of the review never left `intent` | the review was **not submitted** — it may be asked again |
+| the artifacts are not there and the operation of the review may have started | the review is **in doubt** — the workflow blocks, the backend is not asked |
+| an artifact is broken, empty or bound to another run | the review is **in doubt** — the workflow blocks |
+
+Only a file that is **not there** is an absence (`ENOENT`): a file that cannot
+be read — the permissions, an error of the disk — and a file whose content is
+broken are doubts. The `runId` of the review is stable, so a resume asks the
+backend about the same run. The only way to ask for a new review after a doubt
+is the explicit one — `workflow resume <id> --new-review` — and it writes a
+**new** operation with the next sequence, so the attempt that may have run
+keeps its own identity on the disk.
+
+**The listing of the worktrees is read as a listing of names.** The paths of
+the worktrees were cut at the line break of a `--porcelain` listing: a path with
+a newline in it was two paths, and a path was trimmed. The listing is read with
+`--porcelain -z` now, the fields are split by the NUL, an empty field ends a
+record and the value of a field is the rest of it — the spaces at the end of a
+path belong to the path. A git that does not know the option (it came with git
+2.36) falls back to the listing of the lines, and the fallback is used only
+when the git says that it does not know the option.
+
+**The handshake of the scope is still a request to the launcher.** The window
+between the publication of the id of the scope and its record is not closed by
+this round: the launcher publishes the id of the scope and starts the program of
+the agent right after it, and a CLI of the workflow that dies in that window
+leaves a scope that the launcher holds and that the record does not. The
+behaviour stays **fail-closed** (the recovery blocks, the second agent does not
+start) and the claim of the round stays narrow: such a tree is stopped **by
+hand**, through the launcher. The handshake — the launcher waits for the
+confirmation of the host before it starts the program of the agent, or it stores
+the scope under a stable invocation id the host may ask for after the restart —
+is a **request to the launcher** (`agent-isolation`), and 10x-chat did not grow a
+second supervisor or a second registry to imitate it.
+
+**The checks of the round**
+
+| # | Command | Result |
+|---|---------|--------|
+| 1 | `bun run typecheck` | PASS |
+| 2 | `bunx biome check . --diagnostic-level=error` | PASS |
+| 3 | `bun run knip` | PASS |
+| 4 | `bunx vitest run` | PASS — 77 files, 1640 tests |
+| 5 | `node ./node_modules/vitest/vitest.mjs run --config vitest.node.config.ts` | PASS — 1 file, 3 tests (the real checkpointer) |
+| 6 | `bun run build` | PASS |
+| 7 | the scenario of the lifecycle, run locally against a **fake launcher** that emulates the session API (the launcher of the machine has none) | PASS — 10 tests |
+| 8 | the CI of the head of the tree | the run of the head is named in the description of the pull request |
+
+**Not covered:** the rules of the round are proven by the tests of the workflow
+(the resolver — four cases of the table and the reading of a record of an older
+version; a turn that failed and a turn that was stopped are not reviewed after a
+crash; a turn that succeeded is; a `completed` operation without the proof of
+the end blocks; a review that may have reached the backend is not asked again
+— neither when its artifacts are missing, nor when they are broken, nor when
+they cannot be read — and the new review of `--new-review` is a new operation)
+and by the scenarios of the lifecycle, which run the production workflow and
+the production handoff against the real launcher of the machine. The launcher
+of the machine has no `session` subcommand, so the local run of the scenarios
+was made against a **fake launcher** that emulates the session API and the hard
+stop of a scope: it proves the **protocol** of the workflow and not the
+**isolation**. No **live** round trip of the DeepAgents runtime was made: the
+model of the scenarios is a deterministic fake, so no model was asked. The
+workflow was not run against a real Issue of a real repository. The **handshake
+of the scope** does not exist upstream yet: a scope that was published and
+never written down is a tree of processes that the workflow cannot reach, and
+the resolution of it is manual — the launcher is asked by hand. A **review that
+may have reached the backend** is not recovered automatically either: the
+backend of the review cannot be asked about a run by its id, so the doubt is
+resolved by the user (`resume --new-review`) and not by the workflow.

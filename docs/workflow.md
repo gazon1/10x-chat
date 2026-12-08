@@ -151,6 +151,16 @@ repository of the workflow, and its identity against the repository of the
 workflow. An identity that cannot be read is a refusal: nothing proves that the
 agent works in the repository of the Issue.
 
+**The listing of the worktrees is read as a listing of names.** The paths of
+the worktrees are read with `--porcelain -z`: a path with a space in it and a
+path with a newline in it are names, and a name that is cut at a line break is
+another worktree that does not exist. The fields are split by the NUL and the
+value of a field is the rest of it — it is never trimmed, because the spaces
+at the end of a path belong to the path. A git that does not know the option
+(`--porcelain -z` came with git 2.36) falls back to the listing of the lines,
+and the fallback is used only when the git says that it does not know the
+option.
+
 **One agent in the worktree.** The workflow asks the agent for a turn under the
 lock of the workflow, and the state of the record on the disk is read before
 the turn starts: a workflow that is on its way out never starts an agent.
@@ -203,6 +213,10 @@ change of the Issue.
 # Continue a workflow that was interrupted.
 10x-chat workflow resume issue-59-20260101000000-abcd1234
 
+# Continue a workflow whose review may have reached the backend — the review
+# is a NEW operation, and the attempt that may have run keeps its identity.
+10x-chat workflow resume issue-59-20260101000000-abcd1234 --new-review
+
 # Stop a workflow — the state and the worktree stay for the inspection.
 10x-chat workflow stop issue-59-20260101000000-abcd1234
 
@@ -216,6 +230,14 @@ the model, the commit every iteration started at and the range that the review
 of the iteration compared — the base of the iteration and the base of the
 review are not always the same commit: the iteration of the corrections starts
 at the head of the previous iteration.
+
+`--new-review` is the only way to ask the backend for a review **again** after
+a review that may have reached it. It is never done by the recovery on its
+own: a missing result on the disk is not a proof that the backend was never
+asked, so the recovery blocks and names the doubt. The flag says that the user
+looked and wants a new review anyway — the new review is a **new operation**
+with the next sequence, and the attempt that may have run stays on the disk
+with its own identity.
 
 ## What it needs
 
@@ -338,8 +360,25 @@ The states of an operation say how far it went:
 |---|---|
 | `intent` | the operation was named and its side effect did not start |
 | `started` | the side effect may be running |
-| `completed` | the side effect is over and its result is known |
+| `completed` | the side effect is over — **it does not say that it succeeded** |
 | `unknown` | the side effect may have happened and nobody can say |
+
+The state of an operation and the result of a turn are two different things,
+and the record keeps them apart:
+
+| Fact | Where it is | What it proves |
+|---|---|---|
+| the **outcome** of the turn — `succeeded`, `failed`, `stopped`, `unknown` | the iteration of the record | the **business result** of the turn: what the workflow does next |
+| the **state** of the operation | the operation of the record | how far the **side effect** went: it never started, it started, it is over or nobody can say |
+| the **end of the turn** (`turnEnded`) | the operation of the record | that the turn of the agent is over — the proof that the tree of processes is not the turn anymore |
+| the **scopes** of the turn | the operation of the record | which trees of processes the turn has, and which of them are confirmed stopped |
+
+An operation that is `completed` may have **failed** — a turn that failed is
+over as well. Only the outcome says that a turn succeeded, and only
+`turnEnded` says that the turn is really over: an operation that is
+`completed` without the proof of the end is a record of another version of
+the workflow, and it is read conservatively — the workflow reconciles it
+instead of believing that the processes are gone.
 
 The rules that follow from them:
 
@@ -375,6 +414,25 @@ The outcome of a turn is only read from the **outcome of the turn** —
 outcome leaves the result of its iteration unknown, and the workflow blocks
 instead of approving a change nobody confirmed. A turn that was **stopped** is
 not a turn that failed: the stop owns the outcome of the workflow.
+
+**One resolver reads the turn, and the run and the recovery ask it the same
+question.** The result of a turn is one of five answers:
+
+| Answer | What it means | What the workflow does |
+|---|---|---|
+| `succeeded` | the turn is over and it succeeded | the change waits for its review |
+| `failed` | the turn is over and it failed | the workflow blocks with the reason of the failure |
+| `stopped` | the turn was stopped on purpose | the stop of the workflow owns the outcome; a workflow that is stopping hands the outcome to the stop, a workflow that runs blocks with the reason |
+| `reconcile` | nobody can say what the turn did | the worktree and the scopes are reconciled before anything else |
+| `retryable` | the turn never reached its side effect | the turn may be asked again |
+
+A turn that is over is not a turn that succeeded: the `failed` and the
+`stopped` turns are over as well, and a crash between the writing of the
+result of the turn and the transition of the workflow must not turn them into
+a review. The resolver is the only place that reads the outcome, the state of
+the operation and the proof of the end of the turn — the ordinary run of a
+turn and the recovery of an interrupted one get the same answer, and a turn
+that nobody can say anything about is never a success.
 
 ## The agent works in the worktree of the workflow
 
@@ -615,6 +673,25 @@ Issue, the backend and the model) is written down before the review starts, so
 that a run of another reviewer is never reused as the evidence of this one: the
 change is judged again by the reviewer that this run would use.
 
+**A missing result of the review is not a proof that the backend was never
+asked.** The artifacts of the review are read apart:
+
+| What is on the disk | What the workflow says |
+|---|---|
+| the binding, the result and the report are there and the binding is the one of this run | the review is **over** — it is reused, and no second review is asked |
+| the artifacts are **not there** and the operation of the review never left the `intent` | the review was **not submitted** — it may be asked again |
+| the artifacts are not there and the operation of the review may have started | the review is **in doubt** — the workflow blocks and the backend is not asked again |
+| an artifact is broken, empty or does not match the binding of this run | the review is **in doubt** — the workflow blocks |
+
+Only a file that is **not there** is an absence: a file that cannot be read —
+the permissions, an error of the disk — and a file whose content is broken are
+doubts, and a doubt never turns into a second call of the backend. The `runId`
+of the review is stable, so a resume asks the backend about the same run and
+never about a new one. The only way to ask for a new review after a doubt is
+the explicit one: `resume --new-review`, which writes a new operation with the
+next sequence and leaves the attempt that may have run on the disk with its own
+identity.
+
 ## The state on the disk
 
 ```text
@@ -676,6 +753,11 @@ step of the review is the gate that says that the Issue did not drift.
 | The command was interrupted while the review ran | The review of the interrupted run is read back when it judged the same change, and the review is a new operation with the next sequence. |
 | The agent changed nothing | The workflow blocks — there is no change to review. |
 | The state of the agent is unknown | The workflow blocks — an unknown outcome is not a success. |
+| The turn is over and it **failed** | The workflow blocks with the reason of the failure — a turn that failed is not a change to review. |
+| The turn was **stopped** | The stop of the workflow owns the outcome: a workflow that is stopping hands the outcome to the stop, a workflow that runs blocks with the reason. |
+| The turn is over and the outcome was not written down | The turn is reconciled — the workflow cannot say that a turn nobody described succeeded. |
+| The review may have reached the backend and no result is on the disk | The workflow blocks — a missing result is not a proof that the backend was never asked. The review is asked again only when the user says so (`resume --new-review`), and then it is a new operation. |
+| The result of the review is broken or cannot be read | The workflow blocks — a broken artifact is a doubt, not an absence. |
 | The worktree is not clean | The workflow blocks — the review reads the committed state only. The same check keeps the agent from starting in a dirty checkout. |
 | The worktree is at another commit than the base | The worktree is refused — the agent would work on another commit than the one the change is compared with. |
 | The worktree of the record is not a worktree of the git anymore | The workflow does not continue — the record remembers a worktree, the git owns it, and a worktree that is not there is not the worktree of the workflow. |

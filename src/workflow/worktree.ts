@@ -37,7 +37,7 @@ export interface WorkflowWorktrees {
 }
 
 /** Run git and return what it says. */
-function git(args: string[], cwd: string): Promise<string> {
+function git(args: string[], cwd: string, raw = false): Promise<string> {
   return new Promise((resolve, reject) => {
     execFile(
       'git',
@@ -49,14 +49,56 @@ function git(args: string[], cwd: string): Promise<string> {
           reject(new Error(`git ${args.join(' ')} failed: ${reason}`));
           return;
         }
-        resolve(String(stdout).trim());
+        resolve(raw ? String(stdout) : String(stdout).trim());
       },
     );
   });
 }
 
-/** The worktrees of the git, as the porcelain listing names them. */
+/**
+ * The worktrees of the git, as the porcelain listing names them.
+ *
+ * The listing is NUL separated: the path of a worktree may hold a space, a
+ * quote or a newline, and the git does not quote it. Every attribute of a
+ * worktree is a field of its own, and an empty field ends a worktree — the
+ * name of the path is never trimmed, because a space at its end is a part of
+ * it.
+ */
 function parseWorktrees(listing: string): GitWorktree[] {
+  const worktrees: GitWorktree[] = [];
+  let current: { path: string; branch: string; head: string } | undefined;
+  for (const field of listing.split('\0')) {
+    if (field === '') {
+      // The empty field is the end of a worktree.
+      if (current) worktrees.push(current);
+      current = undefined;
+      continue;
+    }
+    const separator = field.indexOf(' ');
+    if (separator < 0) continue;
+    const key = field.slice(0, separator);
+    const value = field.slice(separator + 1);
+    if (key === 'worktree') {
+      if (current) worktrees.push(current);
+      current = { path: value, branch: '', head: '' };
+      continue;
+    }
+    if (!current) continue;
+    if (key === 'HEAD') current.head = value;
+    else if (key === 'branch') current.branch = value.replace(/^refs\/heads\//, '');
+  }
+  if (current) worktrees.push(current);
+  return worktrees;
+}
+
+/**
+ * The worktrees of a git that names them in lines.
+ *
+ * The NUL separated listing needs git 2.36. An older git names the paths in
+ * lines, and a path with a newline in it cannot be read there — the listing of
+ * such a git is read the old way.
+ */
+function parseWorktreeLines(listing: string): GitWorktree[] {
   const worktrees: GitWorktree[] = [];
   let current: { path: string; branch: string; head: string } | undefined;
   for (const line of listing.split('\n')) {
@@ -81,7 +123,19 @@ function parseWorktrees(listing: string): GitWorktree[] {
 /** The worktrees of the real git. */
 export const nodeWorkflowWorktrees: WorkflowWorktrees = {
   async list(repoPath) {
-    return parseWorktrees(await git(['worktree', 'list', '--porcelain'], repoPath));
+    // The NUL separated listing names the paths as they are: the path of a
+    // worktree may hold a space, a quote or a newline.
+    const listing = await git(['worktree', 'list', '--porcelain', '-z'], repoPath, true).catch(
+      async (error: unknown) => {
+        const reason = error instanceof Error ? error.message : String(error);
+        // A git that does not know the option is a git of 2.35 and older: the
+        // listing of it is read in lines.
+        if (!reason.includes('unknown option')) throw error;
+        return { lines: await git(['worktree', 'list', '--porcelain'], repoPath) };
+      },
+    );
+    if (typeof listing === 'object') return parseWorktreeLines(listing.lines);
+    return parseWorktrees(listing);
   },
 
   async create(repoPath, options) {

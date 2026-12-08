@@ -296,6 +296,10 @@ export function createWorkflowCommand(): Command {
     .option('--backend <name>', 'The backend that reviews the change (default: chatgpt-use)')
     .option('--model <name>', 'The model the reviewers use')
     .option('--wait <ms>', 'How long to wait for the agent before the workflow gives the turn back')
+    .option(
+      '--new-review',
+      'Allow a new review of the change — the review that may have reached the backend is not asked again without it',
+    )
     .action(async (id: string, options) => {
       let agent: CodingAgent | undefined;
       let failure: unknown;
@@ -328,6 +332,9 @@ export function createWorkflowCommand(): Command {
           ...(chosen.model ? { model: chosen.model } : {}),
           ...(stored.chatgptProject ? { chatgptProject: stored.chatgptProject } : {}),
           ...(wait !== undefined ? { waitTimeoutMs: wait } : {}),
+          // A review that may have reached the backend is never asked again:
+          // the flag is the authorization of a human for a new one.
+          ...(options.newReview ? { allowNewReview: true } : {}),
         });
         const record = await resumeWorkflow(id, ctx);
         printState(record);
