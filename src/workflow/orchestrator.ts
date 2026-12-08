@@ -156,6 +156,14 @@ export interface WorkflowContext {
   now: () => Date;
   /** How long the workflow waits for the agent before it gives the turn back. */
   waitTimeoutMs: number;
+  /**
+   * How long the workflow waits for a stop that was asked for.
+   *
+   * A runtime that does not answer the stop cannot hold the workflow with
+   * it: the workflow gives the turn up after this time and says that it
+   * knows nothing about the turn. Five seconds by default.
+   */
+  abandonMs?: number;
   /** The review of a change — the pipeline of the repository by default. */
   review?: (request: WorkflowReviewRequest) => Promise<ReviewRun>;
   /** The requirements of the Issue — the `gh` CLI by default. */
@@ -287,6 +295,31 @@ const ABANDON_MS = 5_000;
 function pause(ms: number): Promise<void> {
   return new Promise((resolve) => {
     setTimeout(resolve, ms);
+  });
+}
+
+/**
+ * A promise, or the answer of the workflow when it does not settle in time.
+ *
+ * The workflow cannot wait for ever: a runtime that does not answer a stop
+ * would hold the lock of the workflow and the process of the user with it.
+ * The promise that lost the race is observed — a rejection that arrives
+ * after the bound is caught, so it does not become an unhandled one — and the
+ * workflow says that it knows nothing about the turn.
+ */
+function within<T>(promise: Promise<T>, ms: number, fallback: T): Promise<T> {
+  return new Promise<T>((resolve) => {
+    const timer = setTimeout(() => resolve(fallback), ms);
+    promise.then(
+      (value) => {
+        clearTimeout(timer);
+        resolve(value);
+      },
+      () => {
+        clearTimeout(timer);
+        resolve(fallback);
+      },
+    );
   });
 }
 
@@ -543,6 +576,7 @@ export function createWorkflowContext(options: {
   runtimeVersion?: string;
   now?: () => Date;
   waitTimeoutMs?: number;
+  abandonMs?: number;
   review?: (request: WorkflowReviewRequest) => Promise<ReviewRun>;
   readRequirements?: (issue: number, repository: string, cwd: string) => Promise<IssueRequirements>;
   readInstructions?: (cwd: string) => Promise<string>;
@@ -564,6 +598,7 @@ export function createWorkflowContext(options: {
     ...(options.runtimeVersion ? { runtimeVersion: options.runtimeVersion } : {}),
     now: options.now ?? (() => new Date()),
     waitTimeoutMs: options.waitTimeoutMs ?? DEFAULT_WAIT_TIMEOUT_MS,
+    ...(options.abandonMs === undefined ? {} : { abandonMs: options.abandonMs }),
     ...(options.review ? { review: options.review } : {}),
     ...(options.readRequirements ? { readRequirements: options.readRequirements } : {}),
     ...(options.readInstructions ? { readInstructions: options.readInstructions } : {}),
@@ -1525,6 +1560,9 @@ async function waitForAgent(
 }> {
   const controller = new AbortController();
   const deadline = ctx.now().getTime() + ctx.waitTimeoutMs;
+  // The bound of a stop that was asked for: the workflow does not wait for
+  // a runtime that does not answer it.
+  const abandonMs = ctx.abandonMs ?? ABANDON_MS;
   const texts: string[] = [];
   const stream = session.run({
     invocationId: turn.invocationId,
@@ -1570,9 +1608,13 @@ async function waitForAgent(
         // requirements are the ones the agent works on nor that they changed.
         // The turn goes back instead, and a `resume` asks again.
         controller.abort();
-        const cancellation = await session
-          .cancel(turn.invocationId)
-          .catch((): CodingAgentCancellation => 'unknown');
+        // The stop of the turn is asked FOR and is bounded: a runtime that
+        // does not answer it cannot hold the workflow with it.
+        const cancellation = await within(
+          session.cancel(turn.invocationId).catch((): CodingAgentCancellation => 'unknown'),
+          abandonMs,
+          'unknown' as CodingAgentCancellation,
+        );
         const end = endOfTheTurn(cancellation);
         return {
           outcome: {
@@ -1596,9 +1638,11 @@ async function waitForAgent(
         // a version of the Issue that nobody read. The agent is stopped and
         // the workflow blocks for the reevaluation.
         controller.abort();
-        const cancellation = await session
-          .cancel(turn.invocationId)
-          .catch((): CodingAgentCancellation => 'unknown');
+        const cancellation = await within(
+          session.cancel(turn.invocationId).catch((): CodingAgentCancellation => 'unknown'),
+          abandonMs,
+          'unknown' as CodingAgentCancellation,
+        );
         const end = endOfTheTurn(cancellation);
         return {
           outcome: {
@@ -1627,23 +1671,31 @@ async function waitForAgent(
       const stored = await storedRecord(record.id);
       if (stored?.state === 'stopping' || stored?.state === 'cancelled') {
         controller.abort();
-        cancellation = await session
-          .cancel(turn.invocationId)
-          .catch((): CodingAgentCancellation => 'unknown');
-        abandon = Date.now() + ABANDON_MS;
+        abandon = Date.now() + abandonMs;
+        cancellation = await within(
+          session.cancel(turn.invocationId).catch((): CodingAgentCancellation => 'unknown'),
+          abandonMs,
+          'unknown' as CodingAgentCancellation,
+        );
       } else if (ctx.now().getTime() >= deadline) {
         // The workflow gives the turn back: the turn is stopped, and nobody
         // knows how far it got.
         gaveBack = true;
         controller.abort();
-        cancellation = await session
-          .cancel(turn.invocationId)
-          .catch((): CodingAgentCancellation => 'unknown');
-        abandon = Date.now() + ABANDON_MS;
+        abandon = Date.now() + abandonMs;
+        cancellation = await within(
+          session.cancel(turn.invocationId).catch((): CodingAgentCancellation => 'unknown'),
+          abandonMs,
+          'unknown' as CodingAgentCancellation,
+        );
       }
       if (Date.now() >= abandon) {
         // The turn did not end: the workflow gives it up.
-        await stream.return(undefined as unknown as CodingAgentOutcome).catch(() => undefined);
+        await within(
+          stream.return(undefined as unknown as CodingAgentOutcome).catch(() => undefined),
+          abandonMs,
+          undefined,
+        );
         // The turn may still be running: nobody can say that the agent of
         // the workflow is stopped, and the scopes the runtime knows are the
         // ones a stop can reach.

@@ -450,6 +450,8 @@ function agentOf(
     turns?: FakeTurn[];
     onTurn?: () => void | Promise<void>;
     afterTurn?: () => void | Promise<void>;
+    /** The runtime does not answer the stop — it hangs for ever. */
+    hangOnCancel?: boolean;
   } = {},
 ): TestCodingAgent {
   const fake = createFakeCodingAgent({ turns: options.turns ?? [] });
@@ -470,7 +472,10 @@ function agentOf(
       })();
     },
     outcome: (invocationId) => session.outcome(invocationId),
-    cancel: (invocationId) => session.cancel(invocationId),
+    cancel: (invocationId) =>
+      options.hangOnCancel
+        ? new Promise<CodingAgentCancellation>(() => undefined)
+        : session.cancel(invocationId),
   });
   return {
     get prompts() {
@@ -641,6 +646,8 @@ describe('the development workflow', () => {
       requirements?: (issue: number, repository: string) => Promise<IssueRequirements>;
       assertAuthenticated?: () => Promise<void>;
       waitTimeoutMs?: number;
+      /** How long the workflow waits for a stop that was asked for. */
+      abandonMs?: number;
       /** The `gh` CLI of the machine is used — the real integration. */
       useRealGh?: boolean;
       /** The checkout of the workflow — the `gh` CLI runs there. */
@@ -672,6 +679,7 @@ describe('the development workflow', () => {
       backend: createFakeBackend(),
       now: options.now ?? (() => new Date(Date.UTC(2026, 0, 1, 0, 0, 0, tick++))),
       waitTimeoutMs: options.waitTimeoutMs ?? 60_000,
+      ...(options.abandonMs === undefined ? {} : { abandonMs: options.abandonMs }),
       ...(options.runtimeVersion ? { runtimeVersion: options.runtimeVersion } : {}),
       ...(options.scopes ? { scopes: options.scopes } : {}),
       ...(options.review ? { review: options.review } : {}),
@@ -1116,6 +1124,37 @@ describe('the development workflow', () => {
     // same identity: the operation is `unknown`.
     expect(record.operations?.[0]?.state).toBe('unknown');
     expect(record.operations?.[0]?.submission).toBe('unknown');
+  });
+
+  it('gives the turn back when the runtime does not answer the stop', async () => {
+    // A runtime that does not answer the stop cannot hold the workflow with
+    // it: the stop is bounded, and the workflow gives the turn up when the
+    // bound is over — saying that it knows nothing about the turn.
+    const git = new FakeGit();
+    const worktrees = new FakeWorktrees();
+    const agent = agentOf({ turns: [{ waits: true }], hangOnCancel: true });
+    let tick = 0;
+    const ctx = contextOf(agent, git, worktrees, {
+      waitTimeoutMs: 1000,
+      abandonMs: 50,
+      // The clock of the test moves a second with every read: the wait of the
+      // workflow ends in a second of its own time.
+      now: () => new Date(Date.UTC(2026, 0, 1, 0, 0, tick++)),
+    });
+
+    const started = Date.now();
+    const record = await startWorkflow(
+      { issue: 59, cwd: '/repo', backend: createFakeBackend() },
+      ctx,
+    );
+
+    // The workflow returned: it did not wait for the runtime for ever.
+    expect(Date.now() - started).toBeLessThan(10_000);
+    expect(record.state).toBe('implementation-running');
+    // Nobody can say that the agent of the workflow is stopped, and the turn
+    // that may have reached the model is never asked again.
+    expect(record.iterations[0]?.agentOutcome).toBe('unknown');
+    expect(record.operations?.[0]?.state).toBe('unknown');
   });
 
   it('asks the turn again with the same identity when it never reached the model', async () => {
@@ -4249,6 +4288,63 @@ describe('the development workflow', () => {
 
     // The checkout of the other repository is still there, with its file.
     expect(await readFile(path.join(other, 'notes.txt'), 'utf-8')).toBe('the notes\n');
+  });
+
+  it('refuses to remove a worktree whose path was replaced by a symbolic link', async () => {
+    // A link is not the worktree: the git commands of the removal run in the
+    // directory the link names, and the checkout of the developer is a
+    // directory like any other. The refusal is the end of the removal —
+    // nothing of the checkout of the developer is touched.
+    const dir = await mkdtemp(path.join(os.tmpdir(), '10x-chat-workflow-worktree-'));
+    const repo = path.join(dir, 'repo');
+    await mkdir(repo, { recursive: true });
+    await gitIn(repo, 'init', '--initial-branch=main');
+    await writeFile(path.join(repo, 'src.txt'), 'one\n', 'utf-8');
+    await gitIn(repo, 'add', '.');
+    await gitIn(repo, 'commit', '-m', 'first');
+    const worktree = path.join(dir, 'the-worktree');
+    await gitIn(repo, 'worktree', 'add', '--quiet', '-b', 'the-branch', worktree);
+    // The worktree is gone and a link to the checkout of the developer takes
+    // its place: the registration of the git still names the path.
+    await rm(worktree, { recursive: true, force: true });
+    await symlink(repo, worktree);
+
+    await expect(nodeWorkflowWorktrees.remove(repo, worktree)).rejects.toThrow(
+      /is a symbolic link/,
+    );
+
+    // The checkout of the developer is whole: the file is there and the git
+    // of it still knows its own tracked files.
+    expect(await readFile(path.join(repo, 'src.txt'), 'utf-8')).toBe('one\n');
+    expect(await gitIn(repo, 'status', '--porcelain')).toBe('');
+  });
+
+  it('removes a worktree whose path is relative to the working directory', async () => {
+    // The files of the disk are read against the working directory of the
+    // process, and the git reads its arguments against the repository: a
+    // relative path names two places, and the removal must name one.
+    const dir = await mkdtemp(path.join(os.tmpdir(), '10x-chat-workflow-worktree-'));
+    const repo = path.join(dir, 'repo');
+    await mkdir(repo, { recursive: true });
+    await gitIn(repo, 'init', '--initial-branch=main');
+    await writeFile(path.join(repo, 'src.txt'), 'one\n', 'utf-8');
+    await gitIn(repo, 'add', '.');
+    await gitIn(repo, 'commit', '-m', 'first');
+    const worktree = path.join(dir, 'the-worktree');
+    await gitIn(repo, 'worktree', 'add', '--quiet', '-b', 'the-branch', worktree);
+
+    const before = process.cwd();
+    try {
+      process.chdir(dir);
+      await nodeWorkflowWorktrees.remove(repo, 'the-worktree');
+    } finally {
+      process.chdir(before);
+    }
+
+    await expect(stat(worktree)).rejects.toThrow();
+    // The git does not hold the worktree any more.
+    const listed = await nodeWorkflowWorktrees.list(repo);
+    expect(listed.map((entry) => entry.path)).not.toContain(worktree);
   });
 
   it('leaves a locked worktree as it is even when the lock has a reason', async () => {

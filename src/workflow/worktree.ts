@@ -1,6 +1,6 @@
 import { execFile } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
-import { readdir, rename, rmdir, stat, unlink } from 'node:fs/promises';
+import { lstat, readdir, readFile, rename, rmdir, stat, unlink } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { ensurePrivateDirectory, privateDirectoryRefusal } from '../core/private-dir.js';
@@ -127,22 +127,28 @@ function parseWorktreeLines(listing: string): GitWorktree[] {
 
 /** The worktrees of the real git. */
 /**
- * Whether a path is a directory.
+ * What a path is — read WITHOUT following a symbolic link.
  *
- * The path that is not there is not a directory: a worktree whose
- * directory is gone holds nothing, and a state that cannot be read is a
- * doubt.
+ * The link is not the directory it names: a path that is a link is refused
+ * by everything that removes a worktree, because the git commands that run
+ * in a path that is a link run in the directory the link names — the
+ * checkout of the developer, perhaps. The path that is not there is not a
+ * directory: a worktree whose directory is gone holds nothing, and a state
+ * that cannot be read is a doubt.
  */
-async function isDirectory(target: string): Promise<boolean> {
-  return stat(target).then(
-    (info) => info.isDirectory(),
-    (error: unknown) => {
-      const code = (error as NodeJS.ErrnoException).code;
-      if (code === 'ENOENT') return false;
-      const reason = error instanceof Error ? error.message : String(error);
-      throw new Error(`the state of the worktree ${target} cannot be read: ${reason}`);
-    },
-  );
+async function kindOf(
+  target: string,
+): Promise<'missing' | 'directory' | 'symbolic-link' | 'other'> {
+  const info = await lstat(target).catch((error: unknown) => {
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code === 'ENOENT') return undefined;
+    const reason = error instanceof Error ? error.message : String(error);
+    throw new Error(`the state of the worktree ${target} cannot be read: ${reason}`);
+  });
+  if (!info) return 'missing';
+  if (info.isSymbolicLink()) return 'symbolic-link';
+  if (info.isDirectory()) return 'directory';
+  return 'other';
 }
 
 /**
@@ -249,7 +255,7 @@ function lockedPathsOfLines(listing: string): Set<string> {
  * never the target of a removal of the git.
  */
 async function forgetWorktree(repoPath: string, worktreePath: string): Promise<void> {
-  if (await isDirectory(worktreePath)) {
+  if ((await kindOf(worktreePath)) !== 'missing') {
     throw new Error(
       `the worktree ${worktreePath} is there — the git does not forget a worktree that is on the disk`,
     );
@@ -268,6 +274,32 @@ async function forgetWorktree(repoPath: string, worktreePath: string): Promise<v
       `the registration of the worktree ${worktreePath} was not dropped — the git still holds it`,
     );
   }
+}
+
+/**
+ * Whether the pointer of the git in a directory is the pointer of a worktree
+ * of THIS repository.
+ *
+ * The pointer of a worktree is a FILE that names the record of the git, and
+ * the record of a worktree lives in the admin directory of the repository:
+ * `<the common git dir>/worktrees/<the name>`. A directory that holds
+ * another pointer — or the checkout of the developer itself, whose `.git`
+ * is a directory and not a file — is not a worktree of this repository, and
+ * the git commands of a removal must not run in it.
+ */
+async function pointerNamesRepository(repoPath: string, dirPath: string): Promise<boolean> {
+  const pointer = path.join(dirPath, '.git');
+  const info = await lstat(pointer).catch(() => undefined);
+  if (!info || !info.isFile()) return false;
+  const text = await readFile(pointer, 'utf-8').catch(() => undefined);
+  if (text === undefined) return false;
+  const match = /^\s*gitdir:\s*(.+?)\s*$/m.exec(text);
+  if (!match) return false;
+  const common = await git(['rev-parse', '--git-common-dir'], repoPath).catch(() => '');
+  if (common === '') return false;
+  const admin = path.resolve(repoPath, common, 'worktrees');
+  const named = path.resolve(dirPath, match[1]);
+  return named === admin || named.startsWith(admin + path.sep);
 }
 
 /**
@@ -343,6 +375,11 @@ export const nodeWorkflowWorktrees: WorkflowWorktrees = {
   },
 
   async remove(repoPath, worktreePath) {
+    // The path of the worktree is resolved ONCE: the files of the disk are
+    // read against the working directory of the process, and the git reads
+    // its arguments against the repository — a relative path means two
+    // different places to the two of them.
+    const target = path.resolve(worktreePath);
     // The removal of a worktree is the removal of a directory: everything
     // that is in it goes with it. The work of the developer is never thrown
     // away, and the git cannot be trusted to keep it: `git worktree remove`
@@ -353,9 +390,21 @@ export const nodeWorkflowWorktrees: WorkflowWorktrees = {
     //
     // A worktree whose directory is gone holds nothing: the removal only
     // cleans the registration of the git, and the git does it by itself.
-    if (!(await isDirectory(worktreePath))) {
-      await forgetWorktree(repoPath, worktreePath);
+    // A path that is a LINK is not a worktree: the git commands of the
+    // removal would run in the directory the link names, and the checkout of
+    // the developer is a directory like any other.
+    const kind = await kindOf(target);
+    if (kind === 'missing') {
+      await forgetWorktree(repoPath, target);
       return;
+    }
+    if (kind === 'symbolic-link') {
+      throw new Error(
+        `the path ${target} is a symbolic link — it is not a worktree that may be removed.`,
+      );
+    }
+    if (kind !== 'directory') {
+      throw new Error(`the path ${target} is not a directory — it is not removed.`);
     }
     // The path must be a worktree of THIS repository: the checkout of the
     // repository is the first entry of the listing, and it is not a worktree
@@ -364,30 +413,30 @@ export const nodeWorkflowWorktrees: WorkflowWorktrees = {
     // would take the files of another repository with it.
     const listed = await listWorktrees(repoPath);
     const main = listed[0];
-    if (main && samePath(main.path, worktreePath)) {
+    if (main && samePath(main.path, target)) {
       throw new Error(
-        `the path ${worktreePath} is the checkout of the repository — it is not a worktree that may be removed.`,
+        `the path ${target} is the checkout of the repository — it is not a worktree that may be removed.`,
       );
     }
-    if (!listed.some((entry) => samePath(entry.path, worktreePath))) {
+    if (!listed.some((entry) => samePath(entry.path, target))) {
       throw new Error(
-        `the path ${worktreePath} is not a worktree of the repository ${repoPath} — it is not removed.`,
+        `the path ${target} is not a worktree of the repository ${repoPath} — it is not removed.`,
       );
     }
     // The state of the worktree is read HERE, in the moment of the removal:
     // the changes that are not committed, the files that are not tracked and
     // the files that the git ignores are what the removal would take away.
-    const residue = await residueOf(worktreePath);
+    const residue = await residueOf(target);
     if (residue !== '') {
       throw new Error(
-        `the worktree ${worktreePath} holds something that a removal would take with it (${residue}) — it is not removed`,
+        `the worktree ${target} holds something that a removal would take with it (${residue}) — it is not removed`,
       );
     }
     // A locked worktree is a worktree the developer keeps: the git refuses
     // the removal of it, and so does the workflow.
-    if (await isLocked(repoPath, worktreePath)) {
+    if (await isLocked(repoPath, target)) {
       throw new Error(
-        `the worktree ${worktreePath} was not removed — the git refused it (it is locked). It is left as it is.`,
+        `the worktree ${target} was not removed — the git refused it (it is locked). It is left as it is.`,
       );
     }
     // The worktree is moved aside BEFORE anything is deleted, and the move
@@ -395,16 +444,38 @@ export const nodeWorkflowWorktrees: WorkflowWorktrees = {
     // in it — including what appears in it while the removal runs — goes
     // with it too. Nothing is deleted by the move, and the name of the
     // quarantine is a name that nobody else writes.
-    const quarantine = quarantinePathOf(worktreePath);
-    await rename(worktreePath, quarantine);
+    const quarantine = quarantinePathOf(target);
+    // The identity of the worktree is read BEFORE the move: the move is a
+    // rename, and a rename keeps the inode of the directory. The identity of
+    // the quarantine is read AFTER it — a path that was replaced by a link in
+    // the window between the check and the move carries another inode, and
+    // the git commands must not run in it.
+    const before = await lstat(target);
+    await rename(target, quarantine);
+    const moved = await kindOf(quarantine);
+    const after = moved === 'directory' ? await lstat(quarantine) : undefined;
+    if (moved !== 'directory' || after?.dev !== before.dev || after?.ino !== before.ino) {
+      throw new Error(
+        `the worktree ${target} was not removed — it was moved aside to ${quarantine}, and it is not the directory that was checked. It is kept there, and the registration of it is kept too.`,
+      );
+    }
+    // The pointer of the git must be the pointer of a worktree of THIS
+    // repository: a directory that carries the pointer of another one is
+    // not a worktree of this repository, and the git commands of the removal
+    // must not run in it.
+    if (!(await pointerNamesRepository(repoPath, quarantine))) {
+      throw new Error(
+        `the worktree ${target} was not removed — it was moved aside to ${quarantine}, and it does not carry the pointer of a worktree of ${repoPath}. It is kept there, and the registration of it is kept too.`,
+      );
+    }
     // The state is read AGAIN, in the quarantine: what appeared in the
     // window between the check and the move is here now, and it is the work
     // of the developer.
     const appeared = await residueOf(quarantine);
     if (appeared !== '') {
-      const kept = await keepQuarantine(repoPath, worktreePath, quarantine);
+      const kept = await keepQuarantine(repoPath, target, quarantine);
       throw new Error(
-        `the worktree ${worktreePath} was not removed — it was moved aside to ${quarantine}, and what is in it (${appeared}) is kept there${kept}`,
+        `the worktree ${target} was not removed — it was moved aside to ${quarantine}, and what is in it (${appeared}) is kept there${kept}`,
       );
     }
     // The quarantine holds the tracked files and nothing else: they are
@@ -424,9 +495,9 @@ export const nodeWorkflowWorktrees: WorkflowWorktrees = {
         () => false,
       );
       if (!removed) {
-        const kept = await keepQuarantine(repoPath, worktreePath, quarantine);
+        const kept = await keepQuarantine(repoPath, target, quarantine);
         throw new Error(
-          `the worktree ${worktreePath} was not removed — it was moved aside to ${quarantine}, and the change of a tracked file is kept there${kept}`,
+          `the worktree ${target} was not removed — it was moved aside to ${quarantine}, and the change of a tracked file is kept there${kept}`,
         );
       }
     }
@@ -434,9 +505,9 @@ export const nodeWorkflowWorktrees: WorkflowWorktrees = {
     const left = await readdir(quarantine).catch(() => undefined);
     const extra = left === undefined ? undefined : left.filter((name) => name !== '.git');
     if (extra === undefined || extra.length > 0) {
-      const kept = await keepQuarantine(repoPath, worktreePath, quarantine);
+      const kept = await keepQuarantine(repoPath, target, quarantine);
       throw new Error(
-        `the worktree ${worktreePath} was not removed — it was moved aside to ${quarantine}, and what appeared in it is kept there${kept}`,
+        `the worktree ${target} was not removed — it was moved aside to ${quarantine}, and what appeared in it is kept there${kept}`,
       );
     }
     // The registration of the worktree is dropped BEFORE the pointer of the
@@ -445,7 +516,7 @@ export const nodeWorkflowWorktrees: WorkflowWorktrees = {
     // drop the registration leaves the pointer and the quarantine alone, and
     // the state of it can be repaired by hand.
     try {
-      await forgetWorktree(repoPath, worktreePath);
+      await forgetWorktree(repoPath, target);
     } catch (error: unknown) {
       const reason = error instanceof Error ? error.message : String(error);
       throw new Error(`${reason} — the files and the pointer of the git are kept in ${quarantine}`);
@@ -461,7 +532,7 @@ export const nodeWorkflowWorktrees: WorkflowWorktrees = {
       // so the state of it can be inspected and repaired by hand.
       await rename(aside, pointer).catch(() => undefined);
       throw new Error(
-        `the worktree ${worktreePath} was not removed — it was moved aside to ${quarantine}, and what appeared in it is kept there`,
+        `the worktree ${target} was not removed — it was moved aside to ${quarantine}, and what appeared in it is kept there`,
       );
     }
     await unlink(aside).catch(() => undefined);
