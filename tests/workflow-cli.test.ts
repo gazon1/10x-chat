@@ -667,4 +667,120 @@ esac
     // The work of the developer is still there.
     expect(existsSync(path.join(worktree, 'notes.md'))).toBe(true);
   });
+
+  it('does not remove the worktree of a workflow that works in it', async () => {
+    // The tree of an agent is clean between the commands of the model: a
+    // clean tree is not a proof that the agent is stopped. The worktree of a
+    // workflow is removed only when the workflow is over.
+    const home = await mkdtemp(path.join(os.tmpdir(), '10x-chat-workflow-cli-'));
+    const checkout = path.join(home, 'checkout');
+    await mkdir(checkout, { recursive: true });
+    await exec('git', ['init', '-b', 'main', checkout]);
+    await exec('git', ['-C', checkout, 'commit', '--allow-empty', '-m', 'the first commit'], {
+      env: {
+        ...process.env,
+        GIT_AUTHOR_NAME: 'Test',
+        GIT_AUTHOR_EMAIL: 'test@example.com',
+        GIT_COMMITTER_NAME: 'Test',
+        GIT_COMMITTER_EMAIL: 'test@example.com',
+      },
+    });
+    const worktree = path.join(home, 'the-worktree');
+    await exec('git', ['-C', checkout, 'worktree', 'add', '--quiet', '-b', 'the-branch', worktree]);
+    const id = 'issue-59-20260101000000-abcd1234';
+    const original = process.env.TEN_X_CHAT_HOME;
+    process.env.TEN_X_CHAT_HOME = home;
+    try {
+      await saveWorkflow({
+        ...aRecord(id),
+        state: 'implementation-running',
+        worktree: {
+          path: worktree,
+          branch: 'the-branch',
+          baseRef: 'main',
+          baseSha: 'base-sha',
+        },
+      });
+    } finally {
+      if (original === undefined) delete process.env.TEN_X_CHAT_HOME;
+      else process.env.TEN_X_CHAT_HOME = original;
+    }
+
+    const res = await runCli(
+      ['workflow', 'worktree', 'remove', worktree],
+      { TEN_X_CHAT_HOME: home },
+      undefined,
+      { cwd: checkout },
+    );
+
+    expect(res.code).toBe(1);
+    expect(res.output).toContain('is not over');
+    // The worktree of the workflow is where it is — the files and the
+    // registration of the git are untouched.
+    expect(existsSync(worktree)).toBe(true);
+    const { stdout } = await exec('git', ['-C', checkout, 'worktree', 'list', '--porcelain']);
+    expect(stdout).toContain(worktree);
+  });
+
+  it('does not remove the worktree of a blocked workflow whose agent is not confirmed', async () => {
+    // A blocked workflow is not a proof that its agent is stopped: the scope
+    // of the run of the agent is asked, and a scope that nobody can confirm
+    // is a refusal.
+    const home = await mkdtemp(path.join(os.tmpdir(), '10x-chat-workflow-cli-'));
+    const checkout = path.join(home, 'checkout');
+    await mkdir(checkout, { recursive: true });
+    await exec('git', ['init', '-b', 'main', checkout]);
+    await exec('git', ['-C', checkout, 'commit', '--allow-empty', '-m', 'the first commit'], {
+      env: {
+        ...process.env,
+        GIT_AUTHOR_NAME: 'Test',
+        GIT_AUTHOR_EMAIL: 'test@example.com',
+        GIT_COMMITTER_NAME: 'Test',
+        GIT_COMMITTER_EMAIL: 'test@example.com',
+      },
+    });
+    const worktree = path.join(home, 'the-worktree');
+    await exec('git', ['-C', checkout, 'worktree', 'add', '--quiet', '-b', 'the-branch', worktree]);
+    const id = 'issue-59-20260101000000-abcd1234';
+    const original = process.env.TEN_X_CHAT_HOME;
+    process.env.TEN_X_CHAT_HOME = home;
+    try {
+      await saveWorkflow({
+        ...aRecord(id),
+        state: 'blocked',
+        worktree: {
+          path: worktree,
+          branch: 'the-branch',
+          baseRef: 'main',
+          baseSha: 'base-sha',
+        },
+        operations: [
+          {
+            id: `${id}:agent-turn:1:1`,
+            kind: 'agent-turn',
+            iteration: 1,
+            sequence: 1,
+            state: 'started',
+            scopes: ['scope-of-the-blocked-turn'],
+          },
+        ],
+      });
+    } finally {
+      if (original === undefined) delete process.env.TEN_X_CHAT_HOME;
+      else process.env.TEN_X_CHAT_HOME = original;
+    }
+
+    const res = await runCli(
+      ['workflow', 'worktree', 'remove', worktree],
+      { TEN_X_CHAT_HOME: home },
+      undefined,
+      { cwd: checkout },
+    );
+
+    expect(res.code).toBe(1);
+    expect(res.output).toContain('is not removed');
+    expect(existsSync(worktree)).toBe(true);
+    const { stdout } = await exec('git', ['-C', checkout, 'worktree', 'list', '--porcelain']);
+    expect(stdout).toContain(worktree);
+  });
 });

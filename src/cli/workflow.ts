@@ -1,3 +1,4 @@
+import path from 'node:path';
 import chalk from 'chalk';
 import { Command } from 'commander';
 import { createAgentAccountScopes } from '../backend/agent-account-scopes.js';
@@ -7,13 +8,15 @@ import { createProductionCodingAgent } from '../coding-agent/production.js';
 import { loadConfig } from '../config.js';
 import {
   createWorkflowContext,
+  removeWorkflowWorktree,
   renderWorkflowReport,
   resumeWorkflow,
   startWorkflow,
   stopWorkflow,
   WorkflowError,
 } from '../workflow/orchestrator.js';
-import { loadWorkflow } from '../workflow/store.js';
+import { listWorkflows, loadWorkflow, WorkflowNotFoundError } from '../workflow/store.js';
+import type { WorkflowRecord } from '../workflow/types.js';
 
 /**
  * The command of the development workflow.
@@ -144,6 +147,32 @@ export function exitCodeOf(state: string): number {
 function printState(record: { id: string; state: string; blocked?: string }): void {
   console.log(`${record.id}: ${record.state}`);
   if (record.blocked) console.log(chalk.yellow(record.blocked));
+}
+
+/**
+ * The workflow that owns a worktree — the record of the workflow that made it.
+ *
+ * The worktree of a workflow is removed differently: the work of its agent
+ * has to be proven over first, and a workflow that cannot be read may be the
+ * owner of the worktree — a worktree that nobody can prove is free is not
+ * removed.
+ */
+async function workflowOfWorktree(target: string): Promise<WorkflowRecord | undefined> {
+  const ids = await listWorkflows();
+  for (const id of ids) {
+    let record: WorkflowRecord;
+    try {
+      record = await loadWorkflow(id);
+    } catch (error) {
+      if (error instanceof WorkflowNotFoundError) continue;
+      throw new WorkflowError(
+        `The workflow ${id} cannot be read — the worktree ${target} is not removed: a workflow that cannot be read may be the owner of it.`,
+      );
+    }
+    const owned = record.worktree?.path;
+    if (owned && path.resolve(owned) === path.resolve(target)) return record;
+  }
+  return undefined;
 }
 
 export function createWorkflowCommand(): Command {
@@ -404,12 +433,27 @@ export function createWorkflowCommand(): Command {
   worktree
     .command('remove')
     .description(
-      'Remove a worktree of the repository by its path — the files the git does not know are kept, and a worktree that holds something is left alone',
+      'Remove a worktree of the repository by its path — the files the git does not know are kept, a worktree that holds something is left alone, and the worktree of a workflow is removed only when its agent is confirmed stopped',
     )
     .argument('<path>', 'The path of the worktree')
     .action(async (target: string) => {
       try {
-        const ctx = createWorkflowContext({ cwd: process.cwd() });
+        const ctx = createWorkflowContext({
+          cwd: process.cwd(),
+          // The scopes of the runs of the agent: the worktree of a workflow
+          // is removed only when every run of its agent is confirmed
+          // stopped.
+          scopes: createAgentAccountScopes(),
+        });
+        // The worktree of a workflow is the worktree of an agent that may
+        // still work in it: the work of the agent has to be proven over
+        // before the directory goes.
+        const owner = await workflowOfWorktree(target);
+        if (owner) {
+          await removeWorkflowWorktree(owner, target, ctx);
+          console.log(`The worktree ${target} was removed.`);
+          return;
+        }
         // The repository of the worktree is the one of the checkout of the
         // developer, and the one of the worktree itself: the worktree of
         // another repository is not a worktree of it.

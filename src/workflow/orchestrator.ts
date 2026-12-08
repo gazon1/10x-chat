@@ -298,12 +298,25 @@ function pause(ms: number): Promise<void> {
  * lock is the abstract unix socket of the project: the kernel gives it to
  * exactly one process, and it takes it back when the holder dies.
  */
-async function withWorkflowLock<T>(id: string, action: () => Promise<T>): Promise<T> {
+/**
+ * The lock of a workflow — one process at a time works on it.
+ *
+ * The timeout and the hint are the ones of the caller: a command that works
+ * on a workflow waits for it, and a command that must not wait at all says
+ * so in a message of its own.
+ */
+async function withWorkflowLock<T>(
+  id: string,
+  action: () => Promise<T>,
+  options: { timeoutMs?: number; hint?: string } = {},
+): Promise<T> {
   const dir = getWorkflowDir(id);
   await mkdir(dir, { recursive: true, mode: 0o700 });
   const lock = await acquireLock(dir, 'workflow.lock', {
-    timeoutMs: 60_000,
-    hint: 'Another process is working on this workflow — wait for it and run the command again.',
+    timeoutMs: options.timeoutMs ?? 60_000,
+    hint:
+      options.hint ??
+      'Another process is working on this workflow — wait for it and run the command again.',
   });
   try {
     return await action();
@@ -3439,6 +3452,82 @@ export async function stopWorkflow(id: string, ctx: WorkflowContext): Promise<Wo
   // Nobody works on the workflow: the stop is finished here.
   await finishStop(record, ctx);
   return record;
+}
+
+/**
+ * Remove the worktree of a workflow.
+ *
+ * The work of the agent is the one thing the state of the workflow does not
+ * prove: a workflow that runs has an agent in its worktree for sure, and a
+ * workflow that is over may still have one — the tree of a run of the agent
+ * outlives the turn that started it. A clean tree is not a proof of anything:
+ * the agent works between the commands, and the tree is clean then.
+ *
+ * The worktree of a workflow is therefore removed only when the workflow is
+ * over AND every run of its agent is confirmed stopped. The scopes are asked,
+ * a scope that is still there is stopped, and a scope that cannot be
+ * confirmed — an unknown state of the launcher — is a refusal.
+ *
+ * The check and the removal happen under the lock of the workflow: a resume
+ * that starts a second agent cannot race with the removal, and a workflow
+ * that another process works on is not removed at all.
+ */
+export async function removeWorkflowWorktree(
+  record: WorkflowRecord,
+  target: string,
+  ctx: WorkflowContext,
+): Promise<void> {
+  if (process.platform !== 'linux') {
+    throw new WorkflowError(
+      'The worktree of a workflow is removed on Linux only — the lock of the workflow is a unix socket, and a removal without it cannot be sure that no agent works in the worktree.',
+    );
+  }
+  // The repository of the worktree is the one of the worktree itself and the
+  // one of the checkout of the developer: the worktree of another repository
+  // is not a worktree of it.
+  const repoPath = (await ctx.git.mainWorktree(target)) || (await ctx.git.root(ctx.cwd));
+  if (repoPath === '') {
+    throw new WorkflowError(
+      'The checkout is not a repository — there is no worktree of the git to remove.',
+    );
+  }
+  await withWorkflowLock(
+    record.id,
+    async () => {
+      // The record on the disk is the truth: another process may have stopped
+      // the workflow in the meantime.
+      const stored = await storedRecord(record.id).catch(() => undefined);
+      const current = stored ?? record;
+      if (!isTerminal(current.state)) {
+        throw new WorkflowError(
+          `The workflow ${current.id} is not over — it is '${current.state}', and its agent may still work in the worktree. Stop it first: 10x-chat workflow stop ${current.id}`,
+        );
+      }
+      // The runs of the agent are asked: a scope that is still there is
+      // stopped, and a scope that cannot be confirmed is a refusal. The state
+      // of the workflow says nothing about them — a blocked workflow is not a
+      // proof that its agent is stopped.
+      const confirmation = await confirmAgentStopped(current, ctx);
+      if (!confirmation.stopped) {
+        throw new WorkflowError(
+          `The worktree of the workflow ${current.id} is not removed — ${confirmation.reason ?? 'the agent of the workflow could not be confirmed stopped'}`,
+        );
+      }
+      // The proof of the stop is written down before the worktree goes: the
+      // record knows that the runs of the agent are over.
+      await persistOperations(current, ctx);
+      await ctx.worktrees.remove(repoPath, target);
+      await appendEvent(current.id, {
+        at: current.updatedAt,
+        state: current.state,
+        detail: `the worktree ${target} of the workflow was removed by hand`,
+      });
+    },
+    {
+      timeoutMs: 2_000,
+      hint: 'Another process is working on this workflow — stop it first, then remove the worktree.',
+    },
+  );
 }
 
 /** Write the report of a workflow — it belongs to its owner alone. */

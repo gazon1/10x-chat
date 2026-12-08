@@ -38,6 +38,7 @@ import type { WorkflowGit } from '../src/workflow/git.js';
 import { nodeWorkflowGit } from '../src/workflow/git.js';
 import {
   createWorkflowContext,
+  removeWorkflowWorktree,
   renderWorkflowReport,
   resumeWorkflow,
   startWorkflow,
@@ -4474,5 +4475,58 @@ describe('the development workflow', () => {
     }
 
     expect(listed.map((entry) => entry.path)).toContain(worktree);
+  });
+
+  it('does not remove the worktree of a workflow that is not over', async () => {
+    // The state of the workflow is not the proof that its agent is stopped: a
+    // workflow that runs has an agent in its worktree for sure, and the tree
+    // of the agent is clean between the commands of the model.
+    const git = new FakeGit();
+    const worktrees = new FakeWorktrees();
+    const record = interruptedRecord('issue-59-20260101000000-abcd1234');
+    await saveWorkflow(record);
+    const ctx = contextOf(agentOf(), git, worktrees, { scopes: stoppedScopes() });
+
+    await expect(removeWorkflowWorktree(record, record.worktree?.path ?? '', ctx)).rejects.toThrow(
+      /is not over/,
+    );
+
+    // The worktree of the workflow is where it is.
+    expect(worktrees.removed).toEqual([]);
+  });
+
+  it('does not remove the worktree of a blocked workflow whose scope is not confirmed', async () => {
+    // A blocked workflow is not a proof that its agent is stopped: the scope
+    // of the run of the agent is asked, and a scope that the launcher cannot
+    // say anything about is a refusal.
+    const git = new FakeGit();
+    const worktrees = new FakeWorktrees();
+    const record = interruptedRecord('issue-59-20260101000000-abcd1234');
+    record.state = 'blocked';
+    await saveWorkflow(record);
+    const scopes: WorkflowScopes = {
+      state: async () => 'unknown',
+      stop: async () => 'unknown',
+    };
+    const ctx = contextOf(agentOf(), git, worktrees, { scopes });
+
+    await expect(removeWorkflowWorktree(record, record.worktree?.path ?? '', ctx)).rejects.toThrow(
+      /unknown state/,
+    );
+
+    expect(worktrees.removed).toEqual([]);
+  });
+
+  it('removes the worktree of a workflow that is over and stopped', async () => {
+    const git = new FakeGit();
+    const worktrees = new FakeWorktrees();
+    const record = interruptedRecord('issue-59-20260101000000-abcd1234');
+    record.state = 'completed';
+    await saveWorkflow(record);
+    const ctx = contextOf(agentOf(), git, worktrees, { scopes: stoppedScopes() });
+
+    await removeWorkflowWorktree(record, record.worktree?.path ?? '', ctx);
+
+    expect(worktrees.removed).toEqual([record.worktree?.path]);
   });
 });
