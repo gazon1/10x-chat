@@ -4621,3 +4621,41 @@ nobody knows what happened to it.
 after the removal finds a workflow whose worktree is gone, and the
 **handshake of the scope** does not exist upstream yet (a separate task of
 `agent-isolation`).
+
+## 74. The eighteenth review of pull request #166 — the checkout of the workflow is the checkout of the context
+
+The second reviewer of the seventeenth round read the head `f77768f` again and
+found one MAJOR: the path of the checkout was read **twice** — once from the
+options of the start (`WorkflowStartOptions.cwd`) and once from the context of
+the workflow (`WorkflowContext.cwd`). A caller that passed two different paths
+locked the **Issue of one repository** and worked in **another one**: the lock,
+the worktree of the agent and the Issue of the workflow belonged to two
+repositories at the same time.
+
+| # | The finding | Severity | The place |
+|---|------------|----------|-----------|
+| 1 | the path of the checkout was read from **two** places | MAJOR | `src/workflow/orchestrator.ts` |
+
+**One path, one place.** The path of the checkout of a workflow is the path of
+its context: `WorkflowStartOptions.cwd` is gone, and `startWorkflow()` reads
+`ctx.cwd` — the same path that `loadIssue()`, `createWorktree()` and every
+other step of the workflow read. A caller cannot name a second path, and the
+repository of the Issue, the lock of the Issue and the worktree of the agent
+are read from one place.
+
+**The test of the round**
+
+| # | Test | What it proves |
+|---|------|----------------|
+| 1 | `takes the repository of the checkout of the context — one path, one place` | the repository of the record is the repository of the checkout of the context, and not the one of another checkout |
+
+**The checks of the round**
+
+| # | Command | Result |
+|---|---------|--------|
+| 1 | `bun run typecheck` | PASS |
+| 2 | `bunx biome check . --diagnostic-level=error` | PASS |
+| 3 | `bun run knip` | PASS |
+| 4 | `bunx vitest run` | PASS — 77 files, 1682 tests |
+| 5 | `node ./node_modules/vitest/vitest.mjs run --config vitest.node.config.ts` | PASS — 1 file, 3 tests (the real checkpointer) |
+| 6 | `bun run build` | PASS |

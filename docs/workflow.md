@@ -280,6 +280,13 @@ worktree has no changes that are not committed: the review reads the committed
 state, and the changes of somebody else would be approved as a part of the
 change of the Issue.
 
+**The checkout of the workflow is read in one place.** The path of the
+checkout is the path of the context of the workflow (`WorkflowContext.cwd`):
+the repository of the Issue, the lock of the Issue and the worktree of the
+agent are read from that path, and a caller cannot name a second one — a
+workflow that locked the Issue of one repository and worked in another one
+would be two workflows in one.
+
 ## The commands
 
 ```bash
