@@ -57,10 +57,11 @@ export async function resolveAgentModel(
       `The model of the coding agent is not named — set ${AGENT_MODEL_ENV} to the model that the agent uses.`,
     );
   }
-  const apiKey =
-    options.apiKey ??
-    process.env[AGENT_API_KEY_ENV]?.trim() ??
-    (await getSecretStore().get(AGENT_API_KEY_SECRET));
+  // The environment wins over the secrets store — but an environment that
+  // holds NOTHING does not win: an empty value and a value of spaces are the
+  // absence of a key, and the key that is in the store is taken then.
+  const fromEnv = process.env[AGENT_API_KEY_ENV]?.trim() || undefined;
+  const apiKey = options.apiKey ?? fromEnv ?? (await getSecretStore().get(AGENT_API_KEY_SECRET));
   if (!apiKey) {
     throw new Error(
       `The key of the model of the coding agent is not there — set ${AGENT_API_KEY_ENV} or store the secret '${AGENT_API_KEY_SECRET}'.`,
