@@ -446,6 +446,20 @@ a scope that is still there is stopped, and a scope that cannot be asked
 leaves the workflow blocked. A clean worktree is not a proof that the agent is
 stopped — it is only one half of the proof, and the other half is the scope.
 
+**The absence of a scope is not a proof that the agent is stopped.** The
+launcher publishes the id of the scope before the program of the agent starts,
+but the id reaches the workflow only when the process that works on the turn
+reads it. A turn that **never ended** may have started a command whose scope
+nobody holds, and the workflow cannot prove that the agent is stopped: it
+blocks and asks no second turn — and a stop cannot claim one either. The rule
+is narrow on purpose: a turn that **ended** reports the scopes of its runs
+with its outcome, and a turn that ended without a scope ran no command of the
+account. The window between the side effect and its receipt belongs to the
+launcher, and not to the workflow: an id that the launcher knows and the
+workflow does not is a tree of processes that nobody can stop. The price of
+the rule is a workflow that stays `blocked` after such a crash — a human
+looks at the sessions of the launcher and decides; the workflow never guesses.
+
 **The stop of a workflow that nobody works on reaches the tree of the agent.**
 The process that worked on a workflow may die, and the tree of the agent may be
 there still. The **scopes** of the runs of the agent are the units of that

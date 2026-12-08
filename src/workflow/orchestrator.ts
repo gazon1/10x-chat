@@ -1685,11 +1685,21 @@ async function noteScope(
  *
  * The state on the disk may have moved while the turn ran — a stop of another
  * process moves it — and the evidence of the turn is not lost because of it.
+ *
+ * A workflow that is not on the disk is a workflow that cannot hold the
+ * evidence of its turn: the write is REFUSED and the failure is raised. A
+ * write that answers without a record on the disk is a write that proves
+ * nothing — the caller would take the answer of it for the proof that the
+ * scope of a run of the agent is on the disk, and it is not.
  */
 async function persistOperations(record: WorkflowRecord, ctx: WorkflowContext): Promise<void> {
   await withStateLock(record.id, async () => {
     const stored = await storedRecord(record.id);
-    if (!stored) return;
+    if (!stored) {
+      throw new WorkflowError(
+        `The workflow ${record.id} is not on the disk — the evidence of its turn cannot be written down, and nobody may take it for a proof that it is there.`,
+      );
+    }
     const target = mergeRecords(stored, record);
     target.operations = record.operations;
     target.iterations = record.iterations;
@@ -2833,6 +2843,28 @@ function scopesOf(record: WorkflowRecord): string[] {
 }
 
 /**
+ * The turns of the agent that never ended and wrote no scope down.
+ *
+ * The launcher publishes the id of the scope before the program of the agent
+ * starts, but the id reaches the workflow only when the process that works
+ * on the turn reads it. A turn that never ended may have started a command
+ * whose scope nobody holds: the absence of a scope is NOT a proof that the
+ * agent is stopped.
+ *
+ * A turn that ENDED is another thing: the runtime reports the scopes of the
+ * turn with its outcome, and a turn that ended without a scope ran no command
+ * of the account. Only a turn that never ended is in doubt.
+ */
+function unfinishedTurnsWithoutScope(record: WorkflowRecord): WorkflowOperation[] {
+  return (record.operations ?? []).filter(
+    (operation) =>
+      operation.kind === 'agent-turn' &&
+      operation.state === 'started' &&
+      (operation.scopes ?? []).length === 0,
+  );
+}
+
+/**
  * Confirm that the work of the agent is over.
  *
  * The scopes are asked, and a scope that is still there is stopped: the state
@@ -2844,6 +2876,20 @@ async function confirmAgentStopped(
   record: WorkflowRecord,
   ctx: WorkflowContext,
 ): Promise<{ stopped: boolean; reason?: string }> {
+  // A turn that never ended and wrote no scope down may have reached the
+  // launcher: the process of the command is there, and nobody holds the id
+  // of its scope. The absence of a scope is not a proof that the agent is
+  // stopped — a workflow in that doubt asks no second turn and claims no
+  // stop.
+  const unfinished = unfinishedTurnsWithoutScope(record);
+  if (unfinished.length > 0) {
+    return {
+      stopped: false,
+      reason:
+        `The turn of the agent of the workflow never ended and wrote no scope down (${unfinished.map((operation) => operation.id).join(', ')}) — the launcher may have started a command of the account whose scope nobody holds. ` +
+        'Nobody can say that the agent is stopped: no second turn is asked, and a stop cannot claim one.',
+    };
+  }
   const scopes = scopesOf(record);
   // The agent ran no command of the account: there is nothing to stop.
   if (scopes.length === 0) return { stopped: true };
@@ -2928,15 +2974,6 @@ function markScopeStopped(record: WorkflowRecord, id: string): void {
  */
 async function cleanupScopesOfOver(record: WorkflowRecord, ctx: WorkflowContext): Promise<void> {
   const scopes = scopesOf(record);
-  // The agent ran no command of the account: there is nothing to stop.
-  if (scopes.length === 0) {
-    await noteStop(
-      record,
-      ctx,
-      'the workflow was over already — the agent of the workflow ran no command of the account',
-    );
-    return;
-  }
   const confirmation = await confirmAgentStopped(record, ctx);
   if (!confirmation.stopped) {
     // The tree of the agent may still be there: the workflow stays as it is
@@ -2946,6 +2983,15 @@ async function cleanupScopesOfOver(record: WorkflowRecord, ctx: WorkflowContext)
       ctx,
       confirmation.reason ?? 'the agent of the workflow could not be stopped',
       true,
+    );
+    return;
+  }
+  // The agent ran no command of the account: there is nothing to stop.
+  if (scopes.length === 0) {
+    await noteStop(
+      record,
+      ctx,
+      'the workflow was over already — the agent of the workflow ran no command of the account',
     );
     return;
   }

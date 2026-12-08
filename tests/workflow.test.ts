@@ -562,9 +562,11 @@ describe('the development workflow', () => {
    * The record of a workflow whose turn was interrupted.
    *
    * The turn of the agent is `started`: the CLI of the workflow died while
-   * the agent was working. The state of the worktree is the only thing that
-   * says whether the turn may be asked again — and a state that cannot be
-   * read is not a proof of anything.
+   * the agent was working, and the scope of the run of the agent is on the
+   * disk — the launcher is the only thing that can say that the tree of the
+   * agent is gone. The state of the worktree is the thing that says whether
+   * the turn may be asked again — and a state that cannot be read is not a
+   * proof of anything.
    */
   function interruptedRecord(id: string): WorkflowRecord {
     const record = aRecord(id, 'implementation-running');
@@ -589,9 +591,24 @@ describe('the development workflow', () => {
         iteration: 1,
         sequence: 1,
         state: 'started',
+        scopes: ['scope-of-the-interrupted-turn'],
       },
     ];
     return record;
+  }
+
+  /**
+   * The scopes of the launcher — the scope of the interrupted turn is over.
+   *
+   * The launcher is the only thing that can say that the tree of the agent
+   * is gone. A scope that is over needs no stop, and a turn that may be
+   * asked again is a turn whose scope is over.
+   */
+  function stoppedScopes(): WorkflowScopes {
+    return {
+      state: async () => 'stopped',
+      stop: async () => 'stopped',
+    };
   }
 
   it('runs the loop and completes when the review approves the change', async () => {
@@ -1012,6 +1029,7 @@ describe('the development workflow', () => {
         iteration: 1,
         sequence: 1,
         state: 'started',
+        scopes: ['scope-of-the-interrupted-turn'],
       },
     ];
     await saveWorkflow(record);
@@ -1030,7 +1048,7 @@ describe('the development workflow', () => {
     ]);
     const agent = agentOf({ turns: [{ events: [{ kind: 'text', text: 'the work is done' }] }] });
     await agent.start(bindingOf(record), 'the task of the run');
-    const ctx = contextOf(agent, git, worktrees, { review });
+    const ctx = contextOf(agent, git, worktrees, { review, scopes: stoppedScopes() });
 
     const resumed = await resumeWorkflow(id, ctx);
 
@@ -1067,6 +1085,7 @@ describe('the development workflow', () => {
         iteration: 1,
         sequence: 1,
         state: 'started',
+        scopes: ['scope-of-the-interrupted-turn'],
       },
     ];
     await saveWorkflow(record);
@@ -1086,7 +1105,7 @@ describe('the development workflow', () => {
       },
     });
     await agent.start(bindingOf(record), 'the task of the run');
-    const ctx = contextOf(agent, git, worktrees, { review });
+    const ctx = contextOf(agent, git, worktrees, { review, scopes: stoppedScopes() });
 
     const resumed = await resumeWorkflow(id, ctx);
 
@@ -1312,6 +1331,68 @@ describe('the development workflow', () => {
     expect(stopped).toEqual(['scope-of-the-agent']);
     expect(stoppedRecord.state).toBe('blocked');
     expect(stoppedRecord.blocked).toMatch(/scope-of-the-agent/);
+  });
+
+  it('does not claim that the agent of a workflow whose turn never ended is stopped', async () => {
+    // The CLI of the workflow died while the turn of the agent ran, and the
+    // turn wrote no scope down: the launcher may have started a command whose
+    // scope nobody holds. A stop cannot claim that the agent is stopped — the
+    // workflow is blocked, and the launcher is not even asked, because there
+    // is no scope to ask about.
+    const id = 'issue-59-known';
+    const record = aRecord(id, 'implementation-running');
+    record.worktree = {
+      path: worktreePathOf(id),
+      branch: branchOf(id),
+      baseRef: 'main',
+      baseSha: 'base-sha',
+    };
+    record.iterations = [
+      {
+        index: 1,
+        startedAt: '2026-01-01T00:00:00.000Z',
+        baseSha: 'base-sha',
+        invocationId: `${id}-i1`,
+      },
+    ];
+    record.operations = [
+      {
+        id: `${id}:agent-turn:1:1`,
+        kind: 'agent-turn',
+        iteration: 1,
+        sequence: 1,
+        state: 'started',
+      },
+    ];
+    await saveWorkflow(record);
+
+    const git = new FakeGit();
+    const worktrees = new FakeWorktrees();
+    worktrees.worktrees.push({
+      path: record.worktree.path,
+      branch: record.worktree.branch,
+      head: 'base-sha',
+    });
+    const asked: string[] = [];
+    const scopes: WorkflowScopes = {
+      state: async (scopeId: string) => {
+        asked.push(scopeId);
+        return 'running';
+      },
+      stop: async (scopeId: string) => {
+        asked.push(scopeId);
+        return 'running';
+      },
+    };
+    const ctx = contextOf(agentOf(), git, worktrees, { scopes });
+
+    const stoppedRecord = await stopWorkflow(id, ctx);
+
+    // The workflow is NOT cancelled: nobody can confirm that the agent is
+    // stopped, and a stop that nobody confirmed is not a stop.
+    expect(stoppedRecord.state).toBe('blocked');
+    expect(stoppedRecord.blocked).toMatch(/no scope down/);
+    expect(asked).toEqual([]);
   });
 
   it('cancels a workflow whose agent is confirmed stopped', async () => {
@@ -1624,6 +1705,7 @@ describe('the development workflow', () => {
         iteration: 1,
         sequence: 1,
         state: 'started',
+        scopes: ['scope-of-the-interrupted-turn'],
       },
     ];
     await saveWorkflow(record);
@@ -1640,7 +1722,7 @@ describe('the development workflow', () => {
       turns: [{ events: [{ kind: 'text', text: 'the work is done' }] }],
     });
     await agent.start(bindingOf(record), 'the task of the run');
-    const ctx = contextOf(agent, git, worktrees);
+    const ctx = contextOf(agent, git, worktrees, { scopes: stoppedScopes() });
 
     const resumed = await resumeWorkflow(id, ctx);
 
@@ -1671,7 +1753,7 @@ describe('the development workflow', () => {
       turns: [{ events: [{ kind: 'text', text: 'the work is done' }] }],
     });
     await agent.start(bindingOf(record), 'the task of the run');
-    const ctx = contextOf(agent, git, worktrees);
+    const ctx = contextOf(agent, git, worktrees, { scopes: stoppedScopes() });
 
     const resumed = await resumeWorkflow(id, ctx);
 
@@ -1699,7 +1781,7 @@ describe('the development workflow', () => {
       turns: [{ events: [{ kind: 'text', text: 'the work is done' }] }],
     });
     await agent.start(bindingOf(record), 'the task of the run');
-    const ctx = contextOf(agent, git, worktrees);
+    const ctx = contextOf(agent, git, worktrees, { scopes: stoppedScopes() });
 
     const resumed = await resumeWorkflow(id, ctx);
 
@@ -1725,7 +1807,7 @@ describe('the development workflow', () => {
       turns: [{ events: [{ kind: 'text', text: 'the work is done' }] }],
     });
     await agent.start(bindingOf(record), 'the task of the run');
-    const ctx = contextOf(agent, git, worktrees);
+    const ctx = contextOf(agent, git, worktrees, { scopes: stoppedScopes() });
 
     const resumed = await resumeWorkflow(id, ctx);
 
@@ -1753,7 +1835,7 @@ describe('the development workflow', () => {
       turns: [{ events: [{ kind: 'text', text: 'the work is done' }] }],
     });
     await agent.start(bindingOf(record), 'the task of the run');
-    const ctx = contextOf(agent, git, worktrees);
+    const ctx = contextOf(agent, git, worktrees, { scopes: stoppedScopes() });
 
     const resumed = await resumeWorkflow(id, ctx);
 
@@ -1781,13 +1863,81 @@ describe('the development workflow', () => {
       turns: [{ events: [{ kind: 'text', text: 'the work is done' }] }],
     });
     await agent.start(bindingOf(record), 'the task of the run');
-    const ctx = contextOf(agent, git, worktrees);
+    const ctx = contextOf(agent, git, worktrees, { scopes: stoppedScopes() });
 
     const resumed = await resumeWorkflow(id, ctx);
 
     expect(agent.prompts).toHaveLength(0);
     expect(resumed.state).toBe('blocked');
     expect(resumed.blocked).toMatch(/ignores/);
+  });
+
+  it('does not start a second agent when the interrupted turn wrote no scope down', async () => {
+    // The CLI of the workflow died between the start of the turn and the
+    // handoff of the scope: the launcher may have started a command whose
+    // scope nobody holds, and the ABSENCE of a scope is not a proof that the
+    // agent is stopped. The workflow asks no second turn — it blocks, and it
+    // says why.
+    const id = 'issue-59-known';
+    const record = aRecord(id, 'implementation-running');
+    record.worktree = {
+      path: worktreePathOf(id),
+      branch: branchOf(id),
+      baseRef: 'main',
+      baseSha: 'base-sha',
+    };
+    record.iterations = [
+      {
+        index: 1,
+        startedAt: '2026-01-01T00:00:00.000Z',
+        baseSha: 'base-sha',
+        invocationId: `${id}-i1`,
+      },
+    ];
+    record.operations = [
+      {
+        id: `${id}:agent-turn:1:1`,
+        kind: 'agent-turn',
+        iteration: 1,
+        sequence: 1,
+        state: 'started',
+      },
+    ];
+    await saveWorkflow(record);
+
+    const git = new FakeGit();
+    const worktrees = new FakeWorktrees();
+    worktrees.worktrees.push({
+      path: record.worktree.path,
+      branch: record.worktree.branch,
+      head: 'base-sha',
+    });
+    const asked: string[] = [];
+    const scopes: WorkflowScopes = {
+      state: async (scopeId: string) => {
+        asked.push(scopeId);
+        return 'running';
+      },
+      stop: async (scopeId: string) => {
+        asked.push(scopeId);
+        return 'running';
+      },
+    };
+    const agent = agentOf({
+      turns: [{ events: [{ kind: 'text', text: 'the work is done' }] }],
+    });
+    await agent.start(bindingOf(record), 'the task of the run');
+    const ctx = contextOf(agent, git, worktrees, { scopes });
+
+    const resumed = await resumeWorkflow(id, ctx);
+
+    // The second agent did not start, and the launcher was not even asked:
+    // there is no scope to ask about, and nobody may treat the absence of one
+    // as a proof.
+    expect(agent.prompts).toHaveLength(0);
+    expect(asked).toEqual([]);
+    expect(resumed.state).toBe('blocked');
+    expect(resumed.blocked).toMatch(/no scope down/);
   });
 
   it('asks the agent again when the worktree is clean and the head did not move', async () => {
@@ -1809,7 +1959,7 @@ describe('the development workflow', () => {
       turns: [{ events: [{ kind: 'text', text: 'the work is done' }] }],
     });
     await agent.start(bindingOf(record), 'the task of the run');
-    const ctx = contextOf(agent, git, worktrees);
+    const ctx = contextOf(agent, git, worktrees, { scopes: stoppedScopes() });
 
     const resumed = await resumeWorkflow(id, ctx);
 
@@ -1844,7 +1994,7 @@ describe('the development workflow', () => {
       turns: [{ events: [{ kind: 'text', text: 'the work is done' }] }],
     });
     await agent.start(bindingOf(record), 'the task of the run');
-    const ctx = contextOf(agent, git, worktrees, { review });
+    const ctx = contextOf(agent, git, worktrees, { review, scopes: stoppedScopes() });
 
     const resumed = await resumeWorkflow(id, ctx);
 
@@ -2157,6 +2307,43 @@ describe('the development workflow', () => {
     const resumed = await resumeWorkflow(record.id, ctx);
     expect(resumed.state).toBe('blocked');
     expect(agent.prompts).toHaveLength(1);
+  });
+
+  it('refuses the handoff of a scope when the workflow is not on the disk', async () => {
+    // The record of the workflow is GONE while the scope of the run of the
+    // agent is handed over: the write of the scope has nowhere to go. A write
+    // that answers without a record on the disk is a write that proves
+    // nothing — the handoff fails, the turn is refused, and the workflow is
+    // blocked. A scope that nobody holds is a tree of processes that nobody
+    // could stop.
+    const git = new FakeGit();
+    const worktrees = new FakeWorktrees();
+    const { review } = fakeReview(git, [{ verdict: 'APPROVE', reason: 'the change is correct' }]);
+    const agent = agentOf({
+      turns: [
+        {
+          scope: 'scope-of-the-agent',
+          events: [{ kind: 'text', text: 'the work is done' }],
+        },
+      ],
+      onTurn: async () => {
+        // The record of the workflow is not a file any more: the store has no
+        // workflow of this id.
+        const file = path.join(await theWorkflowDir(), 'workflow.json');
+        await rm(file, { force: true });
+      },
+    });
+    const ctx = contextOf(agent, git, worktrees, { review });
+
+    const record = await startWorkflow(
+      { issue: 59, cwd: '/repo', backend: createFakeBackend() },
+      ctx,
+    );
+
+    // The handoff failed: the turn is refused and the workflow is blocked.
+    expect(record.state).toBe('blocked');
+    expect(record.blocked).toMatch(/the turn of the agent failed/);
+    expect(record.blocked).toMatch(/not on the disk/);
   });
 
   it('writes the scope of a run down before the turn of the agent ends', async () => {

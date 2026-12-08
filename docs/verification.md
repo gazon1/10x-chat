@@ -3809,3 +3809,93 @@ operational trade-off that is accepted on purpose: the recovery blocks on them
 and names them, a human removes or commits them, and the workflow never cleans
 a worktree by itself — the data of the developer is worth more than a retry
 that nobody had to touch.
+
+## 65. The ninth review of pull request #166 — the absence of a scope is not a proof, and the cleanup of the scenarios is fail-closed
+
+**The window between the side effect and its receipt.** The recovery of an
+interrupted turn treated the absence of a scope as a proof that the agent is
+stopped: `confirmAgentStopped()` answered `stopped: true` for an operation
+without scopes, and the recovery of a clean worktree started a second agent.
+But `operation.state === 'started'` says that the turn **may** be running, and
+the launcher publishes the id of the scope before the program of the agent
+starts — the id reaches the workflow only when the process that works on the
+turn reads it. A CLI that dies in that window leaves a process that nobody
+holds the scope of:
+
+1. the workflow writes the intent of the turn down and starts it;
+2. the launcher creates the scope and starts the program of the agent;
+3. the CLI dies before the id of the scope reaches the ledger;
+4. the recovery finds a `started` operation without scopes, and — before this
+   round — took it for a stopped agent and asked the turn again.
+
+**What the workflow does now.** The rule is narrow and it is about the state of
+the operation, not about the worktree:
+
+- a turn that **never ended** (`started`) and wrote no scope down may have
+  reached the launcher: the workflow cannot prove that the agent is stopped,
+  so it **blocks** and asks no second turn — and a stop cannot claim a stop
+  either;
+- a turn that **ended** reports the scopes of its runs with its outcome
+  (`outcome.scopes` of the runtime), and a turn that ended without a scope ran
+  no command of the account: the absence of a scope is a proof there, and the
+  recovery of such a turn is the recovery of before.
+
+The window belongs to the launcher and not to the workflow: an id that the
+launcher knows and the workflow does not is a tree of processes that nobody can
+stop. The price of the rule is a workflow that stays `blocked` after such a
+crash — a human looks at the sessions of the launcher and decides.
+
+**The write of the operations confirms nothing that was not written.**
+`persistOperations()` returned without a word when the record of the workflow
+was not on the disk, so the handoff of a scope answered as a durable write
+although nothing was on the disk — and the runtime went on with a process that
+the recovery could not find. The write is refused now, and the failure is
+raised: a scope that nobody holds is a tree of processes that nobody could
+stop.
+
+**The cleanup of the scenarios is fail-closed as well.** The teardown of the
+suite of the lifecycle swallowed every error of the reading of the ledgers
+(`loadWorkflow(id).catch(() => undefined)`), so a ledger that could not be read
+looked like a ledger without scopes, and the suite removed the home of the
+scenarios and the checkpoints of the runtime with a tree of the agent maybe
+still there. The cleanup ignores **only** the workflow that is not there
+(`WorkflowNotFoundError`), every other error of the reading is a problem of the
+cleanup, and the directories of the suite go away only when every run of the
+agent is confirmed stopped.
+
+**The suite makes no directory when it is skipped.** The temporary home of the
+scenarios and the `TEN_X_CHAT_HOME` of the process were made when the module
+was read — even when the suite was skipped, and the environment of the whole
+run of the tests was changed. They are made in `beforeAll` of the suite that
+runs, and the value of the environment before it is restored after it.
+
+**The checks of the round**
+
+| # | Command | Result |
+|---|---------|--------|
+| 1 | `bun run typecheck` | PASS |
+| 2 | `bunx biome check . --diagnostic-level=error` | PASS |
+| 3 | `bun run knip` | PASS |
+| 4 | `bunx vitest run` | PASS — 76 files, 1623 tests |
+| 5 | `node ./node_modules/vitest/vitest.mjs run --config vitest.node.config.ts` | PASS — 1 file, 3 tests (the real checkpointer) |
+| 6 | `bun run build` | PASS |
+| 7 | the scenario of the lifecycle, run locally against a **fake launcher** that emulates the session API (the launcher of the machine has none) | PASS — 8 tests: the crash-recovery of the production workflow, the scope that cannot be confirmed, the interrupted turn without a scope, the cleanup of a run that is still working, the turn in the sandbox, the reopening of the checkpoint, the second agent and the stop |
+| 8 | the CI of the head of the tree | the run of the head is named in the description of the pull request |
+
+**Not covered:** the rule of the round is proven by the tests of the workflow
+(two of them fail without it: the recovery asked a second turn, and the stop
+claimed an agent that nobody could confirm) and by the scenario of the
+lifecycle — the interrupted turn without a scope blocks the recovery and the
+model of the recovery is never called. The launcher of the machine has no
+`session` subcommand, so the local run of the scenario was made against a
+**fake launcher** that emulates the session API and the hard stop of a scope: it
+proves the **protocol** of the workflow and not the **isolation** — the tree of
+the agent was not really the tree of the account of the agent. No **live** round
+trip of the DeepAgents runtime was made: the model of the scenarios is a
+deterministic fake, so no model was asked. The workflow was not run against a
+real Issue of a real repository. The **price of the rule** is a workflow that
+stays `blocked` after a crash in the window between the side effect and its
+receipt: the resolution is manual, and the workflow never guesses. The
+**files that the git ignores** are an operational trade-off that is accepted on
+purpose: the recovery blocks on them and names them, a human removes or commits
+them, and the workflow never cleans a worktree by itself.
