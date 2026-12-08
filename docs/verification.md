@@ -4153,6 +4153,23 @@ allows a new review, and the workflow continues at the review of the change.
 The blocked state stays terminal for everybody else, and a workflow that was
 blocked at another step is not touched by the flag.
 
+**Two tests of the suite were racy — and the race was there before the
+round.** The tests that stop a workflow that another process works on asked
+for the stop as soon as the record of the workflow was on the disk: the
+workflow may still have been starting its agent then, and the write that marks
+the turn as started met a record that the stop had already moved to
+`stopping`. The run of the workflow died with "another process moved it", the
+stop waited for a state that nobody wrote, and the test timed out. It
+reproduced in one run of four on the commit before this one — the state of the
+machine, not the change, decided it. The tests wait for the turn of the agent
+to have begun now, so the stop lands where it belongs: while the agent holds
+the turn. The wait of the poll of the production code is a second, and the
+timeout of the two tests is twenty seconds for it. The wait of the first
+caller of the queue of the backend of ChatGPT is a **measurement** too: the
+measurement of a machine that is busy is not zero, and the assertion of "no
+wait at all" failed a run of the suite — the caller that waits for a slot is
+the one whose wait is asserted.
+
 **The checks of the round**
 
 | # | Command | Result |

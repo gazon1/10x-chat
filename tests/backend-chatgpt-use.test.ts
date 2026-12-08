@@ -2795,7 +2795,11 @@ describe('the ChatGPT backend of chatgpt-use', () => {
     const [one, two] = await Promise.all([first, second]);
 
     expect(maxActive).toBe(1);
-    expect(one.ok && one.value.queueWaitMs).toBe(0);
+    // The first caller does not wait in the queue: its wait is the time the
+    // scheduler took between the request and the start of the run, and that
+    // time is not zero on a machine that is busy. The wait of a caller that
+    // waits for a slot is the one that is measured below.
+    expect(one.ok && one.value.queueWaitMs).toBeLessThan(100);
     expect(one.ok && one.value.activeSlots).toBe(1);
     expect(two.ok && (two.value.queueWaitMs ?? -1)).toBeGreaterThanOrEqual(0);
     expect(two.ok && two.value.activeSlots).toBe(1);

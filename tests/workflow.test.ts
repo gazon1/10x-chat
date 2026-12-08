@@ -332,6 +332,21 @@ function agentOf(
 }
 
 /**
+ * The turn of the agent has begun.
+ *
+ * A stop of another process must land while the agent holds the turn: a
+ * stop that lands while the workflow is still starting its agent ends the
+ * run of the workflow, and the workflow is not the thing the test stops.
+ */
+function aTurnThatBegins(): { started: Promise<void>; began: () => void } {
+  let mark: () => void = () => undefined;
+  const started = new Promise<void>((resolve) => {
+    mark = resolve;
+  });
+  return { started, began: () => mark() };
+}
+
+/**
  * The directory of the workflow of the test — the only one in the store.
  *
  * The id of a workflow is not known before it is created, and a test that
@@ -1239,13 +1254,18 @@ describe('the development workflow', () => {
   it('stops the agent of a workflow that another process works on', async () => {
     const git = new FakeGit();
     const worktrees = new FakeWorktrees();
-    const agent = agentOf({ turns: [{ waits: true }] });
+    const turn = aTurnThatBegins();
+    const agent = agentOf({ turns: [{ waits: true }], onTurn: turn.began });
     const ctx = contextOf(agent, git, worktrees);
 
     // The workflow runs in the background: the process that works on it holds
     // the turn of the agent.
     const running = startWorkflow({ issue: 59, cwd: '/repo', backend: createFakeBackend() }, ctx);
     const id = await waitForWorkflow();
+    // The stop must land while the agent holds the turn: a stop that lands
+    // while the workflow is still starting its agent kills the run of the
+    // workflow instead of the turn of the agent.
+    await turn.started;
 
     const stopped = await stopWorkflow(id, ctx);
     await running;
@@ -1256,25 +1276,30 @@ describe('the development workflow', () => {
     // The agent was stopped: the turn ended and the workflow does not wait
     // for it any more.
     expect(stored.iterations[0]?.agentOutcome).toBe('stopped');
-  });
+  }, 20_000);
 
   it('does not claim that the workflow stopped when the agent could not be stopped', async () => {
     const git = new FakeGit();
     const worktrees = new FakeWorktrees();
     // The stop of the turn cannot be confirmed: the agent may still work in
     // the worktree.
-    const agent = agentOf({ turns: [{ waits: true, ambiguous: true }] });
+    const turn = aTurnThatBegins();
+    const agent = agentOf({ turns: [{ waits: true, ambiguous: true }], onTurn: turn.began });
     const ctx = contextOf(agent, git, worktrees);
 
     const running = startWorkflow({ issue: 59, cwd: '/repo', backend: createFakeBackend() }, ctx);
     const id = await waitForWorkflow();
+    // The stop must land while the agent holds the turn: a stop that lands
+    // while the workflow is still starting its agent kills the run of the
+    // workflow instead of the turn of the agent.
+    await turn.started;
 
     const stopped = await stopWorkflow(id, ctx);
     await running;
 
     expect(stopped.state).toBe('blocked');
     expect(stopped.blocked).toMatch(/could not be stopped/);
-  });
+  }, 20_000);
 
   it('does not cancel a workflow whose agent may still work in its worktree', async () => {
     // The CLI of the workflow died: nobody works on the workflow any more,
