@@ -236,6 +236,15 @@ interface Running {
   readonly finish: () => void;
   /** The outcome of the turn. */
   outcome?: CodingAgentOutcome;
+  /**
+   * The outcomes of the session of the turn — the map the outcome of it is
+   * written in.
+   *
+   * The map belongs to the session and not to the runtime: a session answers
+   * for its own turns only. The turn holds the map of its session, so that
+   * the end of a turn writes the outcome where the session reads it.
+   */
+  readonly outcomes: Map<CodingInvocationId, CodingAgentOutcome>;
   /** Whether the turn really started — a turn nobody read never did. */
   started: boolean;
   /**
@@ -443,6 +452,28 @@ export async function createDeepAgentsCodingAgent(
   /** Whether the runtime is closed — a closed runtime takes no new turn. */
   let closed = false;
 
+  /**
+   * End a turn that never started.
+   *
+   * The body of a turn that nobody read never runs: the `finally` of it —
+   * the place where a turn ends — is never reached, and a turn that waits
+   * for an end that never comes is a turn that hangs for ever. The turn is
+   * ended here: the outcome is recorded, the invocation leaves the running
+   * map, and the promise of the end is resolved — once.
+   *
+   * ONE way out of an unstarted turn: a cancel and a close of the runtime
+   * end it the same way, and the outcome of it is the same one.
+   */
+  const endUnstarted = (invocationId: CodingInvocationId, outcome: CodingAgentOutcome): void => {
+    const state = running.get(invocationId);
+    if (!state) return;
+    const ended = state.outcome ?? outcome;
+    state.outcome = ended;
+    state.outcomes.set(invocationId, ended);
+    running.delete(invocationId);
+    state.finish();
+  };
+
   /** The checkpointer of a thread — the official one, over SQLite. */
   const saverOf = async (threadId: CodingThreadId): Promise<SaverEntry> => {
     const existing = savers.get(threadId);
@@ -476,24 +507,6 @@ export async function createDeepAgentsCodingAgent(
 
   const sessionOf = (threadId: CodingThreadId, binding: CodingAgentBinding): CodingAgentSession => {
     const outcomes = new Map<CodingInvocationId, CodingAgentOutcome>();
-    /**
-     * End a turn that never started.
-     *
-     * The body of a turn that nobody read never runs: the `finally` of it —
-     * the place where a turn ends — is never reached, and a turn that waits
-     * for an end that never comes is a turn that hangs for ever. The turn is
-     * ended here: the outcome is recorded, the invocation leaves the running
-     * map, and the promise of the end is resolved — once.
-     */
-    const endUnstarted = (invocationId: CodingInvocationId, outcome: CodingAgentOutcome): void => {
-      const state = running.get(invocationId);
-      if (!state) return;
-      const ended = state.outcome ?? outcome;
-      state.outcome = ended;
-      outcomes.set(invocationId, ended);
-      running.delete(invocationId);
-      state.finish();
-    };
     return {
       threadId,
       binding,
@@ -509,6 +522,7 @@ export async function createDeepAgentsCodingAgent(
           controller,
           done,
           finish,
+          outcomes,
           started: false,
           cancelled: false,
         };
@@ -520,6 +534,12 @@ export async function createDeepAgentsCodingAgent(
           CodingAgentOutcome
         > {
           state.started = true;
+          // The turn may be over BEFORE its body runs: a cancel and a close
+          // of the runtime end a turn that nobody read, and the outcome of
+          // it is recorded then. The turn answers with that outcome — the
+          // outcome of a turn is one outcome, and it is not read from two
+          // places.
+          if (state.outcome) return state.outcome;
           // The abort of the turn stops the graph and the command of the model.
           const onAbort = (): void => controller.abort();
           turn.signal?.addEventListener('abort', onAbort, { once: true });
@@ -874,6 +894,13 @@ export async function createDeepAgentsCodingAgent(
       // not let go of the turn in time is a turn that did not end.
       const released = await Promise.all(
         turns.map(async ([, turn]) => {
+          // A turn that nobody read never started: it holds nothing, and
+          // the generator of it is NOT returned — a returned generator ends
+          // the turn with an empty answer, and the consumer that reads the
+          // turn afterwards gets nothing instead of the outcome of it. The
+          // turn is ended by `endUnstarted` below: the outcome is recorded,
+          // and the consumer of it gets that outcome.
+          if (!turn.started) return true;
           if (!turn.generator) return true;
           return within(
             turn.generator
@@ -885,12 +912,19 @@ export async function createDeepAgentsCodingAgent(
       );
       // A turn that nobody read never started: there is nothing to wait for,
       // and its end is the end of the runtime. The invocation leaves the
-      // running map with it.
+      // running map with it, and its outcome is recorded: a turn that never
+      // started sent nothing, and a caller that asks about it afterwards
+      // gets the proof of that — the same one a cancel of it gives.
       const stuck: string[] = [];
       turns.forEach(([invocationId, turn], index) => {
         if (!turn.started) {
-          running.delete(invocationId);
-          turn.finish();
+          endUnstarted(invocationId, {
+            kind: 'cancelled',
+            invocationId,
+            threadId: turn.threadId,
+            submission: 'not_submitted',
+            scopes: [],
+          });
         }
         if (!released[index]) stuck.push(invocationId);
       });

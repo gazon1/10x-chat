@@ -1,5 +1,6 @@
 import { execFile } from 'node:child_process';
 import { repositoryOf } from '../pipeline/context.js';
+import { inspectWorktreeResidue, type ResidueReport } from './residue.js';
 
 /**
  * The git of a workflow.
@@ -32,9 +33,9 @@ export interface WorkflowGit {
    */
   dirty(cwd: string): Promise<string[]>;
   /**
-   * Everything a removal of the checkout would take with it — the changes
-   * that are not committed, the files that are not tracked and the files
-   * that the git ignores.
+   * The residue of a checkout — everything a removal of it would take with
+   * it: the changes that are not committed, the files that are not tracked
+   * and the files that the git ignores.
    *
    * The removal of a worktree is the removal of a directory: the ignored
    * files go with it, and `git status` does not name them. A worktree that
@@ -43,8 +44,15 @@ export interface WorkflowGit {
    * It is also the residue of a turn that was interrupted: a file that the
    * git ignores is a change that no review reads, and a retry that starts in
    * a worktree that holds one inherits a state nobody judged.
+   *
+   * The submodules of the checkout are read too: the status of a parent
+   * does NOT name what is inside a submodule, and the removal of a parent
+   * takes the directory of a submodule with it.
+   *
+   * The answer has three kinds, and `unknown` is never `clean`: a state
+   * that could not be read is a doubt.
    */
-  lossy(cwd: string): Promise<string[]>;
+  residue(cwd: string): Promise<ResidueReport>;
   /**
    * The common directory of the git of a checkout — the `.git` of the
    * repository the worktree belongs to.
@@ -216,9 +224,8 @@ export const nodeWorkflowGit: WorkflowGit = {
     return parseStatus(status);
   },
 
-  async lossy(cwd) {
-    const status = await git(['status', '--porcelain', '--ignored', '-z'], cwd, true);
-    return parseStatus(status);
+  async residue(cwd) {
+    return inspectWorktreeResidue(cwd);
   },
 
   async commonDir(cwd) {

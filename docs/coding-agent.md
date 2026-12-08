@@ -115,7 +115,14 @@ here: a turn that is quiet is a turn that works.
 The stop of the consumer is not the stop of the work of the agent: a runtime
 that cannot end the work itself says so through the outcome, and the workflow
 reads the outcome, not the end of the stream. A turn that nobody read at all
-is released by the `close()` of the runtime.
+is released by the `close()` of the runtime — and the `close()` **records its
+outcome** as well (`cancelled`, `not_submitted`): a turn that never started
+sent nothing, and a caller that asks about it afterwards gets the proof of
+that. The `close()` does not *return* the generator of such a turn — a returned
+generator ends a turn with an empty answer — and a consumer that reads the
+turn afterwards gets that outcome. There is ONE way out of a turn that nobody
+read: `endUnstarted()`, the end of the runtime and the end of a cancel are the
+same end, and the outcome of it is the same one.
 
 ## The sandbox
 
@@ -503,7 +510,10 @@ leaves the outcome `unknown`, and the turn that was cut off is not a turn that
 is over.
 
 **The close of the runtime releases everything.** The turns that run are
-stopped, driven to their end and waited for; the checkpointer of every thread
+stopped, driven to their end and waited for; the turns that nobody read are
+ended with their outcome recorded (`cancelled`, `not_submitted`) and their
+generator is **not** returned — a consumer that reads such a turn afterwards
+gets that outcome and not an empty end. The checkpointer of every thread
 is closed **after** that — the connection of SQLite is in `db` of the official
 `SqliteSaver`, and it is closed there. A close that comes twice is safe, a
 runtime that is closed takes no new turn, and a release that fails is reported

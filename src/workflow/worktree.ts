@@ -4,6 +4,7 @@ import { lstat, readdir, readFile, rename, rmdir, stat, unlink } from 'node:fs/p
 import os from 'node:os';
 import path from 'node:path';
 import { ensurePrivateDirectory, privateDirectoryRefusal } from '../core/private-dir.js';
+import { inspectWorktreeResidue, type SubmoduleRef } from './residue.js';
 
 /**
  * The worktrees of a workflow — the service of the Git of the checkout.
@@ -149,27 +150,6 @@ async function kindOf(
   if (info.isSymbolicLink()) return 'symbolic-link';
   if (info.isDirectory()) return 'directory';
   return 'other';
-}
-
-/**
- * What a removal of the worktree would take with it.
- *
- * The empty string when the worktree holds nothing that the git does not
- * know: the files that the git ignores are named here, and the status of
- * the git does not name them by itself.
- */
-async function residueOf(worktreePath: string): Promise<string> {
-  const status = await git(
-    ['status', '--porcelain', '--ignored', '--untracked-files=all'],
-    worktreePath,
-  ).catch((error: unknown) => {
-    const reason = error instanceof Error ? error.message : String(error);
-    throw new Error(
-      `the state of the worktree ${worktreePath} cannot be read — it is not removed: ${reason}`,
-    );
-  });
-  if (status === '') return '';
-  return status.split('\n').slice(0, 10).join('; ');
 }
 
 /**
@@ -332,6 +312,105 @@ function samePath(left: string, right: string): boolean {
 }
 
 /**
+ * Empty the submodules of a worktree that was moved aside.
+ *
+ * A submodule is a repository of its own: the git of the worktree removes
+ * the LINK of a submodule and takes the directory of it with it — the files
+ * that the git of the submodule does not know go with it. The files of a
+ * submodule are recoverable from the commit of the submodule, and they are
+ * removed by the git of the submodule: the removal runs with the directory
+ * of THAT git and with the worktree of the submodule, because the worktree
+ * was moved and the git of the submodule still points at the old path.
+ *
+ * The deepest submodule goes first: a submodule of a submodule is emptied
+ * before the submodule that holds it.
+ *
+ * The empty string when every submodule is empty, the reason of the refusal
+ * when one of them is not.
+ */
+async function emptySubmodules(
+  quarantine: string,
+  submodules: SubmoduleRef[],
+): Promise<{ ok: boolean; reason?: string }> {
+  const ordered = [...submodules].sort((left, right) => right.path.length - left.path.length);
+  for (const submodule of ordered) {
+    const at = path.join(quarantine, submodule.path);
+    // The tracked files of the submodule go: they are recoverable from the
+    // commit of the submodule. The git refuses to remove a tracked file that
+    // was changed — and it removes nothing at all then.
+    // A submodule without tracked files has nothing to remove, and the git
+    // refuses the removal of nothing.
+    const tracked = await git(
+      ['--git-dir', submodule.gitDir, '--work-tree', at, 'ls-files'],
+      quarantine,
+    ).catch(() => '');
+    if (tracked !== '') {
+      const removed = await git(
+        ['--git-dir', submodule.gitDir, '--work-tree', at, 'rm', '-r', '--quiet', '--', '.'],
+        quarantine,
+      ).then(
+        () => true,
+        () => false,
+      );
+      if (!removed) {
+        return {
+          ok: false,
+          reason: `the tracked files of the submodule ${submodule.path} could not be removed`,
+        };
+      }
+    }
+    // The pointer of the git of the submodule goes with them: the directory
+    // of the submodule has to be empty for the quarantine to go, and the
+    // pointer is not a file of the developer.
+    await unlink(path.join(at, '.git')).catch(() => undefined);
+    const left = await readdir(at).catch(() => undefined);
+    if (left === undefined || left.length > 0) {
+      return {
+        ok: false,
+        reason: `the submodule ${submodule.path} still holds something that a removal would take with it`,
+      };
+    }
+  }
+  return { ok: true };
+}
+
+/**
+ * Remove the empty directories of a directory and name what is left.
+ *
+ * Only an EMPTY directory is removed: `rmdir` refuses a directory that holds
+ * something, and the refusal is the answer. The files are never removed —
+ * the removal of a worktree deletes empty directories and nothing else.
+ *
+ * The names of what is left — the files and the directories that hold them.
+ * `undefined` when the directory cannot be read at all.
+ */
+async function removeEmptyDirectories(dir: string): Promise<string[] | undefined> {
+  const names = await readdir(dir).catch(() => undefined);
+  if (names === undefined) return undefined;
+  const left: string[] = [];
+  for (const name of names) {
+    // The pointer of the git is not a directory: it is moved aside at the
+    // end of the removal, and it is not a file of the developer.
+    if (name === '.git') continue;
+    const at = path.join(dir, name);
+    const info = await lstat(at).catch(() => undefined);
+    if (!info) continue;
+    if (!info.isDirectory()) {
+      left.push(name);
+      continue;
+    }
+    const inner = await removeEmptyDirectories(at);
+    if (inner === undefined || inner.length > 0) {
+      left.push(name);
+      continue;
+    }
+    await rmdir(at).catch(() => undefined);
+    if (await lstat(at).catch(() => undefined)) left.push(name);
+  }
+  return left;
+}
+
+/**
  * The worktrees of the repository — the listing, read as names.
  *
  * The NUL separated listing names the paths as they are: a path of a
@@ -426,10 +505,23 @@ export const nodeWorkflowWorktrees: WorkflowWorktrees = {
     // The state of the worktree is read HERE, in the moment of the removal:
     // the changes that are not committed, the files that are not tracked and
     // the files that the git ignores are what the removal would take away.
-    const residue = await residueOf(target);
-    if (residue !== '') {
+    // The submodules are read with it: the status of a parent does not name
+    // what is inside a submodule, and the removal of the parent takes the
+    // directory of the submodule with it.
+    const residue = await inspectWorktreeResidue(target);
+    if (residue.verdict === 'residue') {
       throw new Error(
-        `the worktree ${target} holds something that a removal would take with it (${residue}) — it is not removed`,
+        `the worktree ${target} holds something that a removal would take with it (${residue.detail}) — it is not removed`,
+      );
+    }
+    if (residue.verdict === 'unknown') {
+      throw new Error(
+        `the worktree ${target} was not removed — ${residue.detail}. The state of it is not known, and a removal that does not know what it deletes deletes it anyway.`,
+      );
+    }
+    if (residue.uninitialized.length > 0) {
+      throw new Error(
+        `the worktree ${target} was not removed — the submodule ${residue.uninitialized.join(', ')} is not initialized, and the state of it is not the state of a checkout. Initialize it (git submodule update --init --recursive) or remove the worktree by hand.`,
       );
     }
     // A locked worktree is a worktree the developer keeps: the git refuses
@@ -468,14 +560,39 @@ export const nodeWorkflowWorktrees: WorkflowWorktrees = {
         `the worktree ${target} was not removed — it was moved aside to ${quarantine}, and it does not carry the pointer of a worktree of ${repoPath}. It is kept there, and the registration of it is kept too.`,
       );
     }
+    // The submodules of the worktree are emptied HERE, in the quarantine: a
+    // submodule is a repository of its own, and the git of the worktree does
+    // not delete the files of it — `git rm` of the parent removes the LINK
+    // of the submodule and takes the directory with it. The files of a
+    // submodule are recoverable from the commit of the submodule, and they
+    // are removed by the git of the submodule, which is reached through the
+    // directory of ITS git — the one that does not move with the worktree.
+    //
+    // The state of every submodule was read before the move: what is in it
+    // now is what it held then, and a file that appeared in it in between is
+    // a file the removal does not delete — the directory of the submodule has
+    // to be EMPTY for the quarantine to go.
+    const emptied = await emptySubmodules(quarantine, residue.submodules);
+    if (!emptied.ok) {
+      const kept = await keepQuarantine(repoPath, target, quarantine);
+      throw new Error(
+        `the worktree ${target} was not removed — it was moved aside to ${quarantine}, and ${emptied.reason} — it is kept there${kept}`,
+      );
+    }
     // The state is read AGAIN, in the quarantine: what appeared in the
     // window between the check and the move is here now, and it is the work
     // of the developer.
-    const appeared = await residueOf(quarantine);
-    if (appeared !== '') {
+    const appeared = await inspectWorktreeResidue(quarantine);
+    if (appeared.verdict === 'residue') {
       const kept = await keepQuarantine(repoPath, target, quarantine);
       throw new Error(
-        `the worktree ${target} was not removed — it was moved aside to ${quarantine}, and what is in it (${appeared}) is kept there${kept}`,
+        `the worktree ${target} was not removed — it was moved aside to ${quarantine}, and what is in it (${appeared.detail}) is kept there${kept}`,
+      );
+    }
+    if (appeared.verdict === 'unknown') {
+      const kept = await keepQuarantine(repoPath, target, quarantine);
+      throw new Error(
+        `the worktree ${target} was not removed — it was moved aside to ${quarantine}, and what is in it cannot be read (${appeared.detail}) — it is kept there${kept}`,
       );
     }
     // The quarantine holds the tracked files and nothing else: they are
@@ -501,9 +618,11 @@ export const nodeWorkflowWorktrees: WorkflowWorktrees = {
         );
       }
     }
-    // Nothing is left but the pointer of the git.
-    const left = await readdir(quarantine).catch(() => undefined);
-    const extra = left === undefined ? undefined : left.filter((name) => name !== '.git');
+    // Nothing is left but the pointer of the git. The directories that are
+    // EMPTY go with it: `rmdir` removes an empty directory and nothing else,
+    // and a directory that holds something stays — the file in it is the work
+    // of the developer, and the removal does not delete it.
+    const extra = await removeEmptyDirectories(quarantine);
     if (extra === undefined || extra.length > 0) {
       const kept = await keepQuarantine(repoPath, target, quarantine);
       throw new Error(

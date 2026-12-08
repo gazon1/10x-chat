@@ -629,6 +629,56 @@ describe('the DeepAgents runtime of the coding agent', () => {
     await agent.close();
   });
 
+  it('records the outcome of a turn that nobody read when the runtime closes', async () => {
+    // The close of the runtime ends the turns that nobody read: the body of
+    // such a turn — and the `finally` of it, where a turn ends — never run.
+    // The outcome of it is recorded all the same: a turn that never started
+    // sent nothing, and a caller that asks about it afterwards gets the
+    // proof of that — the same proof a cancel of it gives.
+    const worktree = await mkdtemp(path.join(os.tmpdir(), '10x-chat-agent-'));
+    const checkpointDir = await mkdtemp(path.join(os.tmpdir(), '10x-chat-checkpoints-'));
+    let asked = 0;
+    const agent = await createDeepAgentsCodingAgent({
+      model: {} as never,
+      runner: aRunner,
+      checkpointDir,
+      createSaver: () => ({}),
+      createGraph: () => ({
+        async stream() {
+          asked += 1;
+          return (async function* () {
+            yield { messages: [{ role: 'user', content: 'the task' }] };
+          })();
+        },
+      }),
+    });
+    const session = await agent.start(aBinding(worktree), 'the task');
+    const stream = session.run({ invocationId: 'inv-close', prompt: 'the task' });
+
+    // The runtime closes with the turn unread.
+    await agent.close();
+
+    // The outcome of the turn is known: it never started and it sent
+    // nothing.
+    expect(session.outcome('inv-close')).toEqual({
+      kind: 'cancelled',
+      invocationId: 'inv-close',
+      threadId: session.threadId,
+      submission: 'not_submitted',
+      scopes: [],
+    });
+    // A later stop of it says the same thing — the turn is over, and the
+    // work of the agent was never started.
+    expect(await session.cancel('inv-close')).toBe('stopped');
+    // The turn that was closed before it began never reached the model.
+    const step = await stream.next();
+    expect(step.done).toBe(true);
+    expect(step.value?.kind).toBe('cancelled');
+    expect(asked).toBe(0);
+    // A second close of the runtime is safe.
+    await agent.close();
+  });
+
   it('does not claim that the work of the agent is over when its cleanup is in doubt', async () => {
     const worktree = await mkdtemp(path.join(os.tmpdir(), '10x-chat-agent-'));
     const checkpointDir = await mkdtemp(path.join(os.tmpdir(), '10x-chat-checkpoints-'));

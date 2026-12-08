@@ -147,6 +147,25 @@ happen under the lock of the workflow, so a resume that starts a second agent
 cannot race with the removal, and a workflow that another process works on is
 not removed at all.
 
+**The removal of a worktree is a use case of the workflow.** The command line
+passes the **path** and nothing else, and the service does the rest
+(`removeWorktree()` of `src/workflow/orchestrator.ts`): it finds the owner of the
+worktree, takes the lock of the workflow, reads the record **again under the
+lock**, checks that the record names that path and that repository, asks the
+launcher about the scopes and removes the directory. The record of the caller is
+**not a fallback**: it was read before the lock was taken, and it may name a
+workflow that moved on. A record that is **gone**, **broken** or **unreadable**
+is a refusal — the proof that whose worktree it is is not there any more — and
+the worktree and the registration of it are left alone. A worktree that the record
+does not name, or that belongs to another repository, is refused the same way.
+
+**The proof of a scope is written down before the next scope is asked.** The
+scopes of a run of the agent are stopped one by one, and the proof of the one
+that is confirmed goes to the disk before the next one is asked: a launcher that
+does not know a session that ended long ago does not get to unmake the proof of
+it. A write that fails refuses the removal — a proof that is not on the disk is
+not a proof.
+
 **The removal of a worktree that belongs to no workflow is the operation of
 the user.** The git cannot prove that no process of somebody else uses the
 files of it, and the command does not pretend to: it refuses a worktree that
@@ -161,6 +180,28 @@ holds any of them is left alone, and so is a worktree whose state cannot be
 read. The state is read **again in the moment of the removal**, and the
 removal is **never forced**.
 
+**The state of a checkout is read by ONE inspector**
+(`src/workflow/residue.ts`), and the recovery of a workflow and the removal of
+a worktree ask it the same question — two implementations of it would
+answer it differently one day. The inspector walks the tree **recursively**: the
+submodules of it are read as well, the deepest one first. The status of a
+parent does **not** name what is inside a submodule — an ignored file of a
+submodule is invisible to it — and `git rm` of a parent takes the directory of
+a submodule with it, so a file that nobody saw would be gone without a trace.
+The answer has three kinds:
+
+| Verdict | What it means | What it does |
+|---------|--------------|--------------|
+| `clean` | the tree was read and it holds nothing the git does not know | the removal may go on |
+| `residue` | the tree holds something: a change that is not committed, a file that is not tracked, a file the git ignores — of the tree **or of any submodule of it** | the removal is refused |
+| `unknown` | the tree could **not** be read | the removal is refused — a doubt is never a clean tree |
+
+A submodule that is **not initialized** is a refusal as well: its directory
+holds nothing, but the state of the repository it names is not the state of a
+checkout, and the removal does not remove what it cannot account for. The
+removal of a worktree with submodules therefore asks for a worktree whose
+submodules are initialized (`git submodule update --init --recursive`).
+
 **The git cannot be trusted to keep the work of the developer.** `git worktree
 remove` refuses a worktree that holds modified or untracked files, and it
 deletes a worktree that holds the files the git **ignores** — the `build/` of
@@ -171,9 +212,10 @@ The removal of a worktree is therefore done by the workflow itself:
 
 | Step | What it does | What it deletes |
 |------|--------------|----------------|
-| the state is read in the moment of the removal | `git status --porcelain --ignored --untracked-files=all` | nothing |
+| the state is read in the moment of the removal | the inspector of the residue — the status of the tree and of every submodule of it | nothing |
 | the directory is moved aside | an **atomic rename** to a hidden quarantine name beside it — a rename cannot cross a file system, and everything that is in the directory — including what appears in it while the removal runs — goes with it | nothing |
-| the state is read **again**, in the quarantine | the same status — what appeared between the check and the move is here now | nothing |
+| the state is read **again**, in the quarantine | the same inspector — what appeared between the check and the move is here now | nothing |
+| the submodules are emptied | the git of **each** submodule — the tracked files of it are recoverable from the commit of the submodule, and the git refuses to remove a file that was **changed** | the tracked files of the submodules, and only them |
 | the tracked files are taken away | `git ls-files` and `git rm -r` — they are recoverable from the commit, and the git refuses to remove a file that was **changed** | the tracked files, and only them |
 | the registration of the worktree is dropped | `git worktree remove` of a worktree that is not on the disk, and the listing is read again | the registration of the git |
 | the pointer of the git is moved out of the way and the directory is removed | `rmdir` of an **empty** directory | an empty directory — the only thing this removal ever deletes |

@@ -20,6 +20,7 @@ import { assertRepository, collectRequirements, runGh } from '../pipeline/requir
 import { runReviewPipeline } from '../pipeline/review.js';
 import type { IssueRequirements, ReviewRun } from '../pipeline/types.js';
 import { nodeWorkflowGit, remoteHost, type WorkflowGit } from './git.js';
+import type { ResidueReport } from './residue.js';
 import {
   appendEvent,
   listWorkflows,
@@ -2011,9 +2012,9 @@ async function awaitWorker(record: WorkflowRecord, ctx: WorkflowContext): Promis
     // moved does not make the residue safe — the change of the turn goes to
     // the review, the review reads the committed state only, and the next
     // agent would start beside the files that nobody judged.
-    let residue: string[];
+    let report: ResidueReport;
     try {
-      residue = await ctx.git.lossy(worktree.path);
+      report = await ctx.git.residue(worktree.path);
     } catch (error) {
       const reason = error instanceof Error ? error.message : String(error);
       await markDoubt(
@@ -2031,6 +2032,26 @@ async function awaitWorker(record: WorkflowRecord, ctx: WorkflowContext): Promis
       );
       return true;
     }
+    if (report.verdict === 'unknown') {
+      // The state of the tree could not be read: a doubt is never a clean
+      // tree, and a retry that starts beside a state nobody judged inherits
+      // it.
+      await markDoubt(
+        record,
+        ctx,
+        operation,
+        iteration,
+        'the state of the worktree could not be read',
+      );
+      await block(
+        record,
+        `The state of the worktree of the workflow cannot be read: ${report.detail}. ` +
+          'The workflow does not start a second agent in a worktree whose state it cannot read.',
+        ctx,
+      );
+      return true;
+    }
+    const residue = report.entries;
     if (residue.length > 0) {
       // The entries of `--porcelain` carry their status in the first two
       // columns: `!!` is a file that the git ignores.
@@ -3374,6 +3395,13 @@ async function confirmAgentStopped(
     const state = await ctx.scopes.state(id);
     if (state === 'stopped') {
       markScopeStopped(record, id);
+      // The proof of THIS scope is written down before the next scope is
+      // asked: the scopes are stopped one by one, and the proof of the first
+      // one is not lost because the second one is in doubt. A proof that is
+      // not on the disk is not a proof — the next attempt asks the launcher
+      // again, and the launcher may not know a session that ended long ago.
+      const written = await persistScopeStop(record, id, ctx);
+      if (written) return { stopped: false, reason: written };
       continue;
     }
     if (state === 'unknown') {
@@ -3390,8 +3418,36 @@ async function confirmAgentStopped(
       };
     }
     markScopeStopped(record, id);
+    const written = await persistScopeStop(record, id, ctx);
+    if (written) return { stopped: false, reason: written };
   }
   return { stopped: true };
+}
+
+/**
+ * Write the proof that a scope is stopped down.
+ *
+ * The proof is per scope: the scopes are stopped one by one, and the proof
+ * of the one that is confirmed goes to the disk before the next one is
+ * asked. A write that fails is a refusal — the removal of a worktree needs
+ * the proof on the disk, and a proof that is only in the memory of the
+ * process is lost with it.
+ *
+ * The empty string when the proof is on the disk, the reason of the refusal
+ * when it is not.
+ */
+async function persistScopeStop(
+  record: WorkflowRecord,
+  id: string,
+  ctx: WorkflowContext,
+): Promise<string | undefined> {
+  try {
+    await persistOperations(record, ctx);
+    return undefined;
+  } catch (error) {
+    const reason = error instanceof Error ? error.message : String(error);
+    return `The proof that the scope ${id} of the agent of the workflow is stopped could not be written down: ${reason}. A proof that is not on the disk is not a proof — the worktree is not removed.`;
+  }
 }
 
 /**
@@ -3553,12 +3609,38 @@ export async function removeWorkflowWorktree(
     record.id,
     async () => {
       // The record on the disk is the truth: another process may have stopped
-      // the workflow in the meantime.
-      const stored = await storedRecord(record.id).catch(() => undefined);
-      const current = stored ?? record;
+      // the workflow in the meantime. The record the caller holds is NOT a
+      // fallback — it was read before the lock was taken, and it may name a
+      // workflow that moved on. A record that is gone, broken or unreadable
+      // is a refusal: the proof that the agent is stopped is not there.
+      const current = await storedRecord(record.id);
+      if (!current) {
+        throw new WorkflowError(
+          `The workflow ${record.id} is not on the disk — the worktree ${target} is not removed: the record that says whose worktree it is is gone.`,
+        );
+      }
       if (!isTerminal(current.state)) {
         throw new WorkflowError(
           `The workflow ${current.id} is not over — it is '${current.state}', and its agent may still work in the worktree. Stop it first: 10x-chat workflow stop ${current.id}`,
+        );
+      }
+      // The worktree that goes is the worktree of the record ON THE DISK.
+      // The record of the caller may name another one: the path is checked
+      // against the record that is read under the lock, and a worktree that
+      // the record does not name is not removed.
+      const owned = current.worktree?.path;
+      if (!owned || path.resolve(owned) !== path.resolve(target)) {
+        throw new WorkflowError(
+          `The worktree ${target} is not the worktree of the workflow ${current.id} — it is not removed.`,
+        );
+      }
+      // The worktree belongs to the repository of the record: a worktree of
+      // another repository is not a worktree of this workflow, and the files
+      // of another repository are not the files of this Issue.
+      const repository = await ctx.git.repository(target).catch(() => '');
+      if (repository !== current.repository) {
+        throw new WorkflowError(
+          `The worktree ${target} belongs to the repository ${repository || '(none)'} and not to the repository ${current.repository} of the workflow ${current.id} — it is not removed.`,
         );
       }
       // The runs of the agent are asked: a scope that is still there is
@@ -3586,6 +3668,68 @@ export async function removeWorkflowWorktree(
       hint: 'Another process is working on this workflow — stop it first, then remove the worktree.',
     },
   );
+}
+
+/**
+ * The workflow that owns a worktree — the record that names it.
+ *
+ * The worktree of a workflow is removed differently: the work of its agent
+ * has to be proven over first, and a workflow that cannot be read may be the
+ * owner of the worktree — a worktree that nobody can prove is free is not
+ * removed.
+ */
+export async function workflowOfWorktree(target: string): Promise<WorkflowRecord | undefined> {
+  const ids = await listWorkflows();
+  for (const id of ids) {
+    let record: WorkflowRecord;
+    try {
+      record = await loadWorkflow(id);
+    } catch (error) {
+      if (error instanceof WorkflowNotFoundError) continue;
+      throw new WorkflowError(
+        `The workflow ${id} cannot be read — the worktree ${target} is not removed: a workflow that cannot be read may be the owner of it.`,
+      );
+    }
+    const owned = record.worktree?.path;
+    if (owned && path.resolve(owned) === path.resolve(target)) return record;
+  }
+  return undefined;
+}
+
+/**
+ * Remove a worktree — the use case of the removal.
+ *
+ * ONE place knows how a worktree goes: the owner of the worktree is found
+ * here, the record of the owner is read again under its lock, the runs of
+ * its agent are confirmed stopped, and only then the directory goes. The
+ * command line passes a path and prints the answer — it does not decide
+ * which of the two removals it is.
+ *
+ * A worktree that belongs to no workflow is the work of the developer: the
+ * removal of it is the removal of a directory, and the git cannot prove that
+ * no process of the developer works in it. It is the removal of the user,
+ * and it is never forced.
+ */
+export async function removeWorktree(
+  target: string,
+  ctx: WorkflowContext,
+): Promise<{ owner?: string }> {
+  const owner = await workflowOfWorktree(target);
+  if (owner) {
+    await removeWorkflowWorktree(owner, target, ctx);
+    return { owner: owner.id };
+  }
+  // The repository of the worktree is the one of the worktree itself and the
+  // one of the checkout of the developer: the worktree of another repository
+  // is not a worktree of it.
+  const repoPath = (await ctx.git.mainWorktree(target)) || (await ctx.git.root(ctx.cwd));
+  if (repoPath === '') {
+    throw new WorkflowError(
+      'The checkout is not a repository — there is no worktree of the git to remove.',
+    );
+  }
+  await ctx.worktrees.remove(repoPath, target);
+  return {};
 }
 
 /** Write the report of a workflow — it belongs to its owner alone. */

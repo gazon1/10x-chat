@@ -4735,3 +4735,80 @@ not confirmed is reported — the caller of the close sees it.
 | 4 | `bunx vitest run` | PASS — 77 files, 1684 tests |
 | 5 | `node ./node_modules/vitest/vitest.mjs run --config vitest.node.config.ts` | PASS — 1 file, 3 tests (the real checkpointer) |
 | 6 | `bun run build` | PASS |
+
+## 77. The twenty-first review of pull request #166 — the residue of a checkout is read recursively
+
+The twenty-first round of the review of pull request #166 found four defects in
+the head `05d8881`: the removal of a worktree lost the ignored files of a
+submodule, the removal of a worktree fell back to a stale record of the
+workflow, the proof of a stopped scope was lost when the next scope was in
+doubt, and the `close()` of the runtime recorded no outcome for a turn that
+nobody read.
+
+| # | The finding | Severity | The place |
+|---|------------|----------|-----------|
+| 1 | the removal of a worktree read the state of the root only: the ignored files of a submodule were gone with the directory of it | P1 | `src/workflow/worktree.ts` |
+| 2 | the removal fell back to the record of the caller when the record on the disk could not be read | P1 | `src/workflow/orchestrator.ts` |
+| 3 | the proof of a stopped scope was written down only when every scope was confirmed | P2 | `src/workflow/orchestrator.ts` |
+| 4 | the `close()` of the runtime recorded no outcome for a turn that nobody read | P2 | `src/coding-agent/deepagents.ts` |
+
+**The residue of a checkout is read by ONE inspector, recursively.**
+`src/workflow/residue.ts` walks the tree and every submodule of it: the status
+of a parent does **not** name what is inside a submodule, and `git rm` of a
+parent takes the directory of a submodule with it. The answer has three kinds —
+`clean`, `residue` and `unknown` — and `unknown` is never `clean`. A
+submodule that is not initialized refuses the removal: the state of it is not
+the state of a checkout. The recovery of a workflow and the removal of a
+worktree ask the same inspector the same question.
+
+**The removal of a worktree is a use case of the workflow.** The command line
+passes the path and nothing else; the service finds the owner, takes the lock,
+reads the record **again under the lock** (the record of the caller is not a
+fallback), checks the path and the repository of that record, and only then
+asks the launcher about the scopes. A record that is gone, broken or unreadable
+is a refusal.
+
+**The proof of a scope is durable.** The proof of a scope that is confirmed is
+written to the disk before the next scope is asked, and a write that fails
+refuses the removal of the worktree.
+
+**The close of the runtime records the outcome of a turn that nobody read.**
+The outcome is `cancelled` with `not_submitted`, and the generator of such
+a turn is not returned — a consumer that reads the turn afterwards gets that
+outcome and not an empty end.
+
+**The tests of the round**
+
+| # | Test | What it proves |
+|---|------|----------------|
+| 1 | `removes a worktree whose submodule is clean` | the removal of a worktree with an initialized submodule goes through |
+| 2 | `does not remove a worktree that holds an ignored file inside a submodule` | the file of the developer inside a submodule blocks the removal and stays on the disk |
+| 3 | `does not remove a worktree that holds an untracked file inside a submodule` | the same for an untracked file |
+| 4 | `does not remove a worktree that holds a changed file inside a submodule` | the same for a changed file |
+| 5 | `does not remove a worktree that holds an ignored file inside a nested submodule` | the inspection goes down to the deepest submodule |
+| 6 | `does not remove a worktree whose submodule is not initialized` | a submodule that is not initialized refuses the removal |
+| 7 | `keeps the files of the developer when the removal of a submodule is refused` | the refusal happens before anything is moved: the worktree, the files and the registration are all there |
+| 8 | `does not remove the worktree of a workflow whose record is gone` | a record that is gone between the lookup of the owner and the lock is a refusal |
+| 9 | `does not remove the worktree of a workflow whose record is broken` | a record that cannot be parsed is a refusal |
+| 10 | `does not remove a worktree that the record on the disk does not name` | the worktree of the record **on the disk** is the one that goes |
+| 11 | `does not remove a worktree of another repository` | the repository of the record is checked |
+| 12 | `keeps the proof of a stopped scope when another scope is in doubt` | the proof of the confirmed scope is on the disk, and the next attempt does not ask the launcher about it |
+| 13 | `does not remove the worktree when the proof of a stopped scope cannot be written down` | a write that fails refuses the removal |
+| 14 | `records the outcome of a turn that nobody read when the runtime closes` | the close records `cancelled`/`not_submitted`, the model is not called, and a later stop says `stopped` |
+
+**The checks of the round**
+
+| # | Command | Result |
+|---|---------|--------|
+| 1 | `bun run typecheck` | PASS |
+| 2 | `bunx biome check . --diagnostic-level=error` | PASS |
+| 3 | `bun run knip` | PASS |
+| 4 | `bunx vitest run` | PASS — 78 files, 1698 tests |
+| 5 | `node ./node_modules/vitest/vitest.mjs run --config vitest.node.config.ts` | PASS — 1 file, 3 tests (the real checkpointer) |
+| 6 | `bun run build` | PASS |
+
+**Not covered:** the window between the publication of a scope by the launcher
+and the record of it in the workflow is still open — the protocol of the
+launcher has no handshake for the host, and the workflow blocks in that window
+instead of guessing. The handshake belongs to the launcher (`agent-isolation`),
+and the limitation is written down in [workflow.md](workflow.md).

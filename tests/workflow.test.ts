@@ -14,7 +14,7 @@ import {
 import os from 'node:os';
 import path from 'node:path';
 import { promisify } from 'node:util';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { AiBackend } from '../src/backend/contract.js';
 import { createFakeBackend, FAKE_BACKEND_CAPABILITIES } from '../src/backend/fake.js';
 import type {
@@ -47,6 +47,7 @@ import {
   type WorkflowReviewRequest,
   type WorkflowScopes,
 } from '../src/workflow/orchestrator.js';
+import type { ResidueReport } from '../src/workflow/residue.js';
 import {
   appendEvent,
   listWorkflows,
@@ -57,6 +58,25 @@ import {
 import { isTerminal } from '../src/workflow/transitions.js';
 import type { WorkflowRecord } from '../src/workflow/types.js';
 import { nodeWorkflowWorktrees, workspaceRoot, worktreePathOf } from '../src/workflow/worktree.js';
+
+/**
+ * The disk of the workflows — the fault that a test arms.
+ *
+ * A proof that cannot be written down is not a proof: the store of the
+ * workflows is mocked here so that a test can say that the write fails.
+ */
+const store = vi.hoisted(() => ({ saveFails: false }));
+
+vi.mock('../src/workflow/store.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../src/workflow/store.js')>();
+  return {
+    ...actual,
+    saveWorkflow: async (record: WorkflowRecord) => {
+      if (store.saveFails) throw new Error('the disk of the workflows is full');
+      return actual.saveWorkflow(record);
+    },
+  };
+});
 
 const execFileAsync = promisify(execFile);
 
@@ -331,9 +351,11 @@ class FakeGit implements WorkflowGit {
   /** The worktrees of the repository — the git knows the branch of a worktree. */
   worktrees?: FakeWorktrees;
   /** The paths that a removal of the worktree would take with them. */
-  lossyByPath: Record<string, string[]> = {};
+  residueByPath: Record<string, string[]> = {};
+  /** The state of a worktree cannot be read — the doubt of the tree. */
+  residueDoubtByPath: Record<string, string> = {};
   /** The state of the worktree cannot be read. */
-  lossyError?: Error;
+  residueError?: Error;
   /** The URL of the origin remote of the checkout. */
   remote = 'https://github.com/gazon1/10x-chat.git';
 
@@ -377,9 +399,23 @@ class FakeGit implements WorkflowGit {
     return own?.branch ?? this.defaultBranch;
   }
 
-  async lossy(cwd: string) {
-    if (this.lossyError) throw this.lossyError;
-    return this.lossyByPath[cwd] ?? [];
+  async residue(cwd: string): Promise<ResidueReport> {
+    if (this.residueError) throw this.residueError;
+    const doubt = this.residueDoubtByPath[cwd];
+    if (doubt !== undefined) {
+      return { verdict: 'unknown', entries: [], detail: doubt, uninitialized: [], submodules: [] };
+    }
+    const entries = this.residueByPath[cwd] ?? [];
+    if (entries.length === 0) {
+      return { verdict: 'clean', entries: [], detail: '', uninitialized: [], submodules: [] };
+    }
+    return {
+      verdict: 'residue',
+      entries,
+      detail: entries.slice(0, 10).join('; '),
+      uninitialized: [],
+      submodules: [],
+    };
   }
 
   async toplevel(cwd: string) {
@@ -1918,7 +1954,7 @@ describe('the development workflow', () => {
     await saveWorkflow(record);
 
     const git = new FakeGit();
-    git.lossyByPath[record.worktree.path] = ['src/changed.ts'];
+    git.residueByPath[record.worktree.path] = ['src/changed.ts'];
     const worktrees = new FakeWorktrees();
     worktrees.worktrees.push({
       path: record.worktree.path,
@@ -1937,7 +1973,7 @@ describe('the development workflow', () => {
     expect(resumed.state).toBe('blocked');
     expect(resumed.blocked).toMatch(/uncommitted changes/);
     // The changes are not removed by the workflow.
-    expect(git.lossyByPath[record.worktree.path]).toEqual(['src/changed.ts']);
+    expect(git.residueByPath[record.worktree.path]).toEqual(['src/changed.ts']);
   });
 
   it('does not start a second agent when the head of the worktree cannot be read', async () => {
@@ -1977,7 +2013,7 @@ describe('the development workflow', () => {
     await saveWorkflow(record);
 
     const git = new FakeGit();
-    git.lossyError = new Error('the git of the worktree cannot answer');
+    git.residueError = new Error('the git of the worktree cannot answer');
     const worktrees = new FakeWorktrees();
     worktrees.worktrees.push({
       path: record.worktree?.path ?? '',
@@ -2031,7 +2067,7 @@ describe('the development workflow', () => {
     await saveWorkflow(record);
 
     const git = new FakeGit();
-    git.lossyByPath[record.worktree?.path ?? ''] = ['!! build/output.js'];
+    git.residueByPath[record.worktree?.path ?? ''] = ['!! build/output.js'];
     const worktrees = new FakeWorktrees();
     worktrees.worktrees.push({
       path: record.worktree?.path ?? '',
@@ -2050,7 +2086,7 @@ describe('the development workflow', () => {
     expect(resumed.state).toBe('blocked');
     expect(resumed.blocked).toMatch(/ignores/);
     // The file is not removed by the workflow.
-    expect(git.lossyByPath[record.worktree?.path ?? '']).toEqual(['!! build/output.js']);
+    expect(git.residueByPath[record.worktree?.path ?? '']).toEqual(['!! build/output.js']);
   });
 
   it('does not start a second agent in a worktree that holds an ignored directory', async () => {
@@ -2059,7 +2095,7 @@ describe('the development workflow', () => {
     await saveWorkflow(record);
 
     const git = new FakeGit();
-    git.lossyByPath[record.worktree?.path ?? ''] = ['!! node_modules/'];
+    git.residueByPath[record.worktree?.path ?? ''] = ['!! node_modules/'];
     const worktrees = new FakeWorktrees();
     worktrees.worktrees.push({
       path: record.worktree?.path ?? '',
@@ -2352,7 +2388,7 @@ describe('the development workflow', () => {
 
     const git = new FakeGit();
     git.head = 'head-of-the-interrupted-turn';
-    git.lossyByPath[record.worktree?.path ?? ''] = ['!! build/output.js'];
+    git.residueByPath[record.worktree?.path ?? ''] = ['!! build/output.js'];
     const { review, seen } = fakeReview(git, [
       { verdict: 'APPROVE', reason: 'the change is correct' },
     ]);
@@ -2375,7 +2411,7 @@ describe('the development workflow', () => {
     expect(seen).toHaveLength(0);
     expect(resumed.state).toBe('blocked');
     expect(resumed.blocked).toMatch(/ignores/);
-    expect(git.lossyByPath[record.worktree?.path ?? '']).toEqual(['!! build/output.js']);
+    expect(git.residueByPath[record.worktree?.path ?? '']).toEqual(['!! build/output.js']);
   });
 
   it('does not ask the agent again when the head of the worktree moved', async () => {
@@ -3130,7 +3166,7 @@ describe('the development workflow', () => {
     // The work of the developer is in the worktree: a change that is not
     // committed, a file that is not tracked, a file that the git ignores —
     // the removal of the directory would take all of it away.
-    git.lossyByPath[worktreePathOf('issue-59-other')] = [
+    git.residueByPath[worktreePathOf('issue-59-other')] = [
       ' M src/workflow/orchestrator.ts',
       '?? notes.md',
       '!! node_modules/',
@@ -3149,7 +3185,7 @@ describe('the development workflow', () => {
     await saveWorkflow(aRecord(id, 'issue-loaded'));
     await saveWorkflow(aRecord('issue-59-other', 'completed'));
     const git = new FakeGit();
-    git.lossyError = new Error('the disk is gone');
+    git.residueError = new Error('the disk is gone');
     const worktrees = new FakeWorktrees();
     worktrees.worktrees.push({
       path: worktreePathOf('issue-59-other'),
@@ -3302,21 +3338,21 @@ describe('the development workflow', () => {
     await gitIn(repo, 'commit', '-m', 'first');
 
     // A clean checkout holds nothing that a removal would take with it.
-    expect(await nodeWorkflowGit.lossy(repo)).toEqual([]);
+    expect((await nodeWorkflowGit.residue(repo)).verdict).toBe('clean');
 
     await writeFile(path.join(repo, 'src.txt'), 'two\n', 'utf-8');
     await writeFile(path.join(repo, 'notes.md'), 'notes\n', 'utf-8');
     await writeFile(path.join(repo, 'ignored.txt'), 'ignored\n', 'utf-8');
-    const lossy = (await nodeWorkflowGit.lossy(repo)).join('\n');
-    expect(lossy).toContain('src.txt');
-    expect(lossy).toContain('notes.md');
-    expect(lossy).toContain('ignored.txt');
+    const residue = (await nodeWorkflowGit.residue(repo)).entries.join('\n');
+    expect(residue).toContain('src.txt');
+    expect(residue).toContain('notes.md');
+    expect(residue).toContain('ignored.txt');
 
     // The names are NUL separated: a name with a space or a newline in it is
     // a name and not a line of a text.
     await writeFile(path.join(repo, 'a file with spaces.txt'), 'spaces\n', 'utf-8');
     await writeFile(path.join(repo, 'a file\nwith a newline.txt'), 'newline\n', 'utf-8');
-    const names = await nodeWorkflowGit.lossy(repo);
+    const names = (await nodeWorkflowGit.residue(repo)).entries;
     expect(names).toContain('?? a file with spaces.txt');
     expect(names).toContain('?? a file\nwith a newline.txt');
   });
@@ -4465,7 +4501,7 @@ describe('the development workflow', () => {
     const quarantine = /moved aside to (.+?), and /.exec(message)?.[1] ?? '';
     expect(quarantine).not.toBe('');
     // The name of what is kept is in the message too.
-    expect(message).toMatch(/what is in it \(M src\.txt\) is kept there/);
+    expect(message).toMatch(/what is in it \( ?M src\.txt\) is kept there/);
     // The change of the developer is still there: NOTHING is put back — a
     // restore would overwrite a file that appeared while the removal ran,
     // and the work of the developer is not worth that.
@@ -4621,5 +4657,154 @@ describe('the development workflow', () => {
     await removeWorkflowWorktree(record, record.worktree?.path ?? '', ctx);
 
     expect(worktrees.removed).toEqual([record.worktree?.path]);
+  });
+
+  it('does not remove the worktree of a workflow whose record is gone', async () => {
+    // The record is read before the lock is taken and again under it. A
+    // record that is gone in between is a refusal: the proof that whose
+    // worktree it is — and the proof that the agent is stopped — is not
+    // there any more.
+    const git = new FakeGit();
+    const worktrees = new FakeWorktrees();
+    const record = interruptedRecord('issue-59-20260101000000-abcd1234');
+    record.state = 'completed';
+    await saveWorkflow(record);
+    await rm(getWorkflowDir(record.id), { recursive: true, force: true });
+    const ctx = contextOf(agentOf(), git, worktrees, { scopes: stoppedScopes() });
+
+    await expect(removeWorkflowWorktree(record, record.worktree?.path ?? '', ctx)).rejects.toThrow(
+      /is not on the disk/,
+    );
+
+    expect(worktrees.removed).toEqual([]);
+  });
+
+  it('does not remove the worktree of a workflow whose record is broken', async () => {
+    // A record that cannot be parsed is not a record: it may name another
+    // worktree, and it may name no scope at all. The removal refuses it.
+    const git = new FakeGit();
+    const worktrees = new FakeWorktrees();
+    const record = interruptedRecord('issue-59-20260101000000-abcd1234');
+    record.state = 'completed';
+    await saveWorkflow(record);
+    await writeFile(
+      path.join(getWorkflowDir(record.id), 'workflow.json'),
+      '{ this is not a record',
+      'utf-8',
+    );
+    const ctx = contextOf(agentOf(), git, worktrees, { scopes: stoppedScopes() });
+
+    await expect(removeWorkflowWorktree(record, record.worktree?.path ?? '', ctx)).rejects.toThrow(
+      /cannot be read/,
+    );
+
+    expect(worktrees.removed).toEqual([]);
+  });
+
+  it('does not remove a worktree that the record on the disk does not name', async () => {
+    // The record of the caller was read before the lock was taken. The
+    // worktree that goes is the worktree of the record ON THE DISK — a
+    // worktree that the record does not name is not removed.
+    const git = new FakeGit();
+    const worktrees = new FakeWorktrees();
+    const record = interruptedRecord('issue-59-20260101000000-abcd1234');
+    record.state = 'completed';
+    await saveWorkflow(record);
+    const other = path.join(workspaceRoot(), 'the-worktree-of-another-workflow');
+    const ctx = contextOf(agentOf(), git, worktrees, { scopes: stoppedScopes() });
+
+    await expect(removeWorkflowWorktree(record, other, ctx)).rejects.toThrow(
+      /is not the worktree of the workflow/,
+    );
+
+    expect(worktrees.removed).toEqual([]);
+  });
+
+  it('does not remove a worktree of another repository', async () => {
+    // The worktree belongs to the repository of the record: a worktree of
+    // another repository holds the files of another repository.
+    const git = new FakeGit();
+    const worktrees = new FakeWorktrees();
+    const record = interruptedRecord('issue-59-20260101000000-abcd1234');
+    record.state = 'completed';
+    await saveWorkflow(record);
+    git.repositories[record.worktree?.path ?? ''] = 'gazon1/another-repository';
+    const ctx = contextOf(agentOf(), git, worktrees, { scopes: stoppedScopes() });
+
+    await expect(removeWorkflowWorktree(record, record.worktree?.path ?? '', ctx)).rejects.toThrow(
+      /belongs to the repository/,
+    );
+
+    expect(worktrees.removed).toEqual([]);
+  });
+
+  it('keeps the proof of a stopped scope when another scope is in doubt', async () => {
+    // The scopes are stopped one by one, and the proof of the one that is
+    // confirmed goes to the disk before the next one is asked. A launcher
+    // that does not know a session that ended long ago does not get to
+    // unmake the proof of it.
+    const git = new FakeGit();
+    const worktrees = new FakeWorktrees();
+    const record = interruptedRecord('issue-59-20260101000000-abcd1234');
+    record.state = 'completed';
+    record.operations = [
+      {
+        id: `${record.id}:agent-turn:1:1`,
+        kind: 'agent-turn',
+        iteration: 1,
+        sequence: 1,
+        state: 'started',
+        scopes: ['scope-a', 'scope-b'],
+      },
+    ];
+    await saveWorkflow(record);
+    const asked: string[] = [];
+    const scopes: WorkflowScopes = {
+      state: async (id) => {
+        asked.push(id);
+        return id === 'scope-b' ? 'unknown' : 'stopped';
+      },
+      stop: async () => 'stopped',
+    };
+    const ctx = contextOf(agentOf(), git, worktrees, { scopes });
+
+    await expect(removeWorkflowWorktree(record, record.worktree?.path ?? '', ctx)).rejects.toThrow(
+      /unknown state/,
+    );
+
+    // The proof of the scope that is stopped is on the disk, and the scope
+    // that is in doubt is still in doubt.
+    const stored = await loadWorkflow(record.id);
+    expect(stored.operations?.[0]?.stoppedScopes).toEqual(['scope-a']);
+    expect(worktrees.removed).toEqual([]);
+
+    // The next attempt does not ask the launcher about the scope that the
+    // workflow confirmed itself.
+    asked.length = 0;
+    await expect(removeWorkflowWorktree(record, record.worktree?.path ?? '', ctx)).rejects.toThrow(
+      /unknown state/,
+    );
+    expect(asked).toEqual(['scope-b']);
+  });
+
+  it('does not remove the worktree when the proof of a stopped scope cannot be written down', async () => {
+    // A proof that is not on the disk is not a proof: the worktree stays
+    // until the proof is written down.
+    const git = new FakeGit();
+    const worktrees = new FakeWorktrees();
+    const record = interruptedRecord('issue-59-20260101000000-abcd1234');
+    record.state = 'completed';
+    await saveWorkflow(record);
+    const ctx = contextOf(agentOf(), git, worktrees, { scopes: stoppedScopes() });
+    store.saveFails = true;
+    try {
+      await expect(
+        removeWorkflowWorktree(record, record.worktree?.path ?? '', ctx),
+      ).rejects.toThrow(/could not be written down/);
+    } finally {
+      store.saveFails = false;
+    }
+
+    expect(worktrees.removed).toEqual([]);
   });
 });
