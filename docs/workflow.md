@@ -108,7 +108,7 @@ only when it is provably the worktree of this workflow:
 | the worktree of another workflow (the name of its directory) | refuses it — two workflows never share a checkout — unless the record of that run is a run of the same Issue, and then it is the worktree of a run that died |
 | the worktree of a **blocked** workflow | refuses it — a blocked workflow is not a stopped workflow: nobody can say that the agent of it is over, and a human decides what happens to it |
 | the worktree of a workflow whose agent is not confirmed stopped | refuses it — the scopes of the agent are asked, and a scope that is running is stopped and confirmed; a scope that is unknown, or a launcher that cannot be asked, refuses the takeover |
-| a worktree that holds anything a removal would take with it | refuses it — the changes that are not committed, the files that are not tracked and the files that the git ignores go with the directory, and the work of the developer is never thrown away |
+| a worktree of this workflow at **another path** | refuses it — the workflow never removes a worktree on its own accord; it says how the removal is done by hand and the run starts again |
 | a worktree whose state cannot be read | refuses it — a check that could not be carried out is not a passed check |
 | two worktrees of the branch of the workflow | refuses it — an ambiguity is never guessed |
 | a worktree with changes that are not committed | refuses it — the agent would carry the work of somebody else into the change of the Issue |
@@ -124,6 +124,14 @@ belong to the same repository and the same host, and it must be clean. A
 worktree whose branch cannot be read at all is refused too: a branch that
 cannot be proved is not the branch of the workflow. A worktree that does not pass
 the check is refused, and the agent never works in it.
+
+**The workflow never removes a worktree on its own accord.** A removal is the
+removal of a directory, and it takes the files of the developer with it. The
+workflow creates its worktree, works in it and **keeps** it — the removal is a
+request of a human, and the command of the worktree does it
+(`10x-chat workflow worktree remove <path>`). A worktree of the branch of the
+workflow that is at another path is therefore refused: the workflow names the
+path and the command that removes it, and the run starts again.
 
 **The removal of a worktree is a removal of a directory.** Before a worktree
 is removed, its state is read: the changes that are not committed, the files
@@ -145,7 +153,9 @@ The removal of a worktree is therefore done by the workflow itself:
 |------|--------------|----------------|
 | the state is read in the moment of the removal | `git status --porcelain --ignored --untracked-files=all` | nothing |
 | the directory is moved aside | an **atomic rename** to a hidden quarantine name beside it — a rename cannot cross a file system, and everything that is in the directory — including what appears in it while the removal runs — goes with it | nothing |
-| the tracked files are taken away | `git rm -r` — they are recoverable from the commit, and the git refuses to remove a file that was **changed** | the tracked files, and only them |
+| the state is read **again**, in the quarantine | the same status — what appeared between the check and the move is here now | nothing |
+| the tracked files are taken away | `git ls-files` and `git rm -r` — they are recoverable from the commit, and the git refuses to remove a file that was **changed** | the tracked files, and only them |
+| the registration of the worktree is dropped | `git worktree remove` of a worktree that is not on the disk, and the listing is read again | the registration of the git |
 | the pointer of the git is moved out of the way and the directory is removed | `rmdir` of an **empty** directory | an empty directory — the only thing this removal ever deletes |
 
 What the git does not know stays where it is: the quarantine is kept, the
@@ -154,11 +164,23 @@ the pointer of the git is unlinked, and the **path of the quarantine is in the
 error** — the files of the developer are there, and a human decides what
 happens to them. A directory that is not empty when the `rmdir` comes is not
 removed at all: what appeared in it while the removal ran is kept, and the
-pointer is put back. A worktree that is **locked** is refused before any of
-it: the developer keeps it on purpose. A worktree whose directory is gone
-holds nothing: the removal only cleans the registration of the git, and the
-git does it by itself. The removal is never asked again with a force, and it
-never falls back to `rm -rf`.
+pointer is put back into it. A worktree that is **locked** is refused before
+any of it: the developer keeps it on purpose. A worktree whose directory is
+gone holds nothing: the removal only cleans the registration of the git, and
+the git does it by itself. The removal is never asked again with a force, and
+it never falls back to `rm -rf`.
+
+**Nothing is ever restored.** There is no `reset --hard` and no `clean -f` in
+the removal: the git restores a tracked file with the blob of the commit, and
+it overwrites a file that appeared while the removal ran — the work of the
+developer is not worth that. The quarantine is kept whole instead, and its
+path is in the error.
+
+**The pointer of the git goes only after the registration.** The pointer is a
+link to a record of the git, and it is a link only while the git holds the
+record: the registration is dropped first, and a git that refuses to drop it
+keeps the pointer and the quarantine — the state of it can be repaired by
+hand (`git worktree repair`).
 
 The workflow never cleans, resets, stashes or moves the
 work of the developer — those are operations on the data of somebody else, and
@@ -252,6 +274,10 @@ change of the Issue.
 
 # The report of a workflow.
 10x-chat workflow report issue-59-20260101000000-abcd1234
+
+# Remove a worktree of the repository — the workflow never removes one on
+# its own accord, and a worktree that holds something is left alone.
+10x-chat workflow worktree remove /var/tmp/10x-chat/worktrees/issue-59-20260101000000-abcd1234
 ```
 
 `start` prints the id of the workflow — the argument of every other command.

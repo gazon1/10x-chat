@@ -4378,3 +4378,103 @@ reached the backend** is not recovered automatically either: the doubt is
 resolved by the user (`resume --new-review`). The local run of the scenarios of
 the lifecycle was made against a **fake launcher**: it proves the protocol of
 the workflow and not the isolation.
+
+## 71. The fifteenth review of pull request #166 — the scope that could not be written down is not forgotten, and the worktree is removed by hand
+
+**The premise of the round.** Four defects of the code of the head and one
+remark about its architecture:
+
+| # | The finding | The place |
+|---|-------------|-----------|
+| 1 | **P1** — the failure of the durable write of a scope was **swallowed**: the promise was removed from the map of the handoffs on a rejection too, so a rejection that came **before** the end of the runner was forgotten and the agent went on working in a tree of processes that nobody could stop | `src/coding-agent/sandbox.ts` |
+| 2 | **P1** — `git reset --hard` in the rollback of the removal of a worktree **overwrites** a file that appeared after the tracked files were removed: the git replaces the new file with the blob of the commit | `src/workflow/worktree.ts` |
+| 3 | **P2** — the pointer of the git was unlinked **before** the git confirmed the removal of the registration: a git that refused it left a registration without a pointer, and the state of it was lost | `src/workflow/worktree.ts` |
+| 4 | **P3** — the fallback that reads the listing of the worktrees in lines **trimmed** the path: a space at the end of a path is a part of the path | `src/workflow/worktree.ts` |
+| 5 | the architecture — the workflow **removed a worktree of its own accord**, and the removal was a manager of files of its own (a quarantine, a rollback, a hand-made unregistration) | `src/workflow/orchestrator.ts` |
+
+**The scope of a run that could not be written down.** The promise of the
+handoff now **stays** in the map of the handoffs, and the rejection is
+remembered: the end of the runner is not the proof that the scope is on the
+disk. A run whose scope could not be written down is **refused** — the next
+command of the model does not run at all, the runner is not called, and the
+turn ends in an unknown outcome. The failure is raised whether the promise was
+rejected before the end of the runner or after it.
+
+**Nothing is restored.** The `reset --hard` is gone, and there is no
+`clean -f` and no `rm -rf` anywhere in the removal. The removal of a worktree
+is now a sequence that never overwrites anything:
+
+1. the state of the worktree is read (`git status --porcelain --ignored
+   --untracked-files=all`);
+2. the directory is **moved aside** by an atomic rename to a hidden quarantine
+   name beside it — a rename deletes nothing, and everything that is in the
+   directory goes with it;
+3. the state is read **again**, in the quarantine — what appeared between the
+   check and the move is here now, and it is the work of the developer;
+4. the **tracked** files are taken away by `git rm` — they are recoverable from
+   the commit, and the git refuses to remove a file that was **changed** (it
+   removes nothing at all then, so the quarantine keeps the work whole);
+5. the **registration** of the worktree is dropped (`git worktree remove` of a
+   worktree that is not on the disk) and the listing is read **again** to
+   confirm it;
+6. the **pointer** of the git is unlinked and the **empty** directory is
+   removed (`rmdir`) — the only thing this removal ever deletes is an empty
+   directory.
+
+A file that appears after the `git rm` is kept: nothing is put back over it,
+and the quarantine stays where it is with its path in the error. A git that
+refuses to drop the registration keeps the pointer and the quarantine — the
+state of it can be repaired by hand (`git worktree repair`).
+
+**The workflow never removes a worktree on its own accord.** A removal is the
+removal of a directory, and it takes the files of the developer with it. The
+workflow creates its worktree, works in it and **keeps** it: the removal is a
+request of a human, and the command of the worktree does it
+(`10x-chat workflow worktree remove <path>`). A worktree of the branch of the
+workflow that is at another path is refused — the workflow names the path and
+the command that removes it, and the run starts again. The safe removal is
+still there: it refuses a worktree that holds anything, and it never deletes a
+file the git does not know.
+
+**The tests of the round**
+
+| # | Test | What it proves |
+|---|------|----------------|
+| 1 | `refuses the run when the scope could not be written down before the runner ended` | the window of the review: the handoff is rejected **while the command of the model still runs**, the run is refused, and the **second** command does not reach the runner at all |
+| 2 | `keeps the file that appeared after the tracked files were removed` | the last window: a file that appears at the path of a tracked file **after** the `git rm` is kept — its bytes are untouched, because nothing is restored over it |
+| 3 | `keeps the pointer of the git when the git refuses to drop the registration` | a git that refuses the removal of the registration keeps the pointer and the quarantine, and the error names the place where the state of it is |
+| 4 | `refuses to remove the checkout of the repository` | the checkout of the developer is not a worktree that may be removed: the first entry of the listing of the git is the repository itself |
+| 5 | `refuses to remove a path that is not a worktree of the repository` | a checkout of another repository is not a worktree of this one, and the files of the other repository stay where they are |
+| 6 | `reads a path with a space at its end through the listing of lines` | the fallback of a git of 2.35 and older: the path is the rest of the line as it is, and a space at its end is not trimmed away |
+| 7 | `never removes a worktree that holds something a removal would take with it` (the test of the workflow) | the workflow refuses the worktree of another run and **removes nothing** |
+| 8 | `stops the scope of a workflow that is over before it refuses its worktree` | the agent of the workflow that is over is stopped and confirmed — and the worktree is still not taken |
+| 9 | `removes a worktree when the user asks for it` (the CLI) | the removal is a request of a human: the command removes a clean worktree and the git does not hold it any more |
+| 10 | `leaves a worktree that holds something as it is` (the CLI) | the request of a human is refused too: the file of the developer is still there |
+
+**The checks of the round**
+
+| # | Command | Result |
+|---|---------|--------|
+| 1 | `bun run typecheck` | PASS |
+| 2 | `bunx biome check . --diagnostic-level=error` | PASS |
+| 3 | `bun run knip` | PASS |
+| 4 | `bunx vitest run` | PASS — 77 files, 1666 tests |
+| 5 | `node ./node_modules/vitest/vitest.mjs run --config vitest.node.config.ts` | PASS — 1 file, 3 tests (the real checkpointer) |
+| 6 | `bun run build` | PASS |
+| 7 | `node ./node_modules/vitest/vitest.mjs run --config vitest.e2e.config.ts` | PASS — the scenarios of the CLI; the **one** failure of the block of the real launcher (`kills a program that ignores the SIGTERM`) reproduces on the pristine head of the tree — it is the machine, not the change |
+| 8 | the scenario of the lifecycle, run locally against a **fake launcher** that emulates the session API | PASS — 10 tests |
+| 9 | the CI of the head of the tree | the run of the head is named in the description of the pull request |
+
+**Not covered:** the **quarantine** is a directory that nobody cleans up: it is
+named in the error, and a human removes it. The **handshake of the scope** does
+not exist upstream yet (a separate task of `agent-isolation`): a scope that was
+published and never written down is a tree of processes that the workflow
+cannot reach, and the resolution of it is manual — the round made the refusal
+of the run loud, and it did not make the scope reachable. A **review that may
+have reached the backend** is not recovered automatically either: the doubt is
+resolved by the user (`resume --new-review`). The local run of the scenarios of
+the lifecycle was made against a **fake launcher**: it proves the protocol of
+the workflow and not the isolation. The **removal of a worktree** is not a
+transaction: the window between the rename and the `rmdir` is closed by the
+emptiness of the directory, and the files that appear there are kept — not
+restored, and not deleted.
