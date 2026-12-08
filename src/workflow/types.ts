@@ -267,6 +267,16 @@ export interface WorkflowRecord {
   revision?: number;
   /** Why the workflow is blocked, when it is. */
   blocked?: string;
+  /**
+   * The step that blocked the workflow, when it is one that a human may
+   * allow the workflow to try again.
+   *
+   * A blocked workflow is over — but a workflow that was blocked because a
+   * review that may have reached the backend was never answered may be
+   * continued by the user: `resume --new-review` is the wish, and this field
+   * is the proof that the workflow was blocked at the review of the change.
+   */
+  blockedStep?: 'review';
   createdAt: string;
   updatedAt: string;
 }

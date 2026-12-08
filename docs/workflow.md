@@ -236,8 +236,11 @@ a review that may have reached it. It is never done by the recovery on its
 own: a missing result on the disk is not a proof that the backend was never
 asked, so the recovery blocks and names the doubt. The flag says that the user
 looked and wants a new review anyway — the new review is a **new operation**
-with the next sequence, and the attempt that may have run stays on the disk
-with its own identity.
+with the next sequence, with a directory of its own and with a session of the
+reviewer of its own, and the attempt that may have run stays on the disk with
+its own artifacts and its own identity. The flag also **continues a workflow
+that was blocked at the review**: a blocked workflow is over, and the review of
+the change is the only step a user may ask it to try again.
 
 ## What it needs
 
@@ -686,11 +689,22 @@ asked.** The artifacts of the review are read apart:
 Only a file that is **not there** is an absence: a file that cannot be read —
 the permissions, an error of the disk — and a file whose content is broken are
 doubts, and a doubt never turns into a second call of the backend. The `runId`
-of the review is stable, so a resume asks the backend about the same run and
-never about a new one. The only way to ask for a new review after a doubt is
-the explicit one: `resume --new-review`, which writes a new operation with the
-next sequence and leaves the attempt that may have run on the disk with its own
-identity.
+of the review is the identity of its operation, so a resume asks the backend
+about the same run and never about a new one.
+
+**Every attempt of the review is an operation of its own, and every attempt
+has a directory, a binding and a session of its own.** The identity of a
+review is the identity of the operation that carries it — the `runId` of the
+run, the name of its directory and the `operationId` of its binding — so the
+artifacts of an attempt that may have run are never the artifacts of the
+attempt that follows it, and a new attempt never continues the session of the
+reviewer of the attempt before it. The only way to ask for a new review after
+a doubt is the explicit one: `resume --new-review`, which writes a new
+operation with the next sequence, gives it a directory of its own and leaves
+the attempt that may have run on the disk with its own artifacts and its own
+identity. A workflow that was **blocked** at the review of the change is
+continued by the same flag — it is the only way out of a blocked workflow, and
+it needs the explicit wish of the user.
 
 ## The state on the disk
 
@@ -700,9 +714,12 @@ identity.
 ├── events.jsonl           ← the history of the states (0600)
 ├── report.md              ← the report of the workflow (0600)
 └── reviews/iteration-N/   ← the review of every iteration
-    ├── binding.json       ← what the run judged and who judged it (0600)
+    ├── binding.json       ← what the run judged, who judged it and which
+    │                        attempt it belongs to (0600)
     ├── review.json        ← the run of the pipeline (0600)
-    └── report.md          ← the report of the review (0600)
+    ├── report.md          ← the report of the review (0600)
+    └── operation-K/       ← every attempt after the first one has a
+                             directory of its own: the same three files
 
 ~/.10x-chat/agents/<thread>.sqlite  ← the checkpoint of the thread of the agent
 ```
@@ -758,6 +775,7 @@ step of the review is the gate that says that the Issue did not drift.
 | The turn is over and the outcome was not written down | The turn is reconciled — the workflow cannot say that a turn nobody described succeeded. |
 | The review may have reached the backend and no result is on the disk | The workflow blocks — a missing result is not a proof that the backend was never asked. The review is asked again only when the user says so (`resume --new-review`), and then it is a new operation. |
 | The result of the review is broken or cannot be read | The workflow blocks — a broken artifact is a doubt, not an absence. |
+| The workflow was blocked at the review and the user allows a new review | The workflow continues at the review — the new attempt has its own operation, its own directory and its own session of the reviewer. The attempt before keeps its artifacts. |
 | The worktree is not clean | The workflow blocks — the review reads the committed state only. The same check keeps the agent from starting in a dirty checkout. |
 | The worktree is at another commit than the base | The worktree is refused — the agent would work on another commit than the one the change is compared with. |
 | The worktree of the record is not a worktree of the git anymore | The workflow does not continue — the record remembers a worktree, the git owns it, and a worktree that is not there is not the worktree of the workflow. |

@@ -3308,6 +3308,15 @@ describe('the development workflow', () => {
     return record;
   }
 
+  /** A workflow that was blocked at the review of the change. */
+  function blockedAfterReview(id: string): WorkflowRecord {
+    const record = crashedAfterReview(id);
+    record.state = 'blocked';
+    record.blocked = `The review of the iteration 1 may have reached the backend — the operation ${id}:review:1:1 is 'started' and its result is not on the disk.`;
+    record.blockedStep = 'review';
+    return record;
+  }
+
   /** The git and the worktrees of a workflow whose head moved. */
   function gitOf(record: WorkflowRecord): { git: FakeGit; worktrees: FakeWorktrees } {
     const git = new FakeGit();
@@ -3322,6 +3331,81 @@ describe('the development workflow', () => {
       head: 'head-sha-1',
     });
     return { git, worktrees };
+  }
+
+  /**
+   * The artifacts of a run of a review — the files of one attempt.
+   *
+   * The attempt has its own directory: the first attempt of an iteration has
+   * the directory of the iteration, and every attempt after it has a directory
+   * of its own below it.
+   */
+  async function artifactsOf(
+    id: string,
+    iteration: number,
+    sequence: number,
+    options: {
+      /** The report of the run is missing — the run was interrupted. */
+      report?: boolean;
+      /** The binding of the run — the binding of the attempt by default. */
+      binding?: Record<string, unknown>;
+    } = {},
+  ): Promise<string> {
+    const base = path.join(getWorkflowDir(id), 'reviews', `iteration-${iteration}`);
+    const dir = sequence <= 1 ? base : path.join(base, `operation-${sequence}`);
+    await mkdir(dir, { recursive: true, mode: 0o700 });
+    const run = {
+      id: `${id}-iteration-${iteration}`,
+      target: { cwd: worktreePathOf(id), base: 'base-sha', issue: 59, local: true },
+      context: {
+        repoRoot: worktreePathOf(id),
+        repository: 'gazon1/10x-chat',
+        baseRef: 'main',
+        baseSha: 'base-sha',
+        headRef: 'HEAD',
+        headSha: 'head-sha-1',
+        changedFiles: [],
+        trackedFiles: [],
+        deletedFiles: [],
+        secretFiles: [],
+        diff: '',
+        diffTruncated: false,
+        local: true,
+        requirements: {
+          repository: 'gazon1/10x-chat',
+          number: 59,
+          url: '',
+          title: 'The issue of the workflow',
+          body: 'The body of the issue.',
+          hash: 'hash-of-the-issue',
+          status: 'initial',
+          observedAt: '2026-01-01T00:00:00.000Z',
+        },
+      },
+      steps: PASSED_STEPS,
+      findings: [],
+      decisions: [],
+      verdict: 'APPROVE',
+      verdictReason: 'the change is correct',
+      report: '# The report of the review',
+      startedAt: '2026-01-01T00:00:00.000Z',
+      finishedAt: '2026-01-01T00:01:00.000Z',
+    };
+    await writeFile(path.join(dir, 'review.json'), JSON.stringify(run), 'utf-8');
+    if (options.report !== false) {
+      await writeFile(path.join(dir, 'report.md'), '# The report of the review', 'utf-8');
+    }
+    const binding = options.binding ?? {
+      version: 2,
+      operationId: `${id}:review:${iteration}:${sequence}`,
+      headSha: 'head-sha-1',
+      baseSha: 'base-sha',
+      requirementsHash: 'hash-of-the-issue',
+      backend: 'fake',
+      model: '',
+    };
+    await writeFile(path.join(dir, 'binding.json'), JSON.stringify(binding), 'utf-8');
+    return dir;
   }
 
   it('does not review a turn that failed before the process of the workflow died', async () => {
@@ -3532,6 +3616,256 @@ describe('the development workflow', () => {
       `${id}:review:1:2`,
     ]);
     expect(resumed.state).toBe('completed');
+  });
+
+  it('asks the review again with the same identity when the request never left', async () => {
+    // The intent of the review is on the disk and the request never left:
+    // the review may be asked again — with the same identity and in the same
+    // directory of the attempt.
+    const id = 'issue-59-known';
+    const record = crashedAfterReview(id);
+    record.operations![0]!.state = 'intent';
+    await saveWorkflow(record);
+
+    const { git, worktrees } = gitOf(record);
+    const { review, seen } = fakeReview(git, [
+      { verdict: 'APPROVE', reason: 'the change is correct' },
+    ]);
+    const agent = agentOf();
+    const ctx = contextOf(agent, git, worktrees, { review, scopes: stoppedScopes() });
+
+    const resumed = await resumeWorkflow(id, ctx);
+
+    expect(seen).toHaveLength(1);
+    expect(seen[0]!.runId).toBe(`${id}:review:1:1`);
+    expect(resumed.operations?.map((operation) => operation.id)).toEqual([`${id}:review:1:1`]);
+    expect(resumed.state).toBe('completed');
+  });
+
+  it('does not run the review again when the request left and no result is on the disk', async () => {
+    // The request of the review left the workflow: nobody can say what the
+    // backend answered, and the artifacts of the attempt are not there.
+    const id = 'issue-59-known';
+    const record = crashedAfterReview(id);
+    await saveWorkflow(record);
+
+    const { git, worktrees } = gitOf(record);
+    const { review, seen } = fakeReview(git, [
+      { verdict: 'APPROVE', reason: 'the change is correct' },
+    ]);
+    const agent = agentOf();
+    const ctx = contextOf(agent, git, worktrees, { review, scopes: stoppedScopes() });
+
+    const resumed = await resumeWorkflow(id, ctx);
+
+    expect(resumed.state).toBe('blocked');
+    expect(seen).toHaveLength(0);
+    // No new attempt: a new attempt is the explicit wish of the user.
+    expect(resumed.operations?.map((operation) => operation.id)).toEqual([`${id}:review:1:1`]);
+  });
+
+  it('does not run the review again when the report of the run is not on the disk', async () => {
+    // The run of the review is on the disk and its report is not: the run was
+    // interrupted between the two writes, and nobody may say what it judged.
+    const id = 'issue-59-known';
+    const record = crashedAfterReview(id);
+    await saveWorkflow(record);
+    await artifactsOf(id, 1, 1, { report: false });
+
+    const { git, worktrees } = gitOf(record);
+    const { review, seen } = fakeReview(git, [
+      { verdict: 'APPROVE', reason: 'the change is correct' },
+    ]);
+    const agent = agentOf();
+    const ctx = contextOf(agent, git, worktrees, { review, scopes: stoppedScopes() });
+
+    const resumed = await resumeWorkflow(id, ctx);
+
+    expect(resumed.state).toBe('blocked');
+    expect(resumed.blocked).toMatch(/report of the review is not on the disk/);
+    expect(seen).toHaveLength(0);
+  });
+
+  it('reads the run of an interrupted attempt back and keeps its artifacts', async () => {
+    // The run of the attempt is complete on the disk: the workflow died
+    // before it wrote the state of the operation down. The run is the result
+    // of THAT attempt, and its artifacts are not touched.
+    const id = 'issue-59-known';
+    const record = crashedAfterReview(id);
+    await saveWorkflow(record);
+    const dir = await artifactsOf(id, 1, 1);
+
+    const { git, worktrees } = gitOf(record);
+    const { review, seen } = fakeReview(git, [
+      { verdict: 'APPROVE', reason: 'the change is correct' },
+    ]);
+    const agent = agentOf();
+    const ctx = contextOf(agent, git, worktrees, { review, scopes: stoppedScopes() });
+
+    const resumed = await resumeWorkflow(id, ctx);
+
+    expect(resumed.state).toBe('completed');
+    expect(seen).toHaveLength(0);
+    expect(resumed.operations?.map((operation) => operation.state)).toEqual(['completed']);
+    // The artifacts of the attempt are the ones of that attempt.
+    const binding = JSON.parse(await readFile(path.join(dir, 'binding.json'), 'utf-8')) as {
+      operationId: string;
+    };
+    expect(binding.operationId).toBe(`${id}:review:1:1`);
+  });
+
+  it('gives a new review its own identity, its own directory and its own session', async () => {
+    // The user allows a new review: the attempt that may have run keeps its
+    // artifacts, and the new attempt is an operation of its own — with the
+    // identity of that operation and a directory of its own.
+    const id = 'issue-59-known';
+    const record = crashedAfterReview(id);
+    await saveWorkflow(record);
+    const firstDir = await artifactsOf(id, 1, 1);
+
+    const { git, worktrees } = gitOf(record);
+    const { review, seen } = fakeReview(git, [
+      { verdict: 'APPROVE', reason: 'the change is correct' },
+    ]);
+    const agent = agentOf();
+    const ctx = contextOf(agent, git, worktrees, {
+      review,
+      scopes: stoppedScopes(),
+      allowNewReview: true,
+    });
+
+    const resumed = await resumeWorkflow(id, ctx);
+
+    expect(seen).toHaveLength(1);
+    // The identity of the new attempt is the identity of its operation.
+    expect(seen[0]!.runId).toBe(`${id}:review:1:2`);
+    // The directory of the new attempt is its own.
+    expect(seen[0]!.runDir).not.toBe(firstDir);
+    expect(seen[0]!.runDir).toBe(path.join(firstDir, 'operation-2'));
+    // The binding of the new attempt names the new attempt.
+    const binding = JSON.parse(
+      await readFile(path.join(seen[0]!.runDir, 'binding.json'), 'utf-8'),
+    ) as { operationId: string };
+    expect(binding.operationId).toBe(`${id}:review:1:2`);
+    // The artifacts of the attempt before are untouched.
+    const first = JSON.parse(await readFile(path.join(firstDir, 'binding.json'), 'utf-8')) as {
+      operationId: string;
+    };
+    expect(first.operationId).toBe(`${id}:review:1:1`);
+    expect(resumed.operations?.map((operation) => operation.id)).toEqual([
+      `${id}:review:1:1`,
+      `${id}:review:1:2`,
+    ]);
+  });
+
+  it('does not return the result of the attempt before a new one', async () => {
+    // The run of the attempt before is on the disk and it is a run — but the
+    // user asked for a new review: the new attempt has a verdict of its own,
+    // and the result of the attempt before is not returned as its own.
+    const id = 'issue-59-known';
+    const record = crashedAfterReview(id);
+    await saveWorkflow(record);
+    await artifactsOf(id, 1, 1, {
+      binding: {
+        version: 2,
+        operationId: `${id}:review:1:1`,
+        headSha: 'head-sha-1',
+        baseSha: 'base-sha',
+        requirementsHash: 'hash-of-the-issue',
+        backend: 'fake',
+        model: '',
+      },
+    });
+
+    const { git, worktrees } = gitOf(record);
+    const { review, seen } = fakeReview(git, [
+      { verdict: 'REQUEST CHANGES', reason: 'the change is not correct' },
+    ]);
+    const agent = agentOf();
+    const ctx = contextOf(agent, git, worktrees, {
+      review,
+      scopes: stoppedScopes(),
+      allowNewReview: true,
+    });
+
+    const resumed = await resumeWorkflow(id, ctx);
+
+    expect(seen).toHaveLength(1);
+    expect(seen[0]!.runId).toBe(`${id}:review:1:2`);
+    expect(resumed.iterations[0]?.review?.verdict).toBe('REQUEST CHANGES');
+  });
+
+  it('continues a blocked workflow at the review when the user allows a new one', async () => {
+    // The workflow was blocked at the review: a review that may have reached
+    // the backend was never answered. The user allows a new one: the workflow
+    // continues at the review, and the new attempt is an operation of its own.
+    const id = 'issue-59-known';
+    const record = blockedAfterReview(id);
+    await saveWorkflow(record);
+
+    const { git, worktrees } = gitOf(record);
+    const { review, seen } = fakeReview(git, [
+      { verdict: 'APPROVE', reason: 'the change is correct' },
+    ]);
+    const agent = agentOf();
+    const ctx = contextOf(agent, git, worktrees, {
+      review,
+      scopes: stoppedScopes(),
+      allowNewReview: true,
+    });
+
+    const resumed = await resumeWorkflow(id, ctx);
+
+    expect(seen).toHaveLength(1);
+    expect(seen[0]!.runId).toBe(`${id}:review:1:2`);
+    expect(resumed.state).toBe('completed');
+    expect(resumed.blocked).toBeUndefined();
+  });
+
+  it('leaves a blocked workflow blocked when the user allows nothing', async () => {
+    // A blocked workflow is over: without the explicit wish of the user it is
+    // not continued, and the backend is not asked again.
+    const id = 'issue-59-known';
+    const record = blockedAfterReview(id);
+    await saveWorkflow(record);
+
+    const { git, worktrees } = gitOf(record);
+    const { review, seen } = fakeReview(git, [
+      { verdict: 'APPROVE', reason: 'the change is correct' },
+    ]);
+    const agent = agentOf();
+    const ctx = contextOf(agent, git, worktrees, { review, scopes: stoppedScopes() });
+
+    const resumed = await resumeWorkflow(id, ctx);
+
+    expect(resumed.state).toBe('blocked');
+    expect(seen).toHaveLength(0);
+  });
+
+  it('leaves a workflow blocked at another step blocked even with a new review', async () => {
+    // The workflow was blocked at another step: a new review of the change
+    // does not touch it. Only the review of the change may be asked again.
+    const id = 'issue-59-known';
+    const record = blockedAfterReview(id);
+    record.blocked = 'The worktree is not clean — the review reads the committed state only.';
+    record.blockedStep = undefined;
+    await saveWorkflow(record);
+
+    const { git, worktrees } = gitOf(record);
+    const { review, seen } = fakeReview(git, [
+      { verdict: 'APPROVE', reason: 'the change is correct' },
+    ]);
+    const agent = agentOf();
+    const ctx = contextOf(agent, git, worktrees, {
+      review,
+      scopes: stoppedScopes(),
+      allowNewReview: true,
+    });
+
+    const resumed = await resumeWorkflow(id, ctx);
+
+    expect(resumed.state).toBe('blocked');
+    expect(seen).toHaveLength(0);
   });
 
   it('names a worktree whose path holds a newline', async () => {

@@ -377,6 +377,10 @@ async function writeRecord(
     if (next !== undefined) {
       assertTransition(record.state, next);
       record.state = next;
+      // The workflow is not blocked any more: the doubt that blocked it is
+      // either gone or written down in the history of the states.
+      record.blocked = undefined;
+      record.blockedStep = undefined;
     }
     record.updatedAt = ctx.now().toISOString();
     record.revision = (record.revision ?? 0) + 1;
@@ -454,6 +458,7 @@ async function block(
   record: WorkflowRecord,
   reason: string,
   ctx: WorkflowContext,
+  step?: 'review',
 ): Promise<boolean> {
   let blocked = false;
   await withStateLock(record.id, async () => {
@@ -468,6 +473,7 @@ async function block(
     assertTransition(target.state, 'blocked');
     target.state = 'blocked';
     target.blocked = reason;
+    target.blockedStep = step;
     target.updatedAt = ctx.now().toISOString();
     target.revision = (target.revision ?? 0) + 1;
     await saveWorkflow(target);
@@ -2205,7 +2211,7 @@ async function readArtifact(file: string): Promise<ArtifactRead> {
  *   answered: the review is NOT asked again.
  */
 type ReviewReconciliation =
-  | { kind: 'completed'; run: ReviewRun }
+  | { kind: 'completed'; run: ReviewRun; operation: WorkflowOperation | undefined; runDir: string }
   | { kind: 'not_submitted' }
   | { kind: 'unknown'; reason: string };
 
@@ -2217,17 +2223,12 @@ type ReviewReconciliation =
  * again. An operation that started may have reached the backend, and nobody
  * may say what it answered.
  */
-function submissionOfReview(
-  record: WorkflowRecord,
-  iteration: WorkflowIteration,
-): ReviewReconciliation {
-  const operations = operationsOf(record, 'review', iteration.index);
-  const last = operations[operations.length - 1];
-  if (!last) return { kind: 'not_submitted' };
-  if (last.state === 'intent') return { kind: 'not_submitted' };
+function submissionOfReview(operation: WorkflowOperation | undefined): ReviewReconciliation {
+  if (!operation) return { kind: 'not_submitted' };
+  if (operation.state === 'intent') return { kind: 'not_submitted' };
   return {
     kind: 'unknown',
-    reason: `The review of the iteration ${iteration.index} may have reached the backend — the operation ${last.id} is '${last.state}' and its result is not on the disk.`,
+    reason: `The review of the iteration ${operation.iteration} may have reached the backend — the operation ${operation.id} is '${operation.state}' and its result is not on the disk.`,
   };
 }
 
@@ -2239,10 +2240,10 @@ function submissionOfReview(
  * and everything else is a doubt that nobody may turn into a second request.
  */
 async function reconcileReview(
-  record: WorkflowRecord,
-  iteration: WorkflowIteration,
+  operation: WorkflowOperation | undefined,
   runDir: string,
   expected: ReviewBinding,
+  legacy: boolean,
 ): Promise<ReviewReconciliation> {
   const json = await readArtifact(path.join(runDir, 'review.json'));
   if (json.kind === 'broken') {
@@ -2253,7 +2254,7 @@ async function reconcileReview(
   }
   if (json.kind === 'absent') {
     // No result on the disk: the ledger says whether the request ever left.
-    return submissionOfReview(record, iteration);
+    return submissionOfReview(operation);
   }
   let run: ReviewRun;
   try {
@@ -2308,18 +2309,19 @@ async function reconcileReview(
       reason: `The binding of the run of the review cannot be read: ${binding.reason} — the run cannot be tied to this review.`,
     };
   }
-  const parsed = parseBinding(binding.text);
-  if (!parsed) {
+  const stored = parseBinding(binding.text);
+  if (!stored) {
     return {
       kind: 'unknown',
       reason:
         'The binding of the run of the review is damaged — the run cannot be tied to this review.',
     };
   }
-  if (!sameBinding(parsed, expected)) {
+  if (!sameBinding(stored, expected, legacy)) {
     return {
       kind: 'unknown',
-      reason: 'The run of the review on the disk is of another change or another reviewer.',
+      reason:
+        'The run of the review on the disk is of another change, another reviewer or another attempt of the review.',
     };
   }
   if (
@@ -2332,7 +2334,7 @@ async function reconcileReview(
       reason: 'The run of the review on the disk judges another version of the change.',
     };
   }
-  return { kind: 'completed', run };
+  return { kind: 'completed', run, operation, runDir };
 }
 
 /**
@@ -2344,7 +2346,16 @@ async function reconcileReview(
  * evidence of this one.
  */
 export interface ReviewBinding {
-  version: 1;
+  version: 2;
+  /**
+   * The operation the run belongs to — the identity of the attempt.
+   *
+   * Every attempt of the review is an operation of its own, and the binding
+   * names it: the artifacts of an attempt are never the result of another
+   * attempt, not even when they judge the same change with the same
+   * reviewer.
+   */
+  operationId: string;
   headSha: string;
   baseSha: string;
   requirementsHash: string;
@@ -2367,15 +2378,34 @@ export async function writeReviewBinding(runDir: string, binding: ReviewBinding)
   if (process.platform !== 'win32') await chmod(file, 0o600);
 }
 
+/**
+ * The binding of a run that is on the disk — nothing when it is damaged.
+ *
+ * The version 1 is a binding of a workflow that had no attempts of its own:
+ * it names no operation, and only the first attempt of an iteration may read
+ * it — the first attempt is the only one that had no directory of its own.
+ */
+interface StoredBinding {
+  version: number;
+  operationId?: string;
+  headSha: string;
+  baseSha: string;
+  requirementsHash: string;
+  backend: string;
+  model: string;
+}
+
 /** The binding of a run that is on the disk — nothing when it is damaged. */
-function parseBinding(raw: string): ReviewBinding | undefined {
+function parseBinding(raw: string): StoredBinding | undefined {
   try {
-    const parsed = JSON.parse(raw) as Partial<ReviewBinding>;
+    const parsed = JSON.parse(raw) as Partial<StoredBinding>;
     if (!parsed || typeof parsed !== 'object') return undefined;
-    if (parsed.version !== 1) return undefined;
+    if (parsed.version !== 1 && parsed.version !== 2) return undefined;
     if (typeof parsed.headSha !== 'string' || typeof parsed.baseSha !== 'string') return undefined;
+    if (typeof parsed.requirementsHash !== 'string') return undefined;
     if (typeof parsed.backend !== 'string' || typeof parsed.model !== 'string') return undefined;
-    return parsed as ReviewBinding;
+    if (parsed.version === 2 && typeof parsed.operationId !== 'string') return undefined;
+    return parsed as StoredBinding;
   } catch {
     // A binding that cannot be read is no binding: nobody may tie the run to
     // this review with it.
@@ -2383,15 +2413,47 @@ function parseBinding(raw: string): ReviewBinding | undefined {
   }
 }
 
-/** Whether the binding of a run is the binding of THIS review. */
-function sameBinding(binding: ReviewBinding, expected: ReviewBinding): boolean {
+/**
+ * Whether the binding of a run is the binding of THIS review.
+ *
+ * The binding of the version 1 names no operation: it belongs to the first
+ * attempt of the iteration — the only attempt that had no directory of its
+ * own — and to no attempt after it.
+ */
+function sameBinding(binding: StoredBinding, expected: ReviewBinding, legacy: boolean): boolean {
   return (
     binding.backend === expected.backend &&
     binding.model === expected.model &&
     binding.headSha === expected.headSha &&
     binding.baseSha === expected.baseSha &&
-    binding.requirementsHash === expected.requirementsHash
+    binding.requirementsHash === expected.requirementsHash &&
+    (binding.operationId === undefined ? legacy : binding.operationId === expected.operationId)
   );
+}
+
+/**
+ * The directory of the run of one attempt of the review.
+ *
+ * Every attempt of the review is an operation of its own, and every attempt
+ * has a directory of its own: the artifacts of an attempt that may have run
+ * are never the artifacts of the attempt that follows it. The first attempt
+ * keeps the directory of the iteration — the directory that the versions
+ * before the attempts had an identity of their own used — and every attempt
+ * after it has a directory of its own below it.
+ */
+function reviewDirOf(
+  record: WorkflowRecord,
+  iteration: number,
+  operation: WorkflowOperation,
+): string {
+  const base = reviewDirOfIteration(record, iteration);
+  if (operation.sequence <= 1) return base;
+  return path.join(base, `operation-${operation.sequence}`);
+}
+
+/** The directory of the iteration — the directory of its first attempt. */
+function reviewDirOfIteration(record: WorkflowRecord, iteration: number): string {
+  return path.join(getWorkflowDir(record.id), 'reviews', `iteration-${iteration}`);
 }
 
 /** The step that runs the review of the change. */
@@ -2399,8 +2461,6 @@ async function startReview(record: WorkflowRecord, ctx: WorkflowContext): Promis
   const worktree = record.worktree;
   if (!worktree) throw new WorkflowError('The workflow has no worktree.');
   const iteration = lastIteration(record);
-  const runId = `${record.id}-iteration-${iteration.index}`;
-  const runDir = path.join(getWorkflowDir(record.id), 'reviews', `iteration-${iteration.index}`);
 
   // The review reads the committed state of the worktree. A change that is not
   // committed is not in the review: the workflow that approved it would
@@ -2431,53 +2491,81 @@ async function startReview(record: WorkflowRecord, ctx: WorkflowContext): Promis
   const review = ctx.review ?? ((request: WorkflowReviewRequest) => defaultReview(ctx, request));
   const reviewer = ctx.backendName ?? record.backendName ?? record.backend;
   const model = ctx.model ?? record.model ?? '';
-  // The binding of the review: the change it judges and the reviewer that
-  // writes it. It is written down before the review starts, and the run of
-  // the pipeline is read back the next time.
-  const binding: ReviewBinding = {
-    version: 1,
+  // The binding of the review: the attempt it belongs to, the change it
+  // judges and the reviewer that writes it. It is written down before the
+  // review starts, and the run of the pipeline is read back the next time.
+  const bindingOf = (operation: WorkflowOperation | undefined): ReviewBinding => ({
+    version: 2,
+    operationId: operation?.id ?? '',
     headSha,
     baseSha: worktree.baseSha,
     requirementsHash: record.issue.hash,
     backend: reviewer,
     model,
-  };
-  // The reconciliation of the review: what is on the disk, and what the ledger
-  // says about the request. A review that may have reached the backend is
-  // never asked again: nobody can say what the backend answered.
-  const reconciliation = await reconcileReview(record, iteration, runDir, binding);
-  if (reconciliation.kind === 'completed') {
-    const persisted = reconciliation.run;
-    const operation =
-      lastReviewOperation(record, iteration.index) ?? intentOf(record, 'review', iteration.index);
-    iteration.review = reviewOf(persisted, path.join(runDir, 'report.md'));
-    operation.state = 'completed';
-    operation.submission = 'submitted';
-    await persist(record, ctx);
-    await move(
-      record,
-      'review-running',
-      `the review of the interrupted run was read back — it is ${persisted.verdict}`,
-      ctx,
+  });
+
+  // The attempt of the review that counts: the LAST one. An attempt that
+  // follows another one replaces it — the artifacts of the attempt before are
+  // never the result of this one.
+  const existing = lastReviewOperation(record, iteration.index);
+  let operation: WorkflowOperation;
+  {
+    // The reconciliation of the review: what is on the disk, and what the
+    // ledger says about the request. A review that may have reached the
+    // backend is never asked again: nobody can say what the backend answered.
+    const reconciliation = await reconcileReview(
+      existing,
+      existing
+        ? reviewDirOf(record, iteration.index, existing)
+        : reviewDirOfIteration(record, iteration.index),
+      bindingOf(existing),
+      !existing || existing.sequence <= 1,
     );
-    return;
+    if (reconciliation.kind === 'not_submitted') {
+      // The request never left: the same operation may be asked again, with
+      // the same identity.
+      operation = existing ?? newOperation(record, 'review', iteration.index);
+    } else if (ctx.allowNewReview) {
+      // The user allowed a new review: a new operation, a new identity, a new
+      // directory and a new session of the reviewer. The attempt before keeps
+      // its artifacts — they are the evidence of what it may have done, and
+      // they are never the result of this attempt.
+      operation = newOperation(record, 'review', iteration.index);
+    } else if (reconciliation.kind === 'completed') {
+      // The run of the attempt is on the disk and it is the run of THIS
+      // attempt: it is read back, and the backend is not asked again.
+      const persisted = reconciliation.run;
+      iteration.review = reviewOf(persisted, path.join(reconciliation.runDir, 'report.md'));
+      const attempt = existing ?? newOperation(record, 'review', iteration.index);
+      attempt.state = 'completed';
+      attempt.submission = 'submitted';
+      await persist(record, ctx);
+      await move(
+        record,
+        'review-running',
+        `the review of the interrupted run was read back — it is ${persisted.verdict}`,
+        ctx,
+      );
+      return;
+    } else {
+      // The request may have reached the backend and nobody can say what it
+      // answered: the review is not asked again behind the back of the user.
+      await block(
+        record,
+        `${reconciliation.reason} The review is not asked again: nobody can say whether the backend answered. ` +
+          'Resume the workflow with --new-review to ask it again — the new review is an operation of its own.',
+        ctx,
+        'review',
+      );
+      return;
+    }
   }
-  if (reconciliation.kind === 'unknown' && !ctx.allowNewReview) {
-    await block(
-      record,
-      `${reconciliation.reason} The review is not asked again: nobody can say whether the backend answered. ` +
-        'Resume the workflow with --new-review to ask it again — the new review is an operation of its own.',
-      ctx,
-    );
-    return;
-  }
-  // The operation of the attempt: a new one when the user allowed a new
-  // review, the intent of the old one otherwise. A review that may have run
-  // never borrows the identity of an attempt that reached the backend.
-  const operation =
-    reconciliation.kind === 'unknown'
-      ? newOperation(record, 'review', iteration.index)
-      : intentOf(record, 'review', iteration.index);
+  // The directory of the attempt and the identity of its run: the identity of
+  // the operation itself. A new attempt is a new session of the reviewer, and
+  // it never continues the session of the attempt before it.
+  const runDir = reviewDirOf(record, iteration.index, operation);
+  const runId = operation.id;
+  const binding = bindingOf(operation);
   // The binding is written down before the review starts: a process that dies
   // between the run and the record of it leaves it behind, and the run of the
   // pipeline is read back the next time.
@@ -2912,6 +3000,20 @@ export async function resumeWorkflow(id: string, ctx: WorkflowContext): Promise<
   // and another process may have continued the workflow in the meantime.
   return withWorkflowLock(id, async () => {
     const record = await loadWorkflow(id);
+    if (record.state === 'blocked' && ctx.allowNewReview && record.blockedStep === 'review') {
+      // The workflow was blocked at the review of the change — a review that
+      // may have reached the backend and was never answered — and the user
+      // allowed a new one: the workflow continues at the review of the change.
+      // It is the ONLY way out of a blocked workflow, and it needs the
+      // explicit wish of the user.
+      await move(
+        record,
+        'awaiting-review',
+        'the user allowed a new review of the change — the review that may have reached the backend is not asked again',
+        ctx,
+      );
+      return advanceWorkflow(record, ctx);
+    }
     if (isTerminal(record.state)) return record;
     return advanceWorkflow(record, ctx);
   });

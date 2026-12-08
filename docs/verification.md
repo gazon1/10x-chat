@@ -4111,3 +4111,80 @@ the resolution of it is manual — the launcher is asked by hand. A **review tha
 may have reached the backend** is not recovered automatically either: the
 backend of the review cannot be asked about a run by its id, so the doubt is
 resolved by the user (`resume --new-review`) and not by the workflow.
+
+## 68. The twelfth review of pull request #166 — the identity of a review is the identity of its operation
+
+**A new review of the change got the identity and the directory of the
+attempt before it.** `startReview()` named the run of the review
+`<workflow-id>-iteration-<N>` and put its artifacts in `reviews/iteration-N/` —
+whatever attempt they belonged to. The operations of the review of an iteration
+already had their own identity (`<workflow-id>:review:<N>:<sequence>`), but the
+run, the directory and the binding knew nothing about it. A new attempt
+(`resume --new-review`) therefore wrote its binding over the binding of the
+attempt before it, and the artifacts of the attempt before it were still on the
+disk when the next recovery came: the recovery could take the run of the attempt
+before it for the result of the attempt after it. The `runId` is the identity of
+the session of the reviewer as well — a new attempt could continue the session
+of the attempt before it.
+
+Every attempt of the review is now an attempt of its own:
+
+| What | What it is now |
+|---|---|
+| the `runId` of the run | the identity of the operation (`<workflow-id>:review:<N>:<sequence>`) |
+| the directory of the run | the directory of the attempt: `reviews/iteration-N/` for the first one, `reviews/iteration-N/operation-K/` for every attempt after it |
+| the binding of the run | the version 2 — it names the `operationId` of the attempt next to the change and the reviewer |
+| the session of the reviewer | the session of the attempt — the `runId` of the attempt is not the `runId` of the attempt before it |
+
+The reconciliation reads the artifacts of **the last attempt only**: an attempt
+that follows another one replaces it, and the run of the attempt before is
+never the result of the attempt after it. A binding of the version 1 — a
+workflow of before the attempts had an identity of their own — names no
+operation, and only the first attempt of an iteration may read it: it is the
+only attempt that had no directory of its own.
+
+**The escape hatch of the user was a door that was locked.** A blocked workflow
+is terminal, and `resume` returned it as it was: the workflow that was blocked
+because a review that may have reached the backend was never answered could not
+be continued at all — `--new-review` had nothing to continue. The blocked
+workflow remembers the step that blocked it (`blockedStep`), and the
+`blocked → awaiting-review` transition exists for that one case: the user
+allows a new review, and the workflow continues at the review of the change.
+The blocked state stays terminal for everybody else, and a workflow that was
+blocked at another step is not touched by the flag.
+
+**The checks of the round**
+
+| # | Command | Result |
+|---|---------|--------|
+| 1 | `bun run typecheck` | PASS |
+| 2 | `bunx biome check . --diagnostic-level=error` | PASS |
+| 3 | `bun run knip` | PASS |
+| 4 | `bunx vitest run` | PASS — 77 files, 1649 tests |
+| 5 | `node ./node_modules/vitest/vitest.mjs run --config vitest.node.config.ts` | PASS — 1 file, 3 tests (the real checkpointer) |
+| 6 | `bun run build` | PASS |
+| 7 | the scenario of the lifecycle, run locally against a **fake launcher** that emulates the session API (the launcher of the machine has none) | PASS — 10 tests |
+| 8 | the CI of the head of the tree | the run of the head is named in the description of the pull request |
+
+**Not covered:** the rules of the round are proven by the tests of the workflow
+(the review is asked again with the same identity when the request never left;
+it is not asked again when the request left and no result is on the disk, nor
+when the report of the run is missing; the run of an interrupted attempt is
+read back and its artifacts are kept; a new review has its own identity, its own
+directory, its own binding and its own session of the reviewer, and the result
+of the attempt before it is not returned as its own; a blocked workflow is
+continued at the review when the user allows a new one, and it stays blocked
+otherwise) and by the scenarios of the lifecycle, which run the production
+workflow and the production handoff against the real launcher of the machine.
+The launcher of the machine has no `session` subcommand, so the local run of
+the scenarios was made against a **fake launcher** that emulates the session API
+and the hard stop of a scope: it proves the **protocol** of the workflow and not
+the **isolation**. No **live** round trip of the DeepAgents runtime was made: the
+model of the scenarios is a deterministic fake, so no model was asked. The
+workflow was not run against a real Issue of a real repository. The **handshake
+of the scope** does not exist upstream yet: a scope that was published and never
+written down is a tree of processes that the workflow cannot reach, and the
+resolution of it is manual — the launcher is asked by hand. A **review that may
+have reached the backend** is not recovered automatically either: the backend
+of the review cannot be asked about a run by its id, so the doubt is resolved by
+the user (`resume --new-review`) and not by the workflow.
