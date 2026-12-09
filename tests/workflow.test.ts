@@ -68,6 +68,9 @@ import { nodeWorkflowWorktrees, workspaceRoot, worktreePathOf } from '../src/wor
  */
 const store = vi.hoisted(() => ({
   saveFails: false,
+  // The next write of the record fails — and only that one: a proof that
+  // could not be written down must not be lost by the write that follows.
+  failNextSave: false,
   // The number of reads of the record — the race of the stop is armed with
   // it: the second read of the record is the one of the mark of the stop.
   loadCalls: 0,
@@ -80,6 +83,10 @@ vi.mock('../src/workflow/store.js', async (importOriginal) => {
   return {
     ...actual,
     saveWorkflow: async (record: WorkflowRecord) => {
+      if (store.failNextSave) {
+        store.failNextSave = false;
+        throw new Error('the disk of the workflows is full');
+      }
       if (store.saveFails) throw new Error('the disk of the workflows is full');
       return actual.saveWorkflow(record);
     },
@@ -1292,6 +1299,43 @@ describe('the development workflow', () => {
     // The stop was asked once: a stop that is asked again at every poll is a
     // poll, and the bound of the abandonment moves with it.
     expect(runtime.stops()).toBe(1);
+  });
+
+  it('keeps the scope of a run whose write failed when it blocks the workflow', async () => {
+    // The scope of a run is the id of a tree of processes: the write of it
+    // fails, and the id stays in the record of the process. The blocking of
+    // the workflow merges that record with the one on the disk, and the id
+    // of the tree must not be lost by the merge — a scope that is known and
+    // forgotten is a tree that nobody could stop.
+    //
+    // The merge decides here: the workflow is stopping (another process
+    // marked it), and the blocking of it is the first write that follows
+    // the failure of the write of the scope.
+    const git = new FakeGit();
+    const worktrees = new FakeWorktrees();
+    let turning = false;
+    const agent = agentOf({
+      turns: [{ scope: 'scope-of-the-run' }],
+      onTurn: () => {
+        turning = true;
+        store.failNextSave = true;
+      },
+    });
+    const ctx = contextOf(agent, git, worktrees);
+    store.loadOverride = (stored) => (turning ? { ...stored, state: 'stopping' } : stored);
+
+    try {
+      const record = await startWorkflow({ issue: 59, backend: createFakeBackend() }, ctx);
+
+      expect(record.state).toBe('blocked');
+      expect(record.operations?.[0]?.scopes).toContain('scope-of-the-run');
+      // And the scope is on the disk: the record of the workflow holds the
+      // id of the tree of the agent.
+      const stored = await loadWorkflow(record.id);
+      expect(stored.operations?.[0]?.scopes).toContain('scope-of-the-run');
+    } finally {
+      store.loadOverride = undefined;
+    }
   });
 
   it('asks the turn again with the same identity when it never reached the model', async () => {

@@ -457,10 +457,92 @@ function mergeRecords(stored: WorkflowRecord, mine: WorkflowRecord): WorkflowRec
   const threadId = stored.threadId ?? mine.threadId;
   if (threadId) merged.threadId = threadId;
   // The ledger of the operations is evidence: the copy that holds more of it
-  // is the copy that knows more about the run.
-  merged.operations =
-    stored.operations.length >= mine.operations.length ? stored.operations : mine.operations;
+  // is the copy that knows more about the run. The two copies are merged by
+  // the identity of every operation — the length of a list is not a measure
+  // of what a list knows, and a scope that is known in one of them is known.
+  merged.operations = mergeOperations(stored.operations, mine.operations);
   if (!stored.issue?.hash && mine.issue?.hash) merged.issue = mine.issue;
+  return merged;
+}
+
+/**
+ * Merge the two copies of the ledger of the operations.
+ *
+ * An operation is identified by its id, and the same operation is seen from
+ * two places: the copy on the disk and the copy of the process. The copy
+ * that knows more about an operation is the one that is kept — and the facts
+ * that only **grow** are kept from BOTH: a scope that is known is known, a
+ * command that started started, and the end of a turn that is proven is
+ * proven. A copy of the ledger that is chosen by its length loses the
+ * evidence of the process: a scope that could not be written down is known
+ * in the process, and it is the id of a tree of processes that nobody could
+ * stop.
+ */
+function mergeOperations(
+  stored: WorkflowOperation[],
+  mine: WorkflowOperation[],
+): WorkflowOperation[] {
+  const byId = new Map<string, WorkflowOperation>();
+  for (const operation of stored) byId.set(operation.id, operation);
+  for (const operation of mine) {
+    const known = byId.get(operation.id);
+    byId.set(operation.id, known ? mergeOperation(known, operation) : operation);
+  }
+  return [...byId.values()].sort(
+    (left, right) => left.iteration - right.iteration || left.sequence - right.sequence,
+  );
+}
+
+/** The union of two lists of ids — the order of the first one is kept. */
+function unionOf(
+  first: readonly string[] | undefined,
+  second: readonly string[] | undefined,
+): string[] | undefined {
+  if (first === undefined && second === undefined) return undefined;
+  const union = [...new Set([...(first ?? []), ...(second ?? [])])];
+  return union.length > 0 ? union : undefined;
+}
+
+/**
+ * How much an operation knows — the more, the richer.
+ *
+ * A state that is known beats a state that is not, an outcome that is
+ * written down beats one that is not, and the proof that a turn is over is
+ * the proof of the end of the work of the agent.
+ */
+function operationWeight(operation: WorkflowOperation): number {
+  let weight = 0;
+  if (operation.state !== 'intent') weight += 2;
+  if (operation.submission !== undefined && operation.submission !== 'unknown') weight += 1;
+  if (operation.turnEnded === true) weight += 2;
+  if (operation.detail !== undefined) weight += 1;
+  weight += operation.scopes?.length ?? 0;
+  weight += operation.stoppedScopes?.length ?? 0;
+  if (operation.command) weight += operation.command.started + operation.command.ended;
+  return weight;
+}
+
+/** Merge the two copies of one operation. */
+function mergeOperation(stored: WorkflowOperation, mine: WorkflowOperation): WorkflowOperation {
+  // The copy that knows more is the one that is kept. A tie is a tie: the
+  // copy on the disk is the truth of the run when neither copy knows more.
+  const base = operationWeight(mine) > operationWeight(stored) ? mine : stored;
+  const merged: WorkflowOperation = { ...base };
+  // The facts that only grow are taken from BOTH copies: a scope that is
+  // known is known, and a command that started started.
+  const scopes = unionOf(stored.scopes, mine.scopes);
+  if (scopes) merged.scopes = scopes;
+  const stoppedScopes = unionOf(stored.stoppedScopes, mine.stoppedScopes);
+  if (stoppedScopes) merged.stoppedScopes = stoppedScopes;
+  if (stored.command || mine.command) {
+    merged.command = {
+      started: Math.max(stored.command?.started ?? 0, mine.command?.started ?? 0),
+      ended: Math.max(stored.command?.ended ?? 0, mine.command?.ended ?? 0),
+    };
+  }
+  // The proof that the turn is over is the proof of the end of the work of
+  // the agent: it is kept when either copy holds it.
+  if (stored.turnEnded === true || mine.turnEnded === true) merged.turnEnded = true;
   return merged;
 }
 

@@ -5144,6 +5144,47 @@ launcher has no handshake for the host, and the workflow blocks in that window
 instead of guessing. The handshake belongs to the launcher (`agent-isolation`),
 and the limitation is written down in [workflow.md](workflow.md).
 
+## 87. The thirty-first review of pull request #166 — a ledger that is merged by its length
+
+The thirty-first round of the review of pull request #166 brought one finding
+of the correctness: the two copies of the ledger of the operations were chosen
+by the **length** of the list.
+
+| # | The finding | Severity | The place |
+|---|------------|----------|-----------|
+| 1 | the merge of the ledger chose the copy with the **longer list** — a scope that was known in the process and lost by the merge is a tree of processes that nobody could stop | MINOR | `src/workflow/orchestrator.ts` |
+
+**The finding is closed at the head.** The two copies of the record are merged
+by the **identity of every operation**: the copy that knows more about an
+operation is the one that is kept, and the facts that only **grow** — the
+scopes, the scopes that were confirmed stopped, the counters of the commands
+and the proof that a turn is over — are taken from **both** copies. A scope
+whose write failed is known in the process, and it stays in the ledger: the
+length of a list is not a measure of what a list knows.
+
+**The tests of the round**
+
+| # | Test | What it proves |
+|---|------|----------------|
+| 1 | `keeps the scope of a run whose write failed when it blocks the workflow` | the scope of a run whose write failed is in the record of the blocked workflow — the merge does not lose the id of a tree of processes |
+
+**The checks of the round**
+
+| # | Command | Result |
+|---|---------|--------|
+| 1 | `npx tsc --noEmit` | PASS |
+| 2 | `npx biome check .` | PASS |
+| 3 | `npx knip` | PASS |
+| 4 | `npx vitest run` | PASS — 78 files, 1729 tests |
+| 5 | `npm run test:node` | PASS — 1 file, 4 tests (the real checkpointer) |
+| 6 | `npm run build` | PASS |
+
+**Not covered:** the window between the publication of a scope by the launcher
+and the record of it in the workflow is still open — the protocol of the
+launcher has no handshake for the host, and the workflow blocks in that window
+instead of guessing. The handshake belongs to the launcher (`agent-isolation`),
+and the limitation is written down in [workflow.md](workflow.md).
+
 ## 80. The twenty-fourth review of pull request #166 — the ledger of the commands, the format of the record, and a submodule that is emptied only when the checkout owns it
 
 The twenty-fourth round of the review of pull request #166 ran two independent

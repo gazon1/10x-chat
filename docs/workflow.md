@@ -63,6 +63,16 @@ on the disk again under the lock of the state and change the state of that
 record. The identifiers of the other process — the thread of the agent and the
 worktree — are never lost to an older copy of the record.
 
+**The ledger of the operations is merged by the identity of every operation.**
+The two copies of the record — the one on the disk and the one of the process —
+hold the same operations, and the copy that knows more about an operation is
+the one that is kept. The facts that only **grow** are taken from **both**
+copies: a scope that is known is known, a command that started started, and
+the proof that a turn is over is the proof of the end of the work of the
+agent. The length of a list is not a measure of what a list knows: a scope
+whose write failed is known in the process, and it is the id of a tree of
+processes that nobody could stop.
+
 ## The worktree belongs to one workflow
 
 The branch of the worktree is derived from the **workflow**
