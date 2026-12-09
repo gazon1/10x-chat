@@ -1,10 +1,14 @@
 import chalk from 'chalk';
 import { Command } from 'commander';
+import { createAgentAccountScopes } from '../backend/agent-account-scopes.js';
 import { getBackend, listBackends, providerOfBackend } from '../backend/index.js';
+import type { CodingAgent } from '../coding-agent/contract.js';
+import { createProductionCodingAgent } from '../coding-agent/production.js';
+import { DEEPAGENTS_RUNTIME } from '../coding-agent/runtime-version.js';
 import { loadConfig } from '../config.js';
-import { OrcaClient } from '../orca/client.js';
 import {
   createWorkflowContext,
+  removeWorktree,
   renderWorkflowReport,
   resumeWorkflow,
   startWorkflow,
@@ -12,6 +16,7 @@ import {
   WorkflowError,
 } from '../workflow/orchestrator.js';
 import { loadWorkflow } from '../workflow/store.js';
+import { DEFAULT_AGENT } from '../workflow/types.js';
 
 /**
  * The command of the development workflow.
@@ -20,6 +25,24 @@ import { loadWorkflow } from '../workflow/store.js';
  * isolated worktree, a coding agent, an independent review, the findings back
  * to the agent — until the review approves the change or the workflow blocks.
  */
+
+/**
+ * Release the runtime of the coding agent. A failure to release it is a
+ * warning, not a failure of the workflow: the work of the agent is already
+ * on the disk, and a checkpointer that stays open does not undo it.
+ */
+async function closeCodingAgent(agent: CodingAgent | undefined): Promise<void> {
+  if (!agent) return;
+  try {
+    await agent.close();
+  } catch (error) {
+    console.error(
+      chalk.yellow(
+        `Warning: the runtime of the coding agent was not released: ${error instanceof Error ? error.message : String(error)}`,
+      ),
+    );
+  }
+}
 
 /** A positive integer of the command line — the whole argument, or nothing. */
 function positiveInteger(raw: string): number | undefined {
@@ -75,6 +98,41 @@ export function resumeBackendOf(
 }
 
 /**
+ * The old names of the agent — the dispatchers of Orca.
+ *
+ * The option `--agent` named the agent of Orca, and the workflow of the Issue
+ * runs one runtime now. The old names are kept as aliases of it, so that the
+ * scripts that pass one keep working, and any other name is refused with the
+ * name of the runtime that is there.
+ */
+const LEGACY_AGENT_NAMES = new Set(['codex']);
+
+/**
+ * The agent of the command line — the option is old and it is kept.
+ *
+ * The option is not removed: a script that names an agent must say what it
+ * wants, and the answer is either the runtime that is there or a refusal that
+ * names it. An arbitrary value is never taken silently — the workflow of the
+ * Issue runs one agent, and a name that is not it is a mistake of the script.
+ */
+export function agentOptionOf(value: string | undefined): {
+  agent?: string;
+  /** The old name that was given, when the name is an alias of the runtime. */
+  legacy?: string;
+} {
+  if (value === undefined) return {};
+  const name = value.trim();
+  if (name === '') {
+    throw new WorkflowError('The --agent option is empty — the name of the agent is missing.');
+  }
+  if (name === DEFAULT_AGENT) return { agent: DEFAULT_AGENT };
+  if (LEGACY_AGENT_NAMES.has(name)) return { agent: DEFAULT_AGENT, legacy: name };
+  throw new WorkflowError(
+    `The agent '${value}' is gone — the workflow of the Issue runs the ${DEFAULT_AGENT} runtime. Pass --agent ${DEFAULT_AGENT} or drop the option.`,
+  );
+}
+
+/**
  * The options of the start — the translation of the command line.
  *
  * The translation is a function of its own: the command line is the boundary
@@ -83,12 +141,12 @@ export function resumeBackendOf(
  */
 export function startOptionsOf(options: {
   issue: number;
-  agent?: string;
   backend: string;
   model?: string;
   maxIterations?: number;
   base?: string;
   wait?: number;
+  agent?: string;
 }): {
   issue: number;
   agent?: string;
@@ -100,8 +158,8 @@ export function startOptionsOf(options: {
 } {
   return {
     issue: options.issue,
-    ...(options.agent ? { agent: options.agent } : {}),
     backendName: options.backend,
+    ...(options.agent ? { agent: options.agent } : {}),
     ...(options.model ? { model: options.model } : {}),
     ...(options.maxIterations !== undefined ? { maxIterations: options.maxIterations } : {}),
     ...(options.base ? { baseRef: options.base } : {}),
@@ -130,17 +188,20 @@ function printState(record: { id: string; state: string; blocked?: string }): vo
 
 export function createWorkflowCommand(): Command {
   const cmd = new Command('workflow').description(
-    'Run the development workflow of a GitHub Issue — Orca works in an isolated worktree, the review pipeline judges the change',
+    'Run the development workflow of a GitHub Issue — the coding agent works in an isolated worktree, the review pipeline judges the change',
   );
 
   cmd
     .command('start')
     .description('Start the workflow of an Issue of the repository of the checkout')
     .requiredOption('--issue <number>', 'The Issue to implement')
-    .option('--agent <id>', 'The Orca agent that implements the change (default: codex)')
     .option('--backend <name>', 'The backend that reviews the change (default: chatgpt-use)')
     .option('--model <name>', 'The model the reviewers use')
     .option('--max-iterations <n>', 'The maximum number of iterations (default: 3)')
+    .option(
+      '--agent <id>',
+      `The agent that implements the change (deprecated: the workflow runs the ${DEFAULT_AGENT} runtime — the old names are aliases of it)`,
+    )
     .option(
       '--base <ref>',
       'The ref the worktree is created from (default: the default branch of origin)',
@@ -175,7 +236,20 @@ export function createWorkflowCommand(): Command {
         return value;
       })();
 
+      let agent: CodingAgent | undefined;
+      let failure: unknown;
       try {
+        // The name of the agent is old: the workflow runs one runtime, and the
+        // old names are aliases of it. A name that is neither is refused with
+        // the name of the runtime that is there.
+        const agentOption = agentOptionOf(options.agent as string | undefined);
+        if (agentOption.legacy) {
+          console.warn(
+            chalk.yellow(
+              `The agent '${agentOption.legacy}' is gone — the workflow of the Issue runs the ${DEFAULT_AGENT} runtime.`,
+            ),
+          );
+        }
         const { backend, label } = resolveBackend(options.backend as string | undefined);
         const config = await loadConfig();
         const backendProvider = providerOfBackend(
@@ -184,19 +258,24 @@ export function createWorkflowCommand(): Command {
         const chatgptProject = backendProvider === 'chatgpt' ? config.chatgptProject : undefined;
         const translated = startOptionsOf({
           issue,
-          ...(options.agent ? { agent: options.agent as string } : {}),
           backend: (options.backend as string | undefined) ?? 'chatgpt-use',
+          ...(agentOption.agent ? { agent: agentOption.agent } : {}),
           ...(options.model ? { model: options.model as string } : {}),
           ...(maxIterations !== undefined ? { maxIterations } : {}),
           ...(options.base ? { base: options.base as string } : {}),
           ...(wait !== undefined ? { wait } : {}),
         });
+        agent = await createProductionCodingAgent();
         const ctx = createWorkflowContext({
-          orca: new OrcaClient(),
+          agent,
           backend,
           cwd: process.cwd(),
+          scopes: createAgentAccountScopes(),
           backendLabel: label,
           backendName: translated.backendName,
+          // The version of the runtime is a part of the bindings of the
+          // thread: a resume with another version of the runtime is refused.
+          runtimeVersion: DEEPAGENTS_RUNTIME,
           ...(options.model ? { model: options.model as string } : {}),
           ...(chatgptProject ? { chatgptProject } : {}),
           ...(wait !== undefined ? { waitTimeoutMs: wait } : {}),
@@ -204,7 +283,6 @@ export function createWorkflowCommand(): Command {
         const record = await startWorkflow(
           {
             issue: translated.issue,
-            cwd: process.cwd(),
             backend,
             backendLabel: label,
             backendName: translated.backendName,
@@ -228,8 +306,15 @@ export function createWorkflowCommand(): Command {
         // A blocked workflow is not a clean exit: the change was not judged.
         process.exitCode = exitCodeOf(record.state);
       } catch (error) {
+        failure = error;
+      } finally {
+        // The runtime of the agent holds the checkpointer of its threads:
+        // a workflow that ends must release it.
+        await closeCodingAgent(agent);
+      }
+      if (failure !== undefined) {
         console.error(
-          chalk.red(`Error: ${error instanceof Error ? error.message : String(error)}`),
+          chalk.red(`Error: ${failure instanceof Error ? failure.message : String(failure)}`),
         );
         process.exit(1);
       }
@@ -269,7 +354,13 @@ export function createWorkflowCommand(): Command {
     .option('--backend <name>', 'The backend that reviews the change (default: chatgpt-use)')
     .option('--model <name>', 'The model the reviewers use')
     .option('--wait <ms>', 'How long to wait for the agent before the workflow gives the turn back')
+    .option(
+      '--new-review',
+      'Allow a new review of the change — the review that may have reached the backend is not asked again without it',
+    )
     .action(async (id: string, options) => {
+      let agent: CodingAgent | undefined;
+      let failure: unknown;
       try {
         // The record is read before the backend is resolved: a workflow is
         // resumed with the backend and the model it was started with.
@@ -288,23 +379,38 @@ export function createWorkflowCommand(): Command {
           }
           return value;
         })();
+        agent = await createProductionCodingAgent();
         const ctx = createWorkflowContext({
-          orca: new OrcaClient(),
+          agent,
           backend,
           cwd: process.cwd(),
+          scopes: createAgentAccountScopes(),
           backendLabel: label,
           backendName: chosen.backend,
+          // The version of the runtime is a part of the bindings of the
+          // thread: a resume with another version of the runtime is refused.
+          runtimeVersion: DEEPAGENTS_RUNTIME,
           ...(chosen.model ? { model: chosen.model } : {}),
           ...(stored.chatgptProject ? { chatgptProject: stored.chatgptProject } : {}),
           ...(wait !== undefined ? { waitTimeoutMs: wait } : {}),
+          // A review that may have reached the backend is never asked again:
+          // the flag is the authorization of a human for a new one.
+          ...(options.newReview ? { allowNewReview: true } : {}),
         });
         const record = await resumeWorkflow(id, ctx);
         printState(record);
         // A blocked workflow is not a clean exit: the change was not judged.
         process.exitCode = exitCodeOf(record.state);
       } catch (error) {
+        failure = error;
+      } finally {
+        // The runtime of the agent holds the checkpointer of its threads:
+        // a workflow that ends must release it.
+        await closeCodingAgent(agent);
+      }
+      if (failure !== undefined) {
         console.error(
-          chalk.red(`Error: ${error instanceof Error ? error.message : String(error)}`),
+          chalk.red(`Error: ${failure instanceof Error ? failure.message : String(failure)}`),
         );
         process.exit(1);
       }
@@ -317,8 +423,10 @@ export function createWorkflowCommand(): Command {
     .action(async (id: string) => {
       try {
         const ctx = createWorkflowContext({
-          orca: new OrcaClient(),
           cwd: process.cwd(),
+          // The scopes of the runs of the agent: a stop that happens after
+          // the death of the CLI reaches the tree of the agent through them.
+          scopes: createAgentAccountScopes(),
         });
         const record = await stopWorkflow(id, ctx);
         printState(record);
@@ -342,6 +450,39 @@ export function createWorkflowCommand(): Command {
       try {
         const record = await loadWorkflow(id);
         console.log(renderWorkflowReport(record));
+      } catch (error) {
+        console.error(
+          chalk.red(`Error: ${error instanceof Error ? error.message : String(error)}`),
+        );
+        process.exit(1);
+      }
+    });
+
+  const worktree = cmd
+    .command('worktree')
+    .description('The worktree of a workflow — the workflow never removes it on its own accord');
+
+  worktree
+    .command('remove')
+    .description(
+      'Remove a worktree of the repository by its path — the files the git does not know are kept, a worktree that holds something is left alone, and the worktree of a workflow is removed only when its agent is confirmed stopped',
+    )
+    .argument('<path>', 'The path of the worktree')
+    .action(async (target: string) => {
+      try {
+        const ctx = createWorkflowContext({
+          cwd: process.cwd(),
+          // The scopes of the runs of the agent: the worktree of a workflow
+          // is removed only when every run of its agent is confirmed
+          // stopped.
+          scopes: createAgentAccountScopes(),
+        });
+        // The removal is the use case of the workflow: the owner of the
+        // worktree is found there, the record of the owner is read again
+        // under its lock, and the runs of its agent are confirmed stopped
+        // before the directory goes.
+        await removeWorktree(target, ctx);
+        console.log(`The worktree ${target} was removed.`);
       } catch (error) {
         console.error(
           chalk.red(`Error: ${error instanceof Error ? error.message : String(error)}`),

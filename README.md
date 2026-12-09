@@ -350,8 +350,8 @@ Manage the agent integration skill (for Codex, Claude Code, etc).
 
 ### `workflow`
 
-Run the development workflow of a GitHub Issue — Orca works in an isolated
-worktree, the review pipeline judges the change. See [docs/workflow.md](docs/workflow.md).
+Run the development workflow of a GitHub Issue — Git creates an isolated
+worktree, a coding agent works in it, the review pipeline judges the change. See [docs/workflow.md](docs/workflow.md).
 
 ## File Bundling
 

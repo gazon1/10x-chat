@@ -146,6 +146,243 @@ describe('the sandbox of the coding agent', () => {
     expect(answer.output).toContain('cut off');
   });
 
+  it('waits for the scope of the run to be written down', async () => {
+    // The scope of a run is the unit of its cleanup: a command of the agent
+    // that runs while its scope is not written down is a command that nobody
+    // could stop. The sandbox waits for the answer of the caller.
+    const worktree = await mkdtemp(path.join(os.tmpdir(), '10x-chat-sandbox-'));
+    const order: string[] = [];
+    const { runner } = fakeRunner([{ sessionId: 'scope-1' }]);
+    const sandbox = await createAgentAccountSandbox({
+      runner,
+      worktree,
+      onScope: async (scopeId: string) => {
+        order.push(`scope:${scopeId}`);
+        await new Promise((resolve) => setTimeout(resolve, 20));
+        order.push('written');
+      },
+    });
+
+    await sandbox.execute('the command of the model');
+
+    expect(order).toEqual(['scope:scope-1', 'written']);
+    await rm(worktree, { recursive: true, force: true });
+  });
+
+  it('refuses the next command when the scope of the run could not be written down', async () => {
+    // A scope that is not on the disk is a tree of processes that nobody
+    // could stop: the run is refused, the failure is not a success, and the
+    // agent does not run another command in the worktree.
+    const { runner, calls } = fakeRunner([{ sessionId: 'scope-1' }]);
+    const sandbox = await createAgentAccountSandbox({
+      runner,
+      worktree,
+      onScope: async () => {
+        throw new Error('the disk is full');
+      },
+    });
+
+    const first = await sandbox.execute('the command of the model');
+
+    expect(first.exitCode).toBeNull();
+    expect(first.output).toMatch(/could not be written down/);
+    expect(first.output).toMatch(/the disk is full/);
+
+    // The second command does not run at all: the runner is not called.
+    const second = await sandbox.execute('another command of the model');
+    expect(second.exitCode).toBeNull();
+    expect(second.output).toMatch(/could not be written down/);
+    expect(calls).toHaveLength(1);
+  });
+
+  it('refuses the run when the scope could not be written down before the runner ended', async () => {
+    // The window of the review: the launcher publishes the scope while the
+    // command of the model is still running, and the durable write of it
+    // fails at once. The end of the runner is not the proof that the scope is
+    // on the disk — a failure that is forgotten with its promise is a
+    // failure that nobody sees, and the agent would go on working in a tree
+    // of processes that nobody could stop.
+    const scope = 'a'.repeat(32);
+    let runs = 0;
+    const runner: AgentAccountRunner = {
+      isolation: 'project',
+      lifecycle: 'session',
+      async run(_command, _args, options) {
+        runs += 1;
+        options.stderrObserver?.(`agent-account: session: ${scope}\n`);
+        // The command of the model runs on: the failure of the handoff comes
+        // before the end of the runner.
+        await new Promise((resolve) => setTimeout(resolve, 30));
+        return {
+          code: 0,
+          stdout: '',
+          stderr: '',
+          timedOut: false,
+          isolationLevel: 'project',
+          lifecycleLevel: 'session',
+        };
+      },
+    };
+    const sandbox = await createAgentAccountSandbox({
+      runner,
+      worktree,
+      onScope: () => Promise.reject(new Error('the disk is full')),
+    });
+
+    const first = await sandbox.execute('the command of the model');
+
+    expect(first.exitCode).toBeNull();
+    expect(first.output).toMatch(/could not be written down/);
+    expect(first.output).toMatch(/the disk is full/);
+
+    // The second command does not run at all: the runner is not called.
+    const second = await sandbox.execute('another command of the model');
+    expect(second.exitCode).toBeNull();
+    expect(second.output).toMatch(/could not be written down/);
+    expect(runs).toBe(1);
+  });
+
+  it('writes the state of a command down before it runs and after it ends', async () => {
+    // A command of the agent can have an effect outside of the worktree: a
+    // push, a call of an API. The worktree holds no trace of it, and the
+    // state of the command is the only trace there is: `intent` before the
+    // command runs, `completed` when it ends.
+    const { runner, calls } = fakeRunner();
+    const states: string[] = [];
+    const sandbox = await createAgentAccountSandbox({
+      runner,
+      worktree,
+      onCommand: async (command: string, phase: 'intent' | 'completed') => {
+        states.push(`${phase}:${command}:${calls.length}`);
+      },
+    });
+
+    await sandbox.execute('echo hello');
+
+    // The intent of the command is written down while the runner has not
+    // been called yet, and the end of it after the call.
+    expect(states).toEqual(['intent:echo hello:0', 'completed:echo hello:1']);
+    expect(calls).toHaveLength(1);
+  });
+
+  it('refuses the command when its state could not be written down', async () => {
+    // A command that nobody can account for is a command that nobody may
+    // repeat: the command does not run, and the next command does not run
+    // either.
+    const { runner, calls } = fakeRunner();
+    const sandbox = await createAgentAccountSandbox({
+      runner,
+      worktree,
+      onCommand: async () => {
+        throw new Error('the disk is full');
+      },
+    });
+
+    const first = await sandbox.execute('the command of the model');
+
+    expect(first.exitCode).toBeNull();
+    expect(first.output).toMatch(/could not be written down/);
+    expect(first.output).toMatch(/the disk is full/);
+    // The command did not run at all: the runner is not called.
+    expect(calls).toHaveLength(0);
+
+    // The second command does not run either.
+    const second = await sandbox.execute('another command of the model');
+    expect(second.exitCode).toBeNull();
+    expect(second.output).toMatch(/could not be written down/);
+    expect(calls).toHaveLength(0);
+  });
+
+  it('does not count the end of a command that was killed', async () => {
+    // A command that was killed — a timeout, a cancellation — did not end:
+    // it may have had its effect outside of the worktree, and nobody can
+    // say that it is over. The end of it is NOT written down, so the ledger
+    // keeps it, and the turn is not a turn that succeeded.
+    const { runner, calls } = fakeRunner([{ timedOut: true, code: null }]);
+    const states: string[] = [];
+    const doubts: string[] = [];
+    const sandbox = await createAgentAccountSandbox({
+      runner,
+      worktree,
+      onCommand: async (command: string, phase: 'intent' | 'completed') => {
+        states.push(`${phase}:${command}`);
+      },
+      onUnconfirmed: (reason: string) => {
+        doubts.push(reason);
+      },
+    });
+
+    await sandbox.execute('the command of the model');
+
+    // The command started, and its end is not counted.
+    expect(states).toEqual(['intent:the command of the model']);
+    expect(calls).toHaveLength(1);
+    // And the turn is told that the end of it is not known.
+    expect(doubts.join(' ')).toMatch(/was killed/);
+  });
+
+  it('does not count the end of a command whose cleanup was not confirmed', async () => {
+    // A run whose cleanup was not confirmed may have left a tree of
+    // processes behind: nobody can say that the command is over. Its end is
+    // NOT written down — the ledger keeps the command, and a recovery that
+    // asks the turn again does not repeat it — and the sandbox refuses every
+    // command after it: a command that runs beside a tree that nobody could
+    // stop is a command that nobody may account for.
+    const { runner, calls } = fakeRunner([{ code: 0, orphaned: true }]);
+    const states: string[] = [];
+    const doubts: string[] = [];
+    const sandbox = await createAgentAccountSandbox({
+      runner,
+      worktree,
+      onCommand: async (command: string, phase: 'intent' | 'completed') => {
+        states.push(`${phase}:${command}`);
+      },
+      onUnconfirmed: (reason: string) => {
+        doubts.push(reason);
+      },
+    });
+
+    const first = await sandbox.execute('the command of the model');
+
+    // The command started, and its end is not counted.
+    expect(states).toEqual(['intent:the command of the model']);
+    expect(calls).toHaveLength(1);
+    expect(doubts.join(' ')).toMatch(/not confirmed/);
+    expect(first.output).toContain('cleanup of the command is not confirmed');
+
+    // The second command does not reach the runner: the tree of the first
+    // one may still be there.
+    const second = await sandbox.execute('another command of the model');
+    expect(second.exitCode).toBeNull();
+    expect(second.output).toMatch(/not confirmed/);
+    expect(calls).toHaveLength(1);
+  });
+
+  it('does not count the end of a command whose cleanup failed', async () => {
+    // The cleanup of the run failed: the tree of it may be there as well.
+    // The end of the command is not counted, and the next command does not
+    // run.
+    const { runner, calls } = fakeRunner([
+      { code: 0, cleanupError: 'the tree of the run did not take the signal KILL' },
+    ]);
+    const states: string[] = [];
+    const sandbox = await createAgentAccountSandbox({
+      runner,
+      worktree,
+      onCommand: async (command: string, phase: 'intent' | 'completed') => {
+        states.push(`${phase}:${command}`);
+      },
+    });
+
+    await sandbox.execute('the command of the model');
+
+    expect(states).toEqual(['intent:the command of the model']);
+    const second = await sandbox.execute('another command of the model');
+    expect(second.exitCode).toBeNull();
+    expect(second.output).toMatch(/not confirmed/);
+    expect(calls).toHaveLength(1);
+  });
+
   it('says that the diagnostics were cut off', async () => {
     // The diagnostics of the command are part of the answer: a command that
     // wrote more diagnostics than the capture holds has an answer that is
@@ -199,6 +436,19 @@ describe('the sandbox of the coding agent', () => {
     const { runner } = fakeRunner([{ orphaned: true, code: null, cancelled: true }]);
     const sandbox = await createAgentAccountSandbox({ runner, worktree });
     const answer = await sandbox.execute('sleep 100');
+    expect(answer.exitCode).toBeNull();
+    expect(answer.output).toContain('cleanup of the command is not confirmed');
+  });
+
+  it('reports a cleanup that failed as a failure of the command', async () => {
+    // The cleanup of the run failed and the group of the processes is not
+    // there any more: the command is not a success either — a process of it
+    // may still be running, and the model has to know it.
+    const { runner } = fakeRunner([
+      { code: 0, cleanupError: 'the tree of the run did not take the signal KILL' },
+    ]);
+    const sandbox = await createAgentAccountSandbox({ runner, worktree });
+    const answer = await sandbox.execute('echo hello');
     expect(answer.exitCode).toBeNull();
     expect(answer.output).toContain('cleanup of the command is not confirmed');
   });

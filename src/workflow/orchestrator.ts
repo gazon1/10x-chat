@@ -1,16 +1,26 @@
 import { randomUUID } from 'node:crypto';
 import { constants } from 'node:fs';
-import { chmod, lstat, mkdir, open, readFile, writeFile } from 'node:fs/promises';
+import { chmod, mkdir, open, readFile, writeFile } from 'node:fs/promises';
+import net from 'node:net';
 import path from 'node:path';
 import type { AiBackend } from '../backend/contract.js';
+import type {
+  CodingAgent,
+  CodingAgentBinding,
+  CodingAgentCancellation,
+  CodingAgentEvent,
+  CodingAgentOutcome,
+  CodingAgentSession,
+  CodingInvocationId,
+} from '../coding-agent/contract.js';
 import { fenceFor } from '../core/bundle.js';
-import { acquireLock } from '../core/lock.js';
-import type { OrcaApi, OrcaMessage, OrcaWorker, OrcaWorktree } from '../orca/client.js';
+import { acquireLock, lockSocketName } from '../core/lock.js';
 import { getWorkflowDir, getWorkflowsDir } from '../paths.js';
 import { assertRepository, collectRequirements, runGh } from '../pipeline/requirements.js';
 import { runReviewPipeline } from '../pipeline/review.js';
 import type { IssueRequirements, ReviewRun } from '../pipeline/types.js';
-import { canonicalHost, nodeWorkflowGit, remoteHost, type WorkflowGit } from './git.js';
+import { nodeWorkflowGit, remoteHost, type WorkflowGit } from './git.js';
+import type { ResidueReport } from './residue.js';
 import {
   appendEvent,
   listWorkflows,
@@ -20,20 +30,33 @@ import {
   writeWorkflowFile,
 } from './store.js';
 import { assertTransition, isTerminal } from './transitions.js';
+import { outcomeOfResolution, resolutionOfOutcome, resolveTurn } from './turn.js';
 import type {
   WorkflowFinding,
   WorkflowIteration,
+  WorkflowOperation,
+  WorkflowOperationState,
   WorkflowRecord,
   WorkflowReview,
   WorkflowState,
 } from './types.js';
+import { DEFAULT_AGENT } from './types.js';
+import {
+  ensureWorkspaceRoot,
+  type GitWorktree,
+  nodeWorkflowWorktrees,
+  ownerOfPath,
+  type WorkflowWorktrees,
+  worktreePathOf,
+} from './worktree.js';
 
 /**
  * The development workflow of an Issue.
  *
  * 10x-chat owns the state of the workflow, the transitions, the review gates
- * and the recovery. Orca owns the worktree and the coding agent. GitHub is
- * the source of truth of the Issue and of the repository.
+ * and the recovery. Git owns the worktree, the coding agent owns the work
+ * inside of it, and GitHub is the source of truth of the Issue and of the
+ * repository.
  *
  * The loop is deliberately small:
  *
@@ -76,14 +99,44 @@ export interface WorkflowReviewRequest {
   runDir: string;
 }
 
+/**
+ * The scopes of the runs of the agent — the units of the cleanup.
+ *
+ * A scope holds the whole tree of a run of the agent: a descendant that left
+ * the group of the processes is still in it. The scopes are the units a stop
+ * reaches, and the state AFTER a stop is the evidence of it — `unknown` is
+ * never `stopped`.
+ */
+export interface WorkflowScopes {
+  /** The state of a scope — `unknown` when nobody can say. */
+  state(id: string): Promise<'running' | 'stopped' | 'unknown'>;
+  /** Stop a scope — the state AFTER the stop is the evidence. */
+  stop(id: string): Promise<'running' | 'stopped' | 'unknown'>;
+}
+
 /** The dependencies of a workflow — the seams the tests replace. */
 export interface WorkflowContext {
-  /** Orca — the worktrees and the agents. */
-  orca: OrcaApi;
+  /**
+   * The coding agent that implements the change — the port of #87.
+   *
+   * It is absent for a command that does not ask the agent for anything —
+   * the stop of a workflow needs no model and no key.
+   */
+  agent?: CodingAgent;
   /** The backend that reviews the change — it is needed only by the review. */
   backend?: AiBackend;
   /** The git of the checkout. */
   git: WorkflowGit;
+  /**
+   * The scopes of the runs of the agent — the launcher of the account.
+   *
+   * The seam is what a stop needs when nobody works on the workflow: the
+   * process that worked on it is gone, and the tree of the agent may be
+   * there still. A workflow without the seam cannot confirm a stop.
+   */
+  scopes?: WorkflowScopes;
+  /** The worktrees of the repository — the git of the checkout owns them. */
+  worktrees: WorkflowWorktrees;
   /** The checkout the workflow was started in. */
   cwd: string;
   /** The model the reviewers use. */
@@ -94,10 +147,25 @@ export interface WorkflowContext {
   backendName?: string;
   /** The ChatGPT Project that receives newly created ChatGPT conversations. */
   chatgptProject?: string;
+  /**
+   * The version of the runtime of the coding agent.
+   *
+   * It is a part of the bindings of the thread: a thread that was bound to
+   * one runtime is not resumed with another one behind the back of the user.
+   */
+  runtimeVersion?: string;
   /** The clock of the workflow. */
   now: () => Date;
   /** How long the workflow waits for the agent before it gives the turn back. */
   waitTimeoutMs: number;
+  /**
+   * How long the workflow waits for a stop that was asked for.
+   *
+   * A runtime that does not answer the stop cannot hold the workflow with
+   * it: the workflow gives the turn up after this time and says that it
+   * knows nothing about the turn. Five seconds by default.
+   */
+  abandonMs?: number;
   /** The review of a change — the pipeline of the repository by default. */
   review?: (request: WorkflowReviewRequest) => Promise<ReviewRun>;
   /** The requirements of the Issue — the `gh` CLI by default. */
@@ -115,14 +183,21 @@ export interface WorkflowContext {
    * a particular one has to be able to say so.
    */
   ghEnv?: NodeJS.ProcessEnv;
+  /**
+   * Whether a new review of the change is allowed.
+   *
+   * A review that may have reached the backend is never asked again: nobody
+   * can say what it answered. A new review is a new operation with the next
+   * sequence, and only a human may ask for one — the flag of the command line
+   * is that authorization.
+   */
+  allowNewReview?: boolean;
 }
 
 /** The options of a new workflow. */
 export interface WorkflowStartOptions {
   /** The Issue that is implemented. */
   issue: number;
-  /** The checkout of the repository. */
-  cwd: string;
   /** The agent that implements the change. */
   agent?: string;
   /** The backend that reviews the change. */
@@ -146,101 +221,18 @@ export interface WorkflowStartOptions {
 /** The default number of iterations — more of them block the workflow. */
 const DEFAULT_MAX_ITERATIONS = 3;
 
-/** The default agent — the one the Orca runtime knows. */
-const DEFAULT_AGENT = 'codex';
-
 /** How long the workflow waits for the agent by default. */
 const DEFAULT_WAIT_TIMEOUT_MS = 30 * 60 * 1000;
 
-/** How long one wait for the mailbox of the Run lasts. */
-const CHECK_SLICE_MS = 60_000;
-
 /**
- * The contract of the orchestration of the Orca runtime.
+ * The size of the report of the agent that the workflow keeps.
  *
- * `orchestration.contract.v1` is the aggregate of the runtime: it promises the
- * whole lifecycle — the Run, the Dispatch, the mailbox. A runtime that does
- * not advertise it has to advertise every verb of it: a runtime that offers
- * `orchestration.check` alone cannot create a Run, and the workflow would only
- * find it out in the middle of the run, after it created a worktree.
+ * The report is the text of the agent, and the text of a model is not
+ * bounded: the record of a workflow is small and holds no secret, and a
+ * report that does not fit is a report that is cut — with a note that says
+ * so.
  */
-const ORCHESTRATION_CONTRACT = 'orchestration.contract.v1';
-
-/** The verbs of the orchestration that the workflow uses. */
-const REQUIRED_ORCHESTRATION_VERBS = [
-  'orchestration.run-create',
-  'orchestration.run-list',
-  'orchestration.worker-start',
-  'orchestration.worker-show',
-  'orchestration.worker-list',
-  'orchestration.worker-stop',
-  'orchestration.check',
-];
-
-/** The verbs of the worktrees that the workflow uses. */
-const REQUIRED_WORKTREE_VERBS = ['worktree.list', 'worktree.create', 'worktree.comment'];
-
-/**
- * The capability of the family of the worktrees that promises their creation.
- *
- * A runtime that names no verb of the worktrees publishes them as the features
- * they are — the family is a promise and not a proof of the operations: the
- * real Orca publishes twenty-five capabilities of the family and not one verb
- * of them, and the names of the family are the features of the worktrees
- * (`worktree.create-agent-options.v1`, `worktree.create.exact-name.v1`).
- *
- * The prefix is therefore what the family promises — a runtime that names no
- * capability of the creation of a worktree cannot create one — and the
- * operations are not taken from the names at all: the workflow reads the
- * worktrees of the repository before it creates anything, and a runtime whose
- * worktrees cannot be read is a refusal, not a promise.
- */
-const WORKTREE_CREATION = /^worktree\.create/;
-
-/**
- * What the runtime of Orca is missing for the workflow.
- *
- * The check is a contract and not a prefix: a family of capabilities that
- * happens to be named `orchestration.` says nothing about the operations the
- * workflow needs, and the workflow refuses to create anything before it knows
- * that the whole lifecycle is there.
- *
- * The worktrees are the same: a runtime that names its verbs has to name all
- * of them — a runtime that offers `worktree.list` alone cannot create a
- * worktree. A runtime that names no verb of the worktrees at all publishes
- * them as the features they are, and the family is what it promises: the
- * family has to promise the creation of a worktree, and the workflow proves
- * the operations by calling them.
- */
-export function missingCapabilities(capabilities: string[]): string[] {
-  const missing: string[] = [];
-  // The worktrees: the verbs, or the family of the features of the worktrees.
-  const named = REQUIRED_WORKTREE_VERBS.filter((verb) => capabilities.includes(verb));
-  if (named.length > 0) {
-    for (const verb of REQUIRED_WORKTREE_VERBS) {
-      if (!capabilities.includes(verb)) missing.push(verb);
-    }
-  } else if (
-    !capabilities.some(
-      (capability) => capability.startsWith('worktree.') && WORKTREE_CREATION.test(capability),
-    )
-  ) {
-    missing.push('worktree.*');
-  }
-  // The orchestration: the aggregate contract, or every verb of it.
-  if (!capabilities.includes(ORCHESTRATION_CONTRACT)) {
-    for (const verb of REQUIRED_ORCHESTRATION_VERBS) {
-      if (!capabilities.includes(verb)) missing.push(verb);
-    }
-  }
-  return missing;
-}
-
-/**
- * How long the mailbox is asked for the result of a worker that is already
- * terminal — the result is either there or it is not, and the wait is short.
- */
-const TERMINAL_SLICE_MS = 2_000;
+const MAX_REPORT_CHARS = 8000;
 
 /**
  * How often the Issue is read while the agent works.
@@ -251,51 +243,6 @@ const TERMINAL_SLICE_MS = 2_000;
  * that was judged against another version of the Issue.
  */
 const REQUIREMENTS_POLL_MS = 60_000;
-
-/**
- * How many reads of the wait may fail before the workflow gives up on the
- * agent.
- *
- * A read of the Issue or of the worker can fail for a moment — GitHub or Orca
- * may be away, and a network that drops for a second is not a verdict on the
- * agent. A single failure gives the turn back, so that the wait is resumed and
- * the workflow keeps the worker it has. Only a read that never succeeded gives
- * up: a workflow that cannot see its agent cannot supervise it, and it says so
- * instead of waiting forever.
- */
-const MAX_POLL_FAILURES = 3;
-
-/** How long to wait between two reads of the same worker, in milliseconds. */
-const POLL_RETRY_MS = 250;
-
-/** Wait, without holding anything. */
-function pause(ms: number): Promise<void> {
-  return new Promise((resolve) => {
-    setTimeout(resolve, ms);
-  });
-}
-
-/**
- * The states of a worker that mean that it is done — in any way.
- *
- * The state is a word of the runtime and not a part of it: `unfinished` is not
- * `finished`, and a state that merely contains the word of a terminal state
- * says nothing about the worker. The words are therefore matched whole.
- */
-const TERMINAL =
-  /(?:^|[^a-z])(succeeded|success(?:ful)?|completed|complete|done|finished|failed|failure|escalat(?:ed|ing|ion)|settled|terminated|stopped|cancelled|canceled)(?:$|[^a-z])/i;
-
-/** The states of a worker that mean that it failed. */
-const FAILED = /(?:^|[^a-z])(failed|failure|escalat(?:ed|ing|ion))(?:$|[^a-z])/i;
-
-/**
- * The states of a worker that mean that it does not work any more.
- *
- * A worker that **succeeded** does not work any more, but it was not
- * stopped: the workflow never says that it stopped an agent that finished on
- * its own.
- */
-const STOPPED = /(stopped|cancelled|canceled|terminated|aborted|halted|killed)/i;
 
 /**
  * The steps of the review that judge the change — all of them must have run.
@@ -316,6 +263,64 @@ const MANDATORY_REVIEW_STEPS = [
 ];
 
 /**
+ * How often the state of the workflow is read while the agent works.
+ *
+ * The state on the disk is the channel between the processes: a stop of
+ * another process reaches the agent through it, and the agent of a workflow
+ * that is on its way out is never left running.
+ */
+const POLL_STATE_MS = 1000;
+
+/**
+ * How long the stop of a workflow waits for the process that works on it.
+ *
+ * The process that works on the workflow is the one that stops the agent: it
+ * holds the turn. The stop waits for it, and a stop that nobody confirmed is
+ * not a stop.
+ */
+const STOP_WAIT_MS = 15_000;
+
+/**
+ * How long the turn of the agent may linger after it was aborted.
+ *
+ * A turn that does not end when it is aborted is a turn that nobody stopped,
+ * and the workflow gives it up instead of waiting for it for ever.
+ */
+const ABANDON_MS = 5_000;
+
+/** Wait, without holding anything. */
+function pause(ms: number): Promise<void> {
+  return new Promise((resolve) => {
+    setTimeout(resolve, ms);
+  });
+}
+
+/**
+ * A promise, or the answer of the workflow when it does not settle in time.
+ *
+ * The workflow cannot wait for ever: a runtime that does not answer a stop
+ * would hold the lock of the workflow and the process of the user with it.
+ * The promise that lost the race is observed — a rejection that arrives
+ * after the bound is caught, so it does not become an unhandled one — and the
+ * workflow says that it knows nothing about the turn.
+ */
+function within<T>(promise: Promise<T>, ms: number, fallback: T): Promise<T> {
+  return new Promise<T>((resolve) => {
+    const timer = setTimeout(() => resolve(fallback), ms);
+    promise.then(
+      (value) => {
+        clearTimeout(timer);
+        resolve(value);
+      },
+      () => {
+        clearTimeout(timer);
+        resolve(fallback);
+      },
+    );
+  });
+}
+
+/**
  * The lock of a workflow — one process at a time works on it.
  *
  * Two processes that resume the same workflow would otherwise both see an
@@ -323,12 +328,25 @@ const MANDATORY_REVIEW_STEPS = [
  * lock is the abstract unix socket of the project: the kernel gives it to
  * exactly one process, and it takes it back when the holder dies.
  */
-async function withWorkflowLock<T>(id: string, action: () => Promise<T>): Promise<T> {
+/**
+ * The lock of a workflow — one process at a time works on it.
+ *
+ * The timeout and the hint are the ones of the caller: a command that works
+ * on a workflow waits for it, and a command that must not wait at all says
+ * so in a message of its own.
+ */
+async function withWorkflowLock<T>(
+  id: string,
+  action: () => Promise<T>,
+  options: { timeoutMs?: number; hint?: string } = {},
+): Promise<T> {
   const dir = getWorkflowDir(id);
   await mkdir(dir, { recursive: true, mode: 0o700 });
   const lock = await acquireLock(dir, 'workflow.lock', {
-    timeoutMs: 60_000,
-    hint: 'Another process is working on this workflow — wait for it and run the command again.',
+    timeoutMs: options.timeoutMs ?? 60_000,
+    hint:
+      options.hint ??
+      'Another process is working on this workflow — wait for it and run the command again.',
   });
   try {
     return await action();
@@ -360,18 +378,6 @@ async function withStateLock<T>(id: string, action: () => Promise<T>): Promise<T
   }
 }
 
-/**
- * Write the record down — unless another process moved the workflow.
- *
- * The state on the disk is the truth: a workflow that was stopped or continued
- * elsewhere must not be overwritten by a run that still holds an older copy of
- * the record. The check and the write happen under the lock of the state, so
- * that no other writer can slip in between them.
- *
- * The comparison is the revision of the record, not only its state: two
- * processes can hold the same state and still be two processes — the one that
- * writes last would lose the identifiers of the other one.
- */
 /**
  * The record of a workflow on the disk.
  *
@@ -414,6 +420,10 @@ async function writeRecord(
     if (next !== undefined) {
       assertTransition(record.state, next);
       record.state = next;
+      // The workflow is not blocked any more: the doubt that blocked it is
+      // either gone or written down in the history of the states.
+      record.blocked = undefined;
+      record.blockedStep = undefined;
     }
     record.updatedAt = ctx.now().toISOString();
     record.revision = (record.revision ?? 0) + 1;
@@ -438,28 +448,101 @@ function mergeRecords(stored: WorkflowRecord, mine: WorkflowRecord): WorkflowRec
       iterationWeight(mineIteration) > iterationWeight(storedIteration));
   if (richer) merged.iterations = mine.iterations;
   // The identifiers of the run are never lost to an older copy of the record:
-  // the worktree, the Run and the Dispatch of the process that worked on the
-  // workflow are kept when the copy on the disk does not have them. A record
-  // without them cannot be stopped, cannot be inspected and cannot be
+  // the worktree, the thread and the operations of the process that worked on
+  // the workflow are kept when the copy on the disk does not have them. A
+  // record without them cannot be stopped, cannot be inspected and cannot be
   // resumed — the evidence of the run would be lost.
   const worktree = stored.worktree ?? mine.worktree;
   if (worktree) merged.worktree = worktree;
-  if (stored.orca || mine.orca) {
-    const taskId = stored.orca?.taskId ?? mine.orca?.taskId;
-    merged.orca = {
-      // An empty id is not an id: a copy of the record that names the
-      // repository must not be lost to a copy that names nothing.
-      repoId: stored.orca?.repoId || mine.orca?.repoId || '',
-      ...((stored.orca?.runId ?? mine.orca?.runId)
-        ? { runId: stored.orca?.runId ?? mine.orca?.runId }
-        : {}),
-      ...(taskId ? { taskId } : {}),
-      ...((stored.orca?.dispatchId ?? mine.orca?.dispatchId)
-        ? { dispatchId: stored.orca?.dispatchId ?? mine.orca?.dispatchId }
-        : {}),
+  const threadId = stored.threadId ?? mine.threadId;
+  if (threadId) merged.threadId = threadId;
+  // The ledger of the operations is evidence: the copy that holds more of it
+  // is the copy that knows more about the run. The two copies are merged by
+  // the identity of every operation — the length of a list is not a measure
+  // of what a list knows, and a scope that is known in one of them is known.
+  merged.operations = mergeOperations(stored.operations, mine.operations);
+  if (!stored.issue?.hash && mine.issue?.hash) merged.issue = mine.issue;
+  return merged;
+}
+
+/**
+ * Merge the two copies of the ledger of the operations.
+ *
+ * An operation is identified by its id, and the same operation is seen from
+ * two places: the copy on the disk and the copy of the process. The copy
+ * that knows more about an operation is the one that is kept — and the facts
+ * that only **grow** are kept from BOTH: a scope that is known is known, a
+ * command that started started, and the end of a turn that is proven is
+ * proven. A copy of the ledger that is chosen by its length loses the
+ * evidence of the process: a scope that could not be written down is known
+ * in the process, and it is the id of a tree of processes that nobody could
+ * stop.
+ */
+function mergeOperations(
+  stored: WorkflowOperation[],
+  mine: WorkflowOperation[],
+): WorkflowOperation[] {
+  const byId = new Map<string, WorkflowOperation>();
+  for (const operation of stored) byId.set(operation.id, operation);
+  for (const operation of mine) {
+    const known = byId.get(operation.id);
+    byId.set(operation.id, known ? mergeOperation(known, operation) : operation);
+  }
+  return [...byId.values()].sort(
+    (left, right) => left.iteration - right.iteration || left.sequence - right.sequence,
+  );
+}
+
+/** The union of two lists of ids — the order of the first one is kept. */
+function unionOf(
+  first: readonly string[] | undefined,
+  second: readonly string[] | undefined,
+): string[] | undefined {
+  if (first === undefined && second === undefined) return undefined;
+  const union = [...new Set([...(first ?? []), ...(second ?? [])])];
+  return union.length > 0 ? union : undefined;
+}
+
+/**
+ * How much an operation knows — the more, the richer.
+ *
+ * A state that is known beats a state that is not, an outcome that is
+ * written down beats one that is not, and the proof that a turn is over is
+ * the proof of the end of the work of the agent.
+ */
+function operationWeight(operation: WorkflowOperation): number {
+  let weight = 0;
+  if (operation.state !== 'intent') weight += 2;
+  if (operation.submission !== undefined && operation.submission !== 'unknown') weight += 1;
+  if (operation.turnEnded === true) weight += 2;
+  if (operation.detail !== undefined) weight += 1;
+  weight += operation.scopes?.length ?? 0;
+  weight += operation.stoppedScopes?.length ?? 0;
+  if (operation.command) weight += operation.command.started + operation.command.ended;
+  return weight;
+}
+
+/** Merge the two copies of one operation. */
+function mergeOperation(stored: WorkflowOperation, mine: WorkflowOperation): WorkflowOperation {
+  // The copy that knows more is the one that is kept. A tie is a tie: the
+  // copy on the disk is the truth of the run when neither copy knows more.
+  const base = operationWeight(mine) > operationWeight(stored) ? mine : stored;
+  const merged: WorkflowOperation = { ...base };
+  // The facts that only grow are taken from BOTH copies: a scope that is
+  // known is known, and a command that started started.
+  const scopes = unionOf(stored.scopes, mine.scopes);
+  if (scopes) merged.scopes = scopes;
+  const stoppedScopes = unionOf(stored.stoppedScopes, mine.stoppedScopes);
+  if (stoppedScopes) merged.stoppedScopes = stoppedScopes;
+  if (stored.command || mine.command) {
+    merged.command = {
+      started: Math.max(stored.command?.started ?? 0, mine.command?.started ?? 0),
+      ended: Math.max(stored.command?.ended ?? 0, mine.command?.ended ?? 0),
     };
   }
-  if (!stored.issue?.hash && mine.issue?.hash) merged.issue = mine.issue;
+  // The proof that the turn is over is the proof of the end of the work of
+  // the agent: it is kept when either copy holds it.
+  if (stored.turnEnded === true || mine.turnEnded === true) merged.turnEnded = true;
   return merged;
 }
 
@@ -479,7 +562,7 @@ function iterationWeight(iteration: WorkflowIteration | undefined): number {
   if (iteration.agentOutcome) weight += 2;
   if (iteration.finishedAt) weight += 1;
   if (iteration.agentReport) weight += 1;
-  if (iteration.dispatchId) weight += 1;
+  if (iteration.invocationId) weight += 1;
   return weight;
 }
 
@@ -488,8 +571,8 @@ function iterationWeight(iteration: WorkflowIteration | undefined): number {
  *
  * The blocking is a read and a write of its own: the record on the disk is
  * read again under the lock of the state, so that a workflow that is blocked
- * keeps the identifiers of the other process — the Run, the Dispatch and the
- * worktree — and does not lose them to an older copy of the record.
+ * keeps the identifiers of the other process — the thread and the worktree —
+ * and does not lose them to an older copy of the record.
  *
  * A workflow that is over is not blocked again: its state does not move any
  * more, and the record of the disk is the truth. A workflow that another
@@ -502,6 +585,7 @@ async function block(
   record: WorkflowRecord,
   reason: string,
   ctx: WorkflowContext,
+  step?: 'review',
 ): Promise<boolean> {
   let blocked = false;
   await withStateLock(record.id, async () => {
@@ -516,6 +600,7 @@ async function block(
     assertTransition(target.state, 'blocked');
     target.state = 'blocked';
     target.blocked = reason;
+    target.blockedStep = step;
     target.updatedAt = ctx.now().toISOString();
     target.revision = (target.revision ?? 0) + 1;
     await saveWorkflow(target);
@@ -528,26 +613,6 @@ async function block(
     state: 'blocked',
     detail: reason,
   });
-  await checkpoint(record, ctx, reason);
-  return true;
-}
-
-/**
- * Whether the stop of another process owns the outcome of the workflow.
- *
- * A workflow that is being stopped is on its way out: the process that stops
- * it decides how it ends. A process that waited for its agent and saw the
- * worker stopped does not turn that stop into a failure of the agent, and it
- * does not move the state of a workflow that is over.
- */
-async function stopOwnsOutcome(record: WorkflowRecord): Promise<boolean> {
-  const stored = await storedRecord(record.id);
-  if (!stored) return false;
-  if (stored.state !== 'stopping' && !isTerminal(stored.state)) return false;
-  // The record of the disk is the truth: this process adopts its state, so
-  // that its loop leaves the workflow alone instead of waiting for an agent
-  // that the other process stopped on purpose.
-  Object.assign(record, mergeRecords(stored, record));
   return true;
 }
 
@@ -556,40 +621,71 @@ async function persist(record: WorkflowRecord, ctx: WorkflowContext): Promise<vo
   await writeRecord(record, ctx);
 }
 
+/**
+ * Write the doubt of a turn down without moving the workflow.
+ *
+ * A turn whose outcome cannot be proven is an unknown operation: a resume
+ * that finds it reconciles the scopes of the agent again instead of asking
+ * the turn as if it never happened.
+ */
+async function markDoubt(
+  record: WorkflowRecord,
+  ctx: WorkflowContext,
+  operation: WorkflowOperation,
+  iteration: WorkflowIteration,
+  detail: string,
+): Promise<void> {
+  operation.state = 'unknown';
+  operation.submission = 'unknown';
+  operation.detail = detail;
+  iteration.agentOutcome = 'unknown';
+  await persist(record, ctx);
+}
+
 /** The context of a workflow — the defaults of the dependencies. */
 export function createWorkflowContext(options: {
-  orca: OrcaApi;
+  agent?: CodingAgent;
   backend?: AiBackend;
   cwd: string;
   git?: WorkflowGit;
+  worktrees?: WorkflowWorktrees;
+  scopes?: WorkflowScopes;
   model?: string;
   backendLabel?: string;
   backendName?: string;
   chatgptProject?: string;
+  runtimeVersion?: string;
   now?: () => Date;
   waitTimeoutMs?: number;
+  abandonMs?: number;
   review?: (request: WorkflowReviewRequest) => Promise<ReviewRun>;
   readRequirements?: (issue: number, repository: string, cwd: string) => Promise<IssueRequirements>;
   readInstructions?: (cwd: string) => Promise<string>;
   assertAuthenticated?: (cwd: string) => Promise<void>;
   ghEnv?: NodeJS.ProcessEnv;
+  allowNewReview?: boolean;
 }): WorkflowContext {
   return {
-    orca: options.orca,
+    ...(options.agent ? { agent: options.agent } : {}),
     ...(options.backend ? { backend: options.backend } : {}),
     git: options.git ?? nodeWorkflowGit,
+    worktrees: options.worktrees ?? nodeWorkflowWorktrees,
+    ...(options.scopes ? { scopes: options.scopes } : {}),
     cwd: options.cwd,
     ...(options.model ? { model: options.model } : {}),
     ...(options.backendLabel ? { backendLabel: options.backendLabel } : {}),
     ...(options.backendName ? { backendName: options.backendName } : {}),
     ...(options.chatgptProject ? { chatgptProject: options.chatgptProject } : {}),
+    ...(options.runtimeVersion ? { runtimeVersion: options.runtimeVersion } : {}),
     now: options.now ?? (() => new Date()),
     waitTimeoutMs: options.waitTimeoutMs ?? DEFAULT_WAIT_TIMEOUT_MS,
+    ...(options.abandonMs === undefined ? {} : { abandonMs: options.abandonMs }),
     ...(options.review ? { review: options.review } : {}),
     ...(options.readRequirements ? { readRequirements: options.readRequirements } : {}),
     ...(options.readInstructions ? { readInstructions: options.readInstructions } : {}),
     ...(options.assertAuthenticated ? { assertAuthenticated: options.assertAuthenticated } : {}),
     ...(options.ghEnv ? { ghEnv: options.ghEnv } : {}),
+    ...(options.allowNewReview ? { allowNewReview: options.allowNewReview } : {}),
   };
 }
 
@@ -631,50 +727,6 @@ async function move(
   // the workflow in the meantime, and the state on the disk is the truth.
   await writeRecord(record, ctx, state);
   await appendEvent(record.id, { at: record.updatedAt, state, detail });
-  // The transition is a checkpoint of the workflow in Orca: a user who looks
-  // at the worktree sees where the run stands.
-  await checkpoint(record, ctx, detail);
-}
-
-/**
- * The checkpoint of a transition — the comment of the worktree in Orca.
- *
- * The comment that is already there is read first and kept: the text a user
- * wrote in the worktree is never overwritten by the workflow.
- */
-async function checkpoint(
-  record: WorkflowRecord,
-  ctx: WorkflowContext,
-  detail: string,
-): Promise<void> {
-  const worktree = record.worktree;
-  const repoId = record.orca?.repoId;
-  if (!worktree?.id || !repoId) return;
-  const line = `10x-chat workflow ${record.id}: ${record.state} — ${detail}`;
-  try {
-    const existing = await commentOf(ctx, repoId, worktree.id);
-    const comment = existing === undefined || existing === '' ? line : `${existing}\n${line}`;
-    await ctx.orca.worktreeComment(worktree.id, comment);
-  } catch (error) {
-    // A checkpoint that could not be written is not a reason to stop the run:
-    // the state of the workflow is the truth, and the failure is in the log.
-    const reason = error instanceof Error ? error.message : String(error);
-    await appendEvent(record.id, {
-      at: ctx.now().toISOString(),
-      state: record.state,
-      detail: `the checkpoint in Orca could not be written: ${reason}`,
-    }).catch(() => {});
-  }
-}
-
-/** The comment of a worktree — the text that is already there. */
-async function commentOf(
-  ctx: WorkflowContext,
-  repoId: string,
-  worktreeId: string,
-): Promise<string | undefined> {
-  const worktrees = await ctx.orca.worktreeList(repoId);
-  return worktrees.find((worktree) => worktree.id === worktreeId)?.comment;
 }
 
 /** The last iteration of a workflow. */
@@ -727,58 +779,6 @@ function requirementsOf(
   return ctx.readRequirements
     ? ctx.readRequirements(issue, repository, ctx.cwd)
     : collectRequirements(issue, repository, ctx.cwd, { env: ctx.ghEnv });
-}
-
-/** The repository of Orca that matches the repository of the checkout. */
-/**
- * The registration of Orca that belongs to the checkout of the workflow.
- *
- * The host is a part of the identity of the repository: the same `owner/name`
- * on another host is another repository, and a worktree of it is a change of
- * somebody else's checkout.
- *
- * The same repository may be registered twice — a clone and a mirror of it. The
- * first registration of the list is not the clone of the user, and a worktree
- * of the wrong clone is a change of somebody else's checkout. The registration
- * of the checkout wins; when there is none, the ambiguity is a refusal and not
- * a guess.
- */
-function resolveRepo(
-  repos: { id: string; path: string; canonicalKey?: string }[],
-  repository: string,
-  checkoutRoot: string,
-  remoteUrl: string,
-): { id: string; path: string; canonicalKey?: string } | undefined {
-  const named = repos.filter((repo) => repo.canonicalKey?.endsWith(`/${repository}`));
-  if (named.length === 0) return undefined;
-  const expectedHost = remoteHost(remoteUrl);
-  const matches =
-    expectedHost === ''
-      ? named
-      : named.filter((repo) => canonicalHost(repo.canonicalKey ?? '') === expectedHost);
-  if (matches.length === 0) {
-    const hosts = [
-      ...new Set(
-        named.map((repo) => canonicalHost(repo.canonicalKey ?? '')).filter((host) => host !== ''),
-      ),
-    ];
-    throw new WorkflowError(
-      `The repository ${repository} is registered in Orca for another host (${hosts.join(', ') || 'a host that is not named'}) — the checkout of the user is on ${expectedHost}. The workflow never works in a repository of another host.`,
-    );
-  }
-  if (matches.length === 1) return matches[0];
-  const root = checkoutRoot === '' ? '' : path.resolve(checkoutRoot);
-  const own = matches.find((repo) => {
-    if (root === '') return false;
-    const candidate = path.resolve(repo.path);
-    return candidate === root || root.startsWith(`${candidate}${path.sep}`);
-  });
-  if (own) return own;
-  throw new WorkflowError(
-    `The repository ${repository} is registered in Orca at several paths: ${matches
-      .map((repo) => repo.path)
-      .join(', ')} — the workflow does not guess which one is the checkout of the user.`,
-  );
 }
 
 /**
@@ -927,13 +927,13 @@ ${REPORT_RULES}
 /**
  * The brief of the corrections — the findings of the review and the Issue.
  *
- * The corrections are a new supervised work item: the Dispatch of the judged
- * iteration is finished, and a finished Dispatch does not wake up. The agent of
- * the corrections is a new worker, and its brief carries the findings — and the
- * requirements of the Issue, because the findings of a review are not the whole
- * requirement: a correction that satisfies every finding and violates an
- * acceptance criterion of the Issue is not a correction, and a fresh agent
- * cannot remember a brief it never received.
+ * The corrections are a new supervised work item: the turn of the judged
+ * iteration is finished, and a finished turn does not wake up. The agent of the
+ * corrections is a new turn of the same thread, and its brief carries the
+ * findings — and the requirements of the Issue, because the findings of a
+ * review are not the whole requirement: a correction that satisfies every
+ * finding and violates an acceptance criterion of the Issue is not a
+ * correction, and a fresh agent cannot remember a brief it never received.
  */
 export function buildFixSpec(
   record: WorkflowRecord,
@@ -1038,398 +1038,16 @@ function reviewOf(run: ReviewRun, reportPath: string): WorkflowReview {
 }
 
 /**
- * The structured outcome of a worker.
+ * The branch of the worktree of a workflow.
  *
- * A state that says that the worker is done says nothing about whether it
- * succeeded: `settled`, `completed` and `done` are terminal, not successful.
- * The outcome is only read from the structured result of the Task — the field
- * of the Dispatch or the message of the mailbox. Everything else is unknown.
- *
- * A failed state is a failure: it never approves anything, and the workflow
- * blocks on it. A state that says "succeeded" is not a success: the Dispatch
- * of a worker that reports no structured outcome is a worker whose result
- * nobody confirmed, and the workflow must not treat it as a finished task.
+ * The branch belongs to the **workflow**, not to the Issue: an Issue may be
+ * run again, and the run of yesterday keeps its commits on its own branch.
+ * Two workflows of one Issue never share a branch — and never a worktree —
+ * so a new run starts at the commit it asked for and never inherits the
+ * work of the run before it.
  */
-function outcomeOf(worker: OrcaWorker): 'succeeded' | 'failed' | 'stopped' | undefined {
-  const reported = outcomeTextOf(worker.outcome);
-  if (reported) return reported;
-  const state = worker.state ?? '';
-  if (FAILED.test(state)) return 'failed';
-  // A worker that was stopped or cancelled did not finish the task — but it
-  // did not fail either: the stop of the workflow owns that outcome, and a
-  // workflow that the user stopped must not be blocked as a failure of the
-  // agent.
-  if (STOPPED.test(state)) return 'stopped';
-  return undefined;
-}
-
-/**
- * The outcome a structured result carries.
- *
- * The runtime writes the outcome of a Task in its own words: the comparison
- * is made against the same vocabulary everywhere, so that a runtime that
- * writes "Succeeded" is understood like the one that writes "succeeded".
- */
-function outcomeTextOf(
-  outcome: string | undefined,
-): 'succeeded' | 'failed' | 'stopped' | undefined {
-  const value = outcome?.toLowerCase().trim();
-  if (!value) return undefined;
-  if (/^(succeeded|success|successful|passed)$/.test(value)) return 'succeeded';
-  if (/^(failed|failure|error|escalated)$/.test(value)) return 'failed';
-  // A worker that was cancelled did not fail — it was stopped.
-  if (/^(cancelled|canceled|stopped|aborted)$/.test(value)) return 'stopped';
-  return undefined;
-}
-
-/**
- * The Dispatch a message of the mailbox is about.
- *
- * The Run of a workflow is reused between its iterations: the corrections of
- * the findings start a second Dispatch in the same Run. A message that names
- * another Dispatch is not the result of this worker, and a message that names
- * no Dispatch at all can be the result of any of them — the workflow does not
- * guess which one.
- *
- * A message without a Dispatch is attributed only when the Run holds a single
- * worker: a Run that holds more than one cannot tell which of its workers
- * sent the message, and a message that arrives late — of the worker of an
- * earlier iteration — must never close the iteration that runs now. A message
- * that cannot be attributed stays unowned: the wait reports it, and the
- * outcome of the worker is read from its own Dispatch.
- */
-async function dispatchOfMessage(
-  message: OrcaMessage,
-  ctx: WorkflowContext,
-  runId: string,
-  known: { dispatches?: string[] },
-): Promise<string | undefined> {
-  if (message.dispatchId) return message.dispatchId;
-  if (!known.dispatches) {
-    try {
-      const workers = await ctx.orca.workerList(runId);
-      known.dispatches = workers.map((worker) => worker.dispatchId);
-    } catch {
-      // The workers of the Run cannot be read: the message belongs to nobody
-      // that the workflow can prove.
-      known.dispatches = [];
-    }
-  }
-  return known.dispatches.length === 1 ? known.dispatches[0] : undefined;
-}
-
-/** Wait for the worker of the workflow — its outcome, or that it is still running. */
-async function waitForWorker(
-  record: WorkflowRecord,
-  ctx: WorkflowContext,
-): Promise<{
-  kind: 'succeeded' | 'failed' | 'stopped' | 'unknown' | 'pending' | 'stale';
-  report?: string;
-  detail?: string;
-}> {
-  const orca = record.orca;
-  if (!orca?.runId || !orca.dispatchId) {
-    throw new WorkflowError('The workflow has no Orca worker.');
-  }
-  const deadline = ctx.now().getTime() + ctx.waitTimeoutMs;
-  // The Issue is read while the agent works: a requirement that changed during
-  // the implementation invalidates the context the agent works on, and the
-  // workflow has to stop for the reevaluation instead of waiting for a change
-  // that was judged against another version of the Issue.
-  let lastRead = 0;
-  // The workers of the Run are read once, and only when a message of the
-  // mailbox names no Dispatch.
-  const known: { dispatches?: string[] } = {};
-  // The messages of the mailbox that cannot be attributed to a worker are not
-  // lost: the wait reports them, and a result that nobody confirmed is a
-  // result that the workflow has to name.
-  const unattributed: string[] = [];
-
-  for (;;) {
-    if (Date.now() - lastRead >= REQUIREMENTS_POLL_MS) {
-      lastRead = Date.now();
-      let current: Awaited<ReturnType<typeof requirementsOf>>;
-      try {
-        current = await requirementsOf(ctx, record.issue.number, record.repository);
-      } catch (error) {
-        // The Issue cannot be read: the workflow can neither prove that the
-        // requirements are the ones the agent works on nor that they changed.
-        // A read that failed is not a verdict on the agent — it still works in
-        // its worktree, and a blocked workflow is terminal and unsupervised.
-        // The turn goes back instead, the reason is in the history, and a
-        // `resume` asks again.
-        return {
-          kind: 'pending',
-          detail: `the issue #${record.issue.number} could not be read — ${error instanceof Error ? error.message : String(error)}`,
-        };
-      }
-      if (current.hash !== record.issue.hash) {
-        return {
-          kind: 'stale',
-          detail: `the issue #${record.issue.number} changed while the agent was working — the change was judged against another version of the requirements`,
-        };
-      }
-    }
-    // The state of the worker is read first: a worker that finished while the
-    // command was away must not be waited for a second time. A read that
-    // failed says nothing about the worker, so it is tried again before the
-    // workflow gives up: the outcome of the Task cannot be read from anything
-    // else, and a workflow that cannot see its agent cannot supervise it.
-    let worker: OrcaWorker | undefined;
-    let readError: string | undefined;
-    for (let attempt = 1; attempt <= MAX_POLL_FAILURES; attempt += 1) {
-      try {
-        worker = await ctx.orca.workerShow(orca.dispatchId);
-        break;
-      } catch (error) {
-        readError = error instanceof Error ? error.message : String(error);
-        if (attempt < MAX_POLL_FAILURES) await pause(POLL_RETRY_MS);
-      }
-    }
-    if (!worker) {
-      return {
-        kind: 'unknown',
-        detail: `the worker ${orca.dispatchId} could not be read ${MAX_POLL_FAILURES} times — ${readError ?? 'the runtime did not answer'}`,
-      };
-    }
-    const outcome = outcomeOf(worker);
-    if (outcome) {
-      return {
-        kind: outcome,
-        ...(worker.report ? { report: worker.report } : {}),
-        ...(outcome === 'failed' && !worker.report
-          ? { detail: 'the worker reported a failure' }
-          : {}),
-        ...(outcome === 'stopped' && !worker.report
-          ? { detail: 'the worker was stopped without a report' }
-          : {}),
-      };
-    }
-    // A terminal state without a structured outcome is not a success: the
-    // mailbox is asked once more for the result of the Task.
-    const terminal = TERMINAL.test(worker.state ?? '');
-    const remaining = deadline - ctx.now().getTime();
-    if (!terminal && remaining <= 0) return { kind: 'pending' };
-
-    let messages: Awaited<ReturnType<OrcaApi['check']>> = [];
-    try {
-      messages = await ctx.orca.check(orca.runId, {
-        timeoutMs: Math.max(0, Math.min(terminal ? TERMINAL_SLICE_MS : CHECK_SLICE_MS, remaining)),
-        types: ['worker_done', 'escalation'],
-      });
-    } catch (error) {
-      // The mailbox may not answer — the state of the worker is read again
-      // instead of guessing what the worker did.
-      const message = error instanceof Error ? error.message : String(error);
-      if (!/Cannot run/.test(message)) {
-        return { kind: 'unknown', detail: message };
-      }
-      throw error;
-    }
-
-    for (const message of messages) {
-      // A message of another worker of the Run is not the result of this
-      // worker: the Run is reused between the iterations of the workflow, and
-      // the result of another iteration must never close this one.
-      const dispatchId = await dispatchOfMessage(message, ctx, orca.runId, known);
-      if (dispatchId !== orca.dispatchId) {
-        if (dispatchId === undefined) {
-          // The message names no Dispatch and the Run has more than one
-          // worker: the workflow does not guess which one it belongs to, and
-          // it says that it saw it.
-          unattributed.push(message.text ?? message.type);
-        }
-        continue;
-      }
-      if (message.type === 'escalation') {
-        return {
-          kind: 'failed',
-          detail: message.text ?? 'the worker escalated — it stopped without a report',
-        };
-      }
-      if (message.type === 'worker_done') {
-        const reported = outcomeTextOf(message.outcome);
-        if (reported === 'succeeded') {
-          return { kind: 'succeeded', ...(message.text ? { report: message.text } : {}) };
-        }
-        if (reported === 'failed') {
-          return {
-            kind: 'failed',
-            detail: message.text ?? 'the worker reported a failure',
-          };
-        }
-        if (reported === 'stopped') {
-          return {
-            kind: 'stopped',
-            detail: message.text ?? 'the worker was stopped without a report',
-          };
-        }
-        // A worker that reported neither an outcome nor a failure did not
-        // settle its Task: it is not a success.
-        return {
-          kind: 'unknown',
-          detail: message.text ?? 'the worker reported a completion without an outcome',
-        };
-      }
-    }
-
-    if (terminal) {
-      return {
-        kind: 'unknown',
-        detail: `the worker is '${worker.state}' but reported no structured outcome — the result of the Task is unknown${
-          unattributed.length > 0
-            ? ` (${unattributed.length} message(s) of the mailbox named no Dispatch and were not attributed)`
-            : ''
-        }`,
-      };
-    }
-  }
-}
-
-/** The step that reads the Issue and its requirements. */
-async function loadIssue(record: WorkflowRecord, ctx: WorkflowContext): Promise<void> {
-  const repository = await ctx.git.repository(ctx.cwd);
-  assertRepositoryIdentity(repository);
-  await assertGh(ctx);
-  const requirements = await requirementsOf(ctx, record.issue.number, repository);
-  record.repository = repository;
-  record.issue = {
-    number: requirements.number,
-    url: requirements.url,
-    title: requirements.title,
-    body: requirements.body,
-    hash: requirements.hash,
-    observedAt: requirements.observedAt,
-  };
-  await move(
-    record,
-    'issue-loaded',
-    `the issue #${requirements.number} is loaded — the requirements are the version ${requirements.hash.slice(0, 12)}`,
-    ctx,
-  );
-}
-
-/** The step that checks Orca and creates the worktree of the Issue. */
-async function createWorktree(record: WorkflowRecord, ctx: WorkflowContext): Promise<void> {
-  const status = await ctx.orca.status();
-  if (!status.ready) {
-    throw new WorkflowError(
-      `The Orca runtime is not ready — ${status.detail ?? 'it did not answer'}.`,
-    );
-  }
-  const missing = missingCapabilities(status.capabilities);
-  if (missing.length > 0) {
-    throw new WorkflowError(
-      `The Orca runtime does not support the capability of the workflow — ${missing.join(', ')} ${missing.length === 1 ? 'is' : 'are'} missing: the workflow needs the whole lifecycle of the worktrees and of the orchestration, and it refuses to start before it creates anything.`,
-    );
-  }
-  const repos = await ctx.orca.repoList();
-  const repo = resolveRepo(
-    repos,
-    record.repository,
-    await ctx.git.root(ctx.cwd),
-    await ctx.git.remoteUrl(ctx.cwd),
-  );
-  if (!repo) {
-    throw new WorkflowError(
-      `The repository ${record.repository} is not registered in Orca — register it with 'orca repo add --path <path>'.`,
-    );
-  }
-  const baseRef = record.baseRef ?? (await ctx.git.defaultBaseRef(ctx.cwd));
-  // The ref the worktree starts from is part of the record: the corrections
-  // of the review carry it, and a record that does not name it makes the brief
-  // of the agent incomplete.
-  record.baseRef = baseRef;
-  const branch = `10x-chat/issue-${record.issue.number}`;
-  const name = `issue-${record.issue.number}`;
-  const baseSha = await ctx.git.revParse(ctx.cwd, baseRef);
-
-  // A worktree that is already there is adopted only when it is provably the
-  // worktree of this workflow: the answer of a lost command is not a reason to
-  // make a second worktree of the same Issue — and it is never a reason to
-  // take the worktree of somebody else.
-  //
-  // The call is the proof of the operations of the worktrees: a runtime that
-  // names the family of the features but does not offer the operations is
-  // refused here, before anything is created.
-  let existing: OrcaWorktree[];
-  try {
-    existing = await ctx.orca.worktreeList(repo.id);
-  } catch (error) {
-    const reason = error instanceof Error ? error.message : String(error);
-    throw new WorkflowError(
-      `The Orca runtime does not support the operations of the worktrees — the worktrees of the repository ${record.repository} could not be read: ${reason}`,
-    );
-  }
-  const candidates = existing.filter((worktree) => sameBranch(worktree.branch, branch));
-  if (candidates.length > 1) {
-    // Two worktrees of one branch are an ambiguity: the workflow does not
-    // guess which one is its own, and it never takes a worktree of somebody
-    // else to make a second one.
-    throw new WorkflowError(
-      `Orca has ${candidates.length} worktrees on the branch ${branch} (${candidates.map((entry) => entry.path).join(', ')}) — the workflow does not guess which one is its own.`,
-    );
-  }
-  const candidate = candidates[0];
-  let worktree: OrcaWorktree;
-  let adopted = false;
-  if (candidate) {
-    const refusal = await refusalOf(ctx, candidate, record, repo.path, baseSha, branch);
-    if (refusal) throw new WorkflowError(refusal);
-    worktree = candidate;
-    adopted = true;
-  } else {
-    // The name of the worktree belongs to the Issue: a worktree of that name on
-    // another branch is not the worktree of this workflow, and a second
-    // worktree of the same name would collide with it.
-    const namesake = existing.find((candidateWorktree) => candidateWorktree.name === name);
-    if (namesake) {
-      throw new WorkflowError(
-        `The worktree ${namesake.path} is named ${name} and works on the branch ${namesake.branch ?? 'of another branch'} — the workflow needs the branch ${branch}.`,
-      );
-    }
-    worktree = await ctx.orca.worktreeCreate({
-      repoId: repo.id,
-      name,
-      branch,
-      baseRef,
-      issue: record.issue.number,
-      // The owner of the worktree is written at once: the worktree that a
-      // lost answer left behind carries the proof that it is ours.
-      comment: ownerMark(record, `created — issue #${record.issue.number}`),
-    });
-    // The answer of Orca is not the proof of the worktree: the workflow works
-    // in a checkout of the repository of the Issue, on the branch of the
-    // Issue, and never in the checkout of the user. The worktree that was
-    // created is checked before the agent may work in it.
-    const refusal = await refusalOfCreated(ctx, worktree, repo.path, branch);
-    if (refusal) throw new WorkflowError(refusal);
-  }
-  const startSha = await ctx.git.revParse(worktree.path, 'HEAD');
-  // The worktree has to start at the commit the workflow asked for: the review
-  // compares the change with the commit the worktree started from, and a
-  // worktree of another commit is a change of another code.
-  if (startSha !== baseSha) {
-    throw new WorkflowError(
-      `The worktree ${worktree.path} starts at ${startSha.slice(0, 7)} — the workflow asked for ${baseSha.slice(0, 7)} (${baseRef}). The agent would work on another commit than the one the change is compared with.`,
-    );
-  }
-  record.worktree = {
-    id: worktree.id,
-    path: worktree.path,
-    branch: adopted ? (worktree.branch ?? branch) : branch,
-    baseRef,
-    baseSha,
-  };
-  record.orca = {
-    repoId: repo.id,
-  };
-  await move(
-    record,
-    'worktree-created',
-    `the worktree ${worktree.path} was ${adopted ? 'adopted' : 'created'} on ${record.worktree.branch} at ${startSha.slice(0, 7)}`,
-    ctx,
-  );
+function branchOf(record: WorkflowRecord): string {
+  return `10x-chat/${record.id}`;
 }
 
 /** Whether the branch of a worktree is the branch of the workflow. */
@@ -1437,117 +1055,6 @@ function sameBranch(branch: string | undefined, expected: string): boolean {
   if (!branch) return false;
   const normalized = branch.replace(/^refs\/heads\//, '');
   return normalized === expected;
-}
-
-/**
- * The worktree of the record has to be the worktree of Orca.
- *
- * The record remembers a worktree; the runtime of Orca owns it. A worktree
- * that was removed, renamed, moved to another path or moved to another branch
- * is not the worktree the workflow started, and an agent that works in it
- * works somewhere else. The check is a refusal, not a repair: the workflow
- * never takes a worktree of another workflow and never creates a second one
- * for the same Issue.
- *
- * The identity is proved, not assumed: the id, the path, the branch of Orca,
- * the branch of the git of the checkout and the repository the checkout
- * belongs to. A runtime that does not name the branch of a worktree cannot
- * prove anything about it, and a worktree it cannot prove is not taken.
- */
-async function verifyWorktree(record: WorkflowRecord, ctx: WorkflowContext): Promise<void> {
-  const worktree = record.worktree;
-  const repoId = record.orca?.repoId;
-  if (!worktree || !repoId) return;
-  let list: OrcaWorktree[];
-  try {
-    list = await ctx.orca.worktreeList(repoId);
-  } catch (error) {
-    const reason = error instanceof Error ? error.message : String(error);
-    throw new WorkflowError(
-      `The worktrees of the repository could not be read (${reason}) — the workflow does not continue on an unknown worktree.`,
-    );
-  }
-  const found = list.find((entry) => entry.id === worktree.id);
-  if (!found) {
-    throw new WorkflowError(
-      `The worktree ${worktree.path} of the workflow is not in Orca anymore — the workflow does not continue on a worktree it does not own.`,
-    );
-  }
-  if (!(await sameCheckout(ctx, found.path, worktree.path))) {
-    throw new WorkflowError(
-      `The worktree ${worktree.id} of Orca is at ${found.path} — the workflow started it at ${worktree.path}. The worktree of the workflow is not the worktree of Orca.`,
-    );
-  }
-  if (!found.branch) {
-    throw new WorkflowError(
-      `Orca does not name the branch of the worktree ${worktree.path} — the workflow cannot prove that the agent works on ${worktree.branch}.`,
-    );
-  }
-  if (!sameBranch(found.branch, worktree.branch)) {
-    throw new WorkflowError(
-      `The worktree ${worktree.path} is on the branch ${found.branch} — the workflow started it on ${worktree.branch}. The worktree of the workflow is not the worktree of Orca.`,
-    );
-  }
-  // The checkout itself: the branch of its git and the repository it belongs
-  // to. Orca names the worktree, the git is the proof of the ownership.
-  const branch = await ctx.git.branch(worktree.path);
-  if (branch === '') {
-    throw new WorkflowError(
-      `The branch of the worktree ${worktree.path} cannot be read — the workflow cannot prove that the agent works on ${worktree.branch}.`,
-    );
-  }
-  if (!sameBranch(branch, worktree.branch)) {
-    throw new WorkflowError(
-      `The worktree ${worktree.path} works on the branch ${branch} — the workflow of this Issue works on the branch ${worktree.branch}.`,
-    );
-  }
-  const common = await ctx.git.commonDir(worktree.path);
-  if (common === '') {
-    throw new WorkflowError(
-      `The worktree ${worktree.path} is not a checkout of a repository — the workflow cannot prove that the agent works in the repository of the Issue.`,
-    );
-  }
-  // The worktree belongs to the repository of the workflow: the common
-  // directory of the worktree and the common directory of the repository that
-  // is registered in Orca are the same — two checkouts of one repository share
-  // it, and a checkout of another repository does not.
-  const repos = await ctx.orca.repoList();
-  const repo = repos.find((entry) => entry.id === repoId);
-  if (!repo) {
-    throw new WorkflowError(
-      `The repository ${repoId} of the workflow is not registered in Orca anymore — the workflow does not continue on a worktree of an unknown repository.`,
-    );
-  }
-  const expected = await ctx.git.commonDir(repo.path);
-  if (expected === '') {
-    throw new WorkflowError(
-      `The common directory of the repository ${repo.path} cannot be read — the workflow cannot prove that the agent works in the repository of the Issue.`,
-    );
-  }
-  if (common !== expected) {
-    throw new WorkflowError(
-      `The worktree ${worktree.path} belongs to another repository — the workflow of this Issue works in ${record.repository}.`,
-    );
-  }
-  const repository = await ctx.git.repository(worktree.path);
-  if (repository === '') {
-    throw new WorkflowError(
-      `The repository of the worktree ${worktree.path} cannot be read — the workflow cannot prove that the agent works in the repository of the Issue.`,
-    );
-  }
-  if (repository !== record.repository) {
-    throw new WorkflowError(
-      `The worktree ${worktree.path} belongs to the repository ${repository} — the workflow of this Issue works in ${record.repository}.`,
-    );
-  }
-  // The worktree of the workflow is never the checkout of the user: a
-  // symbolic link to the checkout of the user is not a worktree of its own,
-  // and the agent that works there would change the checkout of the user.
-  if (await isUserCheckout(ctx, worktree.path, repo.path)) {
-    throw new WorkflowError(
-      `The worktree ${worktree.path} is the checkout of the repository — the workflow never works in the checkout of the user.`,
-    );
-  }
 }
 
 /** Whether two paths are the same checkout. */
@@ -1594,743 +1101,1521 @@ async function isUserCheckout(
   return sameCheckout(ctx, candidate, main);
 }
 
-/** The workflow that owns the comment of a worktree. */
-function ownerOf(comment: string | undefined): string | undefined {
-  const match = /10x-chat workflow ([^\s:]+):/.exec(comment ?? '');
-  return match?.[1];
-}
-
 /**
- * The mark of the owner of a worktree.
+ * Why the workflow refuses the worktree it works in.
  *
- * The comment of a worktree is the proof of who owns it: the workflow writes
- * its mark when the worktree is created, so a worktree that a lost answer
- * left behind still carries the proof that it is ours — and a worktree of
- * somebody else carries none.
+ * The worktree of the workflow is proved and not assumed: it is a checkout of
+ * the repository of the Issue — the common directory of the git says it —
+ * it works on the branch of the Issue, it belongs to the same repository and
+ * the same host as the checkout of the user, and it is not the checkout of
+ * the user itself. A worktree that does not pass the check is refused before
+ * the agent may work in it.
  */
-function ownerMark(record: WorkflowRecord, detail: string): string {
-  return `10x-chat workflow ${record.id}: ${detail}`;
-}
-
-/**
- * Why the workflow refuses the worktree that Orca has just created.
- *
- * The answer of Orca is not the proof of the worktree: the workflow hands the
- * worktree to an agent, and the agent writes into it. The worktree has to be a
- * checkout of the repository of the workflow, it must not be the checkout of
- * the user, and it has to work on the branch of the Issue.
- */
-async function refusalOfCreated(
+async function refusalOfWorktree(
   ctx: WorkflowContext,
-  created: OrcaWorktree,
+  worktreePath: string,
+  record: WorkflowRecord,
   repoPath: string,
   branch: string,
 ): Promise<string | undefined> {
-  if (created.isMainWorktree || (await isUserCheckout(ctx, created.path, repoPath))) {
-    return `The worktree ${created.path} is the checkout of the repository — the workflow never works in the checkout of the user.`;
-  }
-  if (!created.path || created.path.trim() === '') {
-    return 'Orca reported a worktree without a path — the workflow does not know where the agent would work.';
+  if (await isUserCheckout(ctx, worktreePath, repoPath)) {
+    return `The worktree ${worktreePath} is the checkout of the repository — the workflow never works in the checkout of the user.`;
   }
   const [common, expected] = await Promise.all([
-    ctx.git.commonDir(created.path),
+    ctx.git.commonDir(worktreePath),
     ctx.git.commonDir(repoPath),
   ]);
   if (common === '' || expected === '') {
-    return `The worktree ${created.path} is not a checkout of a repository — the workflow cannot prove that the agent works in the repository of the Issue.`;
+    return `The worktree ${worktreePath} is not a checkout of a repository — the workflow cannot prove that the agent works in the repository of the Issue.`;
   }
   if (common !== expected) {
-    return `The worktree ${created.path} belongs to another repository — the workflow works in the repository of the checkout of the user.`;
+    return `The worktree ${worktreePath} belongs to another repository — the workflow works in the repository of the checkout of the user.`;
   }
-  const worktreeBranch = await ctx.git.branch(created.path);
+  const worktreeBranch = await ctx.git.branch(worktreePath);
   if (worktreeBranch === '') {
-    return `The branch of the worktree ${created.path} cannot be read — the workflow cannot prove that the agent works on the branch ${branch}.`;
+    return `The branch of the worktree ${worktreePath} cannot be read — the workflow cannot prove that the agent works on the branch ${branch}.`;
   }
   if (!sameBranch(worktreeBranch, branch)) {
-    return `The worktree ${created.path} works on the branch ${worktreeBranch} — the workflow of this Issue works on the branch ${branch}.`;
+    return `The worktree ${worktreePath} works on the branch ${worktreeBranch} — the workflow of this Issue works on the branch ${branch}.`;
   }
-  return undefined;
-}
-
-/**
- * Why the workflow refuses to take a worktree that is already there.
- *
- * The checkout of the user is never reused, the worktree of another workflow
- * is never shared, a worktree with the comment of somebody else is never
- * taken, and a worktree that already carries changes is never taken over:
- * the agent of the workflow would work in a checkout that is not its own.
- */
-async function refusalOf(
-  ctx: WorkflowContext,
-  candidate: OrcaWorktree,
-  record: WorkflowRecord,
-  repoPath: string,
-  baseSha: string,
-  branch: string,
-): Promise<string | undefined> {
-  if (candidate.isMainWorktree || (await isUserCheckout(ctx, candidate.path, repoPath))) {
-    return `The worktree ${candidate.path} is the checkout of the repository — the workflow never works in the checkout of the user.`;
+  const repository = await ctx.git.repository(worktreePath);
+  if (repository === '') {
+    return `The repository of the worktree ${worktreePath} cannot be read — the workflow cannot prove that the agent works in the repository of the Issue.`;
   }
-  if (candidate.branch && !sameBranch(candidate.branch, branch)) {
-    return `The worktree ${candidate.path} works on the branch ${candidate.branch} — the workflow of this Issue works on the branch ${branch}.`;
+  if (repository !== record.repository) {
+    return `The worktree ${worktreePath} belongs to the repository ${repository} — the workflow of this Issue works in ${record.repository}.`;
   }
-  const owner = ownerOf(candidate.comment);
-  if (owner && owner !== record.id) {
-    // A worktree of another run of the same Issue may be taken over: the
-    // record of that run is the proof that it is a run of this Issue, and the
-    // worktree of a run of another Issue never is.
-    const previous = await loadWorkflow(owner).catch(() => undefined);
-    if (!previous || previous.issue.number !== record.issue.number) {
-      return `The worktree ${candidate.path} belongs to the workflow ${owner} — a workflow never shares a worktree with another run.`;
-    }
-  }
-  if (candidate.linkedIssue !== undefined && candidate.linkedIssue !== record.issue.number) {
-    return `The worktree ${candidate.path} is linked to the Issue #${candidate.linkedIssue} — the workflow of this Issue works on #${record.issue.number}.`;
-  }
-  if (candidate.head && candidate.head !== baseSha) {
-    return `The worktree ${candidate.path} already has changes (${candidate.head.slice(0, 7)}) — the workflow does not take over a worktree with work in it.`;
+  // The host is a part of the identity of the repository: the same
+  // `owner/name` on another host is another repository, and a worktree of it
+  // is a change of somebody else's checkout.
+  const host = remoteHost(await ctx.git.remoteUrl(worktreePath));
+  const expectedHost = remoteHost(await ctx.git.remoteUrl(ctx.cwd));
+  if (host !== expectedHost) {
+    return `The worktree ${worktreePath} is on the host ${host || 'of a host that is not named'} — the checkout of the user is on ${expectedHost || 'a host that is not named'}. The workflow never works in a repository of another host.`;
   }
   // A worktree with changes that are not committed is never taken over: the
   // agent would carry them into the change of the Issue, and the review would
   // approve them as a part of it.
   let dirty: string[];
   try {
-    dirty = await ctx.git.dirty(candidate.path);
+    dirty = await ctx.git.dirty(worktreePath);
   } catch (error) {
     const reason = error instanceof Error ? error.message : String(error);
-    return `The state of the worktree ${candidate.path} cannot be read — the workflow does not take over a worktree whose changes it cannot see: ${reason}`;
+    return `The state of the worktree ${worktreePath} cannot be read — the workflow does not take over a worktree whose changes it cannot see: ${reason}`;
   }
   if (dirty.length > 0) {
     const shown = dirty.slice(0, 10).join('; ');
-    return `The worktree ${candidate.path} has changes that are not committed (${shown}${dirty.length > 10 ? ` (+${dirty.length - 10} more)` : ''}) — the workflow does not take over a worktree with work in it.`;
-  }
-  // The ownership is proved, never assumed: the worktree carries the mark of
-  // this workflow, or the record of the workflow already knows it, or Orca
-  // links it to the Issue of the workflow and it carries the name and the
-  // branch of the Issue — the worktree of a run that died before it wrote
-  // its mark. A worktree without such a proof is the worktree of somebody
-  // else.
-  const known = record.worktree?.id === candidate.id;
-  const linked =
-    candidate.linkedIssue === record.issue.number &&
-    candidate.name === `issue-${record.issue.number}` &&
-    candidate.branch !== undefined &&
-    sameBranch(candidate.branch, branch);
-  if (!owner && !known && !linked) {
-    if ((candidate.comment ?? '').trim() !== '') {
-      return `The worktree ${candidate.path} already carries a comment of somebody else — the workflow does not reuse a worktree it cannot prove.`;
-    }
-    return `The worktree ${candidate.path} carries no proof that this workflow owns it — the workflow does not reuse a worktree of somebody else.`;
+    return `The worktree ${worktreePath} has changes that are not committed (${shown}${dirty.length > 10 ? ` (+${dirty.length - 10} more)` : ''}) — the workflow does not take over a worktree with work in it.`;
   }
   return undefined;
 }
 
-/** How a worker came to be — the message of the workflow says which one. */
-type WorkerOrigin = 'adopted' | 'settled' | 'started' | 'lost';
-
 /**
- * The state of the record on the disk — the truth about the workflow.
+ * Why the workflow refuses the worktree of another workflow that is on its
+ * branch.
  *
- * The record of the process may be older than the record on the disk: another
- * process may have stopped the workflow while this one was working. The state
- * on the disk is read under the lock of the state, so that the answer is the
- * state and not a moment of it.
+ * A worktree of a run of the same Issue that is over may be taken over: the
+ * record of that run is the proof that it is a run of this Issue, and the
+ * worktree of a run of another Issue never is. A worktree of a run that still
+ * works is never taken: two agents in one worktree are a change nobody
+ * judges.
  */
-async function storedState(record: WorkflowRecord): Promise<WorkflowState | undefined> {
-  return withStateLock(record.id, async () => {
-    // A record that cannot be read is a record whose state is unknown: the
-    // caller has to know that, because an unknown state is no proof that the
-    // workflow is running.
-    const stored = await storedRecord(record.id);
-    return stored?.state;
-  });
-}
-
-/** Whether the workflow is on its way out — nobody may start an agent in it. */
-function isStopping(state: WorkflowState | undefined): boolean {
-  return state === 'stopping' || state === 'cancelled';
-}
-
-/**
- * The worker of the workflow must work in the worktree of the workflow.
- *
- * The Run is reused between the iterations of the workflow, and Orca may put a
- * worker of it in another worktree: an agent that works in a checkout of
- * another Issue would be judged on the change of the worktree of the workflow
- * — a change nobody made — and its result would close the wrong iteration.
- *
- * The identity of the worker is proved, not assumed. The worktree it names
- * must be the checkout of the workflow — the same directory it really is, the
- * symbolic links of it resolved — and the branch it names must be the branch
- * of the workflow. A worker that the workflow **found** and that names
- * nothing at all cannot be identified: the workflow does not adopt a worker it
- * cannot prove, and it blocks instead of guessing. A worker of an **own**
- * start names the worktree in the command itself, so it only has to be free
- * of a contradiction.
- */
-export interface WorkerProof {
-  /** The worker works in the worktree of the workflow. */
-  proved: boolean;
-  /** Why the worker is not the worker of the workflow. */
-  reason?: string;
-  /**
-   * The worker works provably somewhere else — it belongs to another
-   * checkout. The workflow does not stop such a worker: it is not its own.
-   */
-  elsewhere: boolean;
-}
-
-/**
- * Prove that a worker is the worker of this workflow.
- *
- * The worker of the workflow works in the worktree of the workflow — the same
- * directory it really is, the symbolic links of it resolved — and the branch
- * it names must be the branch of the workflow. A worker that the workflow
- * **found** and that names nothing at all cannot be identified: the workflow
- * does not adopt a worker it cannot prove, and it blocks instead of guessing.
- * A worker of an **own** start names the worktree in the command itself, so it
- * only has to be free of a contradiction.
- */
-async function proveWorkerWorktree(
-  worker: OrcaWorker,
+async function refusalOfForeign(
+  ctx: WorkflowContext,
+  candidate: GitWorktree,
   record: WorkflowRecord,
-  ctx: WorkflowContext,
-  options: { found: boolean },
-): Promise<WorkerProof> {
-  const worktree = record.worktree;
-  if (!worktree) throw new WorkflowError('The workflow has no worktree.');
-  const workerPath = worker.worktreePath;
-  if (workerPath) {
-    if (!(await sameCheckout(ctx, workerPath, worktree.path))) {
-      return {
-        proved: false,
-        elsewhere: true,
-        reason: `The worker ${worker.dispatchId} works in ${workerPath} — the workflow of this Issue works in ${worktree.path}. It is not the worker of this workflow.`,
-      };
-    }
-  } else if (options.found) {
-    // The worker of the Run names no worktree: the branch of a checkout is not
-    // the proof of it — another checkout of the repository holds the same
-    // branch names, and the worker may be changing the checkout of the user.
-    // The workflow adopts a worker it can prove, and this one it cannot: a
-    // branch that matches is a name, not an identity.
-    return {
-      proved: false,
-      elsewhere: false,
-      reason: `The worker ${worker.dispatchId} does not name the worktree it works in — the workflow cannot prove that it works in ${worktree.path}, and it does not adopt a worker it cannot identify.`,
-    };
+): Promise<string | undefined> {
+  const owner = ownerOfPath(candidate.path);
+  if (!owner) {
+    return `The worktree ${candidate.path} works on the branch ${candidate.branch} and is not a worktree of this application — the workflow does not take the worktree of somebody else.`;
   }
-  if (worker.branch && !sameBranch(worker.branch, worktree.branch)) {
-    return {
-      proved: false,
-      elsewhere: true,
-      reason: `The worker ${worker.dispatchId} works on the branch ${worker.branch} — the workflow of this Issue works on the branch ${worktree.branch}. It is not the worker of this workflow.`,
-    };
+  if (owner === record.id) return undefined;
+  const previous = await loadWorkflow(owner).catch(() => undefined);
+  if (!previous) {
+    return `The worktree ${candidate.path} belongs to the workflow ${owner}, whose record cannot be read — the workflow does not take the worktree of somebody else.`;
   }
-  return { proved: true, elsewhere: false };
+  if (previous.issue.number !== record.issue.number) {
+    return `The worktree ${candidate.path} belongs to the workflow ${owner} of the Issue #${previous.issue.number} — a workflow never shares a worktree with another run.`;
+  }
+  if (!isTerminal(previous.state)) {
+    return `The worktree ${candidate.path} belongs to the workflow ${owner}, which still runs — the workflow does not share a worktree with another run.`;
+  }
+  // A blocked workflow is not a stopped workflow: the state of the agent of
+  // it is unknown, and the worktree of a blocked workflow is never taken
+  // over. A human decides what happens to it.
+  if (previous.state === 'blocked') {
+    return `The worktree ${candidate.path} belongs to the workflow ${owner}, which is blocked — nobody can say that the agent of it is stopped, and the workflow does not take the worktree of a blocked workflow.`;
+  }
+  // The agent of the workflow that is over must be over too: the scopes of
+  // it are asked, and a scope that cannot be confirmed stops the takeover —
+  // the tree of the agent may be there, and it would work in a worktree that
+  // is about to be taken away.
+  const confirmation = await confirmAgentStopped(previous, ctx);
+  if (!confirmation.stopped) {
+    return `The worktree ${candidate.path} belongs to the workflow ${owner}, whose agent is not confirmed stopped — ${confirmation.reason ?? 'nobody can say that the agent of it is over'}.`;
+  }
+  return undefined;
 }
 
-/**
- * The worker as the runtime knows it in detail.
- *
- * The list of the workers names the states of them; the details of a worker —
- * the worktree it works in, the branch, the title of its task — are asked for
- * by its Dispatch. A worker that the workflow cannot identify because the
- * list is poor is not an unidentifiable worker: it is a worker it has not
- * asked about properly.
- */
-async function detailedWorker(ctx: WorkflowContext, worker: OrcaWorker): Promise<OrcaWorker> {
-  try {
-    const shown = await ctx.orca.workerShow(worker.dispatchId);
-    return { ...worker, ...shown, dispatchId: worker.dispatchId };
-  } catch {
-    // The runtime does not answer the details of the worker: the worker of
-    // the list is the worker the workflow has.
-    return worker;
-  }
-}
-
-/**
- * A worker that the workflow refuses to adopt is stopped — unless it is
- * settled already, or it works provably somewhere else.
- *
- * A blocked workflow is terminal and nobody supervises the worker any more:
- * an agent that keeps working in the worktree changes it while the workflow
- * says that it is over. A worker of another checkout is not the worker of
- * this workflow, and the workflow does not stop what is not its own.
- */
-async function stopRefusedWorker(
-  ctx: WorkflowContext,
-  worker: OrcaWorker,
-  proof: WorkerProof,
-): Promise<string> {
-  if (proof.elsewhere) return '';
-  if (TERMINAL.test(worker.state ?? '')) return '';
-  const result = await stopWorker(ctx, worker.dispatchId);
-  return stopNote(result);
-}
-
-/**
- * Start a worker in the worktree — or adopt the one that is already there.
- *
- * A worker that is alive is adopted: a second agent would work in the same
- * worktree. The answer of a lost command is reconciled with the Run — the
- * worker that is already there is taken instead of starting a second one.
- *
- * The worker of the corrections is never adopted: a finished Dispatch does
- * not wake up, and a correction that reuses it would read the result of the
- * work that was already judged. The Dispatch of the previous iteration is
- * excluded from the adoption for the same reason.
- *
- * The state of the workflow is read before the worker and after it: a workflow
- * that is stopped while the agent starts must not leave an agent behind in a
- * cancelled workflow.
- */
-async function startOrAdoptWorker(
-  record: WorkflowRecord,
-  ctx: WorkflowContext,
-  options: {
-    spec: string;
-    taskTitle: string;
-    adopt: boolean;
-    exclude?: string;
-    /** The title of the task the worker must work on — the corrections. */
-    expectTaskTitle?: string;
-  },
-): Promise<{ worker: OrcaWorker; origin: WorkerOrigin; reason?: string }> {
-  const runId = record.orca?.runId;
-  if (!runId) throw new WorkflowError('The workflow has no Orca run.');
-  const worktree = record.worktree;
-  if (!worktree) throw new WorkflowError('The workflow has no worktree.');
-  if (isStopping(await storedState(record))) {
+/** The step that creates the worktree of the Issue — with the git of the checkout. */
+async function createWorktree(record: WorkflowRecord, ctx: WorkflowContext): Promise<void> {
+  const repository = await ctx.git.repository(ctx.cwd);
+  assertRepositoryIdentity(repository);
+  const repoPath = await ctx.git.root(ctx.cwd);
+  if (repoPath === '') {
     throw new WorkflowError(
-      'The workflow was stopped while the agent was starting — no agent is started in a stopped workflow.',
+      'The checkout is not a repository — the workflow cannot create a worktree of it.',
     );
   }
-  if (options.adopt) {
-    // The workers of the previous iterations are not candidates: they were
-    // judged already, and a correction that reuses one would read the result
-    // of the work that was judged.
-    const used = new Set(
-      [...record.iterations.map((iteration) => iteration.dispatchId), options.exclude].filter(
-        (id): id is string => typeof id === 'string' && id !== '',
-      ),
+  const baseRef = record.baseRef ?? (await ctx.git.defaultBaseRef(ctx.cwd));
+  // The ref the worktree starts from is part of the record: the corrections
+  // of the review carry it, and a record that does not name it makes the brief
+  // of the agent incomplete.
+  record.baseRef = baseRef;
+  const branch = branchOf(record);
+  const baseSha = await ctx.git.revParse(ctx.cwd, baseRef);
+  // The worktree lives under the root of the workspace — outside of the home
+  // of the developer, and named after the workflow that owns it.
+  const root = await ensureWorkspaceRoot();
+  const own = worktreePathOf(record.id, root);
+
+  const listed = await ctx.worktrees.list(repoPath);
+  const candidates = listed.filter((worktree) => sameBranch(worktree.branch, branch));
+  if (candidates.length > 1) {
+    // Two worktrees of one branch are an ambiguity: the workflow does not
+    // guess which one is its own, and it never takes a worktree of somebody
+    // else to make a second one.
+    throw new WorkflowError(
+      `The repository has ${candidates.length} worktrees on the branch ${branch} (${candidates.map((entry) => entry.path).join(', ')}) — the workflow does not guess which one is its own.`,
     );
-    const candidates = (await ctx.orca.workerList(runId)).filter(
-      (worker) => !used.has(worker.dispatchId),
-    );
-    // The identity of a worker is in the details of its Dispatch: the list of
-    // the workers names their states, and the workflow asks the worker itself
-    // before it decides that it cannot prove it.
-    const detailed = await Promise.all(candidates.map((worker) => detailedWorker(ctx, worker)));
-    // The corrections are given to a worker that received them: a worker of an
-    // earlier task does not know the findings of this iteration, and a worker
-    // that never received them would do the old work again while the workflow
-    // believes that it corrects the change.
-    const expected = options.expectTaskTitle;
-    const mine = expected ? detailed.filter((worker) => worker.taskTitle === expected) : detailed;
-    const others = expected ? detailed.filter((worker) => worker.taskTitle !== expected) : [];
-    // A worker of an earlier task is stopped before the workflow starts its
-    // own agent: two agents in one worktree are a change nobody judges.
-    for (const worker of others) {
-      const proof = await proveWorkerWorktree(worker, record, ctx, { found: true });
-      if (proof.elsewhere) continue;
-      if (TERMINAL.test(worker.state ?? '')) continue;
-      const result = await stopWorker(ctx, worker.dispatchId);
-      if (!result.idle) {
+  }
+  const candidate = candidates[0];
+  let path = own;
+  let adopted = false;
+  if (candidate && samePath(candidate.path, own)) {
+    // The worktree of this workflow is already there — the answer of a lost
+    // command is not a reason to make a second worktree of the same Issue.
+    path = candidate.path;
+    adopted = true;
+  } else {
+    if (candidate) {
+      const refusal = await refusalOfForeign(ctx, candidate, record);
+      if (refusal) throw new WorkflowError(refusal);
+      // The worktree of this workflow at another path is NOT removed by the
+      // workflow. A removal takes a directory with it, and the workflow does
+      // not throw away the work of the developer on its own accord — the
+      // removal is a request of a human, and the command of the worktree
+      // does it while it keeps every file the git does not know.
+      throw new WorkflowError(
+        `The worktree ${candidate.path} works on the branch ${branch} of this workflow and is at another path — the workflow does not remove a worktree on its own accord. Remove it by hand (\`10x-chat workflow worktree remove ${candidate.path}\`) and start the workflow again.`,
+      );
+    } else {
+      // The name of the worktree belongs to the workflow: a worktree of that
+      // name on another branch is not the worktree of this workflow, and a
+      // second worktree of the same name would collide with it.
+      const namesake = listed.find((entry) => samePath(entry.path, own));
+      if (namesake) {
         throw new WorkflowError(
-          `The worker ${worker.dispatchId} of the Run ${runId} works on an earlier task and could not be stopped — the workflow starts no agent next to it.`,
+          `The worktree ${namesake.path} is named ${record.id} and works on the branch ${namesake.branch || 'of another branch'} — the workflow needs the branch ${branch}.`,
         );
       }
     }
-    // One agent works in the worktree of the workflow. Two candidates are an
-    // ambiguity: the workflow does not guess which one is its own, and it
-    // never starts a third agent next to them.
-    const running = mine.filter((worker) => !TERMINAL.test(worker.state ?? ''));
-    if (running.length > 1) {
-      throw new WorkflowError(
-        `The Run ${runId} has ${running.length} workers that are not settled (${running.map((worker) => worker.dispatchId).join(', ')}) — the workflow does not guess which one is its own and starts no agent next to them.`,
-      );
-    }
-    if (running.length === 1) {
-      // The worker of the Run works in the worktree of the workflow — the
-      // workflow does not adopt an agent of another checkout.
-      const proof = await proveWorkerWorktree(running[0], record, ctx, { found: true });
-      if (!proof.proved) {
-        const note = await stopRefusedWorker(ctx, running[0], proof);
-        throw new WorkflowError(`${proof.reason}${note}`);
-      }
-      return { worker: running[0], origin: 'adopted' };
-    }
-    // The agent of an interrupted start may have finished before its Dispatch
-    // was written down. A second agent would work in the same worktree, so the
-    // worker that is there is taken: its result is read by the wait, and a
-    // result that nobody confirmed blocks the workflow instead of starting a
-    // second agent.
-    const settled = mine.filter((worker) => TERMINAL.test(worker.state ?? ''));
-    if (settled.length > 1) {
-      throw new WorkflowError(
-        `The Run ${runId} has ${settled.length} workers that are settled (${settled.map((worker) => worker.dispatchId).join(', ')}) — the workflow does not guess which one is its own and starts no agent next to them.`,
-      );
-    }
-    if (settled.length === 1) {
-      const proof = await proveWorkerWorktree(settled[0], record, ctx, { found: true });
-      if (!proof.proved) {
-        const note = await stopRefusedWorker(ctx, settled[0], proof);
-        throw new WorkflowError(`${proof.reason}${note}`);
-      }
-      return { worker: settled[0], origin: 'settled' };
-    }
+    await ctx.worktrees.create(repoPath, { path: own, branch, baseRef });
   }
-  // The agent works in a clean worktree: the review reads the committed state
-  // only, and the changes that are not committed are nobody's change.
-  const dirty = await ctx.git.dirty(worktree.path);
-  if (dirty.length > 0) {
-    const shown = dirty.slice(0, 10).join('; ');
+  // The answer of the git is not the proof of the worktree: the workflow works
+  // in a checkout of the repository of the Issue, on the branch of the Issue,
+  // and never in the checkout of the user. The worktree is checked before the
+  // agent may work in it.
+  const refusal = await refusalOfWorktree(ctx, path, record, repoPath, branch);
+  if (refusal) throw new WorkflowError(refusal);
+  const startSha = await ctx.git.revParse(path, 'HEAD');
+  // The worktree has to start at the commit the workflow asked for: the review
+  // compares the change with the commit the worktree started from, and a
+  // worktree of another commit is a change of another code.
+  if (startSha !== baseSha) {
     throw new WorkflowError(
-      `The worktree ${worktree.path} is not clean — the agent works in the committed state only: ${shown}${dirty.length > 10 ? ` (+${dirty.length - 10} more)` : ''}.`,
+      `The worktree ${path} starts at ${startSha.slice(0, 7)} — the workflow asked for ${baseSha.slice(0, 7)} (${baseRef}). The agent would work on another commit than the one the change is compared with.`,
     );
   }
-  let worker: OrcaWorker;
-  try {
-    worker = await ctx.orca.workerStart({
-      runId,
-      spec: options.spec,
-      worktree: `path:${worktree.path}`,
-      agent: record.agent,
-      taskTitle: options.taskTitle,
-    });
-  } catch (error) {
-    // The answer of the start command was lost — the worker may be there all
-    // the same. A second agent would work in the same worktree, so the Run is
-    // asked before anything else.
-    const reason = error instanceof Error ? error.message : String(error);
-    let listed: OrcaWorker[];
-    try {
-      listed = await ctx.orca.workerList(runId);
-    } catch (listError) {
-      // The workers of the Run cannot be read: an unknown list is not an
-      // empty list, and an agent that may be there cannot be looked for.
-      const detail = listError instanceof Error ? listError.message : String(listError);
-      throw new WorkflowError(
-        `The workers of the run ${runId} could not be read (${detail}) — the workflow starts no agent next to a worker it cannot see.`,
-      );
-    }
-    // The workers of the previous iterations are not candidates: they were
-    // judged already, and a correction that reuses one would read the result
-    // of the work that was judged.
-    const used = new Set(
-      [...record.iterations.map((iteration) => iteration.dispatchId), options.exclude].filter(
-        (id): id is string => typeof id === 'string' && id !== '',
-      ),
-    );
-    const candidates = listed.filter((worker) => !used.has(worker.dispatchId));
-    const detailed = await Promise.all(candidates.map((worker) => detailedWorker(ctx, worker)));
-    // The lost answer is the worker of this task: a worker of an earlier task
-    // does not know the findings of this iteration, and the workflow would
-    // wait for a correction that was never asked for.
-    const expected = options.expectTaskTitle;
-    const mine = expected ? detailed.filter((worker) => worker.taskTitle === expected) : detailed;
-    const others = expected ? detailed.filter((worker) => worker.taskTitle !== expected) : [];
-    // A worker of an earlier task is stopped before the workflow continues: two
-    // agents in one worktree are a change nobody judges.
-    for (const worker of others) {
-      const proof = await proveWorkerWorktree(worker, record, ctx, { found: true });
-      if (proof.elsewhere) continue;
-      if (TERMINAL.test(worker.state ?? '')) continue;
-      const result = await stopWorker(ctx, worker.dispatchId);
-      if (!result.idle) {
-        throw new WorkflowError(
-          `The worker ${worker.dispatchId} of the Run ${runId} works on an earlier task and could not be stopped — the workflow starts no agent next to it.`,
-        );
-      }
-    }
-    const lost = mine.filter((worker) => !TERMINAL.test(worker.state ?? ''));
-    if (lost.length > 1) {
-      throw new WorkflowError(
-        `The Run ${runId} has ${lost.length} workers that are not settled (${lost.map((worker) => worker.dispatchId).join(', ')}) — the workflow does not guess which one is the lost answer and starts no agent next to them.`,
-      );
-    }
-    if (lost.length === 0) throw error;
-    const worker = lost[0];
-    // The worker of the lost answer is the worker of the workflow only when it
-    // works in the worktree of the workflow: the workflow does not read the
-    // result of a worker of somebody else. A worker it cannot prove is
-    // stopped — it is a worker of the Run of the workflow, and a blocked
-    // workflow leaves nobody to supervise it.
-    const proof = await proveWorkerWorktree(worker, record, ctx, { found: true });
-    if (!proof.proved) {
-      const note = await stopRefusedWorker(ctx, worker, proof);
-      throw new WorkflowError(`${proof.reason}${note}`);
-    }
-    // The workflow may have been stopped while the agent was starting, and the
-    // lost answer hides the worker from the stop: the worker of a lost answer
-    // is stopped again, exactly like the worker of a received answer.
-    if (isStopping(await storedState(record))) {
-      const result = await stopWorker(ctx, worker.dispatchId);
-      throw new WorkflowError(
-        `The workflow was stopped while the agent was starting — the worker ${worker.dispatchId} was stopped again${result.idle ? '' : `, but it could not be confirmed: ${result.failure ?? 'the state of the worker is unknown'}`}.`,
-      );
-    }
-    return { worker, origin: 'lost', reason };
-  }
-  // The worker that was just started must work in the worktree of the
-  // workflow: the command named the worktree, and an answer that names
-  // another one is a contradiction. The worker is the one of the workflow —
-  // the workflow started it — so it is stopped when it is refused.
-  const ownProof = await proveWorkerWorktree(worker, record, ctx, { found: false });
-  if (!ownProof.proved) {
-    const result = await stopWorker(ctx, worker.dispatchId);
-    throw new WorkflowError(`${ownProof.reason}${stopNote(result)}`);
-  }
-  // The workflow may have been stopped while the agent was starting. The
-  // worker that was just started is stopped again: an agent that works in a
-  // cancelled workflow is not a stopped workflow.
-  if (isStopping(await storedState(record))) {
-    const result = await stopWorker(ctx, worker.dispatchId);
-    throw new WorkflowError(
-      `The workflow was stopped while the agent was starting — the worker ${worker.dispatchId} was stopped again${result.idle ? '' : `, but it could not be confirmed: ${result.failure ?? 'the state of the worker is unknown'}`}.`,
-    );
-  }
-  return { worker, origin: 'started' };
-}
-
-/** The step that starts the agent in the worktree. */
-async function startWorker(record: WorkflowRecord, ctx: WorkflowContext): Promise<void> {
-  const worktree = record.worktree;
-  if (!worktree) throw new WorkflowError('The workflow has no worktree.');
-
-  // The Run is the home of the mailbox of the workflow: it is created before
-  // the worker, so that a lost answer can be reconciled with it.
-  if (!record.orca?.runId) {
-    const objective = `Issue #${record.issue.number} of ${record.repository}: ${record.issue.title}`;
-    let runId: string;
-    try {
-      runId = await ctx.orca.runCreate(objective);
-    } catch (error) {
-      // The answer of the command was lost — the Run may be there all the
-      // same. A second Run would be a second home of the mailbox of the
-      // workflow, so the Runs are asked before anything else.
-      const runs = await ctx.orca.runList().catch(() => []);
-      const found = runs.filter((run) => run.objective === objective);
-      if (found.length === 0) throw error;
-      if (found.length > 1) {
-        // The objective is not a unique name: two Runs of Orca carry it, and
-        // the workflow does not guess which one is the mailbox of this run.
-        throw new WorkflowError(
-          `The answer of the runCreate was lost and ${found.length} Runs of Orca carry the objective "${objective}" — the workflow does not guess which one is its mailbox. Stop the workflow and look at the Runs of Orca.`,
-        );
-      }
-      runId = found[0].id;
-    }
-    record.orca = { ...(record.orca ?? { repoId: '' }), runId };
-    await persist(record, ctx);
-  }
-  const runId = record.orca.runId;
-  if (!runId) throw new WorkflowError('The workflow has no Orca run.');
-
-  // The iteration of the work of the agent — it is opened before the agent
-  // starts, so that an interrupted start is still an iteration with a report.
-  const iteration = ensureIteration(record, ctx);
-
-  const started = await startOrAdoptWorker(record, ctx, {
-    spec: buildSpec(record, await instructionsOf(ctx, worktree.path)),
-    taskTitle: `Issue #${record.issue.number}: ${record.issue.title}`,
-    adopt: true,
-  });
-  record.orca = {
-    repoId: record.orca.repoId,
-    runId,
-    dispatchId: started.worker.dispatchId,
-    ...(started.worker.taskId ? { taskId: started.worker.taskId } : {}),
-  };
-  iteration.dispatchId = started.worker.dispatchId;
-  if (started.origin === 'adopted') {
-    await move(
-      record,
-      'implementation-running',
-      `the worker ${started.worker.dispatchId} was already running — it was not started again`,
-      ctx,
-    );
-    return;
-  }
-  if (started.origin === 'settled') {
-    await move(
-      record,
-      'implementation-running',
-      `the worker ${started.worker.dispatchId} had already finished — a second agent was not started in the same worktree`,
-      ctx,
-    );
-    return;
-  }
-  if (started.origin === 'lost') {
-    await move(
-      record,
-      'implementation-running',
-      `the answer of the start command was lost (${started.reason}) — the worker ${started.worker.dispatchId} that was already running was adopted`,
-      ctx,
-    );
-    return;
-  }
+  record.worktree = { path, branch, baseRef, baseSha };
   await move(
     record,
-    'implementation-running',
-    `the agent ${record.agent} works in ${worktree.path} (dispatch ${started.worker.dispatchId})`,
+    'worktree-created',
+    `the worktree ${path} was ${adopted ? 'adopted' : 'created'} on ${branch} at ${startSha.slice(0, 7)}`,
     ctx,
   );
 }
 
-/** The step that waits for the agent and checks what it did. */
+/**
+ * The worktree of the record has to be the worktree of the repository.
+ *
+ * The record remembers a worktree; the git of the repository owns it. A
+ * worktree that was removed, moved to another path or moved to another branch
+ * is not the worktree the workflow started, and an agent that works in it
+ * works somewhere else. The check is a refusal, not a repair: the workflow
+ * never takes a worktree of another workflow and never creates a second one
+ * for the same Issue.
+ */
+async function verifyWorktree(record: WorkflowRecord, ctx: WorkflowContext): Promise<void> {
+  const worktree = record.worktree;
+  if (!worktree) return;
+  const repoPath = await ctx.git.root(ctx.cwd);
+  const listed = await ctx.worktrees.list(repoPath);
+  const found = listed.find((entry) => samePath(entry.path, worktree.path));
+  if (!found) {
+    throw new WorkflowError(
+      `The worktree ${worktree.path} of the workflow is not a worktree of the repository any more — the workflow does not continue on a worktree it does not own.`,
+    );
+  }
+  if (!found.branch) {
+    throw new WorkflowError(
+      `The git does not name the branch of the worktree ${worktree.path} — the workflow cannot prove that the agent works on ${worktree.branch}.`,
+    );
+  }
+  if (!sameBranch(found.branch, worktree.branch)) {
+    throw new WorkflowError(
+      `The worktree ${worktree.path} is on the branch ${found.branch} — the workflow started it on ${worktree.branch}. The worktree of the workflow is not the worktree of the git.`,
+    );
+  }
+  // The checkout itself: the branch of its git and the repository it belongs
+  // to. The git names the worktree, and the checkout is the proof of the
+  // ownership.
+  const branch = await ctx.git.branch(worktree.path);
+  if (branch === '') {
+    throw new WorkflowError(
+      `The branch of the worktree ${worktree.path} cannot be read — the workflow cannot prove that the agent works on ${worktree.branch}.`,
+    );
+  }
+  if (!sameBranch(branch, worktree.branch)) {
+    throw new WorkflowError(
+      `The worktree ${worktree.path} works on the branch ${branch} — the workflow of this Issue works on the branch ${worktree.branch}.`,
+    );
+  }
+  const common = await ctx.git.commonDir(worktree.path);
+  const expected = await ctx.git.commonDir(repoPath);
+  if (common === '' || expected === '') {
+    throw new WorkflowError(
+      `The worktree ${worktree.path} is not a checkout of a repository — the workflow cannot prove that the agent works in the repository of the Issue.`,
+    );
+  }
+  if (common !== expected) {
+    throw new WorkflowError(
+      `The worktree ${worktree.path} belongs to another repository — the workflow of this Issue works in ${record.repository}.`,
+    );
+  }
+  const repository = await ctx.git.repository(worktree.path);
+  if (repository === '') {
+    throw new WorkflowError(
+      `The repository of the worktree ${worktree.path} cannot be read — the workflow cannot prove that the agent works in the repository of the Issue.`,
+    );
+  }
+  if (repository !== record.repository) {
+    throw new WorkflowError(
+      `The worktree ${worktree.path} belongs to the repository ${repository} — the workflow of this Issue works in ${record.repository}.`,
+    );
+  }
+  const host = remoteHost(await ctx.git.remoteUrl(worktree.path));
+  const expectedHost = remoteHost(await ctx.git.remoteUrl(ctx.cwd));
+  if (host !== expectedHost) {
+    throw new WorkflowError(
+      `The worktree ${worktree.path} is on the host ${host || 'of a host that is not named'} — the checkout of the user is on ${expectedHost || 'a host that is not named'}. The workflow never works in a repository of another host.`,
+    );
+  }
+  // The worktree of the workflow is never the checkout of the user: a
+  // symbolic link to the checkout of the user is not a worktree of its own,
+  // and the agent that works there would change the checkout of the user.
+  if (await isUserCheckout(ctx, worktree.path, repoPath)) {
+    throw new WorkflowError(
+      `The worktree ${worktree.path} is the checkout of the repository — the workflow never works in the checkout of the user.`,
+    );
+  }
+}
+
+/**
+ * The identity of an operation of the workflow.
+ *
+ * It is the workflow, the kind of the operation, the iteration and the
+ * sequence of the invocation: the same operation has the same identity after
+ * a restart, and two operations of two iterations never share one.
+ */
+function operationId(
+  record: WorkflowRecord,
+  kind: WorkflowOperation['kind'],
+  iteration: number,
+  sequence: number,
+): string {
+  return `${record.id}:${kind}:${iteration}:${sequence}`;
+}
+
+/** The identity of the turn of an iteration — the workflow names it. */
+function invocationIdOf(
+  record: WorkflowRecord,
+  iteration: number,
+  sequence: number,
+): CodingInvocationId {
+  return sequence === 1 ? `${record.id}-i${iteration}` : `${record.id}-i${iteration}-${sequence}`;
+}
+
+/** The operations of a kind of an iteration — the ledger of the side effects. */
+function operationsOf(
+  record: WorkflowRecord,
+  kind: WorkflowOperation['kind'],
+  iteration: number,
+): WorkflowOperation[] {
+  return record.operations.filter(
+    (operation) => operation.kind === kind && operation.iteration === iteration,
+  );
+}
+
+/** The operation of an iteration — the last one of them. */
+function operationOf(
+  record: WorkflowRecord,
+  kind: WorkflowOperation['kind'],
+  iteration: number,
+): WorkflowOperation | undefined {
+  const operations = operationsOf(record, kind, iteration);
+  return operations[operations.length - 1];
+}
+
+/**
+ * Write the intent of an operation down — before the side effect starts.
+ *
+ * The intent is what makes a resume safe: an operation whose intent is on
+ * the disk and whose side effect did not start may be asked again, and one
+ * whose side effect may have happened never is.
+ */
+function intentOf(
+  record: WorkflowRecord,
+  kind: WorkflowOperation['kind'],
+  iteration: number,
+): WorkflowOperation {
+  // An operation whose side effect did not start keeps its identity: it may
+  // be asked again. An operation that may have run is never asked again — the
+  // retry is a new operation with the next sequence of the invocation.
+  const existing = operationsOf(record, kind, iteration).find(
+    (operation) => operation.state === 'intent',
+  );
+  if (existing) return existing;
+  return newOperation(record, kind, iteration);
+}
+
+/**
+ * A new operation — the next sequence of the invocation.
+ *
+ * The identity of an operation that may have run belongs to it: a retry is a
+ * new operation, and it never borrows the identity of the attempt before it.
+ */
+function newOperation(
+  record: WorkflowRecord,
+  kind: WorkflowOperation['kind'],
+  iteration: number,
+): WorkflowOperation {
+  const sequence = operationsOf(record, kind, iteration).length + 1;
+  const operation: WorkflowOperation = {
+    id: operationId(record, kind, iteration, sequence),
+    kind,
+    iteration,
+    sequence,
+    state: 'intent',
+  };
+  record.operations = [...record.operations, operation];
+  return operation;
+}
+
+/** The operation of the review of the iteration — the last one of them. */
+function lastReviewOperation(
+  record: WorkflowRecord,
+  iteration: number,
+): WorkflowOperation | undefined {
+  const operations = operationsOf(record, 'review', iteration);
+  return operations[operations.length - 1];
+}
+
+/** The bindings of the thread of the workflow — they do not change. */
+function bindingOf(record: WorkflowRecord, ctx: WorkflowContext): CodingAgentBinding {
+  const worktree = record.worktree;
+  if (!worktree) throw new WorkflowError('The workflow has no worktree.');
+  return {
+    workflowId: record.id,
+    repository: record.repository,
+    worktree: worktree.path,
+    baseCommit: worktree.baseSha,
+    runtimeVersion: ctx.runtimeVersion ?? record.agent,
+  };
+}
+
+/**
+ * The thread of the agent — it is opened once and resumed after that.
+ *
+ * The thread belongs to the workflow and to its worktree: the bindings of it
+ * are the identity of the run, and a resume that opens another thread would
+ * lose the history of the work that was judged already.
+ */
+async function openSession(
+  record: WorkflowRecord,
+  ctx: WorkflowContext,
+): Promise<CodingAgentSession> {
+  const binding = bindingOf(record, ctx);
+  if (!ctx.agent) {
+    throw new WorkflowError(
+      'The workflow has no coding agent — the runtime of the agent is not composed.',
+    );
+  }
+  if (record.threadId) return ctx.agent.resume(record.threadId, binding);
+  const task = buildSpec(record, await instructionsOf(ctx, binding.worktree));
+  const session = await ctx.agent.start(binding, task);
+  record.threadId = session.threadId;
+  return session;
+}
+
+/** The brief of the turn of an iteration — the task, or its corrections. */
+async function promptOf(
+  record: WorkflowRecord,
+  ctx: WorkflowContext,
+  iteration: WorkflowIteration,
+): Promise<string> {
+  const instructions = await instructionsOf(ctx, record.worktree?.path ?? '');
+  if (iteration.index === 1) return buildSpec(record, instructions);
+  const judged = record.iterations[iteration.index - 2];
+  if (!judged) throw new WorkflowError('The iteration has no judged iteration.');
+  return buildFixSpec(record, judged, instructions);
+}
+
+/** The step that reads the Issue and its requirements. */
+async function loadIssue(record: WorkflowRecord, ctx: WorkflowContext): Promise<void> {
+  const repository = await ctx.git.repository(ctx.cwd);
+  assertRepositoryIdentity(repository);
+  await assertGh(ctx);
+  const requirements = await requirementsOf(ctx, record.issue.number, repository);
+  record.repository = repository;
+  record.issue = {
+    number: requirements.number,
+    url: requirements.url,
+    title: requirements.title,
+    body: requirements.body,
+    hash: requirements.hash,
+    observedAt: ctx.now().toISOString(),
+  };
+  await move(record, 'issue-loaded', `the issue #${requirements.number} was read`, ctx);
+}
+
+/**
+ * The state of the operation after the turn of the agent.
+ *
+ * A turn that was never submitted may be asked again; a turn that is over is
+ * over, whatever it ended as; a turn that was cut off may have reached the
+ * model, and nobody may ask it again.
+ */
+function stateAfterOutcome(outcome: CodingAgentOutcome): WorkflowOperationState {
+  if (outcome.submission === 'not_submitted') return 'intent';
+  if (outcome.kind === 'completed' || outcome.kind === 'failed' || outcome.kind === 'cancelled') {
+    return 'completed';
+  }
+  return 'unknown';
+}
+
+/**
+ * Whether the turn confirms that every run of the agent is over.
+ *
+ * A turn that ended well waited for the cleanup of every run of the agent,
+ * and a turn that was stopped on purpose waited for the stop of them: the
+ * scopes of the turn are over. A turn that ended in doubt — an outcome that
+ * is unknown, a stop that nobody confirmed, a turn that failed — confirms
+ * nothing: its scopes are asked again, one by one.
+ */
+function turnIsOver(outcome: CodingAgentOutcome, cancellation?: CodingAgentCancellation): boolean {
+  if (outcome.kind === 'completed') return true;
+  if (outcome.kind === 'cancelled') return cancellation === 'stopped';
+  return false;
+}
+
+/** The outcome of the iteration — the words of the record of the workflow. */
+/** The report of the agent — the text of its turn, cut when it is too long. */
+function reportOf(texts: string[]): string {
+  const report = texts.join('\n').trim();
+  if (report === '') return '';
+  if (report.length <= MAX_REPORT_CHARS) return report;
+  return `${report.slice(0, MAX_REPORT_CHARS)}\n\n[the report of the agent was cut — it is longer than ${MAX_REPORT_CHARS} characters]`;
+}
+
+/**
+ * Run the turn of the agent and wait for its outcome.
+ *
+ * The turn is a stream: the events come as they happen and the outcome ends
+ * it. The workflow reads the state of the record on the disk between the
+ * events, because the state on the disk is the only channel between the
+ * processes: a stop of another process reaches the agent through it.
+ */
+async function waitForAgent(
+  record: WorkflowRecord,
+  ctx: WorkflowContext,
+  session: CodingAgentSession,
+  turn: {
+    invocationId: string;
+    prompt: string;
+    operation: WorkflowOperation;
+    /** The handoff of a scope of the launcher — the workflow writes it down. */
+    onScope?: (scopeId: string) => Promise<void>;
+    /** The state of a command of the agent — the workflow writes it down. */
+    onCommand?: (command: string, phase: 'intent' | 'completed') => Promise<void>;
+  },
+): Promise<{
+  outcome: CodingAgentOutcome;
+  report: string;
+  stopped: boolean;
+  gaveBack: boolean;
+  /**
+   * Whether the turn of the agent is proven over.
+   *
+   * The runtime confirms the end of a turn when it ends the turn itself: a
+   * turn that completed, and a turn that was stopped whose cleanup it
+   * confirmed. A turn that the workflow gave back, or one whose cleanup
+   * could not be confirmed, is not over: nobody can say that the agent of
+   * the workflow is stopped.
+   */
+  ended: boolean;
+  /** The answer of the stop of the turn — the proof that the work is over. */
+  cancellation?: CodingAgentCancellation;
+  /** The Issue changed under the agent — the work is judged against another version. */
+  stale?: string;
+  /** The Issue could not be read — the turn goes back and nobody is blamed. */
+  pending?: boolean;
+}> {
+  const controller = new AbortController();
+  const deadline = ctx.now().getTime() + ctx.waitTimeoutMs;
+  // The bound of a stop that was asked for: the workflow does not wait for
+  // a runtime that does not answer it.
+  const abandonMs = ctx.abandonMs ?? ABANDON_MS;
+  const texts: string[] = [];
+  const stream = session.run({
+    invocationId: turn.invocationId,
+    prompt: turn.prompt,
+    signal: controller.signal,
+    // The handoff of a scope goes to the runtime: the scope of a run of the
+    // agent is written down while the turn runs.
+    ...(turn.onScope ? { onScope: turn.onScope } : {}),
+    ...(turn.onCommand ? { onCommand: turn.onCommand } : {}),
+  });
+  let pending: Promise<IteratorResult<CodingAgentEvent, CodingAgentOutcome>> = stream.next();
+  let abandon = Number.POSITIVE_INFINITY;
+  let gaveBack = false;
+  /** The answer of the stop of the turn — the proof that the work is over. */
+  let cancellation: CodingAgentCancellation | undefined;
+  /** Whether the runtime was already asked to stop the turn. */
+  let cancelRequested = false;
+  /**
+   * The end of the turn as the runtime sees it — the scopes of the turn and
+   * the proof that it is over.
+   *
+   * The workflow ends some turns itself: a deadline, an Issue that changed,
+   * a turn that failed. The runtime knows the scopes the turn holds and
+   * whether the turn is over, and the workflow writes both down — a scope
+   * that the runtime knows and the workflow does not is a tree of processes
+   * that nobody could stop.
+   */
+  const endOfTheTurn = (
+    answer: CodingAgentCancellation | undefined,
+  ): { scopes?: readonly string[]; ended: boolean } => {
+    const ended = session.outcome(turn.invocationId);
+    if (!ended) return { ended: false };
+    return { scopes: ended.scopes, ended: turnIsOver(ended, answer) };
+  };
+  /**
+   * Ask the runtime to stop the turn — ONCE.
+   *
+   * The stop of a turn is a transition and not a poll: the runtime is asked
+   * once, and the bound of the abandonment is counted from that ask. A
+   * runtime that answers at once and a turn that does not end do not give
+   * the workflow the right to wait for ever: the deadline of the
+   * abandonment is set ONCE and it expires — a deadline that is moved at
+   * every poll is a deadline that never expires, and the workflow would
+   * hold its lock for ever.
+   */
+  const requestCancellation = async (): Promise<CodingAgentCancellation> => {
+    if (!cancelRequested) {
+      cancelRequested = true;
+      abandon = Date.now() + abandonMs;
+      controller.abort();
+      cancellation = await within(
+        session.cancel(turn.invocationId).catch((): CodingAgentCancellation => 'unknown'),
+        abandonMs,
+        'unknown' as CodingAgentCancellation,
+      );
+    }
+    return cancellation ?? 'unknown';
+  };
+  // The Issue is read while the agent works: a requirement that changed
+  // during the implementation invalidates the context the agent works on.
+  let lastRead = 0;
+  for (;;) {
+    if (Date.now() - lastRead >= REQUIREMENTS_POLL_MS) {
+      lastRead = Date.now();
+      let current: { hash: string };
+      try {
+        current = await requirementsOf(ctx, record.issue.number, record.repository);
+      } catch (error) {
+        // The Issue cannot be read: the workflow can neither prove that the
+        // requirements are the ones the agent works on nor that they changed.
+        // The turn goes back instead, and a `resume` asks again.
+        controller.abort();
+        // The stop of the turn is asked FOR and is bounded: a runtime that
+        // does not answer it cannot hold the workflow with it.
+        const cancellation = await within(
+          session.cancel(turn.invocationId).catch((): CodingAgentCancellation => 'unknown'),
+          abandonMs,
+          'unknown' as CodingAgentCancellation,
+        );
+        const end = endOfTheTurn(cancellation);
+        return {
+          outcome: {
+            kind: 'unknown',
+            invocationId: turn.invocationId,
+            threadId: session.threadId,
+            submission: 'unknown',
+            message: `the issue #${record.issue.number} could not be read — ${error instanceof Error ? error.message : String(error)}`,
+            scopes: end.scopes,
+          },
+          report: reportOf(texts),
+          stopped: false,
+          gaveBack: false,
+          ended: end.ended,
+          cancellation,
+          pending: true,
+        };
+      }
+      if (current.hash !== record.issue.hash) {
+        // The requirements changed: the work that runs now is judged against
+        // a version of the Issue that nobody read. The agent is stopped and
+        // the workflow blocks for the reevaluation.
+        controller.abort();
+        const cancellation = await within(
+          session.cancel(turn.invocationId).catch((): CodingAgentCancellation => 'unknown'),
+          abandonMs,
+          'unknown' as CodingAgentCancellation,
+        );
+        const end = endOfTheTurn(cancellation);
+        return {
+          outcome: {
+            kind: 'unknown',
+            invocationId: turn.invocationId,
+            threadId: session.threadId,
+            submission: 'unknown',
+            message: `the issue #${record.issue.number} changed while the agent was working`,
+            scopes: end.scopes,
+          },
+          report: reportOf(texts),
+          stopped: false,
+          gaveBack: false,
+          ended: end.ended,
+          cancellation,
+          stale: `the issue #${record.issue.number} changed while the agent was working — the change was judged against another version of the requirements`,
+        };
+      }
+    }
+    const step = await Promise.race([
+      pending.then((value) => ({ value })).catch((error: unknown) => ({ error })),
+      pause(POLL_STATE_MS).then(() => ({ tick: true as const })),
+    ]);
+    if ('tick' in step) {
+      // The stop of another process reaches the turn through the record.
+      const stored = await storedRecord(record.id);
+      if (stored?.state === 'stopping' || stored?.state === 'cancelled') {
+        // The stop of another process reaches the turn through the record:
+        // the runtime is asked ONCE, and the bound of the abandonment is
+        // counted from that ask.
+        await requestCancellation();
+      } else if (ctx.now().getTime() >= deadline) {
+        // The workflow gives the turn back: the turn is stopped, and nobody
+        // knows how far it got.
+        gaveBack = true;
+        await requestCancellation();
+      }
+      if (Date.now() >= abandon) {
+        // The turn did not end: the workflow gives it up.
+        await within(
+          stream.return(undefined as unknown as CodingAgentOutcome).catch(() => undefined),
+          abandonMs,
+          undefined,
+        );
+        // The turn may still be running: nobody can say that the agent of
+        // the workflow is stopped, and the scopes the runtime knows are the
+        // ones a stop can reach.
+        const end = endOfTheTurn(cancellation);
+        return {
+          outcome: {
+            kind: 'unknown',
+            invocationId: turn.invocationId,
+            threadId: session.threadId,
+            submission: 'unknown',
+            message: 'the turn of the agent did not end when it was stopped',
+            scopes: end.scopes,
+          },
+          report: reportOf(texts),
+          stopped: false,
+          gaveBack,
+          ended: end.ended,
+          cancellation,
+        };
+      }
+      continue;
+    }
+    if ('error' in step) {
+      const reason = step.error instanceof Error ? step.error.message : String(step.error);
+      const end = endOfTheTurn(cancellation);
+      return {
+        outcome: {
+          kind: 'unknown',
+          invocationId: turn.invocationId,
+          threadId: session.threadId,
+          submission: 'unknown',
+          message: `the turn of the agent failed: ${reason}`,
+          scopes: end.scopes,
+        },
+        report: reportOf(texts),
+        stopped: false,
+        gaveBack,
+        ended: end.ended,
+        cancellation,
+      };
+    }
+    const result = step.value;
+    if (result.done) {
+      // A turn that was released while nobody was reading it ends without a
+      // value: the runtime is asked for the outcome of the turn, and a turn
+      // that has no outcome at all is an unknown one — nobody can say that
+      // the work of the agent is over.
+      const ended = result.value ?? session.outcome(turn.invocationId);
+      if (!ended) {
+        return {
+          outcome: {
+            kind: 'unknown',
+            invocationId: turn.invocationId,
+            threadId: session.threadId,
+            submission: 'unknown',
+            message: 'the turn of the agent ended without an outcome',
+            scopes: [],
+          },
+          report: reportOf(texts),
+          stopped: false,
+          gaveBack,
+          ended: false,
+          cancellation,
+        };
+      }
+      return {
+        outcome: ended,
+        report: reportOf(texts),
+        stopped: false,
+        gaveBack,
+        ended: turnIsOver(ended, cancellation),
+        cancellation,
+      };
+    }
+    if (result.value.kind === 'text') texts.push(result.value.text);
+    if (result.value.kind === 'scope') {
+      // The scope of a run of the agent is written down WHILE the turn runs:
+      // a stop that happens after the death of the CLI needs the scope to
+      // stop the tree of the agent, and a scope that was never written down
+      // cannot be stopped.
+      await noteScope(record, ctx, turn.operation, result.value.id);
+      pending = stream.next();
+      continue;
+    }
+    pending = stream.next();
+  }
+}
+
+/**
+ * Write the scope of a run of the agent down — the proof that it can be
+ * stopped.
+ *
+ * The scope is written down while the turn runs: a stop that happens after
+ * the death of the CLI reaches the tree of the agent through the scope, and a
+ * scope that was never written down cannot be stopped.
+ */
+async function noteScope(
+  record: WorkflowRecord,
+  ctx: WorkflowContext,
+  operation: WorkflowOperation,
+  scopeId: string,
+): Promise<void> {
+  if ((operation.scopes ?? []).includes(scopeId)) return;
+  operation.scopes = [...(operation.scopes ?? []), scopeId];
+  try {
+    await persistOperations(record, ctx);
+  } catch (error) {
+    // The scope is known but it is not on the disk: the id stays in the
+    // record of the process — the write of the record carries it again — and
+    // the failure is raised: a turn goes on with a scope that nobody holds
+    // only to lose the tree of the agent of the worktree.
+    operation.detail = `the scope ${scopeId} of the run of the agent could not be written down — ${error instanceof Error ? error.message : String(error)}`;
+    throw error;
+  }
+}
+
+/**
+ * Write the state of a command of the agent down — the trace of an effect
+ * that the worktree does not hold.
+ *
+ * A command of the agent can have an effect outside of the worktree: a push,
+ * a call of an API. The worktree is clean after such a command, and a
+ * recovery that asks the turn again repeats the effect. The ledger of the
+ * commands is written down while the turn runs: a command that starts is
+ * counted before it runs, and a command that ends is counted when it ends.
+ *
+ * The agent may run SEVERAL commands at once, and the ledger holds a NUMBER
+ * and not a state: the difference between the commands that started and the
+ * commands that ended is the number of the commands that may still be
+ * running. A state of one command would be overwritten by the end of
+ * another one — and a command that runs while another one ends is a
+ * command nobody can account for.
+ *
+ * The command itself is not written down — a command may carry a secret of
+ * the developer in its arguments.
+ */
+async function noteCommand(
+  record: WorkflowRecord,
+  ctx: WorkflowContext,
+  operation: WorkflowOperation,
+  phase: 'intent' | 'completed',
+): Promise<void> {
+  const ledger = operation.command ?? { started: 0, ended: 0 };
+  // The counters only grow: the number of the commands that started and the
+  // number of the ones that ended. A write that races with another write
+  // shows the difference of the moment of the write, and the difference is
+  // the number of the commands that may still be running — a command that
+  // is running is never hidden by the end of another one.
+  operation.command =
+    phase === 'intent'
+      ? { started: ledger.started + 1, ended: ledger.ended }
+      : { started: ledger.started, ended: ledger.ended + 1 };
+  try {
+    await persistOperations(record, ctx);
+  } catch (error) {
+    // The state of the command is not on the disk: the state stays in the
+    // record of the process — the write of the record carries it again — and
+    // the failure is raised: a command that nobody can account for is a
+    // command that nobody may repeat.
+    operation.detail = `the state of the command of the agent could not be written down — ${error instanceof Error ? error.message : String(error)}`;
+    throw error;
+  }
+}
+
+/**
+ * Write the operations of the process down without moving the state.
+ *
+ * The state on the disk may have moved while the turn ran — a stop of another
+ * process moves it — and the evidence of the turn is not lost because of it.
+ *
+ * A workflow that is not on the disk is a workflow that cannot hold the
+ * evidence of its turn: the write is REFUSED and the failure is raised. A
+ * write that answers without a record on the disk is a write that proves
+ * nothing — the caller would take the answer of it for the proof that the
+ * scope of a run of the agent is on the disk, and it is not.
+ */
+async function persistOperations(record: WorkflowRecord, ctx: WorkflowContext): Promise<void> {
+  await withStateLock(record.id, async () => {
+    const stored = await storedRecord(record.id);
+    if (!stored) {
+      throw new WorkflowError(
+        `The workflow ${record.id} is not on the disk — the evidence of its turn cannot be written down, and nobody may take it for a proof that it is there.`,
+      );
+    }
+    const target = mergeRecords(stored, record);
+    target.operations = record.operations;
+    target.iterations = record.iterations;
+    target.updatedAt = ctx.now().toISOString();
+    target.revision = (target.revision ?? 0) + 1;
+    await saveWorkflow(target);
+    Object.assign(record, target);
+  });
+}
+
+/**
+ * Whether the turn of the iteration changed nothing.
+ *
+ * There is no change to review when the worktree is at the commit it started
+ * at: a review of nothing approves nothing, and the workflow says so instead
+ * of asking the reviewers about an empty diff.
+ */
+function changedNothingOf(iteration: WorkflowIteration): boolean {
+  return iteration.headSha !== undefined && iteration.headSha === iteration.baseSha;
+}
+
+/**
+ * The step that starts the agent of the iteration.
+ *
+ * The intent of the turn is written down before the side effect starts: a
+ * resume that finds the intent and nothing else may ask the turn again, and a
+ * resume that finds a started turn may not.
+ */
+async function startWorker(record: WorkflowRecord, ctx: WorkflowContext): Promise<void> {
+  const worktree = record.worktree;
+  if (!worktree) throw new WorkflowError('The workflow has no worktree.');
+  // The agent works in a clean worktree: a change that is not committed would
+  // travel into the change of the Issue, and the review would approve it.
+  const dirty = await ctx.git.dirty(worktree.path);
+  if (dirty.length > 0) {
+    const shown = dirty.slice(0, 10).join('; ');
+    await block(
+      record,
+      `The worktree is not clean — the agent starts in a clean worktree: ${shown}${dirty.length > 10 ? ` (+${dirty.length - 10} more)` : ''}. Commit the change or remove it.`,
+      ctx,
+    );
+    return;
+  }
+  const iteration = ensureIteration(record, ctx);
+  const operation = intentOf(record, 'agent-turn', iteration.index);
+  iteration.invocationId = invocationIdOf(record, iteration.index, operation.sequence);
+  operation.state = 'intent';
+  await persist(record, ctx);
+  await move(
+    record,
+    'implementation-running',
+    `the agent of the iteration ${iteration.index} was started`,
+    ctx,
+  );
+}
+
+/**
+ * The step that waits for the agent of the iteration.
+ *
+ * The turn is asked for with the invocation of the iteration: the identity of
+ * the turn belongs to the application, and a resume that asks again asks
+ * again with the same identity — the runtime may recognize it.
+ */
 async function awaitWorker(record: WorkflowRecord, ctx: WorkflowContext): Promise<boolean> {
   const worktree = record.worktree;
   if (!worktree) throw new WorkflowError('The workflow has no worktree.');
-  const outcome = await waitForWorker(record, ctx);
   const iteration = lastIteration(record);
+  let operation = operationOf(record, 'agent-turn', iteration.index);
+  if (!operation) {
+    throw new WorkflowError(`The iteration ${iteration.index} has no operation of the agent.`);
+  }
 
-  if (outcome.kind === 'pending') {
-    await appendEvent(record.id, {
-      at: ctx.now().toISOString(),
-      state: record.state,
-      detail:
-        outcome.detail === undefined
-          ? 'the agent is still working — the workflow waits for it'
-          : `the wait gave the turn back — ${outcome.detail}`,
-    });
-    // The turn goes back to the user: the workflow waits for its agent, and
-    // `resume` continues where it stopped. The workflow is not blocked: the
-    // agent still works in its worktree, and the state says nothing about the
-    // agent's result.
+  // The result of the turn that is on the disk.
+  //
+  // The state of the operation says what MAY have happened; the outcome of the
+  // iteration says what DID happen. A turn that failed is over, and a turn
+  // that is over is not a turn that succeeded: the resolution is the one
+  // place that reads both and says what the workflow does next. The ordinary
+  // run of a turn and the recovery of an interrupted one ask the same
+  // question and get the same answer.
+  const resolution = resolveTurn(operation, iteration);
+  if (resolution.kind === 'succeeded') {
+    // The turn is over and it succeeded: the workflow was interrupted
+    // between the turn and the move that follows it.
+    if (changedNothingOf(iteration)) {
+      await block(record, 'The agent changed nothing — there is no change to review.', ctx);
+      return true;
+    }
+    await move(
+      record,
+      'awaiting-review',
+      `the agent of the iteration ${iteration.index} is done`,
+      ctx,
+    );
+    return true;
+  }
+  if (resolution.kind === 'failed') {
+    // A turn that failed is not a change to review: the workflow blocks and
+    // says why.
+    await block(record, resolution.reason, ctx);
+    return true;
+  }
+  if (resolution.kind === 'stopped') {
+    // The stop of the workflow owns the outcome of a stopped turn: a workflow
+    // that is on its way out is finished by its stop, not by the turn that
+    // was stopped in it.
+    const stored = await storedRecord(record.id);
+    if (stored && (stored.state === 'stopping' || stored.state === 'cancelled')) {
+      await persistOperations(record, ctx);
+      return true;
+    }
+    await block(record, resolution.reason, ctx);
+    return true;
+  }
+
+  // The reconciliation of an interrupted turn: a turn that may have reached
+  // the model is never asked again without a proof that it changed nothing.
+  // The worktree is the proof.
+  if (resolution.kind === 'reconcile') {
+    // The reconciliation of the interrupted turn comes FIRST: the agent may
+    // still work in the worktree, and a clean worktree does not prove that
+    // it is stopped. The scopes of its runs are asked, the running ones are
+    // stopped, and a scope that cannot be asked leaves the workflow in
+    // doubt — a second agent never starts in a worktree that another agent
+    // may still work in.
+    const reconciliation = await confirmAgentStopped(record, ctx);
+    if (!reconciliation.stopped) {
+      await block(
+        record,
+        reconciliation.reason ?? 'the agent of the interrupted turn could not be confirmed stopped',
+        ctx,
+      );
+      return true;
+    }
+    // The state of the worktree is read before anything else: a state that
+    // cannot be read is not a clean worktree. An empty head and a failed read
+    // are both a doubt — a second agent never starts in a worktree whose
+    // state nobody could prove.
+    let head: string;
+    try {
+      head = await ctx.git.revParse(worktree.path, 'HEAD');
+    } catch (error) {
+      const reason = error instanceof Error ? error.message : String(error);
+      await markDoubt(
+        record,
+        ctx,
+        operation,
+        iteration,
+        'the state of the worktree could not be read',
+      );
+      await block(
+        record,
+        `The head of the worktree of the workflow cannot be read: ${reason}. ` +
+          'The workflow does not start a second agent in a worktree whose state it cannot read.',
+        ctx,
+      );
+      return true;
+    }
+    if (head === '') {
+      await markDoubt(
+        record,
+        ctx,
+        operation,
+        iteration,
+        'the head of the worktree could not be read',
+      );
+      await block(
+        record,
+        'The head of the worktree of the workflow is empty — the workflow does not start a second agent in a worktree whose state it cannot read.',
+        ctx,
+      );
+      return true;
+    }
+    // The residue of the turn: the changes that were never committed and the
+    // files that the git ignores. `git status` without `--ignored` does not
+    // name the second kind, and an ignored file of the turn is a state that
+    // no review reads — a retry that starts beside it inherits it. The
+    // residue is read BEFORE the head is compared with the base: a head that
+    // moved does not make the residue safe — the change of the turn goes to
+    // the review, the review reads the committed state only, and the next
+    // agent would start beside the files that nobody judged.
+    let report: ResidueReport;
+    try {
+      report = await ctx.git.residue(worktree.path);
+    } catch (error) {
+      const reason = error instanceof Error ? error.message : String(error);
+      await markDoubt(
+        record,
+        ctx,
+        operation,
+        iteration,
+        'the state of the worktree could not be read',
+      );
+      await block(
+        record,
+        `The state of the worktree of the workflow cannot be read: ${reason}. ` +
+          'The workflow does not start a second agent in a worktree whose state it cannot read.',
+        ctx,
+      );
+      return true;
+    }
+    if (report.verdict === 'unknown') {
+      // The state of the tree could not be read: a doubt is never a clean
+      // tree, and a retry that starts beside a state nobody judged inherits
+      // it.
+      await markDoubt(
+        record,
+        ctx,
+        operation,
+        iteration,
+        'the state of the worktree could not be read',
+      );
+      await block(
+        record,
+        `The state of the worktree of the workflow cannot be read: ${report.detail}. ` +
+          'The workflow does not start a second agent in a worktree whose state it cannot read.',
+        ctx,
+      );
+      return true;
+    }
+    const residue = report.entries;
+    if (residue.length > 0) {
+      // The entries of `--porcelain` carry their status in the first two
+      // columns: `!!` is a file that the git ignores.
+      const ignored = residue.filter((entry) => entry.slice(0, 2) === '!!');
+      const changes = residue.filter((entry) => entry.slice(0, 2) !== '!!');
+      const shown = residue.slice(0, 10).join('; ');
+      const more = residue.length > 10 ? ` (+${residue.length - 10} more)` : '';
+      const what =
+        changes.length > 0
+          ? `The worktree of the workflow has uncommitted changes — the turn of the agent may have left them: ${shown}${more}. ` +
+            'The changes are not removed, and the workflow does not continue beside a worktree that holds a state nobody judged. ' +
+            'Commit them (so that the review can judge them) or remove them, and resume the workflow.'
+          : `The worktree of the workflow holds files that the git ignores — the turn of the agent may have left them: ${shown}${more}. ` +
+            'The files are not removed, and the workflow does not continue beside a worktree that holds a state nobody judged. ' +
+            'Remove them (the review reads the committed state only) and resume the workflow.';
+      await markDoubt(
+        record,
+        ctx,
+        operation,
+        iteration,
+        ignored.length > 0
+          ? 'the turn may have left changes in the worktree'
+          : 'the turn may have left uncommitted changes in the worktree',
+      );
+      await block(record, what, ctx);
+      return true;
+    }
+    // The commands of the interrupted turn: their number is in the ledger,
+    // and a command whose end was never written down may have had an effect
+    // OUTSIDE of the worktree — a push, a call of an API. The worktree is
+    // clean after such a command, and a clean worktree is not a proof that
+    // the command did not happen: the turn is not asked again, and a human
+    // decides what the command did.
+    //
+    // The ledger holds a NUMBER and not a state: the agent may run several
+    // commands at once, and a command that started and did not end is a
+    // command nobody can account for — even when another command ended.
+    //
+    // The ledger is read BEFORE the head is compared with the base: a head
+    // that moved does not make the command that may still be running go
+    // away. Such a command may commit more of the worktree while the review
+    // reads it, and its effect outside of the worktree is unknown — the
+    // workflow does not go to the review beside a command nobody can
+    // account for.
+    if (operation.command && operation.command.started !== operation.command.ended) {
+      await markDoubt(
+        record,
+        ctx,
+        operation,
+        iteration,
+        'the turn was interrupted in the middle of a command',
+      );
+      await block(
+        record,
+        'The turn of the agent was interrupted in the middle of a command — the command may have had an effect outside of the worktree, and the worktree holds no trace of it. ' +
+          'The turn is not asked again: the workflow does not repeat a command that nobody can account for. ' +
+          'Check what the command did, and resume the workflow with a new iteration.',
+        ctx,
+      );
+      return true;
+    }
+    // The head of the worktree moved and the agent is stopped: the change of
+    // the turn is there, and the review reads it. The turn is not asked
+    // again — the ledger of the commands is balanced by now, and a change
+    // that nobody can account for is a reason to stop and let a human look,
+    // not a reason to repeat the turn.
+    if (head !== iteration.baseSha) {
+      await markDoubt(record, ctx, operation, iteration, 'the turn may have changed the worktree');
+      await move(
+        record,
+        'awaiting-review',
+        `the turn of the iteration ${iteration.index} may have changed the worktree — it is not asked again`,
+        ctx,
+      );
+      return true;
+    }
+    // The worktree did not move and the agent is stopped: the turn is safe to
+    // ask again. The retry is a new operation with the next sequence — the
+    // identity of the operation that may have run stays on the disk. The
+    // proof that the previous turn is over is the reconciliation of the
+    // scopes, not the clean worktree.
+    operation.state = 'unknown';
+    operation.detail = 'the turn was asked again — it may have reached the model';
+    operation = intentOf(record, 'agent-turn', iteration.index);
+    iteration.invocationId = invocationIdOf(record, iteration.index, operation.sequence);
+    await persist(record, ctx);
+  }
+  const invocationId =
+    iteration.invocationId ?? invocationIdOf(record, iteration.index, operation.sequence);
+  iteration.invocationId = invocationId;
+
+  const session = await openSession(record, ctx);
+  await persist(record, ctx);
+  operation.state = 'started';
+  await persist(record, ctx);
+  const prompt = await promptOf(record, ctx, iteration);
+  const result = await waitForAgent(record, ctx, session, {
+    invocationId,
+    prompt,
+    operation,
+    // The handoff of a scope is DURABLE: the runtime waits for the answer of
+    // it, and the answer is the proof that the scope is on the disk. A scope
+    // that is known by the runtime and not by the record is a tree of
+    // processes that nobody could stop.
+    onScope: async (scopeId: string): Promise<void> => {
+      await noteScope(record, ctx, operation, scopeId);
+    },
+    // The state of a command of the agent is DURABLE: the runtime waits for
+    // the answer of it before the command runs and before the next one does,
+    // and the answer is the proof that the state of the command is on the
+    // disk. A command that nobody can account for is a command that nobody
+    // may repeat.
+    onCommand: async (_command: string, phase: 'intent' | 'completed'): Promise<void> => {
+      await noteCommand(record, ctx, operation, phase);
+    },
+  });
+  const outcome = result.outcome;
+  // The resolution of the turn: the runtime says how it ended, and the
+  // workflow believes it. A turn that failed is over, and a turn that is over
+  // is not a turn that succeeded.
+  const ended = resolutionOfOutcome(outcome, iteration.index);
+  // The scopes of the runs of the agent: the units a stop reaches. A turn
+  // that confirms that its runs are over confirms every one of them — the
+  // proof of the end of the work of the agent is the proof of EVERY scope.
+  operation.scopes = [...new Set([...(operation.scopes ?? []), ...(outcome.scopes ?? [])])];
+  if (result.ended) {
+    operation.stoppedScopes = [
+      ...new Set([...(operation.stoppedScopes ?? []), ...operation.scopes]),
+    ];
+  }
+  // The end of the turn is written down with it: the proof that the turn is
+  // over is what tells a resume that the absence of a scope is the absence
+  // of a command of the account. A turn that nobody could end is in doubt,
+  // and the absence of a scope proves nothing.
+  operation.turnEnded = result.ended;
+  // A turn that the workflow gave back is not a turn that is over: it may
+  // have reached the model, and the resume inspects the worktree before it
+  // asks again.
+  operation.submission = result.gaveBack ? 'unknown' : outcome.submission;
+  operation.state = result.gaveBack ? 'unknown' : stateAfterOutcome(outcome);
+  if (outcome.message) operation.detail = outcome.message;
+  iteration.agentOutcome = result.gaveBack ? 'unknown' : outcomeOfResolution(ended);
+  iteration.agentReport = result.report;
+  if (!result.gaveBack && !result.pending && !result.stale) {
+    iteration.finishedAt = ctx.now().toISOString();
+  }
+  if (!result.gaveBack) {
+    const head =
+      outcome.headCommit ?? (await ctx.git.revParse(worktree.path, 'HEAD').catch(() => ''));
+    if (head) iteration.headSha = head;
+  }
+  // The agent worked and changed nothing: there is no change to review, and
+  // a review of nothing approves nothing.
+  const changedNothing =
+    !result.gaveBack &&
+    !result.pending &&
+    !result.stale &&
+    ended.kind === 'succeeded' &&
+    changedNothingOf(iteration);
+
+  // The state on the disk may have moved while the turn ran — a stop of
+  // another process moves it — and the evidence of the turn is not lost.
+  const stored = await storedRecord(record.id);
+  if (stored && (stored.state === 'stopping' || stored.state === 'cancelled')) {
+    // The stop of another process owns the outcome of the workflow — but
+    // only when the agent was really stopped. An agent that may still work
+    // in the worktree is a stop that was not confirmed, and the workflow
+    // says so instead of claiming a stop it did not see.
+    if (outcome.kind === 'unknown' && !result.gaveBack) {
+      await block(
+        record,
+        'The agent could not be stopped — it may still work in the worktree.',
+        ctx,
+      );
+      return true;
+    }
+    await persistOperations(record, ctx);
+    return true;
+  }
+  if (stored && stored.state !== record.state) {
+    await persistOperations(record, ctx);
+    return true;
+  }
+  await persist(record, ctx);
+
+  if (result.pending) {
+    // The turn goes back: the workflow waits for its agent, and nobody is
+    // blamed for an Issue that could not be read.
     return false;
   }
-  if (outcome.kind === 'unknown') {
-    // The workflow gives up on the agent: a worker that still works in the
-    // worktree is stopped before the workflow is blocked, so that the
-    // worktree is not left to an agent that nobody watches.
-    const dispatch = record.orca?.dispatchId;
-    let stopped: WorkerStop = { stopped: false, idle: false };
-    if (dispatch) stopped = await stopWorker(ctx, dispatch);
-    iteration.agentOutcome = 'unknown';
-    iteration.finishedAt = ctx.now().toISOString();
-    // The stop of another process owns the outcome of the workflow: the
-    // worker was stopped on purpose, and the workflow is not blocked as a
-    // failure of the agent.
-    if (await stopOwnsOutcome(record)) return true;
-    await block(
-      record,
-      `The state of the agent is unknown — ${outcome.detail ?? 'the worker did not report an outcome'}.${stopNote(stopped)}`,
-      ctx,
-    );
-    return true;
-  }
-  if (outcome.kind === 'failed' || outcome.kind === 'stopped') {
-    // A worker that was stopped is not a worker that failed: when another
-    // process stopped the workflow, the stop owns the outcome, and the
-    // workflow is not blocked as a failure of the agent.
-    iteration.agentOutcome = outcome.kind === 'stopped' ? 'stopped' : 'failed';
-    iteration.finishedAt = ctx.now().toISOString();
-    if (await stopOwnsOutcome(record)) return true;
-    await block(
-      record,
-      outcome.kind === 'stopped'
-        ? `The agent stopped without a report — ${outcome.detail ?? 'it was stopped'}.`
-        : `The agent did not finish the task — ${outcome.detail ?? 'it reported a failure'}.`,
-      ctx,
-    );
-    return true;
-  }
-  if (outcome.kind === 'stale') {
-    // The requirements changed under the agent: the work it does now is judged
-    // against a version of the Issue that nobody read. The workflow stops for
-    // the reevaluation — it never waits for a change that was made against
-    // requirements that are not the current ones.
-    //
-    // The agent is stopped before the workflow is blocked: a blocked workflow
-    // is terminal and nobody supervises the worker any more, and a worker
-    // that keeps working in the worktree changes it against requirements
-    // that are already obsolete. A stop that cannot be confirmed is named in
-    // the reason of the block — the workflow does not claim a stop it did not
-    // see.
-    const dispatch = record.orca?.dispatchId;
-    let stopped: WorkerStop = { stopped: false, idle: false };
-    if (dispatch) stopped = await stopWorker(ctx, dispatch);
-    iteration.agentOutcome = 'unknown';
-    iteration.finishedAt = ctx.now().toISOString();
-    if (await stopOwnsOutcome(record)) return true;
-    await block(record, `The workflow stopped — ${outcome.detail}.${stopNote(stopped)}`, ctx);
+
+  if (result.stale) {
+    await block(record, `The workflow stopped — ${result.stale}.`, ctx);
     return true;
   }
 
-  const headSha = await ctx.git.revParse(worktree.path, 'HEAD');
-  if (headSha === iteration.baseSha) {
-    iteration.agentOutcome = 'succeeded';
-    iteration.finishedAt = ctx.now().toISOString();
-    await block(record, 'The agent changed nothing — there is no change to review.', ctx);
+  if (result.gaveBack) {
+    // The workflow gives the turn back: it stays where it is, and a resume
+    // continues the iteration.
+    return false;
+  }
+
+  if (ended.kind === 'succeeded') {
+    if (changedNothing) {
+      await block(record, 'The agent changed nothing — there is no change to review.', ctx);
+      return true;
+    }
+    await move(
+      record,
+      'awaiting-review',
+      `the agent of the iteration ${iteration.index} is done`,
+      ctx,
+    );
     return true;
   }
-  iteration.agentOutcome = 'succeeded';
-  iteration.headSha = headSha;
-  iteration.finishedAt = ctx.now().toISOString();
-  if (outcome.report) iteration.agentReport = outcome.report;
-  await move(
+  if (ended.kind === 'failed' || ended.kind === 'stopped') {
+    await block(record, ended.reason, ctx);
+    return true;
+  }
+  await block(
     record,
-    'awaiting-review',
-    `the agent finished — the head of the worktree is ${headSha.slice(0, 7)}`,
+    ended.reason ??
+      `the outcome of the agent of the iteration ${iteration.index} is unknown — the runtime cannot say what happened`,
     ctx,
   );
   return true;
 }
 
+/** The step that sends the findings of the review back to the agent. */
+async function sendFindings(record: WorkflowRecord, ctx: WorkflowContext): Promise<void> {
+  const judged = lastIteration(record);
+  // The corrections are a new iteration: the work of the agent that follows is
+  // judged on its own.
+  const next = ensureIteration(record, ctx);
+  const operation = intentOf(record, 'agent-turn', next.index);
+  next.invocationId = invocationIdOf(record, next.index, operation.sequence);
+  operation.state = 'intent';
+  await persist(record, ctx);
+  await move(
+    record,
+    'implementation-running',
+    `the findings of the iteration ${judged.index} went to the agent`,
+    ctx,
+  );
+}
+
 /**
- * The review of an interrupted run — the evidence the pipeline left behind.
+ * The read of a file of the run of a review.
  *
- * The pipeline writes its run to the directory of the iteration before the
- * workflow writes the verdict of it: a process that was killed between the two
- * leaves a review that nobody read. The run is read back and reused only when
- * it judged the commit the workflow holds now — a run of another commit is a
- * run of another change, and the review runs again.
- *
- * A run is its two files: the JSON of the steps and the report of it. The
- * pipeline writes the JSON first, so an interruption between the two writes
- * leaves a run whose step `render-report` says "passed" and whose report was
- * never produced. That run is not the evidence of the review: the report is a
- * mandatory step of the pipeline, and a review that claims a report it never
- * wrote is a review that did not finish.
+ * A file that is not there is an absence; a file that cannot be read is a
+ * doubt. The difference matters: the absence of the result of a review means
+ * that the review may be asked again — when the ledger says that the request
+ * never left — and a file that cannot be read means that nobody can say what
+ * it holds.
  */
-async function persistedReview(runDir: string): Promise<ReviewRun | undefined> {
-  let raw: string;
+type ArtifactRead =
+  | { kind: 'read'; text: string }
+  | { kind: 'absent' }
+  | { kind: 'broken'; reason: string };
+
+/** Read a file of the run of a review — and say what happened. */
+async function readArtifact(file: string): Promise<ArtifactRead> {
   try {
-    raw = await readFile(path.join(runDir, 'review.json'), 'utf-8');
-  } catch {
-    // The run of the interrupted review is not there: the review runs again.
-    return undefined;
-  }
-  try {
-    const parsed = JSON.parse(raw) as Partial<ReviewRun>;
-    if (!parsed || typeof parsed !== 'object') return undefined;
-    if (!Array.isArray(parsed.steps) || typeof parsed.verdict !== 'string') return undefined;
-    // The report of the run is written after the JSON of it: the run that was
-    // interrupted between the two writes cannot be reused, because the report
-    // it names does not exist. The file is read without following a link and
-    // is a file of the owner alone, like the report the pipeline writes.
-    if (!(await reportExists(path.join(runDir, 'report.md')))) return undefined;
-    return parsed as ReviewRun;
-  } catch {
-    // A run that cannot be read is not a run: the review runs again.
-    return undefined;
+    return { kind: 'read', text: await readFile(file, 'utf-8') };
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException | undefined)?.code;
+    // Only the absence of the file is an absence: a permission that is
+    // refused, a directory that is in the way and a broken disk are doubts.
+    if (code === 'ENOENT') return { kind: 'absent' };
+    return {
+      kind: 'broken',
+      reason: error instanceof Error ? error.message : String(error),
+    };
   }
 }
 
-/** Whether the report of a review run is there and carries something. */
-async function reportExists(file: string): Promise<boolean> {
-  try {
-    const info = await lstat(file);
-    if (!info.isFile() || info.size === 0) return false;
-    // A report is the text of the review: a file of whitespace alone is the
-    // same absence as a file that was never written.
-    return (await readFile(file, 'utf-8')).trim() !== '';
-  } catch {
-    return false;
+/**
+ * The result of the reconciliation of a review.
+ *
+ * The three answers are told apart, because they are three different
+ * guarantees:
+ *
+ * - `completed` — there is a result on the disk, and it is the result of THIS
+ *   review: it is reused;
+ * - `not_submitted` — the ledger proves that the request never left: the
+ *   review may be asked again;
+ * - `unknown` — the request may have left, and nobody can say what the backend
+ *   answered: the review is NOT asked again.
+ */
+type ReviewReconciliation =
+  | { kind: 'completed'; run: ReviewRun; operation: WorkflowOperation | undefined; runDir: string }
+  | { kind: 'not_submitted' }
+  | { kind: 'unknown'; reason: string };
+
+/**
+ * What the ledger says about the review of the iteration.
+ *
+ * The operation of the review is the ledger of the request: an operation in
+ * the state `intent` never left the workflow, and the review may be asked
+ * again. An operation that started may have reached the backend, and nobody
+ * may say what it answered.
+ */
+function submissionOfReview(operation: WorkflowOperation | undefined): ReviewReconciliation {
+  if (!operation) return { kind: 'not_submitted' };
+  if (operation.state === 'intent') return { kind: 'not_submitted' };
+  return {
+    kind: 'unknown',
+    reason: `The review of the iteration ${operation.iteration} may have reached the backend — the operation ${operation.id} is '${operation.state}' and its result is not on the disk.`,
+  };
+}
+
+/**
+ * The reconciliation of the review of the iteration.
+ *
+ * The artifacts of the run and the ledger of the request are read together:
+ * a result that is there is reused, a request that never left is asked again,
+ * and everything else is a doubt that nobody may turn into a second request.
+ */
+async function reconcileReview(
+  operation: WorkflowOperation | undefined,
+  runDir: string,
+  expected: ReviewBinding,
+  legacy: boolean,
+): Promise<ReviewReconciliation> {
+  const json = await readArtifact(path.join(runDir, 'review.json'));
+  if (json.kind === 'broken') {
+    return {
+      kind: 'unknown',
+      reason: `The run of the review cannot be read: ${json.reason}.`,
+    };
   }
+  if (json.kind === 'absent') {
+    // No result on the disk: the ledger says whether the request ever left.
+    return submissionOfReview(operation);
+  }
+  let run: ReviewRun;
+  try {
+    const parsed = JSON.parse(json.text) as Partial<ReviewRun>;
+    if (
+      !parsed ||
+      typeof parsed !== 'object' ||
+      !Array.isArray(parsed.steps) ||
+      typeof parsed.verdict !== 'string'
+    ) {
+      return {
+        kind: 'unknown',
+        reason: 'The run of the review on the disk is damaged — it names no steps and no verdict.',
+      };
+    }
+    run = parsed as ReviewRun;
+  } catch (error) {
+    return {
+      kind: 'unknown',
+      reason: `The run of the review on the disk is not valid JSON: ${error instanceof Error ? error.message : String(error)}.`,
+    };
+  }
+  // The report of the run is written after the JSON of it: a run that was
+  // interrupted between the two writes cannot be reused, because the report it
+  // names does not exist.
+  const report = await readArtifact(path.join(runDir, 'report.md'));
+  if (report.kind === 'absent' || (report.kind === 'read' && report.text.trim() === '')) {
+    return {
+      kind: 'unknown',
+      reason: 'The report of the review is not on the disk — the run of the review cannot be read.',
+    };
+  }
+  if (report.kind === 'broken') {
+    return {
+      kind: 'unknown',
+      reason: `The report of the review cannot be read: ${report.reason} — the run of the review cannot be read.`,
+    };
+  }
+  // The binding ties the run to THIS review: the change it judges and the
+  // reviewer that wrote it.
+  const binding = await readArtifact(path.join(runDir, BINDING_FILE));
+  if (binding.kind === 'absent') {
+    return {
+      kind: 'unknown',
+      reason:
+        'The binding of the run of the review is not on the disk — the run cannot be tied to this review.',
+    };
+  }
+  if (binding.kind === 'broken') {
+    return {
+      kind: 'unknown',
+      reason: `The binding of the run of the review cannot be read: ${binding.reason} — the run cannot be tied to this review.`,
+    };
+  }
+  const stored = parseBinding(binding.text);
+  if (!stored) {
+    return {
+      kind: 'unknown',
+      reason:
+        'The binding of the run of the review is damaged — the run cannot be tied to this review.',
+    };
+  }
+  if (!sameBinding(stored, expected, legacy)) {
+    return {
+      kind: 'unknown',
+      reason:
+        'The run of the review on the disk is of another change, another reviewer or another attempt of the review.',
+    };
+  }
+  if (
+    run.context?.headSha !== expected.headSha ||
+    run.context?.baseSha !== expected.baseSha ||
+    run.context?.requirements?.hash !== expected.requirementsHash
+  ) {
+    return {
+      kind: 'unknown',
+      reason: 'The run of the review on the disk judges another version of the change.',
+    };
+  }
+  return { kind: 'completed', run, operation, runDir };
 }
 
 /**
@@ -2339,11 +2624,19 @@ async function reportExists(file: string): Promise<boolean> {
  * The run of the pipeline names the commit and the version of the Issue, but
  * not the reviewer that wrote it. The workflow writes the binding down before
  * the review starts, so that a run of another reviewer is never reused as the
- * evidence of this one: a workflow that is resumed with another backend or
- * another model judges the change again.
+ * evidence of this one.
  */
 export interface ReviewBinding {
-  version: 1;
+  version: 2;
+  /**
+   * The operation the run belongs to — the identity of the attempt.
+   *
+   * Every attempt of the review is an operation of its own, and the binding
+   * names it: the artifacts of an attempt are never the result of another
+   * attempt, not even when they judge the same change with the same
+   * reviewer.
+   */
+  operationId: string;
   headSha: string;
   baseSha: string;
   requirementsHash: string;
@@ -2354,13 +2647,7 @@ export interface ReviewBinding {
 /** The name of the file of the binding in the directory of the run. */
 const BINDING_FILE = 'binding.json';
 
-/**
- * Write the binding of a review run down.
- *
- * The file is written before the review starts: a process that dies between
- * the run and the record of it leaves the binding behind, and the run is read
- * back. The directory and the file belong to the owner alone.
- */
+/** Write the binding of a review run down. */
 export async function writeReviewBinding(runDir: string, binding: ReviewBinding): Promise<void> {
   await mkdir(runDir, { recursive: true, mode: 0o700 });
   if (process.platform !== 'win32') await chmod(runDir, 0o700);
@@ -2372,25 +2659,82 @@ export async function writeReviewBinding(runDir: string, binding: ReviewBinding)
   if (process.platform !== 'win32') await chmod(file, 0o600);
 }
 
-/** The binding of a run that is on the disk — the one of another reviewer is not the binding of this one. */
-async function persistedBinding(runDir: string): Promise<ReviewBinding | undefined> {
-  let raw: string;
+/**
+ * The binding of a run that is on the disk — nothing when it is damaged.
+ *
+ * The version 1 is a binding of a workflow that had no attempts of its own:
+ * it names no operation, and only the first attempt of an iteration may read
+ * it — the first attempt is the only one that had no directory of its own.
+ */
+interface StoredBinding {
+  version: number;
+  operationId?: string;
+  headSha: string;
+  baseSha: string;
+  requirementsHash: string;
+  backend: string;
+  model: string;
+}
+
+/** The binding of a run that is on the disk — nothing when it is damaged. */
+function parseBinding(raw: string): StoredBinding | undefined {
   try {
-    raw = await readFile(path.join(runDir, BINDING_FILE), 'utf-8');
-  } catch {
-    return undefined;
-  }
-  try {
-    const parsed = JSON.parse(raw) as Partial<ReviewBinding>;
+    const parsed = JSON.parse(raw) as Partial<StoredBinding>;
     if (!parsed || typeof parsed !== 'object') return undefined;
-    if (parsed.version !== 1) return undefined;
+    if (parsed.version !== 1 && parsed.version !== 2) return undefined;
     if (typeof parsed.headSha !== 'string' || typeof parsed.baseSha !== 'string') return undefined;
+    if (typeof parsed.requirementsHash !== 'string') return undefined;
     if (typeof parsed.backend !== 'string' || typeof parsed.model !== 'string') return undefined;
-    return parsed as ReviewBinding;
+    if (parsed.version === 2 && typeof parsed.operationId !== 'string') return undefined;
+    return parsed as StoredBinding;
   } catch {
-    // A binding that cannot be read is no binding: the review runs again.
+    // A binding that cannot be read is no binding: nobody may tie the run to
+    // this review with it.
     return undefined;
   }
+}
+
+/**
+ * Whether the binding of a run is the binding of THIS review.
+ *
+ * The binding of the version 1 names no operation: it belongs to the first
+ * attempt of the iteration — the only attempt that had no directory of its
+ * own — and to no attempt after it.
+ */
+function sameBinding(binding: StoredBinding, expected: ReviewBinding, legacy: boolean): boolean {
+  return (
+    binding.backend === expected.backend &&
+    binding.model === expected.model &&
+    binding.headSha === expected.headSha &&
+    binding.baseSha === expected.baseSha &&
+    binding.requirementsHash === expected.requirementsHash &&
+    (binding.operationId === undefined ? legacy : binding.operationId === expected.operationId)
+  );
+}
+
+/**
+ * The directory of the run of one attempt of the review.
+ *
+ * Every attempt of the review is an operation of its own, and every attempt
+ * has a directory of its own: the artifacts of an attempt that may have run
+ * are never the artifacts of the attempt that follows it. The first attempt
+ * keeps the directory of the iteration — the directory that the versions
+ * before the attempts had an identity of their own used — and every attempt
+ * after it has a directory of its own below it.
+ */
+function reviewDirOf(
+  record: WorkflowRecord,
+  iteration: number,
+  operation: WorkflowOperation,
+): string {
+  const base = reviewDirOfIteration(record, iteration);
+  if (operation.sequence <= 1) return base;
+  return path.join(base, `operation-${operation.sequence}`);
+}
+
+/** The directory of the iteration — the directory of its first attempt. */
+function reviewDirOfIteration(record: WorkflowRecord, iteration: number): string {
+  return path.join(getWorkflowDir(record.id), 'reviews', `iteration-${iteration}`);
 }
 
 /** The step that runs the review of the change. */
@@ -2398,8 +2742,6 @@ async function startReview(record: WorkflowRecord, ctx: WorkflowContext): Promis
   const worktree = record.worktree;
   if (!worktree) throw new WorkflowError('The workflow has no worktree.');
   const iteration = lastIteration(record);
-  const runId = `${record.id}-iteration-${iteration.index}`;
-  const runDir = path.join(getWorkflowDir(record.id), 'reviews', `iteration-${iteration.index}`);
 
   // The review reads the committed state of the worktree. A change that is not
   // committed is not in the review: the workflow that approved it would
@@ -2416,10 +2758,7 @@ async function startReview(record: WorkflowRecord, ctx: WorkflowContext): Promis
   }
 
   // The head of the worktree is the head the agent left behind: the review
-  // must judge that commit and not another one. A commit that appeared
-  // between the end of the agent and the start of the review is a change
-  // that nobody asked the agent for, and the report of the agent belongs to
-  // another commit — the workflow would judge the change of somebody else.
+  // must judge that commit and not another one.
   const headSha = await ctx.git.revParse(worktree.path, 'HEAD');
   if (iteration.headSha && headSha !== iteration.headSha) {
     await block(
@@ -2431,63 +2770,108 @@ async function startReview(record: WorkflowRecord, ctx: WorkflowContext): Promis
   }
 
   const review = ctx.review ?? ((request: WorkflowReviewRequest) => defaultReview(ctx, request));
-  // The review of an interrupted run is the evidence the pipeline left behind:
-  // a process that died between the run and the record of it did not judge the
-  // change twice. The run is reused only when it judged the commit that the
-  // workflow holds now, the version of the Issue that the workflow reads and
-  // the reviewer that this run would use — a run of another change or of
-  // another reviewer is not the evidence of this one.
-  const binding = await persistedBinding(runDir);
   const reviewer = ctx.backendName ?? record.backendName ?? record.backend;
   const model = ctx.model ?? record.model ?? '';
-  const persisted = await persistedReview(runDir);
-  if (
-    persisted &&
-    binding &&
-    binding.backend === reviewer &&
-    binding.model === model &&
-    binding.headSha === headSha &&
-    binding.baseSha === worktree.baseSha &&
-    binding.requirementsHash === record.issue.hash &&
-    persisted.context?.headSha === headSha &&
-    persisted.context?.baseSha === worktree.baseSha &&
-    persisted.context?.requirements?.hash === record.issue.hash
-  ) {
-    iteration.review = reviewOf(persisted, path.join(runDir, 'report.md'));
-    await move(
-      record,
-      'review-running',
-      `the review of the interrupted run was read back — it is ${persisted.verdict}`,
-      ctx,
-    );
-    return;
-  }
-  // The binding is written down before the review starts: a process that dies
-  // between the run and the record of it leaves it behind, and the run of the
-  // pipeline is read back the next time.
-  await writeReviewBinding(runDir, {
-    version: 1,
+  // The binding of the review: the attempt it belongs to, the change it
+  // judges and the reviewer that writes it. It is written down before the
+  // review starts, and the run of the pipeline is read back the next time.
+  const bindingOf = (operation: WorkflowOperation | undefined): ReviewBinding => ({
+    version: 2,
+    operationId: operation?.id ?? '',
     headSha,
     baseSha: worktree.baseSha,
     requirementsHash: record.issue.hash,
     backend: reviewer,
     model,
   });
+
+  // The attempt of the review that counts: the LAST one. An attempt that
+  // follows another one replaces it — the artifacts of the attempt before are
+  // never the result of this one.
+  const existing = lastReviewOperation(record, iteration.index);
+  let operation: WorkflowOperation;
+  {
+    // The reconciliation of the review: what is on the disk, and what the
+    // ledger says about the request. A review that may have reached the
+    // backend is never asked again: nobody can say what the backend answered.
+    const reconciliation = await reconcileReview(
+      existing,
+      existing
+        ? reviewDirOf(record, iteration.index, existing)
+        : reviewDirOfIteration(record, iteration.index),
+      bindingOf(existing),
+      !existing || existing.sequence <= 1,
+    );
+    if (reconciliation.kind === 'not_submitted') {
+      // The request never left: the same operation may be asked again, with
+      // the same identity.
+      operation = existing ?? newOperation(record, 'review', iteration.index);
+    } else if (ctx.allowNewReview) {
+      // The user allowed a new review: a new operation, a new identity, a new
+      // directory and a new session of the reviewer. The attempt before keeps
+      // its artifacts — they are the evidence of what it may have done, and
+      // they are never the result of this attempt.
+      operation = newOperation(record, 'review', iteration.index);
+    } else if (reconciliation.kind === 'completed') {
+      // The run of the attempt is on the disk and it is the run of THIS
+      // attempt: it is read back, and the backend is not asked again.
+      const persisted = reconciliation.run;
+      iteration.review = reviewOf(persisted, path.join(reconciliation.runDir, 'report.md'));
+      const attempt = existing ?? newOperation(record, 'review', iteration.index);
+      attempt.state = 'completed';
+      attempt.submission = 'submitted';
+      await persist(record, ctx);
+      await move(
+        record,
+        'review-running',
+        `the review of the interrupted run was read back — it is ${persisted.verdict}`,
+        ctx,
+      );
+      return;
+    } else {
+      // The request may have reached the backend and nobody can say what it
+      // answered: the review is not asked again behind the back of the user.
+      await block(
+        record,
+        `${reconciliation.reason} The review is not asked again: nobody can say whether the backend answered. ` +
+          'Resume the workflow with --new-review to ask it again — the new review is an operation of its own.',
+        ctx,
+        'review',
+      );
+      return;
+    }
+  }
+  // The directory of the attempt and the identity of its run: the identity of
+  // the operation itself. A new attempt is a new session of the reviewer, and
+  // it never continues the session of the attempt before it.
+  const runDir = reviewDirOf(record, iteration.index, operation);
+  const runId = operation.id;
+  const binding = bindingOf(operation);
+  // The binding is written down before the review starts: a process that dies
+  // between the run and the record of it leaves it behind, and the run of the
+  // pipeline is read back the next time.
+  await writeReviewBinding(runDir, binding);
+  // The intent of the review is written down before it starts: a review that
+  // may have run is never taken for a review that did not.
+  await persist(record, ctx);
+  operation.state = 'started';
+  await persist(record, ctx);
   const run = await review({
     cwd: worktree.path,
     // The base is the commit the worktree started from — not the ref it was
     // created from: a ref that moved under the workflow is a comparison of
     // another change.
     base: worktree.baseSha,
-    // The head is pinned to the commit the agent left behind: the review must
-    // judge that commit, and not a commit that appeared after the workflow
-    // read the head.
+    // The head is pinned to the commit the agent left behind.
     head: headSha,
     issue: record.issue.number,
     runId,
     runDir,
   });
   iteration.review = reviewOf(run, path.join(runDir, 'report.md'));
+  operation.state = 'completed';
+  operation.submission = 'submitted';
+  await persist(record, ctx);
   await move(
     record,
     'review-running',
@@ -2505,9 +2889,7 @@ async function settleReview(record: WorkflowRecord, ctx: WorkflowContext): Promi
   if (!review) throw new WorkflowError('The iteration has no review.');
 
   // Every mandatory step of the review must have passed: a review that did
-  // not finish has not judged the change. A step that is missing is a step
-  // that did not run — the absence of a failure is not the evidence of a
-  // judgment.
+  // not finish has not judged the change.
   const missing = MANDATORY_REVIEW_STEPS.filter(
     (id) => !review.steps.some((step) => step.id === id),
   );
@@ -2524,7 +2906,7 @@ async function settleReview(record: WorkflowRecord, ctx: WorkflowContext): Promi
   if (requirementsStep && requirementsStep.status !== 'passed') {
     await block(
       record,
-      `The issue changed while the review ran — the review judged a version of the requirements that is not the current one.`,
+      'The issue changed while the review ran — the review judged a version of the requirements that is not the current one.',
       ctx,
     );
     return;
@@ -2539,8 +2921,7 @@ async function settleReview(record: WorkflowRecord, ctx: WorkflowContext): Promi
   }
 
   // The review must have judged the change against the commit the workflow
-  // started from: a base that moved under the workflow is a comparison of
-  // another change.
+  // started from.
   if (review.baseSha !== worktree.baseSha) {
     await block(
       record,
@@ -2550,8 +2931,7 @@ async function settleReview(record: WorkflowRecord, ctx: WorkflowContext): Promi
     return;
   }
 
-  // The head of the change must be the one the review read: a change that
-  // moved under the review was not reviewed.
+  // The head of the change must be the one the review read.
   const headSha = await ctx.git.revParse(worktree.path, 'HEAD');
   if (headSha !== review.headSha) {
     await block(
@@ -2562,10 +2942,7 @@ async function settleReview(record: WorkflowRecord, ctx: WorkflowContext): Promi
     return;
   }
 
-  // The commit the review judged is the commit the agent left behind: the
-  // review read the head of the worktree by itself, and a commit that
-  // appeared between the end of the agent and the read of the review was
-  // never asked for — the approval would bind to the change of somebody else.
+  // The commit the review judged is the commit the agent left behind.
   if (iteration.headSha && review.headSha !== iteration.headSha) {
     await block(
       record,
@@ -2588,8 +2965,7 @@ async function settleReview(record: WorkflowRecord, ctx: WorkflowContext): Promi
   }
 
   // The review must have judged the version of the requirements that the
-  // workflow started with: an approval of another version of the Issue is not
-  // an approval of this change, whatever the verdict says.
+  // workflow started with.
   if (!review.requirementsHash) {
     await block(
       record,
@@ -2608,14 +2984,13 @@ async function settleReview(record: WorkflowRecord, ctx: WorkflowContext): Promi
   }
 
   // The worktree is still the worktree of the workflow: the review takes
-  // minutes, and a worktree that was moved to another branch or to another
-  // path under the review is not the checkout the workflow started.
+  // minutes, and a worktree that was moved under the review is not the
+  // checkout the workflow started.
   await verifyWorktree(record, ctx);
 
   // The worktree is clean at the moment of the approval: the review read the
   // committed state, and a change that appeared while the review ran was
-  // never judged. The head of the worktree is not enough — a commit is not
-  // the only form of a change.
+  // never judged.
   const dirty = await ctx.git.dirty(worktree.path);
   if (dirty.length > 0) {
     const shown = dirty.slice(0, 10).join('; ');
@@ -2630,8 +3005,7 @@ async function settleReview(record: WorkflowRecord, ctx: WorkflowContext): Promi
   if (review.verdict === 'APPROVE') {
     // The head is read once more immediately before the approval: every check
     // above is asynchronous, and a commit that lands between two of them is a
-    // change the review never read. The head that is there **now** is the head
-    // the approval is bound to.
+    // change the review never read.
     const approved = await ctx.git.revParse(worktree.path, 'HEAD');
     if (approved !== review.headSha) {
       await block(
@@ -2666,47 +3040,6 @@ async function settleReview(record: WorkflowRecord, ctx: WorkflowContext): Promi
   );
 }
 
-/** The step that sends the findings of the review back to the agent. */
-async function sendFindings(record: WorkflowRecord, ctx: WorkflowContext): Promise<void> {
-  const iteration = lastIteration(record);
-  const runId = record.orca?.runId;
-  if (!runId) throw new WorkflowError('The workflow has no Orca run.');
-  const previous = record.orca?.dispatchId;
-
-  // The corrections are a follow-up supervised work item: the Dispatch of the
-  // judged iteration is finished, and a message to a finished Dispatch does
-  // not wake the agent up. The findings go to a new worker, whose brief
-  // carries them.
-  //
-  // The worker that is adopted is the one that received these findings: a
-  // worker of an earlier task does not know them, and the workflow would wait
-  // for a correction that was never asked for.
-  const taskTitle = `Issue #${record.issue.number}: the corrections of the iteration ${iteration.index}`;
-  const started = await startOrAdoptWorker(record, ctx, {
-    spec: buildFixSpec(record, iteration, await instructionsOf(ctx, record.worktree?.path ?? '')),
-    taskTitle,
-    adopt: true,
-    expectTaskTitle: taskTitle,
-    ...(previous ? { exclude: previous } : {}),
-  });
-  record.orca = {
-    repoId: record.orca?.repoId ?? '',
-    runId,
-    dispatchId: started.worker.dispatchId,
-    ...(started.worker.taskId ? { taskId: started.worker.taskId } : {}),
-  };
-  // The corrections are a new iteration: the work of the agent that follows is
-  // judged on its own.
-  const next = ensureIteration(record, ctx);
-  next.dispatchId = started.worker.dispatchId;
-  await move(
-    record,
-    'implementation-running',
-    `the findings of the iteration ${iteration.index} went to the worker ${started.worker.dispatchId}`,
-    ctx,
-  );
-}
-
 /**
  * The loop of the workflow.
  *
@@ -2719,18 +3052,14 @@ export async function advanceWorkflow(
   ctx: WorkflowContext,
 ): Promise<WorkflowRecord> {
   try {
-    // The worktree of the record is checked against the runtime once per run:
-    // the record remembers it, Orca owns it, and a worktree that is not there
-    // anymore is not the worktree the workflow started.
+    // The worktree of the record is checked against the git once per run: the
+    // record remembers it, the git of the repository owns it, and a worktree
+    // that is not there any more is not the worktree the workflow started.
     let worktreeVerified = false;
     while (!isTerminal(record.state)) {
       let keepGoing = true;
       try {
-        // A stop that was interrupted is finished before anything else: the
-        // stop does not need the worktree — it needs the workers of the Run.
-        // A worktree that Orca removed meanwhile is not a reason to leave the
-        // workflow in the state `stopping` for ever: it would do nothing and
-        // occupy its Issue, and nobody would stop its agent.
+        // A stop that was interrupted is finished before anything else.
         if (record.state === 'stopping') {
           await finishStop(record, ctx);
           return record;
@@ -2769,15 +3098,8 @@ export async function advanceWorkflow(
         // The workflow may have been stopped while the step ran. The stop
         // owns the outcome then: a workflow that is being stopped is not
         // blocked by a step that ran into the stop.
-        //
-        // A record that cannot be read is not a workflow that runs: the state
-        // is unknown, and the run stops with the reason instead of writing a
-        // verdict over the broken evidence.
         const stored = await storedRecord(record.id);
         if (stored && (stored.state === 'stopping' || isTerminal(stored.state))) {
-          // The stop owns the outcome of the workflow — this run does not block
-          // it and does not overwrite the record of the other process. It
-          // reports that it stopped instead of staying silent.
           Object.assign(record, stored);
           throw error instanceof WorkflowError
             ? error
@@ -2789,8 +3111,6 @@ export async function advanceWorkflow(
           try {
             await block(record, reason, ctx);
           } catch (blockError) {
-            // The workflow could not be blocked — another process moved it.
-            // The failure of the step is the one the caller has to know about.
             const detail = blockError instanceof Error ? blockError.message : String(blockError);
             throw new WorkflowError(`${reason} (the workflow could not be blocked: ${detail})`);
           }
@@ -2802,9 +3122,8 @@ export async function advanceWorkflow(
     return record;
   } finally {
     // The report of a finished workflow is kept with it: the evidence of the
-    // run stays where the run is. The report is evidence and not the outcome:
-    // a report that cannot be written does not turn a workflow that completed
-    // into a failure — the reason is noted in the history instead.
+    // run stays where the run is. A report that cannot be written does not
+    // turn a workflow that completed into a failure.
     if (isTerminal(record.state)) {
       await writeReport(record).catch(async (error) => {
         const detail = error instanceof Error ? error.message : String(error);
@@ -2842,12 +3161,13 @@ export async function startWorkflow(
   ctx: WorkflowContext,
 ): Promise<WorkflowRecord> {
   const now = ctx.now().toISOString();
-  const repository = await ctx.git.repository(options.cwd);
+  // The checkout of the context is the checkout of the workflow: the
+  // repository of the Issue, the lock of the Issue and the worktree of the
+  // agent are all read from this one path. A second path would let a caller
+  // lock the Issue of one repository and work in another one.
+  const repository = await ctx.git.repository(ctx.cwd);
   // The repository is the identity of the workflow: it names the record and the
   // paths of its files, and the store refuses a record that does not name it.
-  // The check happens before anything is written — a start that cannot name its
-  // repository leaves no record behind, so that no workflow is left unreadable
-  // because of the checkout it was started from.
   assertRepositoryIdentity(repository);
   const record = await withIssueLock(repository, options.issue, async () => {
     // One workflow at a time per Issue: a second run of the same Issue would
@@ -2860,7 +3180,7 @@ export async function startWorkflow(
       );
     }
     const created: WorkflowRecord = {
-      version: 1,
+      version: 2,
       id: `issue-${options.issue}-${now.replace(/[-:.TZ]/g, '').slice(0, 14)}-${randomUUID().slice(0, 8)}`,
       state: 'created',
       repository,
@@ -2880,6 +3200,9 @@ export async function startWorkflow(
       ...(options.baseRef ? { baseRef: options.baseRef } : {}),
       maxIterations: options.maxIterations ?? DEFAULT_MAX_ITERATIONS,
       iterations: [],
+      // The ledger of the operations starts empty: a workflow that has not
+      // run an operation yet has an empty ledger, and the record says so.
+      operations: [],
       createdAt: now,
       updatedAt: now,
     };
@@ -2909,10 +3232,6 @@ async function withIssueLock<T>(
   action: () => Promise<T>,
 ): Promise<T> {
   const dir = getWorkflowsDir();
-  // The lock is an abstract unix socket: the directory is only the name of it,
-  // and the store is created when a record is written. A store that cannot be
-  // created is refused by the listing of the store — and not by the lock, whose
-  // refusal would hide the reason of the refusal.
   await mkdir(dir, { recursive: true, mode: 0o700 }).catch((error: NodeJS.ErrnoException) => {
     if (error.code !== 'EEXIST') throw error;
   });
@@ -2940,9 +3259,6 @@ async function activeWorkflowOf(
   try {
     ids = await listWorkflows();
   } catch (error) {
-    // A store that cannot be listed may still hold a workflow of this Issue:
-    // an empty list would let a second workflow start next to the first one,
-    // and two agents would work in the same worktree.
     throw new WorkflowError(
       `The workflows of the store cannot be listed: ${error instanceof Error ? error.message : String(error)} — no second workflow of the Issue ${issue} is started.`,
     );
@@ -2952,14 +3268,9 @@ async function activeWorkflowOf(
     try {
       record = await storedRecord(id);
     } catch (error) {
-      // A record of this Issue that cannot be read may still describe a
-      // workflow that runs: a second workflow of the same Issue would be a
-      // second agent in the same worktree. The evidence is broken, so the
-      // start is refused instead of guessed. A record of another Issue is
-      // skipped — it cannot speak about this one.
       if (!id.startsWith(`issue-${issue}-`)) continue;
       throw new WorkflowError(
-        `The workflow ${id} of the Issue ${issue} cannot be read — ${error instanceof Error ? error.message : String(error)}. It is left as it is, and no second workflow of the Issue is started.`,
+        `The workflow ${id} of the Issue ${issue} cannot be read — ${error instanceof Error ? error.message : String(error)}. It is left as it is, and no second workflow of the Issue is started. A record of an older format is not resumed and not stopped: remove it after looking at it.`,
       );
     }
     if (!record) continue;
@@ -2977,95 +3288,32 @@ export async function resumeWorkflow(id: string, ctx: WorkflowContext): Promise<
   // and another process may have continued the workflow in the meantime.
   return withWorkflowLock(id, async () => {
     const record = await loadWorkflow(id);
+    if (record.state === 'blocked' && ctx.allowNewReview && record.blockedStep === 'review') {
+      // The workflow was blocked at the review of the change — a review that
+      // may have reached the backend and was never answered — and the user
+      // allowed a new one: the workflow continues at the review of the change.
+      // It is the ONLY way out of a blocked workflow, and it needs the
+      // explicit wish of the user.
+      await move(
+        record,
+        'awaiting-review',
+        'the user allowed a new review of the change — the review that may have reached the backend is not asked again',
+        ctx,
+      );
+      return advanceWorkflow(record, ctx);
+    }
     if (isTerminal(record.state)) return record;
     return advanceWorkflow(record, ctx);
   });
 }
 
 /**
- * Stop one worker — and report what really happened.
- *
- * The state of the worker is the truth: a stop that cannot be confirmed is
- * not a stop, and a workflow that says it stopped while its agent still works
- * in the worktree lies about the worktree.
- *
- * A worker that **finished on its own** does not work any more, but it was
- * not stopped: the two are different facts, and the workflow never claims a
- * stop it did not make.
- */
-export interface WorkerStop {
-  /** The runtime confirmed the stop: the worker was stopped. */
-  stopped: boolean;
-  /** The worker does not work in the worktree any more — stopped, or finished. */
-  idle: boolean;
-  /** Why the stop could not be confirmed. */
-  failure?: string;
-  /** The state of the worker. */
-  state?: string;
-}
-
-/**
- * What the stop of an agent did — in one sentence, and only what is true.
- *
- * The failure of the stop is never swallowed: a worker that does not work
- * any more and a stop that was refused are two different facts, and the
- * reason of the workflow keeps both.
- */
-function stopNote(result: WorkerStop): string {
-  const parts: string[] = [];
-  if (result.stopped) parts.push('The agent was stopped.');
-  else if (result.idle) parts.push('The agent does not work in the worktree any more.');
-  else if (result.state) {
-    parts.push(
-      `The agent still works in the worktree — the runtime reports the state '${result.state}'.`,
-    );
-  } else parts.push('The state of the agent is unknown — it may still work in the worktree.');
-  if (result.failure) parts.push(`The stop could not be confirmed — ${result.failure}.`);
-  return parts.length > 0 ? ` ${parts.join(' ')}` : '';
-}
-
-/**
- * Stop one worker — and report whether it really stopped.
- *
- * The state of the worker is the truth: a stop that cannot be confirmed is
- * not a stop, and a workflow that says it stopped while its agent still works
- * in the worktree lies about the worktree.
- */
-async function stopWorker(ctx: WorkflowContext, dispatchId: string): Promise<WorkerStop> {
-  let failure: string | undefined;
-  try {
-    await ctx.orca.workerStop(dispatchId);
-  } catch (error) {
-    failure = error instanceof Error ? error.message : String(error);
-  }
-  let state: string | undefined;
-  try {
-    const worker = await ctx.orca.workerShow(dispatchId);
-    state = worker.state;
-  } catch (error) {
-    failure = failure ?? (error instanceof Error ? error.message : String(error));
-  }
-  const stopped = state !== undefined && STOPPED.test(state);
-  const idle = state !== undefined && TERMINAL.test(state);
-  return {
-    stopped,
-    idle,
-    ...(state ? { state } : {}),
-    ...(failure ? { failure } : {}),
-  };
-}
-
-/**
- * Mark the workflow as stopping — before the workers are stopped.
+ * Mark the workflow as stopping — before the agent is stopped.
  *
  * The mark is what closes the race between a stop and a start: a process that
  * starts an agent reads the state of the record on the disk, sees that the
  * workflow is on its way out and does not start a second agent in a workflow
  * that is cancelled.
- *
- * The answer tells the caller what the record on the disk says: a workflow
- * that is over already is not marked, but its Run may still hold an agent —
- * the stop reaches it even then.
  */
 async function markStopping(
   record: WorkflowRecord,
@@ -3077,8 +3325,6 @@ async function markStopping(
     const stored = await storedRecord(record.id);
     const target = stored ? mergeRecords(stored, record) : record;
     if (isTerminal(target.state)) {
-      // The workflow is over: the state does not move, and the copy of the
-      // disk is the truth the caller has to see.
       Object.assign(record, target);
       terminal = true;
       return;
@@ -3104,47 +3350,24 @@ async function markStopping(
 }
 
 /**
- * The Dispatch of the workers that still work.
- *
- * A workflow that is over may have an agent that still runs in the worktree:
- * the stop reaches it even then. A worker that is done — settled, stopped,
- * failed — works no more, and it is left alone.
- */
-async function outstandingDispatches(
-  ctx: WorkflowContext,
-  dispatches: Iterable<string>,
-): Promise<string[]> {
-  const outstanding: string[] = [];
-  for (const dispatch of dispatches) {
-    try {
-      const worker = await ctx.orca.workerShow(dispatch);
-      if (!TERMINAL.test(worker.state ?? '')) outstanding.push(dispatch);
-    } catch {
-      // The state of the worker cannot be read: the workflow does not know
-      // that it is done, and it stops it.
-      outstanding.push(dispatch);
-    }
-  }
-  return outstanding;
-}
-
-/**
  * Note what the stop of a workflow did — the state of a workflow that is over
  * does not move.
  *
- * The reason of a failure is added to the history of the run and to the
- * reason of the block: the evidence of a stop that did not reach the agent is
- * not lost.
+ * A `doubt` is a doubt about the processes of the agent, and it is written
+ * down whatever the state of the workflow is: a workflow that is over may
+ * still have an agent in its worktree, and the state of the workflow says
+ * nothing about it.
  */
 async function noteStop(
   record: WorkflowRecord,
   ctx: WorkflowContext,
   detail: string,
+  doubt = false,
 ): Promise<void> {
   await withStateLock(record.id, async () => {
     const stored = await storedRecord(record.id);
     const target = stored ? mergeRecords(stored, record) : record;
-    if (target.state === 'blocked') {
+    if (target.state === 'blocked' || doubt) {
       target.blocked = target.blocked ? `${target.blocked} ${detail}` : detail;
       target.updatedAt = ctx.now().toISOString();
       target.revision = (target.revision ?? 0) + 1;
@@ -3162,10 +3385,6 @@ async function noteStop(
 /**
  * The stop of a workflow failed — the workflow is blocked, or it is blocked
  * already.
- *
- * A workflow that is over does not change its state: the reason is noted, so
- * that the failure of the stop is not hidden behind a workflow that says it
- * is done.
  */
 async function failStop(
   record: WorkflowRecord,
@@ -3179,145 +3398,12 @@ async function failStop(
   await block(record, reason, ctx);
 }
 
-/** Stop a workflow — the state and the worktree stay for the inspection. */
-export async function stopWorkflow(id: string, ctx: WorkflowContext): Promise<WorkflowRecord> {
-  const record = await loadWorkflow(id);
-  // A workflow that is over may still have an agent in its worktree: the stop
-  // reaches it even then. The state of a workflow that is over does not move,
-  // and the stop of such a workflow is not the cancellation of it.
-  let terminal = isTerminal(record.state);
-
-  if (!terminal) {
-    // The workflow is marked as stopping before the workers are looked for: a
-    // process that starts an agent at that moment sees the mark and does not
-    // start a second agent in a workflow that is on its way out.
-    const mark = await markStopping(record, ctx);
-    if (!mark.marked) {
-      if (!mark.terminal) return record;
-      // The workflow is over already — its Run may still hold an agent, and
-      // the stop reaches it even then.
-      terminal = true;
-    }
-  }
-
-  const runId = record.orca?.runId;
-  const dispatchId = record.orca?.dispatchId;
-
-  // Every worker of the Run is stopped, not only the Dispatch of the record:
-  // the Dispatch is written down after the start command answers, and a stop
-  // in that window would leave an agent in the worktree that nobody knows
-  // about.
-  const dispatches = new Set<string>();
-  if (dispatchId) dispatches.add(dispatchId);
-  if (runId) {
-    let workers: OrcaWorker[];
-    try {
-      workers = await ctx.orca.workerList(runId);
-    } catch (error) {
-      const reason = error instanceof Error ? error.message : String(error);
-      await failStop(
-        record,
-        `The workers of the run ${runId} could not be read — an agent may still work in the worktree. ${reason}`,
-        ctx,
-      );
-      return record;
-    }
-    for (const worker of workers) dispatches.add(worker.dispatchId);
-  }
-
-  // A worker that is done is not stopped again: it does not work in the
-  // worktree any more, and a stop of it would report a failure that never
-  // happened.
-  const targets = await outstandingDispatches(ctx, dispatches);
-
-  for (const target of targets) {
-    const result = await stopWorker(ctx, target);
-    // A worker that does not work any more is left alone: a worker that
-    // finished on its own was not stopped, but it does not work in the
-    // worktree either. A worker that still works there is a failure of the
-    // stop — the workflow says so instead of pretending.
-    if (!result.idle) {
-      await failStop(
-        record,
-        `The worker ${target} could not be stopped${result.failure ? ` — ${result.failure}` : ''} — it may still work in the worktree.`,
-        ctx,
-      );
-      return record;
-    }
-    if (result.failure) {
-      await noteStop(
-        record,
-        ctx,
-        `the worker ${target} does not work in the worktree any more, but its stop was not confirmed — ${result.failure}`,
-      );
-    }
-  }
-
-  if (terminal) {
-    // The workflow is over: its state does not move, and the workers of its
-    // Run are stopped all the same.
-    await noteStop(
-      record,
-      ctx,
-      'the workers of the run of the workflow were stopped — the workflow was over already',
-    );
-    return record;
-  }
-  await cancelOnDisk(record, ctx);
-  return record;
-}
-
-/**
- * Finish a stop that was interrupted.
- *
- * The state `stopping` is not a dead end: a process that was killed between
- * the mark of the stop and the cancellation leaves the workflow there. A
- * workflow that waits there does nothing and occupies its Issue, and nobody
- * supervises the agent of it any more — a resume finishes the stop.
- */
-async function finishStop(record: WorkflowRecord, ctx: WorkflowContext): Promise<void> {
-  const runId = record.orca?.runId;
-  const dispatchId = record.orca?.dispatchId;
-  const dispatches = new Set<string>();
-  if (dispatchId) dispatches.add(dispatchId);
-  if (runId) {
-    let workers: OrcaWorker[];
-    try {
-      workers = await ctx.orca.workerList(runId);
-    } catch (error) {
-      const reason = error instanceof Error ? error.message : String(error);
-      await failStop(
-        record,
-        `The workers of the run ${runId} could not be read — an agent may still work in the worktree. ${reason}`,
-        ctx,
-      );
-      return;
-    }
-    for (const worker of workers) dispatches.add(worker.dispatchId);
-  }
-  // A worker that is done is not stopped again — it does not work any more.
-  for (const target of await outstandingDispatches(ctx, dispatches)) {
-    const result = await stopWorker(ctx, target);
-    if (!result.idle) {
-      await failStop(
-        record,
-        `The worker ${target} could not be stopped${result.failure ? ` — ${result.failure}` : ''} — it may still work in the worktree.`,
-        ctx,
-      );
-      return;
-    }
-  }
-  await cancelOnDisk(record, ctx);
-}
-
 /**
  * Cancel the workflow — the record on the disk is read again under the lock.
  *
  * The stop does not hold the lock of the run: a workflow must be stoppable
  * while another process works on it. The record on the disk is the truth, so
- * the cancellation is applied to the record that is there now — the Run, the
- * Dispatch and the worktree of the other process are kept, and a stop never
- * overwrites them with an older copy of the record.
+ * the cancellation is applied to the record that is there now.
  */
 async function cancelOnDisk(record: WorkflowRecord, ctx: WorkflowContext): Promise<void> {
   await withStateLock(record.id, async () => {
@@ -3339,16 +3425,519 @@ async function cancelOnDisk(record: WorkflowRecord, ctx: WorkflowContext): Promi
     state: record.state,
     detail: 'the workflow was stopped',
   });
-  await checkpoint(record, ctx, 'the workflow was stopped');
 }
 
 /**
- * Write the report of a workflow — it belongs to its owner alone.
+ * Whether a process holds the lock of the workflow.
  *
- * The report is a file of the store of the workflow: the links of the store
- * are refused before the write, and the file is written atomically with the
- * mode of a private file.
+ * The lock is an abstract unix socket: a connection to it succeeds when a
+ * process holds it and fails when nobody does. The connection is destroyed at
+ * once by the holder — the lock has no protocol.
  */
+async function workflowIsRunning(id: string): Promise<boolean> {
+  const name = lockSocketName(getWorkflowDir(id), 'workflow.lock');
+  return new Promise((resolve) => {
+    const socket = net.connect({ path: name });
+    socket.once('connect', () => {
+      socket.destroy();
+      resolve(true);
+    });
+    socket.once('error', () => {
+      socket.destroy();
+      resolve(false);
+    });
+  });
+}
+
+/** The record of the workflow once it is over — or nothing while it runs. */
+async function waitForTerminal(id: string, ms: number): Promise<WorkflowRecord | undefined> {
+  const deadline = Date.now() + ms;
+  for (;;) {
+    const stored = await storedRecord(id).catch(() => undefined);
+    if (stored && isTerminal(stored.state)) return stored;
+    if (Date.now() >= deadline) return undefined;
+    await pause(200);
+  }
+}
+
+/**
+ * Finish a stop that was interrupted.
+ *
+ * The state `stopping` is not a dead end: a process that was killed between
+ * the mark of the stop and the cancellation leaves the workflow there. A
+ * workflow that waits there does nothing and occupies its Issue — a resume
+ * finishes the stop.
+ */
+async function finishStop(record: WorkflowRecord, ctx: WorkflowContext): Promise<void> {
+  // The work of the agent has to be over before the workflow is cancelled: a
+  // workflow that is cancelled while the agent still works in its worktree is
+  // a workflow that lied. A stop that nobody confirmed blocks the workflow
+  // instead of claiming a success.
+  const confirmation = await confirmAgentStopped(record, ctx);
+  if (!confirmation.stopped) {
+    await block(record, confirmation.reason ?? 'the agent could not be stopped', ctx);
+    return;
+  }
+  // The scopes that were stopped are written down before the cancellation:
+  // the proof that a scope is over is per scope, and a record that does not
+  // carry it asks the launcher about a session that ended long ago.
+  await persistOperations(record, ctx);
+  await cancelOnDisk(record, ctx);
+}
+
+/**
+ * The scopes of the runs of the agent — every scope of the record.
+ *
+ * A scope holds the whole tree of a run of the agent, and a descendant that
+ * left the group of the processes is still in it. The scopes are the units a
+ * stop reaches.
+ */
+function scopesOf(record: WorkflowRecord): string[] {
+  const scopes = new Set<string>();
+  for (const operation of record.operations) {
+    for (const id of operation.scopes ?? []) scopes.add(id);
+  }
+  return [...scopes];
+}
+
+/**
+ * Whether the turn of an operation may still be running.
+ *
+ * The state of the operation says what MAY have happened; this says what may
+ * still BE there:
+ *
+ * - a turn that was never asked (`intent`) is not there;
+ * - a turn that ended (`completed`) is not there — the runtime confirmed it;
+ * - a turn that started (`started`) may be there;
+ * - a turn that nobody can say anything about (`unknown`) may be there too,
+ *   unless the runtime confirmed that it is over (`turnEnded`).
+ *
+ * The absence of a scope is NEVER a proof: the launcher publishes the id of
+ * a scope before the program of the agent starts, and the id reaches the
+ * workflow only when the process that works on the turn reads it. A turn
+ * that is in doubt and wrote no scope down may have reached the launcher, and
+ * the tree of that command is nobody's to stop.
+ */
+function mayStillBeRunning(operation: WorkflowOperation): boolean {
+  if (operation.kind !== 'agent-turn') return false;
+  // A turn that was never asked is not there.
+  if (operation.state === 'intent') return false;
+  // The proof that the turn is over is `turnEnded` — and nothing else. The
+  // state of the operation says what MAY have happened: a turn that FAILED is
+  // over as a turn, and its processes are not. The runtime confirms the end of
+  // a turn, and the state of the operation never does.
+  if (operation.turnEnded === true) return false;
+  // A record without the proof is read the conservative way: nobody may say
+  // that the tree of the agent is gone.
+  return true;
+}
+
+/**
+ * The turns of the agent that may still be running and wrote no scope down.
+ *
+ * A turn that is in doubt — one that started, and one that nobody can say
+ * anything about — may have reached the launcher: the process of the command
+ * is there, and nobody holds the id of its scope. The absence of a scope is
+ * NOT a proof that the agent is stopped.
+ *
+ * A turn that ENDED is another thing: the runtime reports the scopes of the
+ * turn with its outcome, and a turn that ended without a scope ran no command
+ * of the account. Only a turn that may still be running is in doubt.
+ */
+function turnsInDoubtWithoutScope(record: WorkflowRecord): WorkflowOperation[] {
+  return record.operations.filter(
+    (operation) => mayStillBeRunning(operation) && (operation.scopes ?? []).length === 0,
+  );
+}
+
+/**
+ * Confirm that the work of the agent is over.
+ *
+ * The scopes are asked, and a scope that is still there is stopped: the state
+ * AFTER the stop is the evidence, and `unknown` is never `stopped`. A scope
+ * that cannot be asked leaves the workflow in doubt — the workflow blocks and
+ * a human decides.
+ */
+async function confirmAgentStopped(
+  record: WorkflowRecord,
+  ctx: WorkflowContext,
+): Promise<{ stopped: boolean; reason?: string }> {
+  // A turn that may still be running and wrote no scope down may have reached
+  // the launcher: the process of the command is there, and nobody holds the
+  // id of its scope. The absence of a scope is not a proof that the agent is
+  // stopped — a workflow in that doubt asks no second turn and claims no
+  // stop.
+  const doubted = turnsInDoubtWithoutScope(record);
+  if (doubted.length > 0) {
+    return {
+      stopped: false,
+      reason:
+        `The turn of the agent of the workflow may still be running and wrote no scope down (${doubted.map((operation) => operation.id).join(', ')}) — the launcher may have started a command of the account whose scope nobody holds. ` +
+        'Nobody can say that the agent is stopped: no second turn is asked, and a stop cannot claim one.',
+    };
+  }
+  const scopes = scopesOf(record);
+  // The agent ran no command of the account: there is nothing to stop.
+  if (scopes.length === 0) return { stopped: true };
+  if (!ctx.scopes) {
+    return {
+      stopped: false,
+      reason:
+        `The runs of the agent of the workflow are not confirmed — the scopes ${scopes.join(', ')} could not be asked. ` +
+        'The launcher of the agent account is needed to stop them.',
+    };
+  }
+  for (const id of scopes) {
+    // A scope that the workflow confirmed itself is not asked again: the
+    // record says that the run of the agent is over, and the launcher may
+    // not know a session that ended long ago.
+    if (scopeConfirmed(record, id)) continue;
+    const state = await ctx.scopes.state(id);
+    if (state === 'stopped') {
+      markScopeStopped(record, id);
+      // The proof of THIS scope is written down before the next scope is
+      // asked: the scopes are stopped one by one, and the proof of the first
+      // one is not lost because the second one is in doubt. A proof that is
+      // not on the disk is not a proof — the next attempt asks the launcher
+      // again, and the launcher may not know a session that ended long ago.
+      const written = await persistScopeStop(record, id, ctx);
+      if (written) return { stopped: false, reason: written };
+      continue;
+    }
+    if (state === 'unknown') {
+      return {
+        stopped: false,
+        reason: `The scope ${id} of the agent of the workflow is in an unknown state — nobody can confirm that the agent is stopped.`,
+      };
+    }
+    const stopped = await ctx.scopes.stop(id);
+    if (stopped !== 'stopped') {
+      return {
+        stopped: false,
+        reason: `The scope ${id} of the agent of the workflow is still '${stopped}' — the agent could not be stopped.`,
+      };
+    }
+    markScopeStopped(record, id);
+    const written = await persistScopeStop(record, id, ctx);
+    if (written) return { stopped: false, reason: written };
+  }
+  return { stopped: true };
+}
+
+/**
+ * Write the proof that a scope is stopped down.
+ *
+ * The proof is per scope: the scopes are stopped one by one, and the proof
+ * of the one that is confirmed goes to the disk before the next one is
+ * asked. A write that fails is a refusal — the removal of a worktree needs
+ * the proof on the disk, and a proof that is only in the memory of the
+ * process is lost with it.
+ *
+ * The empty string when the proof is on the disk, the reason of the refusal
+ * when it is not.
+ */
+async function persistScopeStop(
+  record: WorkflowRecord,
+  id: string,
+  ctx: WorkflowContext,
+): Promise<string | undefined> {
+  try {
+    await persistOperations(record, ctx);
+    return undefined;
+  } catch (error) {
+    const reason = error instanceof Error ? error.message : String(error);
+    return `The proof that the scope ${id} of the agent of the workflow is stopped could not be written down: ${reason}. A proof that is not on the disk is not a proof — the worktree is not removed.`;
+  }
+}
+
+/**
+ * Whether the workflow confirmed itself that a scope is over.
+ *
+ * The record says so when the turn of the agent ended and the stop of it was
+ * confirmed: the run of the agent is over, and the launcher may not know a
+ * session that ended long ago. The proof is per scope: a scope that is not
+ * in the list of the stopped ones is not stopped, even when another scope of
+ * the same operation is.
+ */
+function scopeConfirmed(record: WorkflowRecord, id: string): boolean {
+  return record.operations.some((operation) => (operation.stoppedScopes ?? []).includes(id));
+}
+
+/**
+ * Note that a scope is stopped — the scope itself, not the operation.
+ *
+ * One operation holds many scopes, and they are stopped one by one: the
+ * proof of one scope is never the proof of another one.
+ */
+function markScopeStopped(record: WorkflowRecord, id: string): void {
+  for (const operation of record.operations) {
+    if (!(operation.scopes ?? []).includes(id)) continue;
+    operation.stoppedScopes = [...new Set([...(operation.stoppedScopes ?? []), id])];
+  }
+}
+
+/**
+ * The cleanup of a workflow that is over — the scopes of the agent are the
+ * one thing a terminal state does not prove.
+ *
+ * A workflow can be blocked because a scope of the agent was in an unknown
+ * state: the launcher may come back, and a stop that only looked at the
+ * state of the workflow would leave the tree of the agent running in the
+ * worktree. The state of the workflow does not move here — the processes of
+ * the agent and the state of the workflow are two different things, and a
+ * terminal state says nothing about the first one.
+ *
+ * A scope that is confirmed stopped is written down (the proof is per scope),
+ * and a scope that cannot be confirmed leaves the workflow in doubt with the
+ * reason: `unknown` is never `stopped`.
+ */
+async function cleanupScopesOfOver(record: WorkflowRecord, ctx: WorkflowContext): Promise<void> {
+  const scopes = scopesOf(record);
+  const confirmation = await confirmAgentStopped(record, ctx);
+  if (!confirmation.stopped) {
+    // The tree of the agent may still be there: the workflow stays as it is
+    // and says why the cleanup did not finish.
+    await noteStop(
+      record,
+      ctx,
+      confirmation.reason ?? 'the agent of the workflow could not be stopped',
+      true,
+    );
+    return;
+  }
+  // The agent ran no command of the account: there is nothing to stop.
+  if (scopes.length === 0) {
+    await noteStop(
+      record,
+      ctx,
+      'the workflow was over already — the agent of the workflow ran no command of the account',
+    );
+    return;
+  }
+  // The scopes that were stopped are written down before the note: the next
+  // stop does not ask the launcher about a session that is over, and the
+  // proof of the end of the work of the agent is the proof of every scope.
+  await persistOperations(record, ctx);
+  await noteStop(
+    record,
+    ctx,
+    'the agent of the workflow is confirmed stopped — the runs of the agent are over',
+  );
+}
+
+/**
+ * Stop a workflow — the state and the worktree stay for the inspection.
+ *
+ * The process that works on the workflow holds the turn of the agent, and it
+ * is the one that stops it: the state of the record on the disk is the
+ * channel between the processes, and the agent of a workflow that is on its
+ * way out is never left running. A stop that nobody confirmed is not a stop.
+ */
+export async function stopWorkflow(id: string, ctx: WorkflowContext): Promise<WorkflowRecord> {
+  const record = await loadWorkflow(id);
+  // A workflow that is over may still have an agent in its worktree: the stop
+  // reaches it even then. The state of a workflow that is over does not move.
+  if (isTerminal(record.state)) {
+    await cleanupScopesOfOver(record, ctx);
+    return record;
+  }
+
+  // The workflow is marked as stopping before the agent is stopped: a process
+  // that starts an agent at that moment sees the mark and does not start a
+  // second agent in a workflow that is on its way out.
+  const mark = await markStopping(record, ctx);
+  if (!mark.marked) {
+    // The workflow became terminal while the stop was marking it: another
+    // process finished it in the meantime. The state of a workflow that is
+    // over does not move, and a terminal state is NOT a proof that the
+    // processes of the agent are gone — the scopes are cleaned up anyway.
+    if (mark.terminal) await cleanupScopesOfOver(record, ctx);
+    return record;
+  }
+
+  if (await workflowIsRunning(id)) {
+    // The process that works on the workflow stops the agent and cancels the
+    // workflow. The stop waits for it.
+    const settled = await waitForTerminal(id, STOP_WAIT_MS);
+    if (settled) return settled;
+    await noteStop(
+      record,
+      ctx,
+      'the workflow is stopping — the process that works on it stops the agent. A resume finishes the stop.',
+    );
+    return record;
+  }
+
+  // Nobody works on the workflow: the stop is finished here.
+  await finishStop(record, ctx);
+  return record;
+}
+
+/**
+ * Remove the worktree of a workflow.
+ *
+ * The work of the agent is the one thing the state of the workflow does not
+ * prove: a workflow that runs has an agent in its worktree for sure, and a
+ * workflow that is over may still have one — the tree of a run of the agent
+ * outlives the turn that started it. A clean tree is not a proof of anything:
+ * the agent works between the commands, and the tree is clean then.
+ *
+ * The worktree of a workflow is therefore removed only when the workflow is
+ * over AND every run of its agent is confirmed stopped. The scopes are asked,
+ * a scope that is still there is stopped, and a scope that cannot be
+ * confirmed — an unknown state of the launcher — is a refusal.
+ *
+ * The check and the removal happen under the lock of the workflow: a resume
+ * that starts a second agent cannot race with the removal, and a workflow
+ * that another process works on is not removed at all.
+ */
+export async function removeWorkflowWorktree(
+  record: WorkflowRecord,
+  target: string,
+  ctx: WorkflowContext,
+): Promise<void> {
+  if (process.platform !== 'linux') {
+    throw new WorkflowError(
+      'The worktree of a workflow is removed on Linux only — the lock of the workflow is a unix socket, and a removal without it cannot be sure that no agent works in the worktree.',
+    );
+  }
+  // The repository of the worktree is the one of the worktree itself and the
+  // one of the checkout of the developer: the worktree of another repository
+  // is not a worktree of it.
+  const repoPath = (await ctx.git.mainWorktree(target)) || (await ctx.git.root(ctx.cwd));
+  if (repoPath === '') {
+    throw new WorkflowError(
+      'The checkout is not a repository — there is no worktree of the git to remove.',
+    );
+  }
+  await withWorkflowLock(
+    record.id,
+    async () => {
+      // The record on the disk is the truth: another process may have stopped
+      // the workflow in the meantime. The record the caller holds is NOT a
+      // fallback — it was read before the lock was taken, and it may name a
+      // workflow that moved on. A record that is gone, broken or unreadable
+      // is a refusal: the proof that the agent is stopped is not there.
+      const current = await storedRecord(record.id);
+      if (!current) {
+        throw new WorkflowError(
+          `The workflow ${record.id} is not on the disk — the worktree ${target} is not removed: the record that says whose worktree it is is gone.`,
+        );
+      }
+      if (!isTerminal(current.state)) {
+        throw new WorkflowError(
+          `The workflow ${current.id} is not over — it is '${current.state}', and its agent may still work in the worktree. Stop it first: 10x-chat workflow stop ${current.id}`,
+        );
+      }
+      // The worktree that goes is the worktree of the record ON THE DISK.
+      // The record of the caller may name another one: the path is checked
+      // against the record that is read under the lock, and a worktree that
+      // the record does not name is not removed.
+      const owned = current.worktree?.path;
+      if (!owned || path.resolve(owned) !== path.resolve(target)) {
+        throw new WorkflowError(
+          `The worktree ${target} is not the worktree of the workflow ${current.id} — it is not removed.`,
+        );
+      }
+      // The worktree belongs to the repository of the record: a worktree of
+      // another repository is not a worktree of this workflow, and the files
+      // of another repository are not the files of this Issue.
+      const repository = await ctx.git.repository(target).catch(() => '');
+      if (repository !== current.repository) {
+        throw new WorkflowError(
+          `The worktree ${target} belongs to the repository ${repository || '(none)'} and not to the repository ${current.repository} of the workflow ${current.id} — it is not removed.`,
+        );
+      }
+      // The runs of the agent are asked: a scope that is still there is
+      // stopped, and a scope that cannot be confirmed is a refusal. The state
+      // of the workflow says nothing about them — a blocked workflow is not a
+      // proof that its agent is stopped.
+      const confirmation = await confirmAgentStopped(current, ctx);
+      if (!confirmation.stopped) {
+        throw new WorkflowError(
+          `The worktree of the workflow ${current.id} is not removed — ${confirmation.reason ?? 'the agent of the workflow could not be confirmed stopped'}`,
+        );
+      }
+      // The proof of the stop is written down before the worktree goes: the
+      // record knows that the runs of the agent are over.
+      await persistOperations(current, ctx);
+      await ctx.worktrees.remove(repoPath, target);
+      await appendEvent(current.id, {
+        at: current.updatedAt,
+        state: current.state,
+        detail: `the worktree ${target} of the workflow was removed by hand`,
+      });
+    },
+    {
+      timeoutMs: 2_000,
+      hint: 'Another process is working on this workflow — stop it first, then remove the worktree.',
+    },
+  );
+}
+
+/**
+ * The workflow that owns a worktree — the record that names it.
+ *
+ * The worktree of a workflow is removed differently: the work of its agent
+ * has to be proven over first, and a workflow that cannot be read may be the
+ * owner of the worktree — a worktree that nobody can prove is free is not
+ * removed.
+ */
+export async function workflowOfWorktree(target: string): Promise<WorkflowRecord | undefined> {
+  const ids = await listWorkflows();
+  for (const id of ids) {
+    let record: WorkflowRecord;
+    try {
+      record = await loadWorkflow(id);
+    } catch (error) {
+      if (error instanceof WorkflowNotFoundError) continue;
+      throw new WorkflowError(
+        `The workflow ${id} cannot be read — the worktree ${target} is not removed: a workflow that cannot be read may be the owner of it.`,
+      );
+    }
+    const owned = record.worktree?.path;
+    if (owned && path.resolve(owned) === path.resolve(target)) return record;
+  }
+  return undefined;
+}
+
+/**
+ * Remove a worktree — the use case of the removal.
+ *
+ * ONE place knows how a worktree goes: the owner of the worktree is found
+ * here, the record of the owner is read again under its lock, the runs of
+ * its agent are confirmed stopped, and only then the directory goes. The
+ * command line passes a path and prints the answer — it does not decide
+ * which of the two removals it is.
+ *
+ * A worktree that belongs to no workflow is the work of the developer: the
+ * removal of it is the removal of a directory, and the git cannot prove that
+ * no process of the developer works in it. It is the removal of the user,
+ * and it is never forced.
+ */
+export async function removeWorktree(
+  target: string,
+  ctx: WorkflowContext,
+): Promise<{ owner?: string }> {
+  const owner = await workflowOfWorktree(target);
+  if (owner) {
+    await removeWorkflowWorktree(owner, target, ctx);
+    return { owner: owner.id };
+  }
+  // The repository of the worktree is the one of the worktree itself and the
+  // one of the checkout of the developer: the worktree of another repository
+  // is not a worktree of it.
+  const repoPath = (await ctx.git.mainWorktree(target)) || (await ctx.git.root(ctx.cwd));
+  if (repoPath === '') {
+    throw new WorkflowError(
+      'The checkout is not a repository — there is no worktree of the git to remove.',
+    );
+  }
+  await ctx.worktrees.remove(repoPath, target);
+  return {};
+}
+
+/** Write the report of a workflow — it belongs to its owner alone. */
 async function writeReport(record: WorkflowRecord): Promise<string> {
   return writeWorkflowFile(record.id, 'report.md', renderWorkflowReport(record));
 }
@@ -3402,9 +3991,9 @@ export function renderWorkflowReport(record: WorkflowRecord): string {
   lines.push(`- Agent: ${record.agent}`);
   lines.push(`- Reviewer: ${record.backend}`);
   lines.push(`- Model: ${record.model ?? '(the default of the reviewer)'}`);
+  if (record.threadId) lines.push(`- Thread: ${record.threadId}`);
   if (worktree) {
     lines.push(`- Worktree: ${worktree.path}`);
-    lines.push(`- Worktree id: ${worktree.id}`);
     lines.push(`- Branch: ${worktree.branch}`);
     lines.push(`- Base ref: ${worktree.baseRef}`);
     lines.push(`- Base commit: ${worktree.baseSha}`);
@@ -3428,11 +4017,10 @@ export function renderWorkflowReport(record: WorkflowRecord): string {
     if (iteration.headSha) {
       lines.push(`- The iteration ended at ${iteration.headSha}.`);
     }
+    if (iteration.invocationId) {
+      lines.push(`- The invocation: ${iteration.invocationId}.`);
+    }
     if (iteration.review) {
-      // The review judges the change of the branch, from the commit the
-      // worktree started at: the iteration of the corrections starts at the
-      // head of the previous iteration, and the two bases are not the same
-      // commit. The report names both.
       lines.push(
         `- The review compared ${worktree?.baseSha ?? '(the base of the worktree)'}..${iteration.headSha ?? '(the head of the iteration)'}.`,
       );
@@ -3449,15 +4037,25 @@ export function renderWorkflowReport(record: WorkflowRecord): string {
     }
     lines.push('');
     if (iteration.agentReport) {
-      // The summary of the agent: what it did and how it verified it. The
-      // verification it reported is evidence of the implementation — the
-      // report of the workflow carries it, not only the report of the review.
       lines.push('#### The report of the agent');
       lines.push('');
       lines.push(iteration.agentReport.trim());
       lines.push('');
     }
   }
+
+  lines.push('## The operations');
+  lines.push('');
+  const operations = record.operations;
+  if (operations.length === 0) {
+    lines.push('The workflow named no external operation.');
+  }
+  for (const operation of operations) {
+    lines.push(
+      `- ${operation.id} — ${operation.kind}, iteration ${operation.iteration}: ${operation.state}${operation.submission ? ` (${operation.submission})` : ''}`,
+    );
+  }
+  lines.push('');
 
   lines.push('## The remaining risks');
   lines.push('');

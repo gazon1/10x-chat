@@ -1,5 +1,6 @@
 import { execFile } from 'node:child_process';
 import { repositoryOf } from '../pipeline/context.js';
+import { inspectWorktreeResidue, type ResidueReport } from './residue.js';
 
 /**
  * The git of a workflow.
@@ -31,6 +32,27 @@ export interface WorkflowGit {
    * committed is not in the review, and the workflow has to know it.
    */
   dirty(cwd: string): Promise<string[]>;
+  /**
+   * The residue of a checkout — everything a removal of it would take with
+   * it: the changes that are not committed, the files that are not tracked
+   * and the files that the git ignores.
+   *
+   * The removal of a worktree is the removal of a directory: the ignored
+   * files go with it, and `git status` does not name them. A worktree that
+   * holds anything of that is never removed behind the back of the user.
+   *
+   * It is also the residue of a turn that was interrupted: a file that the
+   * git ignores is a change that no review reads, and a retry that starts in
+   * a worktree that holds one inherits a state nobody judged.
+   *
+   * The submodules of the checkout are read too: the status of a parent
+   * does NOT name what is inside a submodule, and the removal of a parent
+   * takes the directory of a submodule with it.
+   *
+   * The answer has three kinds, and `unknown` is never `clean`: a state
+   * that could not be read is a doubt.
+   */
+  residue(cwd: string): Promise<ResidueReport>;
   /**
    * The common directory of the git of a checkout — the `.git` of the
    * repository the worktree belongs to.
@@ -68,7 +90,7 @@ export interface WorkflowGit {
  * Trusted host-side: the git of the developer, with its credentials and its
  * configuration.
  */
-function git(args: string[], cwd: string): Promise<string> {
+function git(args: string[], cwd: string, raw = false): Promise<string> {
   return new Promise((resolve, reject) => {
     execFile(
       'git',
@@ -80,10 +102,31 @@ function git(args: string[], cwd: string): Promise<string> {
           reject(new Error(`git ${args.join(' ')} failed: ${reason}`));
           return;
         }
-        resolve(String(stdout).trim());
+        resolve(raw ? String(stdout) : String(stdout).trim());
       },
     );
   });
+}
+
+/**
+ * The entries of `git status --porcelain -z`.
+ *
+ * The names are NUL separated: a name with a space, a quote or a newline in
+ * it is a name and not a line of a text, and the git does not quote it. A
+ * rename carries the name it had before in the next field, and that field is
+ * a part of the entry, not an entry of its own.
+ */
+function parseStatus(output: string): string[] {
+  const fields = output.split('\0');
+  const entries: string[] = [];
+  for (let index = 0; index < fields.length; index += 1) {
+    const field = fields[index] ?? '';
+    if (field === '') continue;
+    entries.push(field);
+    const code = field.slice(0, 2);
+    if (code.includes('R') || code.includes('C')) index += 1;
+  }
+  return entries;
 }
 
 /** The host of a remote URL — the empty string when the URL has none. */
@@ -96,20 +139,6 @@ export function remoteHost(remoteUrl: string): string {
   const url = /^[a-z+]+:\/\/(?:[^@/]+@)?([^/]+)\//i.exec(trimmed);
   if (url) return url[1].toLowerCase();
   return '';
-}
-
-/**
- * The host of the identity of a repository — the empty string when it has none.
- *
- * The identity of Orca is `host/owner/name`: the host is a part of it, and a
- * registration of another host is a registration of another repository.
- */
-export function canonicalHost(canonicalKey: string): string {
-  const trimmed = canonicalKey.trim().replace(/\.git$/, '');
-  const withoutScheme = trimmed.replace(/^[a-z+]+:\/\//i, '').replace(/^[^@/]+@/, '');
-  const parts = withoutScheme.split('/').filter((part) => part !== '');
-  // `host/owner/name` names the host — `owner/name` does not.
-  return parts.length >= 3 ? parts[0].toLowerCase() : '';
 }
 
 /** Whether a ref names a commit of the repository. */
@@ -191,11 +220,12 @@ export const nodeWorkflowGit: WorkflowGit = {
   },
 
   async dirty(cwd) {
-    const status = await git(['status', '--porcelain'], cwd);
-    return status
-      .split('\n')
-      .map((line) => line.trim())
-      .filter((line) => line !== '');
+    const status = await git(['status', '--porcelain', '-z'], cwd, true);
+    return parseStatus(status);
+  },
+
+  async residue(cwd) {
+    return inspectWorktreeResidue(cwd);
   },
 
   async commonDir(cwd) {
@@ -213,9 +243,18 @@ export const nodeWorkflowGit: WorkflowGit = {
   },
 
   async mainWorktree(cwd) {
-    // The first entry of the list of the worktrees is the main one.
-    const listed = await git(['worktree', 'list', '--porcelain'], cwd).catch(() => '');
-    const line = listed.split('\n').find((entry) => entry.startsWith('worktree '));
+    // The first entry of the list of the worktrees is the main one. The NUL
+    // separated listing names the paths as they are: the path of the main
+    // worktree may hold a space, a quote or a newline.
+    const listed = await git(['worktree', 'list', '--porcelain', '-z'], cwd, true).catch(() => '');
+    if (listed !== '') {
+      const field = listed.split('\0').find((entry) => entry.startsWith('worktree '));
+      if (field !== undefined) return field.slice('worktree '.length);
+    }
+    // A git of 2.35 and older does not know the NUL listing: the paths are
+    // named in lines there.
+    const lines = await git(['worktree', 'list', '--porcelain'], cwd).catch(() => '');
+    const line = lines.split('\n').find((entry) => entry.startsWith('worktree '));
     return line ? line.slice('worktree '.length).trim() : '';
   },
 };

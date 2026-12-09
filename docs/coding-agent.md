@@ -6,13 +6,16 @@ application-owned and runtime-free; the sandbox is the DeepAgents adapter over
 the account of the agent.
 
 The issues are [#87](https://github.com/gazon1/10x-chat/issues/87) (the port and
-the fake) and [#161](https://github.com/gazon1/10x-chat/issues/161) (the sandbox).
+the fake), [#161](https://github.com/gazon1/10x-chat/issues/161) (the sandbox) and
+[#89](https://github.com/gazon1/10x-chat/issues/89) (the production runtime).
 The parent is [#85](https://github.com/gazon1/10x-chat/issues/85).
 
 | Module | What it holds |
 | ------ | ------------- |
 | `src/coding-agent/contract.ts` | the port: the words of the workflow, and nothing else |
 | `src/coding-agent/fake.ts` | the deterministic fake of the port |
+| `src/coding-agent/deepagents.ts` | the production runtime of the agent: the official `deepagents` graph over the checkpointer of the threads |
+| `src/coding-agent/production.ts` | the composition root of the agent: the model, the runner of the account and the place of the checkpoints |
 | `src/coding-agent/sandbox.ts` | the DeepAgents sandbox over the account of the agent — the factory, the class and the paths of the model |
 | `src/coding-agent/sandbox-commands.ts` | the shell of the sandbox: the commands of the transfers and the markers of their answers — no state |
 | `src/coding-agent/sandbox-results.ts` | the reading of the answers of the runner: what a result means and what it may claim |
@@ -112,7 +115,14 @@ here: a turn that is quiet is a turn that works.
 The stop of the consumer is not the stop of the work of the agent: a runtime
 that cannot end the work itself says so through the outcome, and the workflow
 reads the outcome, not the end of the stream. A turn that nobody read at all
-is released by the `close()` of the runtime.
+is released by the `close()` of the runtime — and the `close()` **records its
+outcome** as well (`cancelled`, `not_submitted`): a turn that never started
+sent nothing, and a caller that asks about it afterwards gets the proof of
+that. The `close()` does not *return* the generator of such a turn — a returned
+generator ends a turn with an empty answer — and a consumer that reads the
+turn afterwards gets that outcome. There is ONE way out of a turn that nobody
+read: `endUnstarted()`, the end of the runtime and the end of a cancel are the
+same end, and the outcome of it is the same one.
 
 ## The sandbox
 
@@ -326,7 +336,9 @@ model reads the same output everywhere:
 | the run was refused | the output and `Error: <the reason of the refusal>` | `null` |
 
 The cleanup that is not confirmed is a **failure of the command**: a process of
-it may still be running, and the caller has to know that.
+it may still be running, and the caller has to know that. A cleanup that
+**failed** is a cleanup that was not confirmed: the command that ended with
+the code zero is not a success of the sandbox.
 
 The diagnostics of the command are part of the answer, so a cut stderr is a
 cut answer: the flag `truncated` says that the output the model reads is not
@@ -418,15 +430,150 @@ says that the runtime is missing and how to install it. The doctor tells a
 package whose manifest holds **no version** apart: the hint of the second and
 the third one is not "install it".
 
-The wiring of the runtime into the commands is the work of
-[#89](https://github.com/gazon1/10x-chat/issues/89); this change delivers the
-port, the fake and the sandbox, and the sandbox refuses a runtime that is not
-installed with a message that says so. **Until #89 is done, the workflow of a
-coding agent is not production-ready** — the port, the fake and the sandbox
-are, and the delivery of the runtime is not.
-
 The version that was tested is `deepagents@1.17.1`; the range is
 `>=1.17.0 <1.18.0` (`CODING_AGENT_RUNTIME` in `src/core/doctor.ts`).
+
+### The production runtime
+
+`src/coding-agent/deepagents.ts` is the adapter of the port over the official
+package: the `deepagents` graph drives the loop of the agent, the sandbox of
+[the section above](#the-sandbox) carries every filesystem and shell operation,
+and the official checkpointer of LangGraph
+(`@langchain/langgraph-checkpoint-sqlite`) keeps the thread of the workflow
+between the turns — one database per thread under `~/.10x-chat/agents/`.
+
+The runtime knows nothing of the workflow: it is given a worktree and a thread,
+and it answers with the events of a turn. The **thread of a workflow is the
+workflow** — its id is the id of the workflow — and a thread that is bound to
+another worktree is refused: the agent may not move its own project root.
+
+A turn does not throw: it ends, and the end is the outcome of the turn
+(`completed`, `failed` or `cancelled`). A graph that failed did not throw at the
+model — the failure is the outcome, and the work may have reached the model, so
+the submission is `unknown`.
+
+### The lifecycle of the runtime
+
+The runtime holds three things that outlive a turn: the **checkpointer** of a
+thread, the **binding** of a thread and the **turns** that run.
+
+**The binding of a thread is written down and never rewritten.** The
+checkpointer of LangGraph keeps the history of the thread, but it does not know
+the worktree the thread works in, so the bindings are kept beside it
+(`<threadId>.binding.json`, `0600`, written atomically). A `start` writes them,
+a `resume` reads them and compares **every** field — the workflow, the
+repository, the worktree, the commit the work started at and the version of the
+runtime. A thread that is opened with another worktree is refused **before** the
+sandbox is made and before the model is asked: a thread that moved is a turn
+that runs in the wrong tree.
+
+**The scopes of the runs are published while the turn runs.** Every command of
+the agent runs under a scope of the launcher, and the scope holds the whole
+tree of the run — a descendant that left the group of the processes is still
+in it. The runtime publishes the id of a scope as the event `scope`, and the
+workflow writes it down while the turn runs: a stop that happens after the
+death of the CLI has nothing else to reach the tree of the agent with.
+
+**The handoff of a scope is durable.** The event `scope` is not enough: the
+graph of LangGraph gives its next state only when a tool call is over, and a
+command of the model may run for minutes — the scope would be known by the
+runtime and unknown by the workflow for all of it. The turn therefore carries
+an `onScope` callback: the runtime calls it the moment it knows the scope and
+waits for the answer, and the answer is the **proof** that the scope is on the
+disk. The sandbox waits for that proof too: a command of the agent does not
+start while the scope of the run before it is not written down. A scope that
+nobody holds is a tree of processes that nobody could stop.
+
+**A handoff that fails stops the turn.** The failure of the durable write is
+never swallowed: the promise of the callback is awaited as it is, the runtime
+aborts the turn (the graph and the command of the model are stopped) and the
+outcome is `unknown` — nobody can say whether the tree of the agent is still
+there. The sandbox refuses every command after it: a scope that could not be
+written down is a tree of processes that nobody could stop, and the agent does
+not run anything else in the worktree. The failure of the write of a scope is
+not the success of a tool call: the command is refused and the model is told
+that it failed.
+
+**The directory of the checkpoints is private.** The checkpoints of the threads
+and the bindings of them are the history of the work of the agent: the
+directory that holds them is brought back to `0700` on every use, and a
+directory that belongs to another user, a link in its place or a directory that
+cannot be brought back to private rights is refused.
+
+**A binding that cannot be read is never replaced.** Only a file that is not
+there means that the thread was never bound. Every other error — the rights,
+the disk — is a state that is unknown, and it stops the resume: a thread whose
+binding cannot be read is never bound to another worktree behind the back of
+the caller.
+
+**A binding that is lost is never reconstructed either.** A thread whose
+binding is not on the disk and whose **checkpoint** is on the disk is a thread
+whose worktree cannot be proven any more: the history of the work of the agent
+is there, and the file that says which tree it belongs to is not. Such a
+thread is **not** rebound — the resume is refused, and a human decides what
+the thread was doing. A thread with no checkpoint at all is a new thread, and
+it is bound.
+
+**A cleanup that is not confirmed is `unknown`.** The end of the stream of the
+graph is not the end of the work: a run whose cleanup could not be confirmed
+leaves the outcome `unknown`, and the turn that was cut off is not a turn that
+is over.
+
+**The close of the runtime releases everything.** The turns that run are
+stopped, driven to their end and waited for; the turns that nobody read are
+ended with their outcome recorded (`cancelled`, `not_submitted`) and their
+generator is **not** returned — a consumer that reads such a turn afterwards
+gets that outcome and not an empty end. The checkpointer of every thread
+is closed **after** that — the connection of SQLite is in `db` of the official
+`SqliteSaver`, and it is closed there. A close that comes twice is safe, a
+runtime that is closed takes no new turn, and a release that fails is reported
+instead of being swallowed: a cleanup that is not confirmed is not a cleanup.
+
+**The close of the runtime is bounded.** A graph that ignores the abort of a
+turn would hold the close of the runtime — and with it the command of the
+user — for ever. The wait for a turn that does not end has a bound (five
+seconds, and the bound of the runtime in the tests): a turn that does not end
+in time is **named**, and the checkpointer of its thread is **not** released —
+the generator of the turn may still use it, and a checkpointer that is closed
+under a running thread is a broken thread. The release that is not confirmed
+is reported, and the caller of the close sees it.
+
+**A checkpointer that was not released stays in the runtime.** The close that
+gave up on a turn does not drop the checkpointer of its thread: the turn may
+end later, and a close that comes after it releases the checkpointer then. A
+checkpointer that leaves the runtime is a checkpointer that nobody may close
+any more — the protection of a running graph would become the loss of the
+possibility of the cleanup. The same is true of a release that **failed**: it
+is not a release, the checkpointer stays, and the next close tries again.
+
+### The composition root
+
+`src/coding-agent/production.ts` names the model, the boundary of the commands
+and the place of the checkpoints — the objects it builds live here and in the
+runtime, and never in the record of a workflow, which is a file that can be
+read, written and compared.
+
+The model is a **tool-calling** chat model of LangChain: the official provider
+package of Anthropic (`@langchain/anthropic`), which speaks to an
+Anthropic-compatible endpoint. `chatgpt-use` is not a chat model — it answers a
+chat, it does not call tools — and it stays the reviewer of the change.
+
+| What | Where it comes from |
+|---|---|
+| the model | `TEN_X_CHAT_AGENT_MODEL` (or the caller) |
+| the key of the model | `TEN_X_CHAT_AGENT_API_KEY`, or the secret `agent.apiKey` of the secrets store |
+| the endpoint | `TEN_X_CHAT_AGENT_BASE_URL`, or the default of the provider |
+| the commands of the model | the runner of the account of the agent — every one of them runs behind the policy of the project |
+| the checkpoints | `~/.10x-chat/agents/` |
+
+The environment wins over the secrets store: a run of the workflow is a run of
+a shell, and the shell is where the key of the model usually is. The secrets
+store is the fallback — a key that outlives the shell is a key of the store.
+
+The model is resolved **when the agent is asked for a turn** and not before: a
+command that asks the agent for nothing — a stop, a status — must not need a
+model, and a workflow whose checkout is not a repository must say so before it
+complains about the model.
 
 ## What must not be copied from the spike
 

@@ -1,11 +1,9 @@
 import path from 'node:path';
 import {
   AGENT_ACCOUNT_BIN_ENV,
-  checkEnded,
   groupAlive,
-  hardStopIn,
   KILL_SIGNAL,
-  PROBE_TIMEOUT_MS,
+  launcherSessionCapability,
   resolveLauncher,
   STOP_TIMEOUT_MS,
 } from './launcher-client.js';
@@ -264,20 +262,9 @@ export function createAgentAccountRunner(
    */
   let sessions: Promise<SessionCapability> | undefined;
   const sessionCapabilityOf = (program: string): Promise<SessionCapability> => {
-    sessions ??= (async (): Promise<SessionCapability> => {
-      try {
-        const help = await host.run(program, ['session', '--help'], {
-          timeoutMs: PROBE_TIMEOUT_MS,
-        });
-        if (!checkEnded(help) || help.code !== 0) return { api: false, hardStop: false };
-        // The help of the verb is the contract the launcher offers: the
-        // hard stop of a scope is a flag of it, and a launcher that does
-        // not advertise it has none.
-        return { api: true, hardStop: hardStopIn(`${help.stdout}\n${help.stderr}`) };
-      } catch {
-        return { api: false, hardStop: false };
-      }
-    })();
+    // The capabilities of the launcher are read by the client of the
+    // launcher — one answer for every caller of it.
+    sessions ??= launcherSessionCapability(host, program);
     return sessions;
   };
 
@@ -640,7 +627,18 @@ export function createAgentAccountRunner(
               ? { cwd: path.dirname(program) }
               : {}),
           ...(runOptions.keepGroup ? { keepGroup: true } : {}),
-          ...(scope ? { stderrObserver: (chunk: string): void => session.observe(chunk) } : {}),
+          // The stderr of the run is watched for two things: the handshake of
+          // the launcher (the id of the scope) and the caller that wants to
+          // see what the program of the agent writes. Both are served — a
+          // caller that watches the output may not lose the id of the scope.
+          ...(scope || runOptions.stderrObserver
+            ? {
+                stderrObserver: (chunk: string): void => {
+                  if (scope) session.observe(chunk);
+                  runOptions.stderrObserver?.(chunk);
+                },
+              }
+            : {}),
           lifecycle: lifecycleHook,
         });
         // The scope of the session owns the whole tree of the run, and the

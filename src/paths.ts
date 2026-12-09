@@ -30,6 +30,17 @@ export function getWorkflowsDir(): string {
 }
 
 /**
+ * The checkpoints of the coding agents: ~/.10x-chat/agents
+ *
+ * They are the state of the threads of the runtime — one database per
+ * thread. They are not a part of the record of a workflow: the record names
+ * the thread, and the runtime keeps it.
+ */
+export function getAgentsDir(): string {
+  return path.join(getAppDir(), 'agents');
+}
+
+/**
  * The review definitions of the user: ~/.10x-chat/review/profiles
  *
  * They are not the browser profiles of `~/.10x-chat/profiles` — those hold the

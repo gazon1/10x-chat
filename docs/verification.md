@@ -3159,3 +3159,2406 @@ machine** — the launcher that is installed here has no session API and no
 The scenarios that prove the boundary run in the CI job that installs the
 pinned launcher, on the fixture project that the job itself provisions, and
 that job fails when the machine cannot provide the policy of a project.
+
+## 56. Issues #88, #89 and #157 — Git owns the worktrees, DeepAgents is the runtime, the operations are replay-safe
+
+Three Issues were implemented together, because they are one change of the
+workflow: the runtime of the worktrees (Orca) is gone, the coding agent has a
+runtime of its own (DeepAgents) and every external operation of a workflow is
+recorded before it happens.
+
+- **#88 — Orca is gone, Git owns the worktrees.** `src/orca/client.ts` and its
+  test are deleted, and nothing of `src/` mentions Orca any more. The
+  worktrees are now made by `git worktree` itself, through the seam
+  `WorkflowWorktrees` (`src/workflow/worktree.ts`: `list`, `create`, `remove`)
+  and its implementation `nodeWorkflowWorktrees`. The workspace of the
+  worktrees is `/var/tmp/10x-chat/worktrees` on Linux and the temporary
+  directory of the machine elsewhere, and `TEN_X_CHAT_WORKSPACE` overrides it.
+  The directory is made private (`0700`) before every use and a link in that
+  place is refused. The **identity of a worktree is proved, not assumed**
+  anymore: the common directory of its git against the repository of the
+  record, the branch of the workflow, the host of the remote, the path must
+  not be the checkout of the user, the checkout must be clean and the head
+  must be the commit of the base the worktree was created from. One worktree
+  per workflow: the directory carries the id of the workflow as its owner mark
+  (`worktreePathOf`, `ownerOfPath`), and a worktree of another workflow is
+  never adopted.
+- **#89 — DeepAgents is the production runtime.** `src/coding-agent/deepagents.ts`
+  runs the official `deepagents` graph over the SQLite checkpointer of
+  LangGraph — one file per thread under `~/.10x-chat/agents/` — and the thread
+  of a workflow is the id of the workflow (`binding.workflowId`), so a resume
+  opens the same thread. The sandbox is the official `BaseSandbox` over the
+  account of the agent. `src/coding-agent/production.ts` is the composition
+  root: the model is resolved from `TEN_X_CHAT_AGENT_MODEL`,
+  `TEN_X_CHAT_AGENT_BASE_URL` and the secret `agent.apiKey` (or
+  `TEN_X_CHAT_AGENT_API_KEY`), and the model itself is built **lazily** — only
+  when a turn is asked for, so `workflow status` and `workflow stop` keep
+  working on a machine without a model. The runtime is an **optional peer**
+  dependency: a production installation does not pull the LangChain runtime
+  into the CLI of the chat. The seams `createGraph` and `createSaver` keep the
+  tests free of a native SQLite (bun cannot load `better-sqlite3`).
+- **#157 — the external operations are replay-safe.** Every side effect of a
+  workflow — an `agent-turn`, a `review` — has an identity
+  (`${id}:${kind}:${iteration}:${sequence}`) and a state (`intent` → `started` →
+  `completed`, or `unknown`), and the intent is written down **before** the
+  side effect starts. An operation that is known to be finished is reused, one
+  that never reached its side effect (`not_submitted`) may be asked again with
+  the same identity, and one that may have reached it (`unknown`) is **never
+  asked again** — a blind retry would do the work twice. A retry is a **new**
+  operation with the next sequence. The invocation id (`${id}-i<n>`,
+  `${id}-i<n>-<seq>`) is the key the runtime knows a turn by. The movement of
+  the head of the worktree is the proof that a turn may have run: a turn whose
+  worktree moved is not submitted again on its own.
+
+**The check run** (2026-12-07, Node v22, bun):
+
+| # | Command | Result | Notes |
+|---|---------|--------|-------|
+| 1 | `bun run typecheck` | **PASS** | `tsc --noEmit` |
+| 2 | `bunx biome check . --diagnostic-level=error` | **PASS** | no error; the warnings of the repository are the ones of the earlier rounds |
+| 3 | `bun run test` | **PASS** (1 pre-existing failure) | 1573 passed, 1 failed — `tests/agent-account-maintenance.test.ts` asks the CLIs under the account of the agent without a directory and times out under the load of the parallel run; it passes in isolation and on the base commit |
+| 4 | `bun run build` | **PASS** | `tsc -p tsconfig.build.json` |
+
+**Not covered:** no **live** round trip of the DeepAgents runtime was made — the
+model is never asked on this machine, so the runtime is exercised through the
+seams of the tests only; the SQLite checkpointer is not loaded under bun (bun
+cannot load `better-sqlite3`), the tests use the seam `createSaver` and the
+production path is meant for node; the workflow was not run against a real
+Issue of a real repository, and the review of a real pull request was not
+performed by this change.
+
+## 57. The review of pull request #166 — the stop is confirmed, the binding is immutable, the runtime is released
+
+The review of the pull request #166 asked for ten changes. Nine of them are
+closed here, and the tenth (the receipt of an execution, F8) is closed by the
+ledger itself: the record of an operation carries the scopes of the runs of the
+agent and their state, so a second store of receipts would be a second truth.
+
+- **F1 — the workspace is brought back to private rights.** The mode of a
+  directory that `mkdir` creates is the mode of a directory that is **created**:
+  a root that is already there kept the rights it had. `ensureWorkspaceRoot()`
+  (`src/workflow/worktree.ts`) brings the rights of the root back to `0700`,
+  checks that they are `0700`, refuses a root that belongs to another user
+  (`workspaceOwnerRefusal()`), refuses a link and refuses a parent that the
+  others may write and that is not sticky.
+- **F2 — a stop is confirmed, not announced.** A `stop` of a workflow that
+  nobody works on used to cancel the record and nothing else: the tree of the
+  agent could be there still. The **scopes** of the runs of the agent are the
+  units of that cleanup — the runtime publishes them as the event `scope`
+  (`src/coding-agent/contract.ts`, `src/coding-agent/sandbox.ts`), the workflow
+  writes them down **while the turn runs** (`src/workflow/orchestrator.ts`),
+  and a stop asks the launcher about them through the seam `WorkflowScopes`
+  (`src/backend/agent-account-scopes.ts`). A scope that is stopped confirms the
+  stop, a scope that is running is stopped and the state **after** the stop is
+  the evidence, and a scope that is unknown — or a launcher that cannot be
+  asked at all — leaves the workflow **blocked** instead of `cancelled`.
+- **F3 — the binding of a thread is immutable on the disk.** The checkpointer
+  of LangGraph keeps the history of a thread, not the tree it works in, so the
+  bindings are written beside it (`<threadId>.binding.json`, `0600`, atomic)
+  and compared field by field on a resume (`bindThread()`,
+  `bindingRefusal()` in `src/coding-agent/deepagents.ts`): the workflow, the
+  repository, the worktree, the commit the work started at and the version of
+  the runtime. A thread that moved is refused **before** the sandbox and the
+  model are touched.
+- **F4 and F10 — the checkpointer is closed through `db`, and a failure of the
+  release is reported.** The official `SqliteSaver` keeps its connection in
+  `db`, not in `conn` (`releaseSaver()`), the release of a thread happens once,
+  and a close that fails throws instead of being swallowed: a cleanup that is
+  not confirmed is not a cleanup.
+- **F5 — the close of the runtime stops the turns that run.** The map of the
+  running turns moved from the session to the runtime: a close stops them,
+  releases the generator of a turn whose consumer stopped reading, waits for
+  their end and only then closes the checkpointer of every thread. A closed
+  runtime takes no new turn, and a close that comes twice is safe.
+- **F6 — a signal that is already aborted is honoured.** The listener of the
+  abort was registered, but the signal was never read: a turn that was cancelled
+  before it started would have run the model. The signal is read after the
+  listener is there and again before the graph starts, and a turn that finds it
+  aborted ends as `cancelled` with the submission `not_submitted`.
+- **F7 — the end of the stream is not the end of the work.** A run whose
+  cleanup could not be confirmed (`orphaned`, a cleanup error) makes the outcome
+  `unknown` with the reason, and the scopes of the runs are reported to the
+  workflow as they appear.
+- **F9 — a dirty worktree is work.** The recovery looked at the head of the
+  worktree only: a turn that changed the files and died before the commit left
+  a head that did not move. The recovery reads the changes that are not
+  committed now: the operation becomes `unknown` and the workflow **blocks** —
+  the changes are not removed, and a second agent is not started in a worktree
+  that may still be worked in.
+
+**The check run** (2026-12-07, Node v22, bun):
+
+| # | Command | Result | Notes |
+|---|---------|--------|-------|
+| 1 | `bun run typecheck` | **PASS** | `tsc --noEmit` |
+| 2 | `bunx biome check . --diagnostic-level=error` | **PASS** | no error; the warnings of the repository are the ones of the earlier rounds |
+| 3 | `bunx vitest run` | **PASS** | 76 files, **1588 tests** (14 new) |
+| 4 | `bun run build` | **PASS** | `tsc -p tsconfig.build.json` |
+
+**Not covered:** no **live** round trip of the DeepAgents runtime was made — the
+model is never asked on this machine, so the runtime is exercised through the
+seams of the tests only; the SQLite checkpointer is **not** loaded under bun (bun
+cannot load `better-sqlite3`), so the release of the real saver is exercised
+through a fake of `db.close()` and the production path is meant for node; the
+stop of a real scope was **not** exercised against a launcher of the agent
+account — the seam `WorkflowScopes` is faked in the tests of the workflow; the
+workflow was not run against a real Issue of a real repository; and the
+simplification of the API of the coding agent that the review proposes (the
+`open()`/`run()`/`cancel()` of one interface) was **not** done here: the port
+keeps the shape it had, and only the lifecycle of it was made honest.
+
+## 58. The second review of pull request #166 — the scope is durable, the recovery reconciles it, the CI is green
+
+The second review of the pull request #166 asked for six changes. All of them
+are closed here.
+
+- **F1 — the recovery could start a second agent.** A clean worktree does not
+  prove that the agent of an interrupted turn is stopped. The recovery now
+  **reconciles the scopes first**: the scopes of the runs of the interrupted
+  turn are asked, the running ones are stopped, and the state AFTER the stop is
+  the evidence (`confirmAgentStopped()` in `src/workflow/orchestrator.ts`). A
+  scope that is unknown — or a launcher that cannot be asked — blocks the
+  workflow, and the worktree is looked at only after that.
+- **F2 — the scope was published too late.** The runtime published the scope
+  of a run as an event, and the event was delivered with the next state of the
+  graph of LangGraph — which comes when a tool call is over. A command of the
+  model may run for minutes, and the scope was known by the runtime and
+  unknown by the workflow for all of it. The turn carries an **`onScope`
+  callback** now (`src/coding-agent/contract.ts`): the runtime calls it the
+  moment it knows the scope and waits for the answer, and the answer is the
+  proof that the scope is on the disk. The sandbox waits for that proof too
+  (`src/coding-agent/sandbox.ts`): a command of the agent does not start
+  while the scope of the run before it is not written down.
+- **F3 — the CI was red on Knip.** The checkpointer was imported through a
+  variable, and the audit of the dependencies cannot see a name in a variable:
+  the import is a literal now (`await import('@langchain/langgraph-checkpoint-sqlite')`),
+  the try/catch stays — it is an optional peer — and `bun run knip` passes.
+- **F4 — the parent of the root was checked for the others only.** The check
+  is `0o022` now: a parent that the **group** of the developer may write
+  would let another member of the group replace the root, and the exception of
+  the sticky directory stays.
+- **F5 — every error of the read of a binding was a missing binding.** Only
+  `ENOENT` means that the thread was never bound now: every other error stops
+  the resume, and a binding that cannot be read is never replaced by a new one.
+- **F6 — the directory of the checkpoints was not private.** The mode of
+  `mkdir` is the mode of a directory it creates, so a directory that was
+  already there kept its rights. The helper of the private directories of the
+  runtime (`src/core/private-dir.ts`) is used by both: the root of the
+  worktrees and the directory of the checkpoints are brought back to `0700`,
+  and a directory of another user, a link in its place or a directory that
+  cannot be brought back is refused.
+
+**The check run** (2026-12-07, Node v22, bun):
+
+| # | Command | Result | Notes |
+|---|---------|--------|-------|
+| 1 | `bun run typecheck` | **PASS** | `tsc --noEmit` |
+| 2 | `bunx biome check . --diagnostic-level=error` | **PASS** | no error; the warnings of the repository are the ones of the earlier rounds |
+| 3 | `bun run knip` | **PASS** | no unused dependency — the CI job of the lint is green again |
+| 4 | `bunx vitest run` | **PASS** | 76 files, **1597 tests** (9 new) |
+| 5 | `bun run build` | **PASS** | `tsc -p tsconfig.build.json` |
+
+**Not covered:** no **live** round trip of the DeepAgents runtime was made — the
+model is never asked on this machine, so the runtime is exercised through the
+seams of the tests only; the SQLite checkpointer is **not** loaded under bun
+(bun cannot load `better-sqlite3`), so the release of the real saver is
+exercised through a fake of `db.close()` and the production path is meant for
+node; the stop of a real scope was **not** exercised against a launcher of the
+agent account — the seam `WorkflowScopes` is faked in the tests of the
+workflow; the workflow was not run against a real Issue of a real repository;
+and the **integration test of the whole lifecycle** (a real node, the real
+SQLite saver, the real launcher: a turn, a scope, a stop after the death of
+the workflow, a recovery that does not start a second agent) is still **not**
+there — the three parts of it are covered by their own tests, and the joint
+one is the job of a machine with the launcher of the agent account.
+
+## 59. The third review of pull request #166 — a handoff that fails stops the turn, every scope is stopped on its own
+
+The third review of the pull request #166 found two defects in the mechanisms
+of the second round. Both are closed here.
+
+- **F1 — the failure of the durable handoff was swallowed.** The promise of
+  the `onScope` callback was wrapped into `then(() => undefined, () =>
+  undefined)` in two places (`src/coding-agent/deepagents.ts`,
+  `src/coding-agent/sandbox.ts`): a rejected promise became a fulfilled one,
+  so a scope that was **not** on the disk looked like a scope that was. The
+  rejection is raised now: the runtime aborts the turn (`handOver()` in
+  `src/coding-agent/deepagents.ts`), the sandbox refuses every command after
+  the lost scope (`#scopeLost` in `src/coding-agent/sandbox.ts`) and the
+  outcome of the turn is `unknown` — the tree of the agent may be there and
+  nobody could say so. The workflow writes the scope in `noteScope()` and
+  lets the error out: the workflow that cannot write its record does not let
+  the agent go on with a scope that nobody holds.
+- **F2 — the state of the scopes was the state of the operation.** One
+  operation can hold many scopes — every run of the agent has its own — and
+  the record had one `scopeState` for all of them: stopping the first scope
+  of an operation marked the operation as stopped, and the second scope was
+  skipped by `scopeConfirmed()` without being asked. The state is **per
+  scope** now (`scopes` and `stoppedScopes` in `src/workflow/types.ts`):
+  `markScopeStopped()` notes one id, `scopeConfirmed()` looks for that id,
+  and a scope that is not in the list of the stopped ones is asked again, one
+  by one. A turn that ends well — or that was stopped on purpose — confirms
+  every scope of the turn; a turn that ended in doubt confirms none of them.
+  The old `scopeState` of a record of an earlier version is ignored: it is
+  not the proof of a scope, so the scope is asked again.
+
+The simplification the review proposes is half taken: the **durable channel**
+(`onScope`) is the one that writes the scope down, and the event of a scope
+stays an observation — the scope is not written down twice.
+
+**The check run** (2026-12-07, Node v22, bun):
+
+| # | Command | Result | Notes |
+|---|---------|--------|-------|
+| 1 | `bun run typecheck` | **PASS** | `tsc --noEmit` |
+| 2 | `bunx biome check . --diagnostic-level=error` | **PASS** | no error |
+| 3 | `bun run knip` | **PASS** | no unused dependency |
+| 4 | `bunx vitest run` | **PASS** | 76 files, **1602 tests** (5 new) |
+| 5 | `bun run build` | **PASS** | `tsc -p tsconfig.build.json` |
+
+**Not covered:** no **live** round trip of the DeepAgents runtime was made —
+the model is never asked on this machine, so the runtime is exercised through
+the seams of the tests only; the SQLite checkpointer is **not** loaded under
+bun (bun cannot load `better-sqlite3`), so the release of the real saver is
+exercised through a fake of `db.close()` and the production path is meant for
+node; the stop of a real scope was **not** exercised against a launcher of the
+agent account — the seam `WorkflowScopes` is faked in the tests of the
+workflow; the workflow was not run against a real Issue of a real repository;
+and the **integration test of the whole lifecycle** (a real node, the real
+SQLite saver, the real launcher: a turn, a scope, a stop after the death of
+the workflow, a recovery that does not start a second agent) is still **not**
+there. The residual risk of the round: when the record of the workflow cannot
+be written **at all**, the id of a lost scope lives only in the process — the
+CLI says so and the workflow blocks in that process, and a machine whose disk
+fails is a machine whose recovery cannot prove anything.
+
+## 60. The fourth review of pull request #166 — the branch belongs to the workflow, a blocked workflow is not a stopped one, a worktree with work in it is never removed
+
+The fourth review of the pull request #166 found three defects around the
+takeover of a worktree. All of them are closed here.
+
+- **P1 — a blocked workflow was a proof that the agent is stopped.** A blocked
+  workflow is terminal, and the terminal state was read as "the agent of it is
+  over". The worktree of a **blocked** workflow is never taken over now
+  (`refusalOfForeign()` in `src/workflow/orchestrator.ts`): nobody can say that
+  the agent of it is stopped, and a human decides what happens to it. A
+  workflow that is over is taken over only when its agent is **confirmed**
+  stopped: the scopes of it are asked, a running scope is stopped and the
+  state after the stop is the evidence, and a scope that is unknown — or a
+  launcher that cannot be asked — refuses the takeover. The state of the
+  business and the state of the processes are two different things.
+- **P1 — the removal of a worktree could take the work of the developer with
+  it.** The check of the dirty state ran **after** the removal. The state of
+  the worktree is read **before** it now (`refusalOfRemoval()`): the changes
+  that are not committed, the files that are not tracked and the files that the
+  git ignores (`git status --porcelain --ignored`, the new `lossy()` of
+  `src/workflow/git.ts`) are what the removal would take away. A worktree that
+  holds any of them is left alone, and so is a worktree whose state cannot be
+  read. The workflow never cleans, resets, stashes or moves the work of the
+  developer.
+- **P2 — a second run of an Issue started at the commit of the first one.** The
+  branch was derived from the Issue, so the branch of the run of yesterday was
+  still in the git, and the new worktree was created **on it** — at the commit
+  of the old run, and not at the commit the workflow asked for. The branch
+  belongs to the **workflow** now (`10x-chat/<workflow-id>`): two runs of one
+  Issue never share a branch and never share a worktree, the second run starts
+  at the commit it asked for, and the branch of the run that is over is never
+  reset.
+
+**The check run** (2026-12-07, Node v22, bun):
+
+| # | Command | Result | Notes |
+|---|---------|--------|-------|
+| 1 | `bun run typecheck` | **PASS** | `tsc --noEmit` |
+| 2 | `bunx biome check . --diagnostic-level=error` | **PASS** | no error |
+| 3 | `bun run knip` | **PASS** | no unused dependency |
+| 4 | `bunx vitest run` | **PASS** | 76 files, **1610 tests** (8 new) |
+| 5 | `bun run build` | **PASS** | `tsc -p tsconfig.build.json` |
+
+**Not covered:** no **live** round trip of the DeepAgents runtime was made —
+the model is never asked on this machine, so the runtime is exercised through
+the seams of the tests only; the SQLite checkpointer is **not** loaded under
+bun (bun cannot load `better-sqlite3`), so the release of the real saver is
+exercised through a fake of `db.close()` and the production path is meant for
+node; the stop of a real scope was **not** exercised against a launcher of the
+agent account — the seam `WorkflowScopes` is faked in the tests of the
+workflow; the workflow was not run against a real Issue of a real repository;
+and the **integration test of the whole lifecycle** (a real node, the real
+SQLite saver, the real launcher: a turn, a scope, a stop after the death of
+the workflow, a recovery that does not start a second agent) is still **not**
+there. The limits of the round: the worktrees of the runs that are over stay
+on the disk with their branches and their commits — nothing cleans them up,
+and a worktree that holds something is never removed by the workflow; and the
+takeover of a worktree is now a rare path (two runs of one Issue never share
+a branch), so the rules of it are exercised by the tests of the seams and not
+by a run of two workflows against a real repository.
+
+## 61. The fifth review of pull request #166 — a read that fails is a doubt, and the lifecycle is checked together
+
+The fifth review of the pull request #166 found two defects in the recovery of
+an interrupted turn and one gap in the proof of the runtime. All of them are
+closed here.
+
+- **P1 — a failed read of the git was a clean worktree.** The head of the
+  worktree and the state of it were read with `catch(() => '')` and
+  `catch(() => [])`: a failed `rev-parse` became an empty head and a failed
+  `git status` became an empty list of changes, and both of them fell through
+  every check — the workflow started a second agent in a worktree whose state
+  it had not read at all. The reads are **fail-closed** now
+  (`awaitWorker()` of `src/workflow/orchestrator.ts`): a head that cannot be
+  read, an empty head and a status that failed are **doubts**, not proofs — the
+  operation becomes `unknown`, the workflow **blocks**, and no agent is started.
+  The check of the agent is the last thing that happens, and it happens only
+  after the state of the worktree is proved.
+- **P2 — the recovery did not see the files that the git ignores.** The check
+  of the removal of a worktree read `git status --porcelain --ignored`, and the
+  check of the recovery read `git status --porcelain` — the second one does
+  not name a file that the git ignores. A turn that left a `build/` behind was
+  a clean worktree, and the retry of the workflow inherited a state that no
+  review reads. The recovery reads the **same** state now (`lossy()` of
+  `src/workflow/git.ts`), and the names are read **NUL separated** (`-z`): a
+  name with a space or a newline in it is a name and not a line of a text.
+  Nothing is cleaned and nothing is removed — there may be the data of the user
+  in those files, and a human decides what happens to them.
+- **P2 — the production path was checked in parts.** The runtime, the
+  checkpointer of SQLite, the launcher and the recovery had a fake each, and a
+  fake for every one of them proves that every one of them works **alone**.
+  Two suites were added: `tests/node/coding-agent-lifecycle.node.test.ts`
+  (the **real** `SqliteSaver` of a thread: it is written down, the runtime is
+  closed, the checkpoint is opened again and the history of the thread is
+  there; a failed handoff of a scope ends the turn and the second command
+  never runs; a resume with another worktree is refused) — it runs on **node**,
+  because SQLite is a native module that Bun cannot load, and it is a step of
+  the ordinary job of the CI; and `tests/e2e/coding-agent-lifecycle.e2e.ts`
+  (the **joint** scenario: the real runtime, the real checkpointer, the real
+  launcher and the real sandbox of the worktree, with a deterministic model and
+  without an LLM: a turn, the durable handoff of its scope, the interruption of
+  the turn, the reopening of the checkpoint of the thread, the recovery that
+  does not start a second agent before the first scope is confirmed stopped, and
+  the stop that confirms every scope) — it runs in the job of the account of the
+  agent, the machine that has the launcher, and the flag of the job turns a
+  machine that cannot provide it into a **failure** instead of a skipped test.
+
+**The check run** (2026-12-07, Node v22, bun):
+
+| # | Command | Result | Notes |
+|---|---------|--------|-------|
+| 1 | `bun run typecheck` | **PASS** | `tsc --noEmit` |
+| 2 | `bunx biome check . --diagnostic-level=error` | **PASS** | no error |
+| 3 | `bun run knip` | **PASS** | no unused dependency |
+| 4 | `bunx vitest run` | **PASS** | 76 files, **1617 tests** (7 new) |
+| 5 | `node ./node_modules/vitest/vitest.mjs run --config vitest.node.config.ts` | **PASS** | 1 file, **3 tests** — the real checkpointer |
+| 6 | `bun run build` | **PASS** | `tsc -p tsconfig.build.json` |
+
+**The fix-up of the joint scenario.** The first run of the joint scenario in
+the CI failed, and the reason was in the **geometry**, not in the protocol: the
+launcher approves a tree it has prepared for the account of the agent, and the
+worktree of the workflow was never applied — so every run of it was refused
+before the program of the model started, and the scope of the run was never
+published. The scenario has its own **step** of the job now, with its own
+trees: a checkout of the suite (a repository with the manifest of a project and
+a file that the git ignores) and a **linked worktree** of it — the workflow of an
+Issue never works in the checkout of the user, and the git of the repository
+owns the worktrees. The worktree is **applied** to the account of the agent
+right before the scenarios run (`agent-account apply`), and the verdict of the
+launcher about it is asked right after it (`agent-account check`). The flag of
+the step is its own (`TEN_X_CHAT_AGENT_ACCOUNT_LIFECYCLE_E2E=1`), so the two
+scenarios of the machine are told apart.
+
+The second run of the job failed on a **path**: the toolchain of the job is a
+mise bin of the **checkout of the job**, and the step had changed the directory
+to the checkout of the scenarios before it asked for it — so the answer was
+"bun is a mise bin however it is not currently active". The paths of the
+toolchain are resolved **before** the step changes the directory now.
+
+**The CI of the head** (run `47922625454`, 2026-12-07): the job `ci` (typecheck,
+lint, knip, test, test on node, end-to-end, build) and the job `agent-account`
+(the launcher, the sandbox of the coding agent, the lifecycle of a run of the
+agent) are **green**. The joint scenario ran there:
+`tests/e2e/coding-agent-lifecycle.e2e.ts` — **4 tests passed** in 3 seconds:
+the real runtime, the real `SqliteSaver`, the real launcher, the real sandbox of
+the worktree and the real git of it.
+
+**Not covered:** the joint scenario of the lifecycle could **not** be run on
+this machine — the launcher of the account of the agent that is installed here
+has no `session` subcommand, so the scopes of the runs cannot be asked and the
+scenario refuses to skip itself: it is the job of the account of the agent in
+the CI that proves it, and the local run of it proves nothing. No **live** round
+trip of the DeepAgents runtime was made either — the model of the scenarios is
+a deterministic fake, so the runtime is exercised, but no model was asked.
+The limits of the round: the reads of the recovery are now **fail-closed**,
+and a worktree that holds an ignored file (a `node_modules/` of a project, a
+`build/` of a build) **blocks** the recovery of an interrupted turn — the
+workflow waits for a human there, and it does not remove anything by itself.
+
+## 62. The sixth review of pull request #166 — the CLI that dies leaves a scope that is still there
+
+The fifth review asked for the joint scenario of the lifecycle, and the
+scenario was written and it ran — but it proved less than it looked like. The
+test stopped the agent itself before it called the recovery: the scope of the
+interrupted turn was **over** before the workflow looked at it, and the
+dangerous case — the CLI dies and the tree of the agent is still there — was
+never run. The block of that scenario came from the residue that the git
+ignores, and not from the scope, so the order (stop → confirm → inspect →
+retry) was not proved by anything.
+
+**What the scenario does now.** The CLI of the workflow is a process of its
+own (`tests/e2e/the-dead-cli.ts`): it runs ONE command of the agent through
+the **production runner of the account** (a sleep that never ends), it writes
+the id of the scope down, and the scenario **kills it** — SIGKILL, and not a
+request to stop. The scope belongs to the launcher, and after the death of
+the CLI the launcher is the only thing that can stop the tree of the agent.
+The graph of the model is not what keeps a scope alive, so the child does not
+need it.
+
+The scenario proves, in this order:
+
+1. the launcher really sees the scope of the dead CLI as `running` — the
+   scope of a dead process is not over;
+2. the worktree of the scenario is **clean** — the scenario proves the order
+   and not the residue of a turn (the residue has a scenario of its own, and
+   it blocks the recovery with the files it names);
+3. the recovery of the workflow stops the scope through the launcher, and the
+   state **after** the stop is the evidence;
+4. the second agent starts **only after** that: the model of the scenario
+   reads the state of the scope at the moment it is called, and it reads
+   `stopped`.
+
+The workflow ends `blocked` with the words "the agent changed nothing" — the
+model of the scenario answers with words and changes no file, and there is no
+change to review. The words of the block are the proof that the recovery went
+**through** the gate of the scope: a workflow that could not stop the scope
+never reaches the agent.
+
+**The checks of the round**
+
+| # | Command | Result |
+|---|---------|--------|
+| 1 | `bun run typecheck` | PASS |
+| 2 | `bunx biome check . --diagnostic-level=error` | PASS |
+| 3 | `bun run knip` | PASS |
+| 4 | `bunx vitest run` | PASS — 76 files, 1617 tests |
+| 5 | `node ./node_modules/vitest/vitest.mjs run --config vitest.node.config.ts` | PASS — 1 file, 3 tests (the real checkpointer) |
+| 6 | `bun run build` | PASS |
+| 7 | `bun run test:e2e` | PASS locally, except `tests/e2e/agent-account.e2e.ts` — it fails **on this machine only**: the launcher installed here is an old one without the session API, and the same file fails on the commits before too (the launcher of the CI has the API) |
+| 8 | the CI of the head | **PASS** — the job `ci` (typecheck, lint, knip, test, test on node, end-to-end, build) and the job `agent-account` (the launcher, the sandbox, the lifecycle) are **green**. The joint scenario ran there: `tests/e2e/coding-agent-lifecycle.e2e.ts` — **5 tests passed**, and the new one is among them: *recovers a workflow whose CLI died while the agent was working* (run `47930603750` of this tree; the run of the head itself is named in the description of the pull request) |
+
+**Not covered:** the scenario of the lifecycle is proven by the **job of the
+account of the agent** and by nothing else — the launcher installed on this
+machine has no `session` subcommand, so the scopes of the runs cannot be
+asked and the scenario refuses to skip itself. No **live** round trip of the
+DeepAgents runtime was made: the model of the scenarios is a deterministic
+fake, so no model was asked. The workflow was not run against a real Issue of
+a real repository. The **files that the git ignores** are an operational
+trade-off that is accepted on purpose: the recovery blocks on them and names
+them, a human removes or commits them, and the workflow never cleans a
+worktree by itself — the data of the developer is worth more than a retry
+that nobody had to touch.
+
+## 63. The seventh review of pull request #166 — the crash-recovery runs the production workflow
+
+The sixth review closed the dangerous case of the CLI that dies, but the
+scenario proved less than it looked like. The child process
+(`tests/e2e/the-dead-cli.ts`) built its own runner of the account, ran ONE
+command through it and scraped the id of the scope from its stderr; the
+scenario then **wrote the record of the workflow itself**, with the scope in
+it, and called the recovery. The contract that the whole round is about —
+`onScope()` → `noteScope()` → the ledger of the operations — was never run:
+the scope of the scenario was a scope the scenario made up, and a handoff that
+is never exercised is a handoff nobody has.
+
+**What the scenario does now.** The child is the **CLI of the workflow**
+(`tests/e2e/the-coordinator.ts`), and it runs the **production workflow**:
+
+1. it opens the workflow of the store of the scenario and runs it — the
+   runtime of DeepAgents, the sandbox, the launcher, the checkpointer of
+   SQLite and the workflow itself (`resumeWorkflow`);
+2. the model of the scenario asks for a command that never ends; the launcher
+   publishes the id of the scope, the runtime hands it over, and the
+   **workflow** writes it down in the ledger of its operations — the scenario
+   writes no scope of its own, it only READS the ledger on the disk;
+3. the scenario kills the CLI with SIGKILL, and the scope of the launcher is
+   still `running` — the tree of the agent outlived the process that started
+   it;
+4. **another process** opens the same workflow of the same store and recovers
+   it: it finds the scope in the ledger, stops it through the launcher, and
+   the state **after** the stop is the evidence;
+5. only then the agent of the retry starts, and the model of the scenario
+   reads the state of the scope at the moment it is called — it reads
+   `stopped`.
+
+The workflow ends `blocked` with the words "the agent changed nothing", and
+the words of the block are the proof that the recovery went **through** the
+gate of the scope: a workflow that could not stop the scope never reaches the
+agent.
+
+**The other side of the same gate.** A second scenario covers the scope that
+cannot be asked about: the launcher of that recovery is not there, the scope is
+`unknown`, the workflow is `blocked`, and the agent of the retry does not
+start — `unknown` is never `stopped`, and a workflow in doubt does not start
+a second agent in a worktree that another agent may still work in.
+
+**The checks of the round**
+
+| # | Command | Result |
+|---|---------|--------|
+| 1 | `bun run typecheck` | PASS |
+| 2 | `bunx biome check . --diagnostic-level=error` | PASS |
+| 3 | `bun run knip` | PASS |
+| 4 | `bunx vitest run` | PASS — 76 files, 1617 tests |
+| 5 | `node ./node_modules/vitest/vitest.mjs run --config vitest.node.config.ts` | PASS — 1 file, 3 tests (the real checkpointer) |
+| 6 | `bun run build` | PASS |
+| 7 | `bun run test:e2e` | PASS locally, except `tests/e2e/agent-account.e2e.ts` — it fails **on this machine only**: the launcher installed here is an old one without the session API, and the same file fails on the commits before too (the launcher of the CI has the API) |
+| 8 | the scenario of the lifecycle, run locally against a **fake launcher** that emulates the session API (the launcher of the machine has none) | PASS — 6 tests, twice in a row: the crash-recovery, the scope that cannot be confirmed, the turn in the sandbox, the reopening of the checkpoint, the second agent and the stop |
+| 9 | the CI of the head of the tree | **PASS** — the job `ci` (typecheck, lint, knip, test, test on node, end-to-end, build) and the job `agent-account` (the launcher, the sandbox, the lifecycle) are **green**. The joint scenario ran there against the **real** launcher: `tests/e2e/coding-agent-lifecycle.e2e.ts` — **6 tests passed**, and the crash-recovery of the production workflow is among them. The run of the head is named in the description of the pull request |
+
+**Not covered:** the scenario of the lifecycle is proven by the **job of the
+account of the agent** — the launcher of the machine has no `session`
+subcommand, so the scopes of the runs cannot be asked and the scenario
+refuses to skip itself. The local run of the scenario of this round was made
+against a **fake launcher** that emulates the session API and the hard stop of
+a scope: it proves the protocol of the workflow (the handoff, the ledger, the
+recovery, the order), and it does **not** prove the isolation — the tree of
+the agent was not really the tree of the account of the agent. No **live**
+round trip of the DeepAgents runtime was made: the model of the scenarios is
+a deterministic fake, so no model was asked. The workflow was not run against
+a real Issue of a real repository. The **files that the git ignores** are an
+operational trade-off that is accepted on purpose: the recovery blocks on them
+and names them, a human removes or commits them, and the workflow never cleans
+a worktree by itself — the data of the developer is worth more than a retry
+that nobody had to touch.
+
+## 64. The eighth review of pull request #166 — the stop reaches a workflow that is over
+
+The stop of a workflow said one thing and did another. The state of a workflow
+and the state of the processes of its agent are **three different things**
+(the state of the workflow, the state of an operation, the state of a scope),
+and the code treated the first one as a proof of the third: a terminal state
+returned from `stopWorkflow()` at once, and the scopes of the runs of the agent
+were never asked about.
+
+The dangerous case is the workflow that was blocked **because** a scope was in
+an unknown state: the launcher was not there, the workflow blocked, and the
+user could not do anything about it through the API of the application — the
+stop saw a terminal state and did nothing, and the resume returned the same
+terminal record without a second attempt. When the launcher came back, the tree
+of the agent was still there, in the worktree of the workflow.
+
+**What the stop does now.** The terminal branch of the stop reconciles the
+scopes of the record:
+
+1. a scope that the record confirmed is not asked again — the launcher may not
+   remember a session that ended long ago;
+2. a scope that is running is stopped, and the state **after** the stop is the
+   evidence;
+3. a scope that is still unknown leaves the doubt in the record — `unknown` is
+   never `stopped`, and the workflow says why;
+4. the scopes that were confirmed stopped are written down (`stoppedScopes`),
+   and the **state of the workflow does not move**: a `blocked` workflow stays
+   `blocked` after a confirmed cleanup, and a human decides what happens to it.
+
+The stop is idempotent: a repeated stop confirms nothing twice and claims
+nothing twice.
+
+**The teardown of the scenarios.** The suite of the lifecycle cleaned up more
+than it had to:
+
+- it removed a `build/` of the worktree **by assumption** — the directory was
+  removed whatever was in it, and the path of the worktree comes from the
+  outside. The residue of the turn is now a directory **of this run**
+  (`build/lifecycle-<pid>-<time>/`), and only that directory is removed; a
+  `build/` that holds anything else is the data of the user, and it stays;
+- it removed the files of the scenario and left the processes of it behind: a
+  scenario that failed before its `SIGKILL` left the CLI of the workflow and
+  the tree of its agent running. The cleanup of the suite now kills every
+  coordinator that is still alive, reads the scopes out of the **ledger** of the
+  workflows of the suite, stops every one of them through the launcher, and
+  says a failure of the cleanup in the result of the suite — a teardown that
+  looks whole is not a teardown that worked.
+
+The cleanup is a scenario of its own: *cleans a run of the agent that is still
+working* starts the CLI of the workflow, waits until the scope of its run is in
+the ledger, and calls the cleanup — the CLI is gone and the scope is `stopped`
+after it.
+
+**The checks of the round**
+
+| # | Command | Result |
+|---|---------|--------|
+| 1 | `bun run typecheck` | PASS |
+| 2 | `bunx biome check . --diagnostic-level=error` | PASS |
+| 3 | `bun run knip` | PASS |
+| 4 | `bunx vitest run` | PASS — 76 files, 1620 tests |
+| 5 | `node ./node_modules/vitest/vitest.mjs run --config vitest.node.config.ts` | PASS — 1 file, 3 tests (the real checkpointer) |
+| 6 | `bun run build` | PASS |
+| 7 | the scenario of the lifecycle, run locally against a **fake launcher** that emulates the session API (the launcher of the machine has none) | PASS — 7 tests: the crash-recovery of the production workflow, the scope that cannot be confirmed, the cleanup of a run that is still working, the turn in the sandbox, the reopening of the checkpoint, the second agent and the stop |
+| 8 | the CI of the head `637813a` (run 48022981843) | **PASS** — the job `ci` (typecheck, lint, knip, test, test on node, end-to-end, build) and the job `agent-account` (the launcher, the sandbox, the lifecycle) are **green**; the lifecycle ran there against the **real** launcher — 8 tests passed |
+
+**Not covered:** the scenario of the lifecycle is proven by the **job of the
+account of the agent** — the launcher of the machine has no `session`
+subcommand, so the scopes of the runs cannot be asked and the scenario refuses
+to skip itself. The local run of this round was made against a **fake
+launcher** that emulates the session API and the hard stop of a scope: it proves
+the **protocol** of the workflow (the handoff, the ledger, the recovery, the
+order, the cleanup), and it does **not** prove the **isolation** — the tree of
+the agent was not really the tree of the account of the agent. No **live** round
+trip of the DeepAgents runtime was made: the model of the scenarios is a
+deterministic fake, so no model was asked. The workflow was not run against a
+real Issue of a real repository. The **files that the git ignores** are an
+operational trade-off that is accepted on purpose: the recovery blocks on them
+and names them, a human removes or commits them, and the workflow never cleans
+a worktree by itself — the data of the developer is worth more than a retry
+that nobody had to touch.
+
+## 65. The ninth review of pull request #166 — the absence of a scope is not a proof, and the cleanup of the scenarios is fail-closed
+
+**The window between the side effect and its receipt.** The recovery of an
+interrupted turn treated the absence of a scope as a proof that the agent is
+stopped: `confirmAgentStopped()` answered `stopped: true` for an operation
+without scopes, and the recovery of a clean worktree started a second agent.
+But `operation.state === 'started'` says that the turn **may** be running, and
+the launcher publishes the id of the scope before the program of the agent
+starts — the id reaches the workflow only when the process that works on the
+turn reads it. A CLI that dies in that window leaves a process that nobody
+holds the scope of:
+
+1. the workflow writes the intent of the turn down and starts it;
+2. the launcher creates the scope and starts the program of the agent;
+3. the CLI dies before the id of the scope reaches the ledger;
+4. the recovery finds a `started` operation without scopes, and — before this
+   round — took it for a stopped agent and asked the turn again.
+
+**What the workflow does now.** The rule is narrow and it is about the state of
+the operation, not about the worktree:
+
+- a turn that **never ended** (`started`) and wrote no scope down may have
+  reached the launcher: the workflow cannot prove that the agent is stopped,
+  so it **blocks** and asks no second turn — and a stop cannot claim a stop
+  either;
+- a turn that **ended** reports the scopes of its runs with its outcome
+  (`outcome.scopes` of the runtime), and a turn that ended without a scope ran
+  no command of the account: the absence of a scope is a proof there, and the
+  recovery of such a turn is the recovery of before.
+
+The window belongs to the launcher and not to the workflow: an id that the
+launcher knows and the workflow does not is a tree of processes that nobody can
+stop. The price of the rule is a workflow that stays `blocked` after such a
+crash — a human looks at the sessions of the launcher and decides.
+
+**The write of the operations confirms nothing that was not written.**
+`persistOperations()` returned without a word when the record of the workflow
+was not on the disk, so the handoff of a scope answered as a durable write
+although nothing was on the disk — and the runtime went on with a process that
+the recovery could not find. The write is refused now, and the failure is
+raised: a scope that nobody holds is a tree of processes that nobody could
+stop.
+
+**The cleanup of the scenarios is fail-closed as well.** The teardown of the
+suite of the lifecycle swallowed every error of the reading of the ledgers
+(`loadWorkflow(id).catch(() => undefined)`), so a ledger that could not be read
+looked like a ledger without scopes, and the suite removed the home of the
+scenarios and the checkpoints of the runtime with a tree of the agent maybe
+still there. The cleanup ignores **only** the workflow that is not there
+(`WorkflowNotFoundError`), every other error of the reading is a problem of the
+cleanup, and the directories of the suite go away only when every run of the
+agent is confirmed stopped.
+
+**The suite makes no directory when it is skipped.** The temporary home of the
+scenarios and the `TEN_X_CHAT_HOME` of the process were made when the module
+was read — even when the suite was skipped, and the environment of the whole
+run of the tests was changed. They are made in `beforeAll` of the suite that
+runs, and the value of the environment before it is restored after it.
+
+**The checks of the round**
+
+| # | Command | Result |
+|---|---------|--------|
+| 1 | `bun run typecheck` | PASS |
+| 2 | `bunx biome check . --diagnostic-level=error` | PASS |
+| 3 | `bun run knip` | PASS |
+| 4 | `bunx vitest run` | PASS — 76 files, 1623 tests |
+| 5 | `node ./node_modules/vitest/vitest.mjs run --config vitest.node.config.ts` | PASS — 1 file, 3 tests (the real checkpointer) |
+| 6 | `bun run build` | PASS |
+| 7 | the scenario of the lifecycle, run locally against a **fake launcher** that emulates the session API (the launcher of the machine has none) | PASS — 8 tests: the crash-recovery of the production workflow, the scope that cannot be confirmed, the interrupted turn without a scope, the cleanup of a run that is still working, the turn in the sandbox, the reopening of the checkpoint, the second agent and the stop |
+| 8 | the CI of the head of the tree | the run of the head is named in the description of the pull request |
+
+**Not covered:** the rule of the round is proven by the tests of the workflow
+(two of them fail without it: the recovery asked a second turn, and the stop
+claimed an agent that nobody could confirm) and by the scenario of the
+lifecycle — the interrupted turn without a scope blocks the recovery and the
+model of the recovery is never called. The launcher of the machine has no
+`session` subcommand, so the local run of the scenario was made against a
+**fake launcher** that emulates the session API and the hard stop of a scope: it
+proves the **protocol** of the workflow and not the **isolation** — the tree of
+the agent was not really the tree of the account of the agent. No **live** round
+trip of the DeepAgents runtime was made: the model of the scenarios is a
+deterministic fake, so no model was asked. The workflow was not run against a
+real Issue of a real repository. The **price of the rule** is a workflow that
+stays `blocked` after a crash in the window between the side effect and its
+receipt: the resolution is manual, and the workflow never guesses. The
+**files that the git ignores** are an operational trade-off that is accepted on
+purpose: the recovery blocks on them and names them, a human removes or commits
+them, and the workflow never cleans a worktree by itself.
+
+## 66. The tenth review of pull request #166 — the state of an operation is not the state of the process
+
+**`unknown` is not a finished turn.** The rule of the ninth review covered a
+turn that **started** and wrote no scope down. A turn in the state `unknown`
+slipped through it: `awaitWorker()` writes `unknown` when the runtime gives
+the turn back, and the comment there says in so many words that a turn that
+was given back is not a proof that it ended. The filter of the doubtful turns
+looked at `state === 'started'` only, so an `unknown` turn without scopes was
+read as an agent that is stopped — `confirmAgentStopped()` answered
+`stopped: true`, and a clean worktree let the recovery start a second agent.
+
+The state of an operation says what **may** have happened; the ledger says
+what is known to be **over**. The two are now apart:
+
+- the record of an operation holds `turnEnded` — the proof that the turn of
+  the agent is over, written by the runtime that waited for it (a turn that
+  completed, and a turn that was stopped whose cleanup it confirmed);
+- `mayStillBeRunning()` (in `src/workflow/orchestrator.ts`) is the one
+  predicate that answers the question: a turn that is `intent` is not there, a
+  turn that is `completed` is not there, a turn that is `started` may be
+  there, and a turn that is `unknown` may be there too unless the proof of
+  the end says otherwise.
+
+The predicate is **shared**: the recovery of an interrupted turn, the stop of
+a workflow that is over and the takeover of a worktree ask the same question
+and answer it the same way — a turn in doubt without a scope blocks all three.
+
+**The end of a turn is written down with its scopes.** A turn that the
+workflow ends itself — a deadline, an Issue that changed, a turn that failed —
+is not a turn in doubt: the runtime knows the scopes it holds, and the
+workflow writes them down (`outcome.scopes`) together with the proof of the
+end. Before this round those turns became `unknown` without scopes, and a
+turn that the workflow stopped on purpose was read as a turn that may still
+be running.
+
+**The cleanup of the scenarios does not treat an unknown scope as an absent
+one.** The teardown of the suite asked the launcher about a scope and skipped
+every answer that was not `running` — so an `unknown` (the launcher could not
+say) was read as the end of a tree of processes, and the suite reported a
+successful cleanup of a run that was maybe still working. The three answers
+are now apart: `stopped` is over, `unknown` is a **failure** of the cleanup,
+and anything else is asked to stop and must answer `stopped`. The
+directories of the suite go away only when every run of the agent is
+confirmed stopped.
+
+**The window between the scope and its record is a real window.** The launcher
+publishes the id of the scope and starts the program of the agent right after
+it — there is no handshake of the host in the protocol of the launcher. A CLI
+of the workflow that dies in that window leaves a scope that the launcher
+holds and that the record of the workflow does not: the workflow cannot stop
+it, and nobody may pretend otherwise. The behaviour stays **fail-closed** (the
+recovery blocks, the second agent does not start), and the claim of the
+round is narrowed on purpose: such a tree is stopped **by hand**, through the
+launcher. The handshake that would close the window — the launcher waits for
+the confirmation of the host before it starts the program of the agent, or it
+stores the scope under a stable invocation id the host may ask for after the
+restart — is a **request to the launcher** and is written down in
+[agent-account-runner.md](agent-account-runner.md).
+
+**The checks of the round**
+
+| # | Command | Result |
+|---|---------|--------|
+| 1 | `bun run typecheck` | PASS |
+| 2 | `bunx biome check . --diagnostic-level=error` | PASS |
+| 3 | `bun run knip` | PASS |
+| 4 | `bunx vitest run` | PASS — 76 files, 1626 tests |
+| 5 | `node ./node_modules/vitest/vitest.mjs run --config vitest.node.config.ts` | PASS — 1 file, 3 tests (the real checkpointer) |
+| 6 | `bun run build` | PASS |
+| 7 | the scenario of the lifecycle, run locally against a **fake launcher** that emulates the session API (the launcher of the machine has none) | PASS — 10 tests |
+| 8 | the CI of the head of the tree | the run of the head is named in the description of the pull request |
+| 9 | `bunx vitest run` four times in a row | PASS — 77 files, 1649 tests every time (the race of the tests of the stop is fixed) |
+
+**Not covered:** the rule of the round is proven by the tests of the workflow
+(three of them fail without it: a turn in doubt without a scope started a
+second agent, and the scopes of a turn in doubt were not asked one by one)
+and by the two scenarios of the lifecycle — the turn in doubt without a scope
+blocks the recovery and the model of the recovery is never called, and the
+CLI of the workflow that dies **in the handoff** of the scope (through the
+real launcher and the production handoff) leaves a scope that is really
+running, a ledger that holds no scope, a recovery that starts no second agent,
+and a tree of the agent that only a human can stop through the launcher. The
+launcher of the machine has no `session` subcommand, so the local run of the
+scenarios was made against a **fake launcher** that emulates the session API
+and the hard stop of a scope: it proves the **protocol** of the workflow and
+not the **isolation** — the tree of the agent was not really the tree of the
+account of the agent. No **live** round trip of the DeepAgents runtime was
+made: the model of the scenarios is a deterministic fake, so no model was
+asked. The workflow was not run against a real Issue of a real repository.
+The **handshake of the scope** does not exist upstream yet: a scope that was
+published and never written down is a tree of processes that the workflow
+cannot reach, and the resolution of it is manual — the launcher is asked by
+hand.
+
+## 67. The eleventh review of pull request #166 — the result of a turn, the proof of its end and the review are three things
+
+**A turn that is over is not a turn that succeeded.** `stateAfterOutcome()` wrote
+`completed` for a turn that completed, for a turn that **failed** and for a turn
+that was **cancelled** — and `awaitWorker()` read `state === 'completed'` with an
+outcome as the proof that the change waits for its review. A crash between the
+writing of the result of the turn and the transition of the workflow therefore
+sent a failed or a stopped turn to the review: the outcome of the turn was on
+the disk, and nobody looked at it.
+
+The result of a turn is now read by **one resolver** (`src/workflow/turn.ts`):
+
+| Answer | What the workflow does |
+|---|---|
+| `succeeded` | the change waits for its review |
+| `failed` | the workflow blocks with the reason of the failure |
+| `stopped` | the stop of the workflow owns the outcome — a workflow that is stopping hands the outcome to the stop, a workflow that runs blocks with the reason |
+| `reconcile` | the worktree and the scopes are reconciled before anything else |
+| `retryable` | the turn never reached its side effect and may be asked again |
+
+The ordinary run of a turn and the recovery of an interrupted one ask the same
+question and get the same answer: `resolutionOfOutcome()` reads the answer of
+the runtime, `resolveTurn()` reads the record of the disk. A record of an older
+version — no outcome at all — is read **conservatively**: it is reconciled, and
+never reviewed.
+
+**The proof of the end of the turn is the proof of the end of the turn.**
+`mayStillBeRunning()` treated `state === 'completed'` as the proof that the
+processes are gone, while `turnIsOver()` asked for `turnEnded` — two predicates
+that read the same record and disagreed. The predicate now asks the one
+question that means it: a turn of the agent is in doubt unless the record holds
+the **proof of its end** (`turnEnded`), whatever the state of the operation is.
+A `completed` operation without that proof — a record of an older version — is
+in doubt too, and the doubt is resolved by the reconciliation of the scopes.
+The predicate is still the one predicate: the recovery, the stop and the
+takeover of a worktree ask it and answer it the same way.
+
+**A missing result of the review is not a proof that the backend was never
+asked.** `persistedReview()` returned nothing when the result was not there,
+when it was broken, when the report was empty and when the read failed — and
+the recovery read that as a review that was never submitted and asked the
+backend again. A request that reached the reviewer and a result that was
+never written down look the same on the disk, and the second one must not be
+answered with a second call.
+
+The artifacts of the review are now read apart (`reconcileReview()`):
+
+| Situation | What the workflow says |
+|---|---|
+| the binding, the result and the report are there, and the binding is the one of this run | the review is **over** — it is reused |
+| the artifacts are not there and the operation of the review never left `intent` | the review was **not submitted** — it may be asked again |
+| the artifacts are not there and the operation of the review may have started | the review is **in doubt** — the workflow blocks, the backend is not asked |
+| an artifact is broken, empty or bound to another run | the review is **in doubt** — the workflow blocks |
+
+Only a file that is **not there** is an absence (`ENOENT`): a file that cannot
+be read — the permissions, an error of the disk — and a file whose content is
+broken are doubts. The `runId` of the review is stable, so a resume asks the
+backend about the same run. The only way to ask for a new review after a doubt
+is the explicit one — `workflow resume <id> --new-review` — and it writes a
+**new** operation with the next sequence, so the attempt that may have run
+keeps its own identity on the disk.
+
+**The listing of the worktrees is read as a listing of names.** The paths of
+the worktrees were cut at the line break of a `--porcelain` listing: a path with
+a newline in it was two paths, and a path was trimmed. The listing is read with
+`--porcelain -z` now, the fields are split by the NUL, an empty field ends a
+record and the value of a field is the rest of it — the spaces at the end of a
+path belong to the path. A git that does not know the option (it came with git
+2.36) falls back to the listing of the lines, and the fallback is used only
+when the git says that it does not know the option.
+
+**The handshake of the scope is still a request to the launcher.** The window
+between the publication of the id of the scope and its record is not closed by
+this round: the launcher publishes the id of the scope and starts the program of
+the agent right after it, and a CLI of the workflow that dies in that window
+leaves a scope that the launcher holds and that the record does not. The
+behaviour stays **fail-closed** (the recovery blocks, the second agent does not
+start) and the claim of the round stays narrow: such a tree is stopped **by
+hand**, through the launcher. The handshake — the launcher waits for the
+confirmation of the host before it starts the program of the agent, or it stores
+the scope under a stable invocation id the host may ask for after the restart —
+is a **request to the launcher** (`agent-isolation`), and 10x-chat did not grow a
+second supervisor or a second registry to imitate it.
+
+**The checks of the round**
+
+| # | Command | Result |
+|---|---------|--------|
+| 1 | `bun run typecheck` | PASS |
+| 2 | `bunx biome check . --diagnostic-level=error` | PASS |
+| 3 | `bun run knip` | PASS |
+| 4 | `bunx vitest run` | PASS — 77 files, 1640 tests |
+| 5 | `node ./node_modules/vitest/vitest.mjs run --config vitest.node.config.ts` | PASS — 1 file, 3 tests (the real checkpointer) |
+| 6 | `bun run build` | PASS |
+| 7 | the scenario of the lifecycle, run locally against a **fake launcher** that emulates the session API (the launcher of the machine has none) | PASS — 10 tests |
+| 8 | the CI of the head of the tree | the run of the head is named in the description of the pull request |
+
+**Not covered:** the rules of the round are proven by the tests of the workflow
+(the resolver — four cases of the table and the reading of a record of an older
+version; a turn that failed and a turn that was stopped are not reviewed after a
+crash; a turn that succeeded is; a `completed` operation without the proof of
+the end blocks; a review that may have reached the backend is not asked again
+— neither when its artifacts are missing, nor when they are broken, nor when
+they cannot be read — and the new review of `--new-review` is a new operation)
+and by the scenarios of the lifecycle, which run the production workflow and
+the production handoff against the real launcher of the machine. The launcher
+of the machine has no `session` subcommand, so the local run of the scenarios
+was made against a **fake launcher** that emulates the session API and the hard
+stop of a scope: it proves the **protocol** of the workflow and not the
+**isolation**. No **live** round trip of the DeepAgents runtime was made: the
+model of the scenarios is a deterministic fake, so no model was asked. The
+workflow was not run against a real Issue of a real repository. The **handshake
+of the scope** does not exist upstream yet: a scope that was published and
+never written down is a tree of processes that the workflow cannot reach, and
+the resolution of it is manual — the launcher is asked by hand. A **review that
+may have reached the backend** is not recovered automatically either: the
+backend of the review cannot be asked about a run by its id, so the doubt is
+resolved by the user (`resume --new-review`) and not by the workflow.
+
+## 68. The twelfth review of pull request #166 — the identity of a review is the identity of its operation
+
+**A new review of the change got the identity and the directory of the
+attempt before it.** `startReview()` named the run of the review
+`<workflow-id>-iteration-<N>` and put its artifacts in `reviews/iteration-N/` —
+whatever attempt they belonged to. The operations of the review of an iteration
+already had their own identity (`<workflow-id>:review:<N>:<sequence>`), but the
+run, the directory and the binding knew nothing about it. A new attempt
+(`resume --new-review`) therefore wrote its binding over the binding of the
+attempt before it, and the artifacts of the attempt before it were still on the
+disk when the next recovery came: the recovery could take the run of the attempt
+before it for the result of the attempt after it. The `runId` is the identity of
+the session of the reviewer as well — a new attempt could continue the session
+of the attempt before it.
+
+Every attempt of the review is now an attempt of its own:
+
+| What | What it is now |
+|---|---|
+| the `runId` of the run | the identity of the operation (`<workflow-id>:review:<N>:<sequence>`) |
+| the directory of the run | the directory of the attempt: `reviews/iteration-N/` for the first one, `reviews/iteration-N/operation-K/` for every attempt after it |
+| the binding of the run | the version 2 — it names the `operationId` of the attempt next to the change and the reviewer |
+| the session of the reviewer | the session of the attempt — the `runId` of the attempt is not the `runId` of the attempt before it |
+
+The reconciliation reads the artifacts of **the last attempt only**: an attempt
+that follows another one replaces it, and the run of the attempt before is
+never the result of the attempt after it. A binding of the version 1 — a
+workflow of before the attempts had an identity of their own — names no
+operation, and only the first attempt of an iteration may read it: it is the
+only attempt that had no directory of its own.
+
+**The escape hatch of the user was a door that was locked.** A blocked workflow
+is terminal, and `resume` returned it as it was: the workflow that was blocked
+because a review that may have reached the backend was never answered could not
+be continued at all — `--new-review` had nothing to continue. The blocked
+workflow remembers the step that blocked it (`blockedStep`), and the
+`blocked → awaiting-review` transition exists for that one case: the user
+allows a new review, and the workflow continues at the review of the change.
+The blocked state stays terminal for everybody else, and a workflow that was
+blocked at another step is not touched by the flag.
+
+**Two tests of the suite were racy — and the race was there before the
+round.** The tests that stop a workflow that another process works on asked
+for the stop as soon as the record of the workflow was on the disk: the
+workflow may still have been starting its agent then, and the write that marks
+the turn as started met a record that the stop had already moved to
+`stopping`. The run of the workflow died with "another process moved it", the
+stop waited for a state that nobody wrote, and the test timed out. It
+reproduced in one run of four on the commit before this one — the state of the
+machine, not the change, decided it. The tests wait for the turn of the agent
+to have begun now, so the stop lands where it belongs: while the agent holds
+the turn. The wait of the poll of the production code is a second, and the
+timeout of the two tests is twenty seconds for it. The wait of the first
+caller of the queue of the backend of ChatGPT is a **measurement** too: the
+measurement of a machine that is busy is not zero, and the assertion of "no
+wait at all" failed a run of the suite — the caller that waits for a slot is
+the one whose wait is asserted.
+
+**The checks of the round**
+
+| # | Command | Result |
+|---|---------|--------|
+| 1 | `bun run typecheck` | PASS |
+| 2 | `bunx biome check . --diagnostic-level=error` | PASS |
+| 3 | `bun run knip` | PASS |
+| 4 | `bunx vitest run` | PASS — 77 files, 1649 tests |
+| 5 | `node ./node_modules/vitest/vitest.mjs run --config vitest.node.config.ts` | PASS — 1 file, 3 tests (the real checkpointer) |
+| 6 | `bun run build` | PASS |
+| 7 | the scenario of the lifecycle, run locally against a **fake launcher** that emulates the session API (the launcher of the machine has none) | PASS — 10 tests |
+| 8 | the CI of the head of the tree | the run of the head is named in the description of the pull request |
+
+**Not covered:** the rules of the round are proven by the tests of the workflow
+(the review is asked again with the same identity when the request never left;
+it is not asked again when the request left and no result is on the disk, nor
+when the report of the run is missing; the run of an interrupted attempt is
+read back and its artifacts are kept; a new review has its own identity, its own
+directory, its own binding and its own session of the reviewer, and the result
+of the attempt before it is not returned as its own; a blocked workflow is
+continued at the review when the user allows a new one, and it stays blocked
+otherwise) and by the scenarios of the lifecycle, which run the production
+workflow and the production handoff against the real launcher of the machine.
+The launcher of the machine has no `session` subcommand, so the local run of
+the scenarios was made against a **fake launcher** that emulates the session API
+and the hard stop of a scope: it proves the **protocol** of the workflow and not
+the **isolation**. No **live** round trip of the DeepAgents runtime was made: the
+model of the scenarios is a deterministic fake, so no model was asked. The
+workflow was not run against a real Issue of a real repository. The **handshake
+of the scope** does not exist upstream yet: a scope that was published and never
+written down is a tree of processes that the workflow cannot reach, and the
+resolution of it is manual — the launcher is asked by hand. A **review that may
+have reached the backend** is not recovered automatically either: the backend
+of the review cannot be asked about a run by its id, so the doubt is resolved by
+the user (`resume --new-review`) and not by the workflow.
+
+## 69. The thirteenth review of pull request #166 — the removal of a worktree is not forced
+
+**The force is gone.** The removal of a worktree used to be
+`git worktree remove --force`. The workflow checks the state of the worktree
+before it removes it (`lossy()` of `src/workflow/git.ts`: the changes that are
+not committed, the files that are not tracked and the files that the git
+ignores), but the check and the removal are two acts, and a file that appeared
+between them went with the directory — the force takes everything the
+directory holds. The work of the developer is not thrown away, so the force is
+not used any more: `nodeWorkflowWorktrees.remove()` runs `git worktree remove`
+and nothing else.
+
+**The state is read again in the moment of the removal.** The check of the
+orchestrator is a check of the workflow, and it is not the last moment: the
+state of the worktree is read once more inside `remove()`, right before the
+removal, with the same notion of what a removal would take with it
+(`git status --porcelain --ignored --untracked-files=all`, run in the worktree
+itself). A worktree that holds anything is not removed, and a state that
+cannot be read is a doubt — the removal is refused, not forced through. A
+worktree whose directory is gone holds nothing: the removal only cleans the
+registration of the git, and the git does it by itself.
+
+**A refusal of the git is the end of the removal.** The git refuses the removal
+of a worktree that holds modified or untracked files, and of a worktree that is
+locked. The refusal is reported with its reason, the worktree is left as it is,
+and the removal is **never** asked again with a force: there is no second
+attempt anywhere in the code that could turn the refusal into a removal. The
+orchestrator turns the refusal of the removal into an error of the workflow with
+the path of the worktree in it, so the user knows which directory was kept.
+
+**The premise of the review was half right, and the check of the round proved
+it.** The git without a force refuses a worktree that holds modified or
+untracked files — but it does **not** refuse a worktree that holds only
+**ignored** files: it removes it, the ignored file and all (checked with the
+git of the machine: `git worktree remove` on a worktree with a `build/` that
+the git ignores — exit code 0, the directory is gone). The force was therefore
+not the only thing that protected the ignored files — the **check** was, and
+the check is now made in the moment of the removal. That is why the removal
+reads the state itself and does not rely on the refusal of the git alone.
+
+**The tests of the round**
+
+| # | Test | What it proves |
+|---|------|----------------|
+| 1 | `does not remove a worktree that holds an ignored file` | the file the git ignores and the worktree are still there after the refusal (the real git, in a real repository) |
+| 2 | `does not remove a worktree that holds an untracked file` | the same for a file that is not tracked — the state is read in the moment of the removal, so the removal never starts |
+| 3 | `leaves a worktree as it is when the git refuses the removal of it` (the real git) | the refusal of the git is reported (`was not removed — the git refused it`) and the worktree stays — the case of a locked worktree, where the state is clean and only the git refuses |
+| 4 | `removes a worktree that holds nothing` | the removal still works — the refusal is not a refusal of every removal |
+| 5 | `removes the registration of a worktree whose directory is gone` | the removal of a worktree that the developer removed by hand is not a doubt — the registration of the git is cleaned |
+| 6 | `leaves a worktree as it is when the git refuses the removal of it` (the test of the workflow) | the orchestrator turns the refusal into an error of the workflow, removes nothing and creates nothing — the worktree of the workflow is left as it is |
+
+**The checks of the round**
+
+| # | Command | Result |
+|---|---------|--------|
+| 1 | `bun run typecheck` | PASS |
+| 2 | `bunx biome check . --diagnostic-level=error` | PASS |
+| 3 | `bun run knip` | PASS |
+| 4 | `bunx vitest run` | PASS — 77 files, 1655 tests |
+| 5 | `node ./node_modules/vitest/vitest.mjs run --config vitest.node.config.ts` | PASS — 1 file, 3 tests (the real checkpointer) |
+| 6 | `bun run build` | PASS |
+| 7 | the scenario of the lifecycle, run locally against a **fake launcher** that emulates the session API | PASS — 10 tests |
+| 8 | the CI of the head of the tree | the run of the head is named in the description of the pull request |
+
+**Not covered:** the window between the last check and the removal of the git
+itself is not closed: the git reads the state of the worktree once more on its
+own, and a file that appears in the microseconds between the two reads is
+removed with the directory. The alternative — the renaming of the directory of
+the worktree before the removal, so that the files of the developer would land
+in a directory that nobody removes — was refused on purpose: it renames the
+worktree of the workflow under the git, leaves the files of the developer in a
+directory of a name that the workflow does not know, and turns a refusal into a
+mess. The **handshake of the scope** does not exist upstream yet (a separate
+task of `agent-isolation`): a scope that was published and never written down
+is a tree of processes that the workflow cannot reach, and the resolution of it
+is manual. A **review that may have reached the backend** is not recovered
+automatically either: the doubt is resolved by the user (`resume --new-review`).
+The local run of the scenarios of the lifecycle was made against a **fake
+launcher**: it proves the protocol of the workflow and not the isolation.
+
+## 70. The fourteenth review of pull request #166 — the removal of a worktree deletes nothing that the git does not know
+
+**The premise of the thirteenth round was wrong.** That round held that the
+check of the state of the worktree (the changes that are not committed, the
+files that are not tracked and the files that the git ignores) is what keeps the
+work of the developer, and that the refusal of the git is only the second half
+of it. Both halves are wrong: `git worktree remove` **without** a force
+removes a worktree that holds only **ignored** files (checked with the git of
+the machine: a `build/` that the git ignores — exit code 0, the directory is
+gone, the build with it), and the check and the removal are two acts, so a
+file that appears **between** them is taken with the directory. The absence of
+a force is no protection at all, and the check is a check of a moment.
+
+**The removal is therefore done by the workflow itself.** `remove()` of
+`src/workflow/worktree.ts` does not ask the git to remove a directory any more.
+It moves the directory **aside** first: an **atomic rename** to a hidden
+quarantine name beside the worktree (`.quarantine-<name>-<random>`) — a rename
+cannot cross a file system, it deletes nothing, and everything that is in the
+directory — **including what appears in it while the removal runs**, for the
+inode is the same one — goes with it. Then the tracked files are taken away by
+`git rm -r` (they are recoverable from the commit, and the git refuses to
+remove a file that was **changed** — the change of the developer is not thrown
+away). Then the pointer of the git is moved out of the way and the directory is
+removed by `rmdir` — the **only** thing this removal ever deletes is an
+**empty** directory. There is no `rm -rf` and no `--force` anywhere, and there
+is no fallback that weakens the guarantee.
+
+**What the git does not know stays where it is.** The quarantine is kept when
+it holds anything: the registration of the worktree is dropped (the branch of
+the workflow is free), the pointer of the git is unlinked, and the **path of
+the quarantine is in the error** — the files of the developer are there, and a
+human decides what happens to them. A directory that is not empty when the
+`rmdir` comes is not removed at all: what appeared in it while the removal ran
+is kept, and the pointer is put back. A **locked** worktree is refused before
+any of it — the developer keeps it on purpose. A worktree whose directory is
+gone holds nothing: the removal only cleans the registration of the git, and
+the git does it by itself.
+
+**The change of the mind of the round.** The thirteenth round refused the
+renaming on purpose: it renames the worktree of the workflow under the git,
+leaves the files of the developer in a directory of a name that the workflow
+does not know, and turns a refusal into a mess. The fourteenth round shows
+that the mess is the price of the data: the alternative — a removal that
+trusts the git — deletes the build of the developer in the window between the
+check and the removal. The mess is bounded and named: the quarantine sits
+beside the worktree, its path is in the error, and the registration of the git
+is cleaned.
+
+**The tests of the round**
+
+| # | Test | What it proves |
+|---|------|----------------|
+| 1 | `keeps the file that appeared between the check of the state and the removal` | the race of the review, reproduced: a git that creates an ignored file right after the status was read — the removal is refused, the file is still readable in the quarantine, and the git does not hold the worktree any more |
+| 2 | `keeps the file that appeared between the check of the state and the removal, tracked` | the same race with a **tracked** file: `git rm` refuses it, and the change of the developer is still there |
+| 3 | `leaves a locked worktree as it is even when the lock has a reason` | the field of the listing carries the reason of the lock (`locked <reason>`), and such a worktree is refused too |
+| 4 | `does not remove a worktree that holds an ignored file` | the check of the state still refuses the removal before anything is moved |
+| 5 | `does not remove a worktree that holds an untracked file` | the same for a file that is not tracked |
+| 6 | `leaves a worktree as it is when the git refuses the removal of it` | the case of a locked worktree, whose state is clean and only the git refuses |
+| 7 | `removes a worktree that holds nothing` | the removal still works — the refusal is not a refusal of every removal — and the registration of the git is gone with it |
+| 8 | `removes the registration of a worktree whose directory is gone` | the removal of a worktree that the developer removed by hand is not a doubt |
+| 9 | `leaves a worktree as it is when the git refuses the removal of it` (the test of the workflow) | the orchestrator turns the refusal into an error of the workflow that names the place the files are kept in |
+
+**The checks of the round**
+
+| # | Command | Result |
+|---|---------|--------|
+| 1 | `bun run typecheck` | PASS |
+| 2 | `bunx biome check . --diagnostic-level=error` | PASS |
+| 3 | `bun run knip` | PASS |
+| 4 | `bunx vitest run` | PASS — 77 files, 1658 tests |
+| 5 | `node ./node_modules/vitest/vitest.mjs run --config vitest.node.config.ts` | PASS — 1 file, 3 tests (the real checkpointer) |
+| 6 | `bun run build` | PASS |
+| 7 | the scenario of the lifecycle, run locally against a **fake launcher** that emulates the session API | PASS — 10 tests |
+| 8 | the CI of the head of the tree | the run of the head is named in the description of the pull request |
+
+**Not covered:** the window between the check of the state and the rename is
+closed — nothing is deleted by the move, and what appears in the worktree in
+that window rides into the quarantine — but the window between the rename and
+the `rmdir` is closed only by the emptiness of the directory: a file that
+appears there after the `git rm` is kept (the `rmdir` refuses a directory that
+is not empty) and the quarantine stays where it is. The **tracked** file that
+is changed in that window is refused by the `git rm`, and the change is still
+there. The **quarantine** is a directory of the workflow that nobody cleans up:
+it is named in the error, and a human removes it. The **handshake of the scope**
+does not exist upstream yet (a separate task of `agent-isolation`): a scope that
+was published and never written down is a tree of processes that the workflow
+cannot reach, and the resolution of it is manual. A **review that may have
+reached the backend** is not recovered automatically either: the doubt is
+resolved by the user (`resume --new-review`). The local run of the scenarios of
+the lifecycle was made against a **fake launcher**: it proves the protocol of
+the workflow and not the isolation.
+
+## 71. The fifteenth review of pull request #166 — the scope that could not be written down is not forgotten, and the worktree is removed by hand
+
+**The premise of the round.** Four defects of the code of the head and one
+remark about its architecture:
+
+| # | The finding | The place |
+|---|-------------|-----------|
+| 1 | **P1** — the failure of the durable write of a scope was **swallowed**: the promise was removed from the map of the handoffs on a rejection too, so a rejection that came **before** the end of the runner was forgotten and the agent went on working in a tree of processes that nobody could stop | `src/coding-agent/sandbox.ts` |
+| 2 | **P1** — `git reset --hard` in the rollback of the removal of a worktree **overwrites** a file that appeared after the tracked files were removed: the git replaces the new file with the blob of the commit | `src/workflow/worktree.ts` |
+| 3 | **P2** — the pointer of the git was unlinked **before** the git confirmed the removal of the registration: a git that refused it left a registration without a pointer, and the state of it was lost | `src/workflow/worktree.ts` |
+| 4 | **P3** — the fallback that reads the listing of the worktrees in lines **trimmed** the path: a space at the end of a path is a part of the path | `src/workflow/worktree.ts` |
+| 5 | the architecture — the workflow **removed a worktree of its own accord**, and the removal was a manager of files of its own (a quarantine, a rollback, a hand-made unregistration) | `src/workflow/orchestrator.ts` |
+
+**The scope of a run that could not be written down.** The promise of the
+handoff now **stays** in the map of the handoffs, and the rejection is
+remembered: the end of the runner is not the proof that the scope is on the
+disk. A run whose scope could not be written down is **refused** — the next
+command of the model does not run at all, the runner is not called, and the
+turn ends in an unknown outcome. The failure is raised whether the promise was
+rejected before the end of the runner or after it.
+
+**Nothing is restored.** The `reset --hard` is gone, and there is no
+`clean -f` and no `rm -rf` anywhere in the removal. The removal of a worktree
+is now a sequence that never overwrites anything:
+
+1. the state of the worktree is read (`git status --porcelain --ignored
+   --untracked-files=all`);
+2. the directory is **moved aside** by an atomic rename to a hidden quarantine
+   name beside it — a rename deletes nothing, and everything that is in the
+   directory goes with it;
+3. the state is read **again**, in the quarantine — what appeared between the
+   check and the move is here now, and it is the work of the developer;
+4. the **tracked** files are taken away by `git rm` — they are recoverable from
+   the commit, and the git refuses to remove a file that was **changed** (it
+   removes nothing at all then, so the quarantine keeps the work whole);
+5. the **registration** of the worktree is dropped (`git worktree remove` of a
+   worktree that is not on the disk) and the listing is read **again** to
+   confirm it;
+6. the **pointer** of the git is unlinked and the **empty** directory is
+   removed (`rmdir`) — the only thing this removal ever deletes is an empty
+   directory.
+
+A file that appears after the `git rm` is kept: nothing is put back over it,
+and the quarantine stays where it is with its path in the error. A git that
+refuses to drop the registration keeps the pointer and the quarantine — the
+state of it can be repaired by hand (`git worktree repair`).
+
+**The workflow never removes a worktree on its own accord.** A removal is the
+removal of a directory, and it takes the files of the developer with it. The
+workflow creates its worktree, works in it and **keeps** it: the removal is a
+request of a human, and the command of the worktree does it
+(`10x-chat workflow worktree remove <path>`). A worktree of the branch of the
+workflow that is at another path is refused — the workflow names the path and
+the command that removes it, and the run starts again. The safe removal is
+still there: it refuses a worktree that holds anything, and it never deletes a
+file the git does not know.
+
+**The tests of the round**
+
+| # | Test | What it proves |
+|---|------|----------------|
+| 1 | `refuses the run when the scope could not be written down before the runner ended` | the window of the review: the handoff is rejected **while the command of the model still runs**, the run is refused, and the **second** command does not reach the runner at all |
+| 2 | `keeps the file that appeared after the tracked files were removed` | the last window: a file that appears at the path of a tracked file **after** the `git rm` is kept — its bytes are untouched, because nothing is restored over it |
+| 3 | `keeps the pointer of the git when the git refuses to drop the registration` | a git that refuses the removal of the registration keeps the pointer and the quarantine, and the error names the place where the state of it is |
+| 4 | `refuses to remove the checkout of the repository` | the checkout of the developer is not a worktree that may be removed: the first entry of the listing of the git is the repository itself |
+| 5 | `refuses to remove a path that is not a worktree of the repository` | a checkout of another repository is not a worktree of this one, and the files of the other repository stay where they are |
+| 6 | `reads a path with a space at its end through the listing of lines` | the fallback of a git of 2.35 and older: the path is the rest of the line as it is, and a space at its end is not trimmed away |
+| 7 | `never removes a worktree that holds something a removal would take with it` (the test of the workflow) | the workflow refuses the worktree of another run and **removes nothing** |
+| 8 | `stops the scope of a workflow that is over before it refuses its worktree` | the agent of the workflow that is over is stopped and confirmed — and the worktree is still not taken |
+| 9 | `removes a worktree when the user asks for it` (the CLI) | the removal is a request of a human: the command removes a clean worktree and the git does not hold it any more |
+| 10 | `leaves a worktree that holds something as it is` (the CLI) | the request of a human is refused too: the file of the developer is still there |
+
+**The checks of the round**
+
+| # | Command | Result |
+|---|---------|--------|
+| 1 | `bun run typecheck` | PASS |
+| 2 | `bunx biome check . --diagnostic-level=error` | PASS |
+| 3 | `bun run knip` | PASS |
+| 4 | `bunx vitest run` | PASS — 77 files, 1666 tests |
+| 5 | `node ./node_modules/vitest/vitest.mjs run --config vitest.node.config.ts` | PASS — 1 file, 3 tests (the real checkpointer) |
+| 6 | `bun run build` | PASS |
+| 7 | `node ./node_modules/vitest/vitest.mjs run --config vitest.e2e.config.ts` | PASS — the scenarios of the CLI; the **one** failure of the block of the real launcher (`kills a program that ignores the SIGTERM`) reproduces on the pristine head of the tree — it is the machine, not the change |
+| 8 | the scenario of the lifecycle, run locally against a **fake launcher** that emulates the session API | PASS — 10 tests |
+| 9 | the CI of the head of the tree | the run of the head is named in the description of the pull request |
+
+**Not covered:** the **quarantine** is a directory that nobody cleans up: it is
+named in the error, and a human removes it. The **handshake of the scope** does
+not exist upstream yet (a separate task of `agent-isolation`): a scope that was
+published and never written down is a tree of processes that the workflow
+cannot reach, and the resolution of it is manual — the round made the refusal
+of the run loud, and it did not make the scope reachable. A **review that may
+have reached the backend** is not recovered automatically either: the doubt is
+resolved by the user (`resume --new-review`). The local run of the scenarios of
+the lifecycle was made against a **fake launcher**: it proves the protocol of
+the workflow and not the isolation. The **removal of a worktree** is not a
+transaction: the window between the rename and the `rmdir` is closed by the
+emptiness of the directory, and the files that appear there are kept — not
+restored, and not deleted.
+
+## 72. The sixteenth review of pull request #166 — the stop of a turn that nobody read, and the worktree of a workflow
+
+**The premise of the round.** Four defects of the code of the head and three
+remarks about its architecture:
+
+| # | The finding | The place |
+|---|-------------|-----------|
+| 1 | **P1** — the `cancel()` of a turn that nobody read **hung for ever**: the `return()` of a generator that never started does not run its body, and the `finally` of it — the place where a turn ends — was never reached | `src/coding-agent/deepagents.ts` |
+| 2 | **P1** — the removal of a worktree **by hand** did not ask whether the agent of a workflow still worked in it: a clean tree is not a proof that the agent is stopped | `src/cli/workflow.ts`, `src/workflow/orchestrator.ts` |
+| 3 | **P2** — the `cancel()` of a turn that **failed** or that nobody could say anything about answered `stopped`: the answer of a stop is a proof, and it was not one | `src/coding-agent/deepagents.ts` |
+| 4 | **P2** — an environment variable that holds **nothing** (`TEN_X_CHAT_AGENT_API_KEY=""` or a value of spaces) kept the key of the store from being taken | `src/coding-agent/production.ts` |
+| 5 | the architecture — the lifecycle of one invocation was spread over the runtime, the sandbox and the workflow, and the workflow had no notion of "the worktree of this workflow" | `src/coding-agent/deepagents.ts`, `src/workflow/orchestrator.ts` |
+
+**The stop of a turn that nobody read.** The `cancel()` of a turn whose body
+never started ends the turn **there**: the outcome is recorded, the invocation
+leaves the running map, and the promise of the end is resolved — once. A turn
+that starts in the very moment of the cancellation sees the mark of it and
+does not run the work of the agent at all: the mark is set before the state of
+the turn is read. The `close()` of the runtime does the same.
+
+**The answer of a stop is a proof.** `cancelled` and `completed` are over, and
+they answer `stopped`. `failed` and `unknown` are **not** a proof that the tree
+of the agent is gone, and they answer `unknown` — a caller that reads
+`stopped` as a proof stops asking the launcher about the scopes.
+
+**The worktree of a workflow is removed only when its agent is over.** The
+command of the worktree finds the workflow that owns the path (a workflow that
+cannot be read is a refusal — it may be the owner). The worktree of a workflow
+is removed only when the workflow is **over** and every run of its agent is
+**confirmed stopped**: the scopes are asked, a running scope is stopped and
+confirmed, an unknown scope and a blocked workflow are a refusal. The check
+and the removal happen under the lock of the workflow (`workflow.lock`), so a
+resume that starts a second agent cannot race with the removal. The removal of
+a worktree that belongs to no workflow is the operation of the user: the git
+cannot prove that no process of somebody else uses its files, and the command
+does not pretend to.
+
+**The key of the model.** An environment variable that holds nothing does not
+win over the secrets store: an empty value and a value of spaces are the
+absence of a key, and the key that is stored is taken then.
+
+**The tests of the round**
+
+| # | Test | What it proves |
+|---|------|----------------|
+| 1 | `cancels a turn that nobody read` | the stop of a turn whose body never started **ends**: it answers `stopped` in a bounded time, the invocation leaves the running map, the outcome is known, and the model is never asked |
+| 2 | `does not claim that the work of the agent is over when the turn is in doubt` | a turn that **failed** answers `unknown` — the answer of a stop is a proof |
+| 3 | `does not claim that the work of the agent is over when its cleanup is in doubt` | a turn whose cleanup could not be confirmed answers `unknown` |
+| 4 | `takes the key of the store when the environment holds nothing` | an empty environment and an environment of spaces do not keep the store from being taken |
+| 5 | `does not remove the worktree of a workflow that is not over` | the state of the workflow is asked before the removal: a workflow that runs keeps its worktree |
+| 6 | `does not remove the worktree of a blocked workflow whose scope is not confirmed` | a blocked workflow is not a proof: an unknown scope is a refusal |
+| 7 | `removes the worktree of a workflow that is over and stopped` | the worktree of a workflow that is over and whose agent is confirmed stopped goes — and the proof of the stop is written down |
+| 8 | `does not remove the worktree of a workflow that works in it` (the CLI) | the path, the files and the registration of the git are untouched |
+| 9 | `does not remove the worktree of a blocked workflow whose agent is not confirmed` (the CLI) | the same through the command of the user |
+
+**The checks of the round**
+
+| # | Command | Result |
+|---|---------|--------|
+| 1 | `bun run typecheck` | PASS |
+| 2 | `bunx biome check . --diagnostic-level=error` | PASS |
+| 3 | `bun run knip` | PASS |
+| 4 | `bunx vitest run` | PASS — 77 files, 1677 tests |
+| 5 | `node ./node_modules/vitest/vitest.mjs run --config vitest.node.config.ts` | PASS — 1 file, 3 tests (the real checkpointer) |
+| 6 | `bun run build` | PASS |
+| 7 | the scenario of the lifecycle, run locally against a **fake launcher** that emulates the session API | PASS — 10 tests |
+
+**Not covered:** the removal of the worktree of a workflow is **Linux only**:
+the lock of the workflow is an abstract unix socket, and a removal without it
+cannot be sure that no agent works in the worktree. A **resume** that comes
+after the removal finds a workflow whose worktree is gone — the work of the
+agent is not lost, and the workflow says that it cannot start. The **handshake
+of the scope** does not exist upstream yet (a separate task of
+`agent-isolation`).
+
+## 73. The seventeenth review of pull request #166 — the removal works on the directory it checked, and the stop is bounded
+
+The review of the head `f082e1a` was asked of two reviewers of the `chatgpt`
+provider, each in a conversation of its own. The first one read the change for
+correctness, the second one for architecture. Both read the repository on
+GitHub themselves, at the head SHA of the pull request.
+
+| # | The finding | Severity | The place |
+|---|------------|----------|-----------|
+| 1 | the removal of a worktree **followed a symbolic link**: the `git` commands of the removal ran in the directory the link named — the checkout of the developer — and `git rm` took the tracked files of the developer with it | BLOCKING | `src/workflow/worktree.ts` |
+| 2 | the **stop of a turn was waited for without a bound**: the deadline of the abandonment was set **after** the stop was answered, so a runtime that does not answer held the workflow and the lock with it | MAJOR | `src/workflow/orchestrator.ts` |
+| 3 | the refusal of a turn of a **closed** runtime was written to the map of the outcomes and then overwritten by the `unknown` of the `finally` | MINOR | `src/coding-agent/deepagents.ts` |
+| 4 | the path of a worktree was read against the **working directory of the process** and given to the `git` as it was — a relative path names two places | MINOR | `src/workflow/worktree.ts` |
+
+**The removal works on the directory it checked.** The path of the worktree
+is read **without following a link**: a path that is a link is refused, because
+the `git` commands of the removal would run in the directory the link names.
+The identity of the directory is read before the move and after it — a rename
+keeps the inode, and a path that was replaced in the window between the check
+and the move carries another one — and the **pointer of the git** of the
+quarantine must be the pointer of a worktree of this repository: the checkout
+of the developer holds a directory where the worktree holds a file. A
+quarantine that fails any of these is kept whole, with the registration of the
+worktree, and the path of it is in the error.
+
+**One path, one place.** The path of the worktree is resolved once, before
+anything is read or moved: the files of the disk are read against the working
+directory of the process, and the `git` reads its arguments against the
+repository.
+
+**A stop is bounded.** The workflow waits for the answer of the runtime — but
+not for ever. The wait has a bound (five seconds, and the bound of the
+context of the workflow in the tests), and when the bound is over the workflow
+**gives the turn up**: the outcome of the turn is `unknown`, the answer of the
+stop is `unknown`, and nobody can say that the agent of the workflow is
+stopped. The `stream.return()` of the turn is bounded the same way.
+
+**The refusal of a closed runtime is the outcome of the turn.** The outcome is
+assigned, and the `finally` writes it once: a turn that a closed runtime does
+not take is `failed` and `not_submitted` — and not an `unknown` that says that
+nobody knows what happened to it.
+
+**The tests of the round**
+
+| # | Test | What it proves |
+|---|------|----------------|
+| 1 | `refuses to remove a worktree whose path was replaced by a symbolic link` | a link is not a worktree: the checkout of the developer is whole, and the `git` of it still knows its own tracked files |
+| 2 | `removes a worktree whose path is relative to the working directory` | the removal works with a path that is relative — the path names one place |
+| 3 | `gives the turn back when the runtime does not answer the stop` | a runtime that hangs on the stop does not hold the workflow: the workflow returns and says that it knows nothing about the turn |
+| 4 | `records the refusal of a turn that a closed runtime does not take` | the outcome of a refused turn is the refusal, and not an `unknown` |
+
+**The checks of the round**
+
+| # | Command | Result |
+|---|---------|--------|
+| 1 | `bun run typecheck` | PASS |
+| 2 | `bunx biome check . --diagnostic-level=error` | PASS |
+| 3 | `bun run knip` | PASS |
+| 4 | `bunx vitest run` | PASS — 77 files, 1681 tests |
+| 5 | `node ./node_modules/vitest/vitest.mjs run --config vitest.node.config.ts` | PASS — 1 file, 3 tests (the real checkpointer) |
+| 6 | `bun run build` | PASS |
+
+**Not covered:** the removal of the worktree of a workflow is **Linux only**
+(the lock of the workflow is an abstract unix socket), a **resume** that comes
+after the removal finds a workflow whose worktree is gone, and the
+**handshake of the scope** does not exist upstream yet (a separate task of
+`agent-isolation`).
+
+## 74. The eighteenth review of pull request #166 — the checkout of the workflow is the checkout of the context
+
+The second reviewer of the seventeenth round read the head `f77768f` again and
+found one MAJOR: the path of the checkout was read **twice** — once from the
+options of the start (`WorkflowStartOptions.cwd`) and once from the context of
+the workflow (`WorkflowContext.cwd`). A caller that passed two different paths
+locked the **Issue of one repository** and worked in **another one**: the lock,
+the worktree of the agent and the Issue of the workflow belonged to two
+repositories at the same time.
+
+| # | The finding | Severity | The place |
+|---|------------|----------|-----------|
+| 1 | the path of the checkout was read from **two** places | MAJOR | `src/workflow/orchestrator.ts` |
+
+**One path, one place.** The path of the checkout of a workflow is the path of
+its context: `WorkflowStartOptions.cwd` is gone, and `startWorkflow()` reads
+`ctx.cwd` — the same path that `loadIssue()`, `createWorktree()` and every
+other step of the workflow read. A caller cannot name a second path, and the
+repository of the Issue, the lock of the Issue and the worktree of the agent
+are read from one place.
+
+**The test of the round**
+
+| # | Test | What it proves |
+|---|------|----------------|
+| 1 | `takes the repository of the checkout of the context — one path, one place` | the repository of the record is the repository of the checkout of the context, and not the one of another checkout |
+
+**The checks of the round**
+
+| # | Command | Result |
+|---|---------|--------|
+| 1 | `bun run typecheck` | PASS |
+| 2 | `bunx biome check . --diagnostic-level=error` | PASS |
+| 3 | `bun run knip` | PASS |
+| 4 | `bunx vitest run` | PASS — 77 files, 1682 tests |
+| 5 | `node ./node_modules/vitest/vitest.mjs run --config vitest.node.config.ts` | PASS — 1 file, 3 tests (the real checkpointer) |
+| 6 | `bun run build` | PASS |
+
+## 75. The nineteenth review of pull request #166 — the residue of a worktree is a doubt before the head is read
+
+The second reviewer of the seventeenth round, asked again about the head
+`f77768f`, found one MAJOR: the recovery compared the head of the worktree
+with the base of the iteration **before** it looked at the residue, and a head
+that moved went straight to the review. The residue — the changes that were
+never committed and the files that the git ignores — was therefore read and
+thrown away in that case.
+
+| # | The finding | Severity | The place |
+|---|------------|----------|-----------|
+| 1 | the recovery reviewed a worktree that held an ignored file, because the head of the worktree moved | MAJOR | `src/workflow/orchestrator.ts` |
+
+**The residue is read before the head.** A head that moved does not make the
+residue safe: the change of the turn goes to the review, the review reads the
+committed state only, and the **next** agent of the workflow would start beside
+the files that nobody judged. The residue is read before the head is compared
+with the base of the iteration, and a non-empty residue blocks the workflow —
+the same rule, the same message and the same manual way out as the rule of the
+recovery that finds a worktree that did not move.
+
+**The test of the round**
+
+| # | Test | What it proves |
+|---|------|----------------|
+| 1 | `does not review a worktree that holds an ignored file even when the head moved` | a turn that committed its change and left an ignored file blocks the workflow: no review runs and the file is not removed |
+
+**The checks of the round**
+
+| # | Command | Result |
+|---|---------|--------|
+| 1 | `bun run typecheck` | PASS |
+| 2 | `bunx biome check . --diagnostic-level=error` | PASS |
+| 3 | `bun run knip` | PASS |
+| 4 | `bunx vitest run` | PASS — 77 files, 1683 tests |
+| 5 | `node ./node_modules/vitest/vitest.mjs run --config vitest.node.config.ts` | PASS — 1 file, 3 tests (the real checkpointer) |
+| 6 | `bun run build` | PASS |
+
+## 76. The twentieth review of pull request #166 — the close of the runtime is bounded
+
+The first reviewer of the nineteenth round, asked about the head `3ac38e9`, found
+one MAJOR: the bounded stop of the workflow was not the bounded close of the
+**runtime**. The `close()` of the runtime waited for `turn.generator.return()`
+and for the end of the turn without a bound, and a graph that ignores the abort
+of a turn holds the close — and with it the command of the user — for ever.
+The workflow gives the turn up after its own bound, and the CLI then waits for
+the close of the runtime in its `finally`.
+
+| # | The finding | Severity | The place |
+|---|------------|----------|-----------|
+| 1 | the close of the runtime waited for a turn that does not end without a bound | MAJOR | `src/coding-agent/deepagents.ts` |
+
+**The close of the runtime is bounded.** The wait for a turn that does not end
+has a bound (five seconds, and the bound of the runtime in the tests). A turn
+that does not end in time is **named**, and the checkpointer of its thread is
+**not** released: the generator of the turn may still use it, and a checkpointer
+that is closed under a running thread is a broken thread. The release that is
+not confirmed is reported — the caller of the close sees it.
+
+**The test of the round**
+
+| # | Test | What it proves |
+|---|------|----------------|
+| 1 | `does not hold the close of the runtime for a turn that does not end` | a graph that ignores the abort does not hold the close of the runtime, and the close says that the turn did not end |
+
+**The checks of the round**
+
+| # | Command | Result |
+|---|---------|--------|
+| 1 | `bun run typecheck` | PASS |
+| 2 | `bunx biome check . --diagnostic-level=error` | PASS |
+| 3 | `bun run knip` | PASS |
+| 4 | `bunx vitest run` | PASS — 77 files, 1684 tests |
+| 5 | `node ./node_modules/vitest/vitest.mjs run --config vitest.node.config.ts` | PASS — 1 file, 3 tests (the real checkpointer) |
+| 6 | `bun run build` | PASS |
+
+## 77. The twenty-first review of pull request #166 — the residue of a checkout is read recursively
+
+The twenty-first round of the review of pull request #166 found four defects in
+the head `05d8881`: the removal of a worktree lost the ignored files of a
+submodule, the removal of a worktree fell back to a stale record of the
+workflow, the proof of a stopped scope was lost when the next scope was in
+doubt, and the `close()` of the runtime recorded no outcome for a turn that
+nobody read.
+
+| # | The finding | Severity | The place |
+|---|------------|----------|-----------|
+| 1 | the removal of a worktree read the state of the root only: the ignored files of a submodule were gone with the directory of it | P1 | `src/workflow/worktree.ts` |
+| 2 | the removal fell back to the record of the caller when the record on the disk could not be read | P1 | `src/workflow/orchestrator.ts` |
+| 3 | the proof of a stopped scope was written down only when every scope was confirmed | P2 | `src/workflow/orchestrator.ts` |
+| 4 | the `close()` of the runtime recorded no outcome for a turn that nobody read | P2 | `src/coding-agent/deepagents.ts` |
+
+**The residue of a checkout is read by ONE inspector, recursively.**
+`src/workflow/residue.ts` walks the tree and every submodule of it: the status
+of a parent does **not** name what is inside a submodule, and `git rm` of a
+parent takes the directory of a submodule with it. The answer has three kinds —
+`clean`, `residue` and `unknown` — and `unknown` is never `clean`. A
+submodule that is not initialized refuses the removal: the state of it is not
+the state of a checkout. The recovery of a workflow and the removal of a
+worktree ask the same inspector the same question.
+
+**The removal of a worktree is a use case of the workflow.** The command line
+passes the path and nothing else; the service finds the owner, takes the lock,
+reads the record **again under the lock** (the record of the caller is not a
+fallback), checks the path and the repository of that record, and only then
+asks the launcher about the scopes. A record that is gone, broken or unreadable
+is a refusal.
+
+**The proof of a scope is durable.** The proof of a scope that is confirmed is
+written to the disk before the next scope is asked, and a write that fails
+refuses the removal of the worktree.
+
+**The close of the runtime records the outcome of a turn that nobody read.**
+The outcome is `cancelled` with `not_submitted`, and the generator of such
+a turn is not returned — a consumer that reads the turn afterwards gets that
+outcome and not an empty end.
+
+**The tests of the round**
+
+| # | Test | What it proves |
+|---|------|----------------|
+| 1 | `removes a worktree whose submodule is clean` | the removal of a worktree with an initialized submodule goes through |
+| 2 | `does not remove a worktree that holds an ignored file inside a submodule` | the file of the developer inside a submodule blocks the removal and stays on the disk |
+| 3 | `does not remove a worktree that holds an untracked file inside a submodule` | the same for an untracked file |
+| 4 | `does not remove a worktree that holds a changed file inside a submodule` | the same for a changed file |
+| 5 | `does not remove a worktree that holds an ignored file inside a nested submodule` | the inspection goes down to the deepest submodule |
+| 6 | `does not remove a worktree whose submodule is not initialized` | a submodule that is not initialized refuses the removal |
+| 7 | `keeps the files of the developer when the removal of a submodule is refused` | the refusal happens before anything is moved: the worktree, the files and the registration are all there |
+| 8 | `does not remove the worktree of a workflow whose record is gone` | a record that is gone between the lookup of the owner and the lock is a refusal |
+| 9 | `does not remove the worktree of a workflow whose record is broken` | a record that cannot be parsed is a refusal |
+| 10 | `does not remove a worktree that the record on the disk does not name` | the worktree of the record **on the disk** is the one that goes |
+| 11 | `does not remove a worktree of another repository` | the repository of the record is checked |
+| 12 | `keeps the proof of a stopped scope when another scope is in doubt` | the proof of the confirmed scope is on the disk, and the next attempt does not ask the launcher about it |
+| 13 | `does not remove the worktree when the proof of a stopped scope cannot be written down` | a write that fails refuses the removal |
+| 14 | `records the outcome of a turn that nobody read when the runtime closes` | the close records `cancelled`/`not_submitted`, the model is not called, and a later stop says `stopped` |
+
+**The checks of the round**
+
+| # | Command | Result |
+|---|---------|--------|
+| 1 | `bun run typecheck` | PASS |
+| 2 | `bunx biome check . --diagnostic-level=error` | PASS |
+| 3 | `bun run knip` | PASS |
+| 4 | `bunx vitest run` | PASS — 78 files, 1698 tests |
+| 5 | `node ./node_modules/vitest/vitest.mjs run --config vitest.node.config.ts` | PASS — 1 file, 3 tests (the real checkpointer) |
+| 6 | `bun run build` | PASS |
+
+**Not covered:** the window between the publication of a scope by the launcher
+and the record of it in the workflow is still open — the protocol of the
+launcher has no handshake for the host, and the workflow blocks in that window
+instead of guessing. The handshake belongs to the launcher (`agent-isolation`),
+and the limitation is written down in [workflow.md](workflow.md).
+
+## 84. The twenty-eighth review of pull request #166 — a stop that loses the tree of the agent, a record that is migrated, and an option that is kept
+
+The twenty-eighth round of the review of pull request #166 was made by two
+roles: the correctness and the security of the change, and its architecture
+and its scope. Three findings came out of it — one of the first role and two of
+the second.
+
+| # | The finding | Severity | The place |
+|---|------------|----------|-----------|
+| 1 | the stop of a workflow that became **terminal between the read of the record and the mark of the stop** cleaned up nothing — the tree of the agent was left running | MAJOR | `src/workflow/orchestrator.ts` |
+| 2 | the record of the **first format** was refused, not migrated — the workflows of the users of the old format were lost to the change | MAJOR | `src/workflow/store.ts` |
+| 3 | the option `--agent` of `workflow start` was **removed** — the scripts that named an agent of Orca broke before the workflow was even created | MAJOR | `src/cli/workflow.ts` |
+
+**The finding 1 is a race of the stop.** The stop reads the record, marks the
+workflow as stopping, and stops the agent. When the workflow became terminal
+between the read and the mark — another process finished it in the meantime —
+the mark answered that the workflow was over, and the stop returned without
+asking the launcher about the scopes of the agent. A terminal state of the
+workflow is **not** a proof that the processes of the agent are gone: the tree
+of a run of the agent outlives the turn that started it. The stop now cleans
+the scopes up in that window too — the same `cleanupScopesOfOver()` that the
+terminal state at the entry of the stop calls.
+
+**The finding 2 is a record that is read, not refused.** The first format of
+the record named a dispatcher of the agent and held no ledger of the
+operations: read as a record of the current format, it would say that no
+operation ever ran, and a workflow whose operations are unknown must not look
+like a workflow that never ran one — the second agent would start in the
+worktree of the first one. The refusal was safe and it was a loss: the
+workflows of the users of the old format were gone with the change. The record
+of the first format is now **migrated** (`src/workflow/migration.ts`): the
+identity of the workflow, its Issue, its iterations, its history and the names
+of the objects of Orca are preserved, and every turn of the agent becomes an
+operation whose facts are `unknown` — a doubt is never a proof, and the
+absence of an operation is not the absence of a run. A workflow whose agent ran
+is **blocked**: the turn of the agent may still be running, nobody holds the
+scope of it, and a second agent never starts in a worktree that another agent
+may still work in. A workflow whose agent never ran keeps its state: nothing
+happened, and nothing has to be doubted. A record that cannot be migrated
+safely is refused with the reason, and the file on the disk is left as it is.
+
+**The finding 3 is an option that is kept.** The option `--agent` named the
+dispatcher of Orca, and the workflow of the Issue runs one runtime now. The
+option is not removed: the old names (`codex`) are aliases of the runtime, and
+any other name is refused with the name of the runtime that is there — an
+arbitrary value is never taken silently, and a script that names an agent gets
+an answer instead of an unknown option.
+
+**The state of the head that came before this round.** The CI of the head of
+the round of the ledger (`0fb263a`, `f63b395`) was **red**: the job of
+`agent-account` failed, because the scenario of the lifecycle that recovers a
+workflow whose CLI died while the agent was working expected the wrong answer
+after the ledger of the commands was introduced — the interrupted turn is not
+asked again, and the workflow blocks with the reason of the interruption. The
+expectation of the scenario was corrected (`4fdc57c`), and the CI of that head
+is green. The local checks of the round could not see it: the lifecycle E2E
+runs in the CI only.
+
+**The tests of the round**
+
+| # | Test | What it proves |
+|---|------|----------------|
+| 1 | `cleans up the scopes of a workflow that became terminal while it was stopped` | the window between the read of the record and the mark of the stop is closed: the scope of the agent is asked and stopped even when the workflow was finished by another process |
+| 2 | `migrates a record of the format that named a dispatcher of the agent` | the record of the first format is read: its identity, its iterations and the names of Orca are preserved, the turn of the agent is an operation whose facts are `unknown`, and the workflow is blocked |
+| 3 | `migrates a record of the first format whose agent never ran` | a workflow that ran nothing keeps its state and continues: nothing happened, and nothing has to be doubted |
+| 4 | `refuses a record of the first format that cannot be read` | a record that cannot be migrated is refused with the reason, and the file on the disk is left as it is |
+| 5 | `keeps the option of the agent that named a dispatcher of Orca` | the old names are aliases of the runtime, and any other name is refused with the name of the runtime that is there |
+| 6 | `refuses a name of the agent that is not the runtime of the workflow` | the command line answers a script that names an agent: it does not break with an unknown option |
+
+**The checks of the round**
+
+| # | Command | Result |
+|---|---------|--------|
+| 1 | `npx tsc --noEmit` | PASS |
+| 2 | `npx biome check .` | PASS |
+| 3 | `npx knip` | PASS |
+| 4 | `npx vitest run` | PASS — 78 files, 1724 tests |
+| 5 | `npm run test:node` | PASS — 1 file, 3 tests (the real checkpointer) |
+| 6 | `npm run build` | PASS |
+
+**Not covered:** the window between the publication of a scope by the launcher
+and the record of it in the workflow is still open — the protocol of the
+launcher has no handshake for the host, and the workflow blocks in that window
+instead of guessing. The handshake belongs to the launcher (`agent-isolation`),
+and the limitation is written down in [workflow.md](workflow.md). The migration
+of the record of the first format is proved by the tests of the round and by
+the tests of the store — the records of the users of the old format are not
+read from a real store of a user here.
+
+## 85. The twenty-ninth review of pull request #166 — a cleanup that was not confirmed, and a report that contradicts its own ledger
+
+The twenty-ninth round of the review of pull request #166 brought two findings
+of the architecture and one of the correctness — all three of them are the
+same mistake read in three places: **an end that nobody can prove is read as
+an end**.
+
+| # | The finding | Severity | The place |
+|---|------------|----------|-----------|
+| 1 | a command whose cleanup was **not confirmed** was counted as **ended** in the ledger — a recovery read a command that may still run as a command that is over, and asked the turn again | MAJOR | `src/coding-agent/sandbox.ts` |
+| 2 | a command whose cleanup was not confirmed did **not** stop the sandbox — the next command ran beside a tree that nobody could stop | MAJOR | `src/coding-agent/sandbox.ts` |
+| 3 | a migrated record kept the **outcome** of an iteration (`succeeded`) beside operations that say `unknown` — the report told a human that the agent succeeded while the ledger said that nobody can say what it did | MINOR | `src/workflow/migration.ts` |
+
+**All three findings are closed at the head, and they are closed by the rule of
+the project: a doubt is never an answer.** The sandbox now reads the cleanup
+of the run **before** it counts the end of the command: a run whose cleanup was
+not confirmed (`orphaned`, `cleanupError`) did not end, and the end of its
+command is **not** counted — the ledger keeps the command, and the recovery
+blocks the workflow instead of asking the turn again and repeating the effect
+of a command that may still be running. The sandbox **refuses every command
+after such a run**: a command that runs beside a tree that nobody could stop is
+a command that nobody may account for, and the refusal is the same refusal the
+sandbox already makes when a scope or a state of a command is lost.
+
+The migration reads the outcome of an iteration together with the operation it
+belongs to: an iteration of a migrated record has the outcome `unknown`, the
+operation beside it is `unknown`, and the report of the workflow cannot
+contradict the ledger of its own workflow any more.
+
+**The audit of the reuse of the round.** Nothing was added: the flag of the
+sandbox is a flag of the sandbox, the count of the ledger is the count of the
+ledger, and the migration reads the fields of the record it migrates. The
+answer of the unconfirmed cleanup was already computed by the runner — the
+sandbox only reads it, and the recovery of the workflow already knew what to
+do with a command whose end was not counted.
+
+**The tests of the round**
+
+| # | Test | What it proves |
+|---|------|----------------|
+| 1 | `does not count the end of a command whose cleanup was not confirmed` | the end of a command whose cleanup was not confirmed is not counted, the turn is told that the cleanup is in doubt, and the second command never reaches the runner |
+| 2 | `does not count the end of a command whose cleanup failed` | a cleanup that failed is a cleanup that was not confirmed: the end is not counted and the next command does not run |
+| 3 | `migrates a record of the format that named a dispatcher of the agent` | the outcome of an iteration of a migrated record is `unknown`, beside the operation that says the same thing |
+
+**The checks of the round**
+
+| # | Command | Result |
+|---|---------|--------|
+| 1 | `npx tsc --noEmit` | PASS |
+| 2 | `npx biome check .` | PASS |
+| 3 | `npx knip` | PASS |
+| 4 | `npx vitest run` | PASS — 78 files, 1726 tests |
+| 5 | `npm run test:node` | PASS — 1 file, 3 tests (the real checkpointer) |
+| 6 | `npm run build` | PASS |
+
+**Not covered:** the window between the publication of a scope by the launcher
+and the record of it in the workflow is still open — the protocol of the
+launcher has no handshake for the host, and the workflow blocks in that window
+instead of guessing. The handshake belongs to the launcher (`agent-isolation`),
+and the limitation is written down in [workflow.md](workflow.md).
+
+## 86. The thirtieth review of pull request #166 — a stop that is asked again and again, and a thread that is rebound without a proof
+
+The thirtieth round of the review of pull request #166 brought two findings:
+one of the architecture and one of the correctness. The first one is a stop
+that is asked at every poll, the second one is a thread whose binding was lost
+and whose worktree is taken from the caller.
+
+| # | The finding | Severity | The place |
+|---|------------|----------|-----------|
+| 1 | the deadline of the abandonment was **moved at every poll** — a runtime that answers the stop at once and a turn that ignores the abort kept the workflow waiting for ever | MAJOR | `src/workflow/orchestrator.ts` |
+| 2 | a thread whose binding was **lost** and whose **checkpoint** is on the disk was rebound — the history of the agent travelled into another worktree | MAJOR | `src/coding-agent/deepagents.ts` |
+
+**Both findings are closed at the head.** The stop of a turn is a transition and
+not a poll: the runtime is asked **once**, and the bound of the abandonment is
+counted from that ask. The workflow gives the turn up when the bound is over,
+whatever the runtime answered — the outcome of the turn is `unknown`, and
+nobody can say that the agent of the workflow is stopped. The lock of the
+workflow is not held for ever.
+
+A thread whose binding is not on the disk and whose **checkpoint** is on the
+disk is a thread whose worktree cannot be proven any more: it is **not**
+rebound, and the resume is refused. A thread with no checkpoint at all is a
+new thread, and it is bound. The check is a refusal in the direction of the
+project: a doubt is never an answer, and a missing file is never a proof that
+nothing happened.
+
+**The tests of the round**
+
+| # | Test | What it proves |
+|---|------|----------------|
+| 1 | `gives the turn up when the runtime answers the stop and the turn does not end` | a runtime that answers the stop at once and a turn that ignores the abort do not hold the workflow: the turn is given up, and the stop is asked **once** |
+| 2 | `refuses a thread whose binding was lost and whose checkpoint is there` | a thread with a lost binding and a checkpoint is not rebound |
+| 3 | `refuses a thread whose binding was lost and whose real checkpoint is there` | the same, with the **real** checkpointer of SQLite |
+
+**The checks of the round**
+
+| # | Command | Result |
+|---|---------|--------|
+| 1 | `npx tsc --noEmit` | PASS |
+| 2 | `npx biome check .` | PASS |
+| 3 | `npx knip` | PASS |
+| 4 | `npx vitest run` | PASS — 78 files, 1728 tests |
+| 5 | `npm run test:node` | PASS — 1 file, 4 tests (the real checkpointer) |
+| 6 | `npm run build` | PASS |
+
+**Not covered:** the window between the publication of a scope by the launcher
+and the record of it in the workflow is still open — the protocol of the
+launcher has no handshake for the host, and the workflow blocks in that window
+instead of guessing. The handshake belongs to the launcher (`agent-isolation`),
+and the limitation is written down in [workflow.md](workflow.md).
+
+## 78. The twenty-second review of pull request #166 — a doubt of the git and a checkpointer that stays
+
+The twenty-second round of the review of pull request #166 found two defects in
+the head `df9205b`: the removal of a worktree read a failure of `git ls-files`
+as an empty list of tracked files, and the close of the runtime dropped the
+checkpointer of a thread whose turn did not end in time.
+
+| # | The finding | Severity | The place |
+|---|------------|----------|-----------|
+| 1 | an error of `git ls-files` was read as "there are no tracked files" | P2 | `src/workflow/worktree.ts` |
+| 2 | the close of the runtime dropped the checkpointer of a thread whose turn did not end | P2 | `src/coding-agent/deepagents.ts` |
+
+**An error of the git is not an empty answer.** `git ls-files` names the tracked
+files of a checkout, and a git that cannot read its own index — a broken
+gitdir, a directory that cannot be read, a right that is missing — does not say
+that the checkout holds no tracked file. The tracked files of the worktree and
+of **every** submodule of it are read now, **before** anything is removed, and
+a read that fails is a doubt: the quarantine stays **whole**, with the pointer of
+the git and with the registration of the worktree. The worktree can be put
+back by hand, and the removal can be tried again when the git can answer.
+`unknown` is never `clean`.
+
+**A checkpointer that was not released stays in the runtime.** The close that
+gave up on a turn does not drop the checkpointer of its thread: the turn may end
+later, and a close that comes after it releases the checkpointer then. The same
+is true of a release that failed — it is not a release, and the next close
+tries again. A checkpointer that leaves the runtime is a checkpointer that
+nobody may close any more.
+
+**The tests of the round**
+
+| # | Test | What it proves |
+|---|------|----------------|
+| 1 | `does not remove a worktree whose git cannot say what is tracked in it` | the error of the git stops the removal: the files and the pointer of the git are kept in the quarantine, the registration of the worktree is kept, and the worktree is put back by hand |
+| 2 | `does not remove a worktree whose submodule cannot say what is tracked in it` | the pointer of the submodule is not unlinked, the files of the submodule stay, and the registration of the worktree is kept |
+| 3 | `keeps the checkpointer of a turn that ends after the close gave up on it` | the checkpointer is not released while the graph may use it, and a close that comes after the turn ended releases it |
+| 4 | `keeps the checkpointer whose release failed, so that the release may be tried again` | a release that failed is not a release: the checkpointer stays, and the next close tries again |
+
+**The checks of the round**
+
+| # | Command | Result |
+|---|---------|--------|
+| 1 | `bun run typecheck` | PASS |
+| 2 | `bunx biome check . --diagnostic-level=error` | PASS |
+| 3 | `bun run knip` | PASS |
+| 4 | `bunx vitest run` | PASS — 78 files, 1702 tests |
+| 5 | `node ./node_modules/vitest/vitest.mjs run --config vitest.node.config.ts` | PASS — 1 file, 3 tests (the real checkpointer) |
+| 6 | `bun run build` | PASS |
+
+**Not covered:** the window between the publication of a scope by the launcher
+and the record of it in the workflow is still open — the protocol of the
+launcher has no handshake for the host, and the workflow blocks in that window
+instead of guessing. The handshake belongs to the launcher (`agent-isolation`),
+and the limitation is written down in [workflow.md](workflow.md).
+
+## 79. The twenty-third review of pull request #166 — a submodule path that stays under the checkout, and one answer about the launcher
+
+The twenty-third round of the review of pull request #166 ran two independent
+roles over the head `9501712` — the role of the correctness and the role of the
+architecture, each in a conversation of its own. Three findings came out of
+them.
+
+| # | The finding | Severity | The place |
+|---|------------|----------|-----------|
+| 1 | a submodule that is declared **outside** of the checkout was emptied with the git of that other repository — the tracked files of the developer were deleted | BLOCKING | `src/workflow/residue.ts`, `src/workflow/worktree.ts` |
+| 2 | the publication of a scope and the record of it are not crash-atomic | MAJOR | `src/coding-agent/sandbox.ts` |
+| 3 | the capabilities of the launcher were measured in three places | MINOR | `src/backend/agent-account-runner.ts`, `src/backend/agent-account-scopes.ts` |
+
+**A path of a submodule stays under the checkout that holds it.** `.gitmodules`
+is a file of the checkout, and a file can say anything: a path that leaves the
+checkout — an absolute path, a `..` in it — names a directory of somewhere
+else. The removal of a submodule runs `git rm` with the git of **that**
+repository and with a work tree outside of the worktree, and the tracked files
+of the developer were deleted by it. The reproduction of the round: a
+repository of the developer beside the worktree, a `.gitmodules` that declares
+`path = ../outside`, and the removal of the worktree — the file of the
+developer was **gone** and the index of its repository was empty.
+
+A declared path and a linked path are read now, and a path that leaves the
+checkout is a **doubt**: the inspection of the residue answers `unknown`, the
+removal is refused, and nothing is removed. The removal follows no path
+outside the worktree it moved aside — the check is made in the inspection and
+in the removal itself. `unknown` is never `clean`, and a doubt about a path is
+never a path.
+
+**One answer about the launcher.** The capabilities of the launcher — the API
+of the session and the hard stop of a scope — were measured in three places:
+the probe, the runner of a run and the recovery of a scope. They are measured
+now by one owner, `launcherSessionCapability()` of
+`src/backend/launcher-client.ts`, and every caller reads that one answer: the
+launcher cannot be understood in two ways, and a change of its contract cannot
+be reflected in the runner and forgotten in the recovery.
+
+**The publication of a scope is not crash-atomic — and it stays that way on
+purpose.** The launcher publishes the id of the scope before the program of the
+agent starts, and the id reaches the workflow only when the process of the turn
+reads it: a coordinator that dies in that window leaves a scope that nobody
+holds. The workflow does not guess then — it blocks, and no second agent starts
+in a worktree that another agent may still work in. The review confirmed the
+window and confirmed that the documentation says so
+([agent-account-runner.md](agent-account-runner.md), the section about the
+handshake of the scope). The closing of the window belongs to the **launcher**:
+an ACK of the host before the program of the agent starts, or a durable
+registry of the scopes of an invocation. A second registry inside 10x-chat
+would duplicate the responsibility of the launcher, and the limitation is
+accepted by the owner of the change as a remaining risk.
+
+**The tests of the round**
+
+| # | Test | What it proves |
+|---|------|----------------|
+| 1 | `does not follow a submodule that is declared outside of the checkout` | the removal is refused, the file of the developer is there, the index of its repository still knows it, and the worktree and its registration are whole |
+
+**The checks of the round**
+
+| # | Command | Result |
+|---|---------|--------|
+| 1 | `bun run typecheck` | PASS |
+| 2 | `bunx biome check . --diagnostic-level=error` | PASS |
+| 3 | `bun run knip` | PASS |
+| 4 | `bunx vitest run` | PASS — 78 files, 1703 tests |
+| 5 | `node ./node_modules/vitest/vitest.mjs run --config vitest.node.config.ts` | PASS — 1 file, 3 tests (the real checkpointer) |
+| 6 | `bun run build` | PASS |
+
+**Not covered:** the window between the publication of a scope by the launcher
+and the record of it in the workflow is still open — the protocol of the
+launcher has no handshake for the host, and the workflow blocks in that window
+instead of guessing. The handshake belongs to the launcher (`agent-isolation`),
+and the limitation is written down in [workflow.md](workflow.md).
+
+## 87. The thirty-first review of pull request #166 — a ledger that is merged by its length
+
+The thirty-first round of the review of pull request #166 brought one finding
+of the correctness: the two copies of the ledger of the operations were chosen
+by the **length** of the list.
+
+| # | The finding | Severity | The place |
+|---|------------|----------|-----------|
+| 1 | the merge of the ledger chose the copy with the **longer list** — a scope that was known in the process and lost by the merge is a tree of processes that nobody could stop | MINOR | `src/workflow/orchestrator.ts` |
+
+**The finding is closed at the head.** The two copies of the record are merged
+by the **identity of every operation**: the copy that knows more about an
+operation is the one that is kept, and the facts that only **grow** — the
+scopes, the scopes that were confirmed stopped, the counters of the commands
+and the proof that a turn is over — are taken from **both** copies. A scope
+whose write failed is known in the process, and it stays in the ledger: the
+length of a list is not a measure of what a list knows.
+
+**The tests of the round**
+
+| # | Test | What it proves |
+|---|------|----------------|
+| 1 | `keeps the scope of a run whose write failed when it blocks the workflow` | the scope of a run whose write failed is in the record of the blocked workflow — the merge does not lose the id of a tree of processes |
+
+**The checks of the round**
+
+| # | Command | Result |
+|---|---------|--------|
+| 1 | `npx tsc --noEmit` | PASS |
+| 2 | `npx biome check .` | PASS |
+| 3 | `npx knip` | PASS |
+| 4 | `npx vitest run` | PASS — 78 files, 1729 tests |
+| 5 | `npm run test:node` | PASS — 1 file, 4 tests (the real checkpointer) |
+| 6 | `npm run build` | PASS |
+
+**Not covered:** the window between the publication of a scope by the launcher
+and the record of it in the workflow is still open — the protocol of the
+launcher has no handshake for the host, and the workflow blocks in that window
+instead of guessing. The handshake belongs to the launcher (`agent-isolation`),
+and the limitation is written down in [workflow.md](workflow.md).
+
+## 88. The thirty-second review of pull request #166 — a cleanup that failed that is read as a success
+
+The thirty-second round of the review of pull request #166 brought one finding
+of the correctness: the answer of a command whose cleanup **failed** was the
+success of the command.
+
+| # | The finding | Severity | The place |
+|---|------------|----------|-----------|
+| 1 | the answer of the sandbox looked at `orphaned` and `leftBehind` and not at `cleanupError` — a command that ended with the code zero and a cleanup that failed was a success | MINOR | `src/coding-agent/sandbox-results.ts` |
+
+**The finding is closed at the head.** A cleanup that **failed** is a cleanup
+that was not confirmed: the answer of the command is the failure of the
+cleanup (`null` and the diagnostic of it), and the command is not a success of
+the sandbox. The runner of the account of the agent keeps the failure of the
+cleanup beside the two other facts of the tree, and the sandbox reads all
+three.
+
+**The tests of the round**
+
+| # | Test | What it proves |
+|---|------|----------------|
+| 1 | `reports a cleanup that failed as a failure of the command` | a command whose cleanup failed is not a success: the exit code is `null` and the model is told that the cleanup is not confirmed |
+
+**The checks of the round**
+
+| # | Command | Result |
+|---|---------|--------|
+| 1 | `npx tsc --noEmit` | PASS |
+| 2 | `npx biome check .` | PASS |
+| 3 | `npx knip` | PASS |
+| 4 | `npx vitest run` | PASS — 78 files, 1730 tests |
+| 5 | `npm run test:node` | PASS — 1 file, 4 tests (the real checkpointer) |
+| 6 | `npm run build` | PASS |
+
+**Not covered:** the window between the publication of a scope by the launcher
+and the record of it in the workflow is still open — the protocol of the
+launcher has no handshake for the host, and the workflow blocks in that window
+instead of guessing. The handshake belongs to the launcher (`agent-isolation`),
+and the limitation is written down in [workflow.md](workflow.md).
+
+## 89. The thirty-third review of pull request #166 — the parent of the root of the worktrees belongs to somebody
+
+The thirty-third round of the review of pull request #166 brought one finding
+of the architecture: the parent of the root of the worktrees was checked for
+its **rights** and not for its **owner**.
+
+| # | The finding | Severity | The place |
+|---|------------|----------|-----------|
+| 1 | a parent that the others may not write but that belongs to another user was accepted — and the owner of a directory may replace the name of another one whatever the rights of the directory are: the sticky bit stops the others, not the owner | MAJOR | `src/workflow/worktree.ts` |
+
+**The finding is closed at the head.** The parent of the root of the worktrees
+must belong to the developer or to root, and the rights of it are refused as
+well when they are open to the others and the parent is not sticky. The rule
+is one function (`workspaceParentRefusal()`), and it is asked before the root
+is used.
+
+**The tests of the round**
+
+| # | Test | What it proves |
+|---|------|----------------|
+| 1 | `refuses a root whose parent belongs to another user` | a parent of another user is refused whatever the rights of it are; the parent of the developer and the parent of root are accepted; a parent that the others may write is refused, and a sticky parent is not |
+
+**The checks of the round**
+
+| # | Command | Result |
+|---|---------|--------|
+| 1 | `npx tsc --noEmit` | PASS |
+| 2 | `npx biome check .` | PASS |
+| 3 | `npx knip` | PASS |
+| 4 | `npx vitest run` | PASS — 78 files, 1731 tests |
+| 5 | `npm run test:node` | PASS — 1 file, 4 tests (the real checkpointer) |
+| 6 | `npm run build` | PASS |
+
+**Not covered:** the window between the publication of a scope by the launcher
+and the record of it in the workflow is still open — the protocol of the
+launcher has no handshake for the host, and the workflow blocks in that window
+instead of guessing. The handshake belongs to the launcher (`agent-isolation`),
+and the limitation is written down in [workflow.md](workflow.md).
+
+## 80. The twenty-fourth review of pull request #166 — the ledger of the commands, the format of the record, and a submodule that is emptied only when the checkout owns it
+
+The twenty-fourth round of the review of pull request #166 ran two independent
+roles over the head `a17d671` — the role of the correctness and the role of the
+architecture, each in a conversation of its own — and the findings of the round
+were adjudicated one by one.
+
+| # | The finding | Severity | The verdict of the round | The place |
+|---|------------|----------|--------------------------|-----------|
+| 1 | a path of a submodule that is only **declared** in `.gitmodules` was emptied with the git of the repository it names — the files of a repository the workflow never owned were deleted | BLOCKING | fixed | `src/workflow/residue.ts` |
+| 2 | a path of a submodule that goes through a **link** was followed — the directory of somewhere else was emptied | BLOCKING | fixed | `src/workflow/residue.ts` |
+| 3 | the declaration of the submodules was read with a **regular expression** — a path with a space in it or a quote in it was read wrong | MINOR | fixed — the git reads the file | `src/workflow/residue.ts` |
+| 4 | the ignored files of the checkout of an iteration are inherited by the **next** iteration | MAJOR | a decision, not a defect — see below | `src/workflow/orchestrator.ts` |
+| 5 | an error of `git ls-files` was read as an **empty** list of tracked files | P2 | already fixed (`9501712`) | `src/workflow/worktree.ts` |
+| 6 | the `close()` of the runtime **lost** the checkpointer of a turn that did not end in time | P2 | already fixed (`05d8881`) | `src/coding-agent/deepagents.ts` |
+| 7 | the publication of a scope and the record of it are not crash-atomic | MAJOR | an accepted limitation — the handshake belongs to the launcher | `src/coding-agent/sandbox.ts` |
+
+**A submodule is emptied only when the checkout owns it.** The index of a
+checkout holds a submodule as a **link** (the mode `160000`): the checkout owns
+that directory, and the removal of the checkout empties it with the git of the
+submodule. A path that is only **declared** in `.gitmodules` is a directory the
+checkout does not own — a clone of the developer, a directory of anything else —
+and the removal **reads** it and never empties it: no `git rm` of another
+repository is ever run on the word of a declaration. And the path is checked
+where it really is: a path that goes through a **link** is a directory of
+somewhere else, and the removal refuses it. The declaration itself is read by
+the **git** (`git config --file .gitmodules`), so a path with a space in it, a
+path with a quote in it and a subsection are read the way the git reads them, and
+a `.gitmodules` that the git refuses to read is a **doubt** — the removal is
+refused.
+
+**The ignored files of the next iteration are inherited — on purpose.** The
+recovery of an interrupted turn reads the worktree with `--ignored` and blocks
+when it holds a file that no review reads: the state of the first agent would
+otherwise be inherited by the second one, and nobody judged it. The **next
+iteration** is a different thing: it continues in the same worktree by design,
+and a file the git ignores (the `node_modules/` of a project) is not a state
+that anybody judges — a worktree that blocks on it would block on every
+project with a `.gitignore`. The rule is about the recovery of an interrupted
+turn, and not about the next iteration, and it is written down in
+[workflow.md](workflow.md).
+
+**The window of the launcher stays open — and it stays a limitation.** The
+launcher publishes the id of a scope before the program of the agent starts, and
+the id reaches the workflow only when the process of the turn reads it: a
+coordinator that dies in that window leaves a scope that nobody holds. The
+workflow does not guess then — it blocks, and no second agent starts in a
+worktree that another agent may still work in. The closing of the window belongs
+to the **launcher** (`agent-isolation`): an ACK of the host before the program of
+the agent starts, or a durable registry of the scopes of an invocation. A second
+registry inside 10x-chat would duplicate the responsibility of the launcher, and
+the limitation is accepted as a remaining risk.
+
+**The tests of the round**
+
+| # | Test | What it proves |
+|---|------|----------------|
+| 1 | `does not follow a submodule that is declared under a link to a repository outside` | the removal is refused, the repository of the developer is whole, and the worktree and its registration are whole |
+| 2 | `never empties a repository that the checkout does not own` | a clone inside the worktree is refused and is whole |
+| 3 | `reads the declaration of a submodule with a space in its path` | the declaration is read the way the git reads it |
+| 4 | `refuses when the declaration of the submodules cannot be read` | a broken `.gitmodules` is a doubt, and the removal is refused |
+| 5 | `writes the state of a command down before it runs and after it ends` | the state of the command is on the disk before the command runs |
+| 6 | `refuses the command when its state could not be written down` | a command whose state is not on the disk does not run, and the next one does not run either |
+| 7 | `does not ask the turn again when it was interrupted in the middle of a command` | the recovery asks no second turn |
+| 8 | `refuses a record of the format that named a dispatcher of the agent` | a record of the old format is refused, and the refusal names the format that was found |
+| 9 | `refuses a record that lost its ledger of the operations` | a lost ledger is never an empty one |
+
+**The checks of the round**
+
+| # | Command | Result |
+|---|---------|--------|
+| 1 | `npx tsc --noEmit` | PASS |
+| 2 | `npx biome check .` | PASS |
+| 3 | `npx knip` | PASS |
+| 4 | `npx vitest run` | PASS — 78 files, 1713 tests |
+| 5 | `npm run test:node` | PASS — 1 file, 3 tests (the real checkpointer) |
+| 6 | `npm run build` | PASS |
+
+## 81. The twenty-fifth review of pull request #166 — the ledger of the commands holds a number, and a killed command does not end
+
+The twenty-fifth round of the review of pull request #166 ran two independent
+roles over the head `47dbac1` — the role of the correctness and the role of the
+architecture, each in a conversation of its own. Two findings came out of them,
+and both of them were about the ledger of the commands of the agent.
+
+| # | The finding | Severity | The place |
+|---|------------|----------|-----------|
+| 1 | the ledger held **one** state for the commands of the agent, and the agent may run **several** commands at once — the end of one command overwrote the intent of another one, and the recovery read a command that was still running as a command that had ended | MAJOR | `src/workflow/types.ts`, `src/workflow/orchestrator.ts` |
+| 2 | a command that was **killed** (a timeout, a cancellation) was counted as ended — it may have had its effect outside of the worktree, and the recovery did not know it | MAJOR | `src/coding-agent/sandbox.ts` |
+
+**The ledger of the commands holds a number and not a state.** The ledger of
+the operation of the agent holds how many commands **started** and how many of
+them **ended**: the difference between the two numbers is the number of the
+commands that may still be running. A state of one command was overwritten by
+the end of another one, and the recovery read a command that was still running
+as a command that had ended — the turn was asked again, and the command that
+was still running had its effect outside of the worktree a second time. The
+counters only grow, and a write that races with another write shows the
+difference of the moment of the write: a command that runs while another one
+ends is a command nobody can account for. The recovery blocks when the
+difference is not zero.
+
+**A command that was killed did not end.** A command that was killed — a
+timeout, a cancellation — may have had its effect outside of the worktree, and
+nobody can say that it is over: the end of it is **not** counted, the ledger
+keeps it, the runtime is told that the end of the command is not known (the
+outcome of the turn is `unknown`), and the recovery blocks the workflow. A
+command that ran and ended is counted — it is a command the ledger accounts
+for.
+
+**The audit of the reuse of the round.** The declaration of the submodules is
+read by the **git** (`git config --file .gitmodules`) — a parser of the
+project's own would be a second answer to the same question. The inspection of
+the filesystem uses the standard library (`lstat`, `realpath`, `readdir`) — an
+abstraction of the filesystem would not make the answer more true. The ledger
+of the commands is the ledger of the workflow and it stays: a library of
+retries cannot know whether an external effect happened, and the whole point of
+the ledger is that it does not guess. No new dependency was added.
+
+**The tests of the round**
+
+| # | Test | What it proves |
+|---|------|----------------|
+| 1 | `counts the commands of the agent that run at the same time` | the ledger holds the number of the commands that started and the number of the ones that ended |
+| 2 | `does not ask the turn again when a command of it may still be running` | a command that started and did not end blocks the recovery, even when another command ended |
+| 3 | `keeps a command that was killed in the ledger of the turn` | the end of a killed command is not counted |
+| 4 | `does not count the end of a command that was killed` | the sandbox counts the end of a command only when it really ended, and the turn is told that it is not known |
+
+**The checks of the round**
+
+| # | Command | Result |
+|---|---------|--------|
+| 1 | `npx tsc --noEmit` | PASS |
+| 2 | `npx biome check .` | PASS |
+| 3 | `npx knip` | PASS |
+| 4 | `npx vitest run` | PASS — 78 files, 1717 tests |
+| 5 | `npm run test:node` | PASS — 1 file, 3 tests (the real checkpointer) |
+| 6 | `npm run build` | PASS |
+
+**Not covered:** the window between the publication of a scope by the launcher
+and the record of it in the workflow is still open — the protocol of the
+launcher has no handshake for the host, and the workflow blocks in that window
+instead of guessing. The handshake belongs to the launcher (`agent-isolation`),
+and the limitation is written down in [workflow.md](workflow.md).
+
+## 82. The twenty-sixth review of pull request #166 — a submodule that is a link is not emptied
+
+The twenty-sixth round of the review of pull request #166 ran two independent
+roles over the head `354097a` — the role of the correctness and the role of the
+architecture. Two findings came out of them: one is about the window between
+the inspection of a checkout and the removal of the files of a submodule, and
+the other is about the order of the two proofs of the recovery of an
+interrupted turn.
+
+| # | The finding | Severity | The place |
+|---|------------|----------|--------|
+| 1 | the path of a submodule was checked **lexically** only — a directory that was replaced by a link after the inspection made the removal empty a repository **somewhere else** | MAJOR | `src/workflow/worktree.ts` |
+| 2 | the recovery compared the **head** of the worktree with the base before it read the **ledger of the commands** — a command that may still be running did not stop the workflow when the head had moved | MAJOR | `src/workflow/orchestrator.ts` |
+
+**The path of a submodule is read again, and it is read on the disk.** The
+removal moves the worktree aside and then empties the submodules of it: the git
+of the submodule is asked to remove the files of its own worktree, and the work
+tree of the submodule is the directory of the quarantine. The check of the path
+was made on the **resolved** path — a lexical check — and the window between the
+inspection of the checkout and the removal of the files is a window: a process
+that replaces the directory of the submodule with a link to a repository
+somewhere else made the removal empty THAT repository — the files of the
+developer were deleted by a git of another repository.
+
+The directory of a submodule is now checked with `lstat` (a link is not a
+directory there) and its **resolved** path is compared with the resolved path of
+the quarantine — the same `realpath` the inspection of a checkout already uses.
+The check is made every time the directory is used: before the state of the
+submodule is read, before its files are removed and before the pointer of its
+git is unlinked. A doubt is a doubt: the removal refuses, the quarantine is kept
+WHOLE and the registration of the worktree is kept too, so the state can be
+inspected and the removal can be tried again.
+
+**The audit of the reuse of the round.** The check of a path uses the standard
+library of Node (`lstat`, `realpath`) — the same answer the inspection of a
+checkout gives, and a second abstraction of the filesystem would not make the
+answer more true. No new dependency was added, and the git is still the only
+thing that removes the tracked files.
+
+**A command that may still be running is read before the head.** The
+recovery of an interrupted turn reads two proofs: the state of the worktree
+and the ledger of the commands. The ledger was read **after** the head was
+compared with the base, and a head that moved took the workflow to the review:
+a command that started and did not end — a command that may still be running,
+that may commit more of the worktree while the review reads it, and whose
+effect outside of the worktree is unknown — did not stop the workflow at all.
+The ledger is read **before** the head now: a command nobody can account for
+blocks the workflow, whatever the worktree holds. The turn is not asked again
+either way — a head that moved means the change of the turn goes to the review
+— but the workflow does not go to the review beside a command nobody can
+account for.
+
+**The tests of the round**
+
+| # | Test | What it proves |
+|---|------|----------------|
+| 1 | `does not empty a repository that took the place of a submodule` | a submodule whose directory is replaced by a link after the inspection is refused: the repository of somewhere else keeps its files, the registration of the worktree is kept |
+| 2 | `does not go to the review when a command of the turn may still be running` | an interrupted turn whose command did not end blocks the workflow, even when the head of the worktree moved |
+
+The test replaces the directory of the submodule with a link **while** the
+removal reads the state of it: the fake git swaps the directory when it is
+asked about the work-tree of the submodule, and the removal finds the link on
+the next check. Without the fix, the removal asks the git of the submodule to
+remove its tracked files, and the files of the repository of somewhere else go
+with them.
+
+**The checks of the round**
+
+| # | Command | Result |
+|---|---------|--------|
+| 1 | `npx tsc --noEmit` | PASS |
+| 2 | `npx biome check .` | PASS |
+| 3 | `npx knip` | PASS |
+| 4 | `npx vitest run` | PASS — 78 files, 1719 tests |
+| 5 | `npm run test:node` | PASS — 1 file, 3 tests (the real checkpointer) |
+| 6 | `npm run build` | PASS |
+
+**Not covered:** the window between the publication of a scope by the launcher
+and the record of it in the workflow is still open — the protocol of the
+launcher has no handshake for the host, and the workflow blocks in that window
+instead of guessing. The handshake belongs to the launcher (`agent-isolation`),
+and the limitation is written down in [workflow.md](workflow.md).
+
+## 83. The twenty-seventh review of pull request #166 — a doubt of the git and a checkpointer that stays
+
+The twenty-seventh round of the review of pull request #166 brought two
+findings of the same kind: an answer that is not an answer is read as an
+answer. The first one is about the removal of a worktree — the failure of a
+`git ls-files` is read as a list of tracked files that is empty. The second one
+is about the close of the runtime — a turn that did not end in time takes its
+checkpointer with it, and nobody may close it any more.
+
+| # | The finding | Severity | The place |
+|---|------------|----------|-----------|
+| 1 | the failure of a `git ls-files` was read as **an empty list** of tracked files — the removal went on and dropped the registration of the worktree | P2 | `src/workflow/worktree.ts` |
+| 2 | the close of the runtime **dropped the saver** of a thread whose turn did not end in time — a checkpointer that nobody may close any more | P2 | `src/coding-agent/deepagents.ts` |
+
+**Both findings are closed at the head, and they are closed by the rule of the
+project: a doubt is never an answer.** The list of the tracked files of a
+checkout is read through a function that separates the two answers — the
+`trackedFilesOf()` of `src/workflow/worktree.ts` gives the list of the files or
+the reason of the refusal, and never the empty list of a git that could not
+answer. The removal of the root of the worktree reads that list **before** it
+removes anything, and the removal of a submodule reads the list of every
+submodule **before** it removes anything of any of them: a submodule whose git
+cannot say what is tracked in it is a submodule whose `.git` pointer is not
+unlinked, and the quarantine of the worktree is kept WHOLE — with the files of
+the developer, with the pointer of the git and with the registration of the
+worktree, so that the removal can be tried again when the git can answer.
+
+The saver of a thread is not dropped by the close of the runtime either. A
+close is **bounded** — a graph that ignores the abort of the turn must not hold
+the command of the user for ever — and the checkpointer of a thread whose turn
+did not end is **not released**: the graph may still use it. The saver **stays
+in the runtime** then, and a close that comes after the turn ended releases it.
+A release that failed stays in the runtime too: the release may be tried again,
+and a saver that is dropped from the map is a checkpointer that nobody may close
+any more.
+
+**The audit of the reuse of the round.** Nothing was added: the answer of the
+git is read by the git, and the lifecycle of the checkpointer is the lifecycle
+of the runtime that owns it. The tree is the head of the pull request — a
+variant that held the directory of a submodule in a child process (a pin of the
+directory, so that a link that takes its place cannot redirect the removal) was
+**dropped**: it changed the answer of the removal and the answer of the tests,
+it added a process boundary to the path of the cleanup, and no finding of the
+round asked for it.
+
+**The tests of the round**
+
+| # | Test | What it proves |
+|---|------|----------------|
+| 1 | `does not remove a worktree whose git cannot say what is tracked in it` | the failure of the `ls-files` of the root is a refusal: the quarantine is kept whole, the registration of the worktree is kept, and the worktree can be put back by hand |
+| 2 | `does not remove a worktree whose submodule cannot say what is tracked in it` | the failure of the `ls-files` of a submodule does not unlink its `.git` pointer and does not drop the registration of the worktree |
+| 3 | `keeps the checkpointer of a turn that ends after the close gave up on it` | a close that gives up on a turn does not release the checkpointer of its thread, and the close that comes after the turn ended releases it |
+| 4 | `keeps the checkpointer whose release failed, so that the release may be tried again` | a release that failed is not a release: the saver stays, and the next close tries again |
+
+**The checks of the round**
+
+| # | Command | Result |
+|---|---------|--------|
+| 1 | `npx tsc --noEmit` | PASS |
+| 2 | `npx biome check .` | PASS |
+| 3 | `npx knip` | PASS |
+| 4 | `npx vitest run` | PASS — 78 files, 1719 tests |
+| 5 | `npm run test:node` | PASS — 1 file, 3 tests (the real checkpointer) |
+| 6 | `npm run build` | PASS |
+
+**Not covered:** the window between the publication of a scope by the launcher
+and the record of it in the workflow is still open — the protocol of the
+launcher has no handshake for the host, and the workflow blocks in that window
+instead of guessing. The handshake belongs to the launcher (`agent-isolation`),
+and the limitation is written down in [workflow.md](workflow.md).

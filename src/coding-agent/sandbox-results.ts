@@ -78,8 +78,9 @@ export function responseOf(result: ProcessResult, timeoutMs: number | undefined)
   // The cleanup of the command that was not confirmed is a failure of the
   // command — a process of it may still be running, and the caller has to
   // know that. The tree of the run was not brought down: the group of the
-  // processes outlived its leader, and the run does not claim otherwise.
-  if (result.orphaned === true || result.leftBehind === true) {
+  // processes outlived its leader, or the cleanup of it failed, and the run
+  // does not claim otherwise.
+  if (result.orphaned === true || result.leftBehind === true || result.cleanupError !== undefined) {
     return {
       output: `${output}\n\nError: The cleanup of the command is not confirmed — a process of it may still be running.`,
       exitCode: null,

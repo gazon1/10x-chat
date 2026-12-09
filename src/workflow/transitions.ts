@@ -21,13 +21,20 @@ const TRANSITIONS: Record<WorkflowState, WorkflowState[]> = {
   // agent in a workflow that is on its way out.
   stopping: ['cancelled', 'blocked'],
   completed: [],
-  blocked: [],
+  // A blocked workflow is over for everybody — `isTerminal()` says so. The one
+  // way out of it is the workflow that was blocked at the review of the
+  // change: the user may allow a new review, and the workflow continues at
+  // the review of it. Nothing else moves a blocked workflow.
+  blocked: ['awaiting-review'],
   cancelled: [],
 };
 
+/** The states a workflow cannot leave on its own. */
+const TERMINAL: WorkflowState[] = ['completed', 'blocked', 'cancelled'];
+
 /** The states a workflow cannot leave. */
 export function isTerminal(state: WorkflowState): boolean {
-  return TRANSITIONS[state].length === 0;
+  return TERMINAL.includes(state);
 }
 
 /** Whether a workflow may move from one state to another. */

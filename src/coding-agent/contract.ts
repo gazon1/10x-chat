@@ -77,7 +77,17 @@ export type CodingAgentEvent =
   /** The agent called a tool. */
   | { readonly kind: 'tool'; readonly name: string }
   /** Something happened that is neither of the two. */
-  | { readonly kind: 'notice'; readonly text: string };
+  | { readonly kind: 'notice'; readonly text: string }
+  /**
+   * A run of the agent reached a scope of the launcher.
+   *
+   * The scope is the unit of the cleanup: it holds the whole tree of the
+   * run, and a descendant that left the group of the processes is still in
+   * it. The workflow writes the id down while the turn runs — a stop that
+   * happens after the death of the CLI needs the scope to stop the tree of
+   * the agent, and a scope that is not known cannot be stopped.
+   */
+  | { readonly kind: 'scope'; readonly id: string };
 
 /**
  * How a turn ended.
@@ -117,6 +127,14 @@ export interface CodingAgentOutcome {
   readonly headCommit?: string;
   /** Why the turn ended that way — for a failure or a stop. */
   readonly message?: string;
+  /**
+   * The scopes of the runs of the agent under the account.
+   *
+   * They are the units a stop of the workflow reaches: the work of the agent
+   * is done when the scopes of it are stopped, and a scope that could not be
+   * stopped leaves the workflow in doubt.
+   */
+  readonly scopes?: readonly string[];
 }
 
 /**
@@ -140,6 +158,36 @@ export interface CodingAgentTurn {
   readonly prompt: string;
   /** The abort of the turn — a cancelled turn takes its work down with it. */
   readonly signal?: AbortSignal;
+  /**
+   * A run of the agent reached a scope of the launcher.
+   *
+   * The runtime calls it the moment it knows the scope and waits for its
+   * answer: a scope that is not written down cannot be stopped, and a stop
+   * that happens after the death of the CLI reaches the tree of the agent
+   * through the scope.
+   *
+   * The answer is the PROOF that the scope is on the disk: a caller that
+   * cannot write it down refuses the turn, and the runtime does not go on
+   * with a scope that nobody holds.
+   */
+  readonly onScope?: (scopeId: string) => Promise<void>;
+  /**
+   * A command of the agent is about to run — or it has run.
+   *
+   * A command of the agent can have an effect OUTSIDE of the worktree: a
+   * push, a call of an API, a message to a service. The worktree does not
+   * hold the trace of such an effect, and a recovery that asks the turn
+   * again repeats it.
+   *
+   * The runtime calls it before the command starts and waits for its answer:
+   * the answer is the proof that the command is on the disk. The end of the
+   * command is written down the same way — a command whose end is not on the
+   * disk is a command whose effect is unknown, and nobody may repeat it.
+   *
+   * The command itself is not written down by the caller: a command may
+   * carry a secret of the developer in its arguments.
+   */
+  readonly onCommand?: (command: string, phase: 'intent' | 'completed') => Promise<void>;
 }
 
 /**

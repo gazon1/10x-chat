@@ -36,6 +36,27 @@ export interface FakeTurn {
    */
   readonly headCommit?: string;
   /**
+   * The scope of the run of the agent.
+   *
+   * The fake hands it over the way the runtime does: the caller writes it
+   * down and the answer of it is awaited — a scope that is not written down
+   * cannot be stopped.
+   */
+  readonly scope?: string;
+  /**
+   * The commands of the turn — the state of each of them, in the order the
+   * agent hands it over.
+   *
+   * The fake hands the state of a command over the way the runtime does:
+   * the caller writes it down and the answer of it is awaited. The agent may
+   * run SEVERAL commands at once, and the script says which of them run
+   * together.
+   */
+  readonly commands?: readonly {
+    readonly command: string;
+    readonly phase: 'intent' | 'completed';
+  }[];
+  /**
    * The turn waits for a stop: it never ends by itself.
    *
    * It is the turn that a cancellation can catch — the one that is still
@@ -242,6 +263,19 @@ export function createFakeCodingAgent(options: FakeCodingAgentOptions = {}): Fak
       };
 
       const source = (async function* (): AsyncGenerator<CodingAgentEvent, CodingAgentOutcome> {
+        // The scope of the run is handed over before anything else: the
+        // caller writes it down, and the answer of it is awaited.
+        if (scripted?.scope !== undefined && turn.onScope !== undefined) {
+          await turn.onScope(scripted.scope);
+        }
+        // The commands of the turn are handed over the way the runtime hands
+        // them over: the state of each of them is written down and the
+        // answer of the write is awaited.
+        for (const one of scripted?.commands ?? []) {
+          if (turn.onCommand !== undefined) {
+            await turn.onCommand(one.command, one.phase);
+          }
+        }
         for (const event of scripted?.events ?? []) {
           if (state.stopped) break;
           yield event;

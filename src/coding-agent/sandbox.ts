@@ -7,6 +7,7 @@ import type {
   SandboxBackendProtocolV2,
 } from 'deepagents';
 import type { AgentAccountRunner } from '../backend/agent-account-runner.js';
+import { sessionIdIn } from '../backend/launcher-client.js';
 import type { ProcessResult } from '../backend/process-runner.js';
 import { downloadCommand, kindOf, uploadCommand } from './sandbox-commands.js';
 import { errorOfKind, responseOf, transferSucceeded } from './sandbox-results.js';
@@ -83,6 +84,42 @@ export interface AgentAccountSandboxOptions {
    * the scope of the session.
    */
   readonly signal?: AbortSignal;
+  /**
+   * A run of the agent reached a scope of the launcher.
+   *
+   * The scope is the unit of the cleanup: it holds the whole tree of the
+   * run, and a descendant that left the group of the processes is still in
+   * it. The id is published by the launcher BEFORE the program of the agent
+   * starts, and it is reported here as soon as it is known — a stop that
+   * happens after the death of the CLI needs the scope to stop the tree of
+   * the agent, and a scope that was never written down cannot be stopped.
+   *
+   * The answer may be a promise: the caller writes the scope down, and the
+   * sandbox waits for that answer before the next run of the agent starts —
+   * a command that runs while its scope is not written down is a command
+   * that nobody could stop.
+   */
+  readonly onScope?: (scopeId: string) => void | Promise<void>;
+  /**
+   * A command of the agent is about to run — or it has run.
+   *
+   * The command of the model can have an effect outside of the worktree: a
+   * push, a call of an API. The worktree does not hold the trace of it, and
+   * a recovery that asks the turn again repeats the effect. The caller
+   * writes the state of the command down, and the sandbox waits for the
+   * answer before the command runs and before the next one does.
+   *
+   * A write that fails refuses the command: a command that nobody can
+   * account for is a command that nobody may repeat.
+   */
+  readonly onCommand?: (command: string, phase: 'intent' | 'completed') => void | Promise<void>;
+  /**
+   * The cleanup of a run could not be confirmed.
+   *
+   * A run that leaves a process behind is not a run that is over: the caller
+   * says so instead of claiming that the work of the agent is done.
+   */
+  readonly onUnconfirmed?: (reason: string) => void;
 }
 
 /**
@@ -239,6 +276,35 @@ export async function createAgentAccountSandbox(
     readonly id: string;
     readonly #options: AgentAccountSandboxOptions;
     readonly #root: string;
+    /**
+     * The reason why a scope of the sandbox was lost.
+     *
+     * A scope that could not be written down is a tree of processes that
+     * nobody could stop: the sandbox refuses every command after it, and the
+     * agent does not run anything else in the worktree.
+     */
+    #scopeLost: string | undefined;
+    /**
+     * The reason why the state of a command was lost.
+     *
+     * A command that is not written down is a command that nobody can
+     * account for: it may have had an effect outside of the worktree, and a
+     * recovery that asks the turn again repeats it. The sandbox refuses every
+     * command after it.
+     */
+    #ledgerLost: string | undefined;
+    /**
+     * The reason why the cleanup of a run was not confirmed.
+     *
+     * A run whose cleanup was not confirmed may have left a tree of
+     * processes behind: the end of the command is not known, and the tree
+     * may still be working in the worktree. The end of such a command is
+     * NOT counted — the ledger keeps it, and a recovery that asks the turn
+     * again does not repeat it — and the sandbox refuses every command
+     * after it: a command that runs beside a tree that nobody could stop
+     * is a command nobody may account for.
+     */
+    #unconfirmed: string | undefined;
 
     constructor(sandboxOptions: AgentAccountSandboxOptions, sandboxRoot: string) {
       super();
@@ -322,12 +388,114 @@ export async function createAgentAccountSandbox(
      * account of the agent against every other run.
      */
     async #run(command: string, timeoutMs: number, input?: string): Promise<ProcessResult> {
+      // A scope that could not be written down is a tree of processes that
+      // nobody could stop: the agent does not run another command.
+      if (this.#scopeLost !== undefined) throw new Error(this.#scopeLost);
+      // A command that could not be written down is a command that nobody
+      // may repeat: the agent does not run another command.
+      if (this.#ledgerLost !== undefined) throw new Error(this.#ledgerLost);
+      // A run whose cleanup was not confirmed may have left a tree of
+      // processes behind: the agent does not run another command beside a
+      // tree that nobody could stop.
+      if (this.#unconfirmed !== undefined) throw new Error(this.#unconfirmed);
+      // The intent of the command is written down BEFORE the command runs:
+      // a command that has an effect outside of the worktree leaves no trace
+      // in it, and the end of it is not known either when the process dies
+      // in the middle of it.
+      await this.#noteCommand(command, 'intent');
+      // The stderr of the run is watched for the id of the scope: the
+      // launcher publishes it before the program of the agent starts, and a
+      // scope that is known is a scope that a stop can reach.
+      let pending = '';
+      /** The handoffs of the scopes — they are waited for before the run ends. */
+      const handoffs = new Map<Promise<void>, string>();
+      /** The failure of a durable write — a scope that is nowhere. */
+      let scopeFailure: string | undefined;
+      const noteScope = (id: string): void => {
+        const handover = this.#options.onScope?.(id);
+        if (!handover) return;
+        // The promise STAYS in the map: a promise that is rejected before the
+        // run ends must not be forgotten — the run looks at the handoffs when
+        // it ends, and a rejection that is not there any more is a failure
+        // that nobody sees. The catch marks it as handled (nobody else waits
+        // for it) and remembers it: the end of the runner is not the proof
+        // that the scope is on the disk.
+        handoffs.set(handover, id);
+        void handover.catch((error: unknown) => {
+          scopeFailure = `the scope ${id} of the run of the agent could not be written down — ${error instanceof Error ? error.message : String(error)}`;
+        });
+      };
       const result = await this.#options.runner.run('/bin/sh', ['-c', command], {
         cwd: this.#root,
         timeoutMs,
         ...(this.#options.signal !== undefined ? { signal: this.#options.signal } : {}),
         ...(input !== undefined ? { input } : {}),
+        stderrObserver: (chunk: string): void => {
+          pending += chunk;
+          const lines = pending.split('\n');
+          pending = lines.pop() ?? '';
+          for (const line of lines) {
+            const id = sessionIdIn(line);
+            if (id) noteScope(id);
+          }
+        },
       });
+      if (result.sessionId) noteScope(result.sessionId);
+      // The scope of the run is on the disk before the answer of the run is
+      // used: the next command of the agent must not start while the scope of
+      // this one is not written down.
+      const waited = await Promise.allSettled([...handoffs.keys()]);
+      const failedAt = waited.findIndex((one) => one.status === 'rejected');
+      if (failedAt >= 0 || scopeFailure !== undefined) {
+        // A handoff that failed is a failure of the run, and it is raised
+        // whether the promise is still in the map or not: a rejection that
+        // came before the end of the runner is the failure of the run too.
+        const failure = failedAt >= 0 ? (waited[failedAt] as PromiseRejectedResult) : undefined;
+        const reason = failure
+          ? failure.reason instanceof Error
+            ? failure.reason.message
+            : String(failure.reason)
+          : (scopeFailure as string);
+        // The scope is lost: the agent does not run another command, and the
+        // turn of it is not a turn that succeeded.
+        this.#scopeLost = `The scope of the run of the agent could not be written down — the run is refused: ${reason}`;
+        throw new Error(this.#scopeLost);
+      }
+      // The end of the command is written down as well: a command that ran
+      // and whose end nobody knows is a command that may still be running.
+      // The answer of the run is refused when the run was not isolated —
+      // but the command RAN, and the ledger says so.
+      // A command that was KILLED — a timeout, a cancellation — did not end:
+      // it may have had its effect outside of the worktree, and nobody can
+      // say that it is over. The end of it is NOT counted, the ledger keeps
+      // the command in it, and the turn is not a turn that succeeded.
+      const killed = result.timedOut === true || result.cancelled === true;
+      // A run whose CLEANUP was not confirmed did not end either: the tree
+      // of it may be there, and nobody can say that it is over. Its end is
+      // not counted either — a ledger that counts it is a ledger that says
+      // that the command is over, and a recovery would ask the turn again
+      // and repeat the effect of the command.
+      const unconfirmed = result.orphaned === true || result.cleanupError !== undefined;
+      if (unconfirmed) {
+        // The tree of the run may be there: the caller is told instead of
+        // hearing that the work of the agent is over — and the sandbox does
+        // not run another command beside it.
+        const reason = result.cleanupError ?? 'the tree of the run may still be there';
+        this.#unconfirmed = `The cleanup of the run of the agent was not confirmed — the run is refused: ${reason}`;
+        this.#options.onUnconfirmed?.(
+          `the cleanup of the run of the agent was not confirmed — ${reason}`,
+        );
+      } else if (killed) {
+        this.#options.onUnconfirmed?.(
+          'the command of the agent was killed — its end is not known, and its effect may be outside of the worktree',
+        );
+      } else {
+        // The end of the command is written down as well: a command that ran
+        // and whose end nobody knows is a command that may still be running.
+        // The answer of the run is refused when the run was not isolated —
+        // but the command RAN, and the ledger says so.
+        await this.#noteCommand(command, 'completed');
+      }
       if (result.isolationLevel !== 'project') {
         throw new Error(
           'The run of the command did not have the isolation of a project — the launcher did not apply ' +
@@ -342,6 +510,30 @@ export async function createAgentAccountSandbox(
         );
       }
       return result;
+    }
+
+    /**
+     * Write the state of a command down — and refuse the run when it fails.
+     *
+     * The answer of the caller is the proof that the state of the command is
+     * on the disk: a state that is not written down is a state that nobody
+     * knows, and the command that follows it would run beside a doubt.
+     */
+    async #noteCommand(command: string, phase: 'intent' | 'completed'): Promise<void> {
+      const note = this.#options.onCommand;
+      if (!note) return;
+      try {
+        await note(command, phase);
+      } catch (error) {
+        const reason = error instanceof Error ? error.message : String(error);
+        // The state of the command is lost: the command does not run (or its
+        // end is not known), and the next command does not run either.
+        this.#ledgerLost = `the state of the command of the agent could not be written down — ${reason}`;
+        // The turn is not over then: the caller is told instead of hearing
+        // that the work of the agent is done.
+        this.#options.onUnconfirmed?.(this.#ledgerLost);
+        throw new Error(this.#ledgerLost);
+      }
     }
 
     async execute(command: string): Promise<ExecuteResponse> {
