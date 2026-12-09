@@ -254,6 +254,20 @@ state of the checkout is not known when it names a path outside of itself. The
 removal follows no path outside the worktree it moved aside, and the check is
 made twice — in the inspection of the residue and in the removal itself.
 
+**A submodule is emptied only when the checkout owns it.** The index of a
+checkout holds a submodule as a **link** (the mode `160000`): the checkout
+owns that directory, and the removal of the checkout empties it with the git
+of the submodule. A path that is only **declared** in `.gitmodules` is a
+directory the checkout does not own — a clone of the developer, a directory
+of anything else — and the removal **reads** it and never empties it: no
+`git rm` of another repository is ever run on the word of a declaration. The
+declaration is read by the **git** (`git config --file .gitmodules`), so a
+path with a space in it, a path with a quote in it and a subsection are read
+the way the git reads them, and a `.gitmodules` that the git refuses to read
+is a **doubt** — the removal is refused. And the path is checked where it
+really is: a path that goes through a **link** is a directory of somewhere
+else, and the removal refuses it.
+
 **The removal works on the directory it checked.** The git commands of a
 removal run in the directory of the worktree, and a **link** is not a
 directory: the commands would run in the directory the link names — the

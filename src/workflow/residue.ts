@@ -1,5 +1,5 @@
 import { execFile } from 'node:child_process';
-import { lstat, readdir, readFile } from 'node:fs/promises';
+import { lstat, readdir, realpath } from 'node:fs/promises';
 import path from 'node:path';
 
 /**
@@ -25,6 +25,22 @@ export type ResidueVerdict = 'clean' | 'residue' | 'unknown';
 export interface SubmoduleRef {
   readonly path: string;
   readonly gitDir: string;
+}
+
+/**
+ * A path of a submodule of a checkout.
+ *
+ * The path is named by the index of the checkout (`linked`) or only by the
+ * declaration of `.gitmodules` (`declared`). The two are not the same thing,
+ * and the difference matters: a path the index holds as a link is a
+ * submodule of the checkout — the checkout owns it, and the removal of the
+ * checkout empties it. A path that is only DECLARED is a directory the
+ * checkout does not own: the removal reads it, and it never empties it.
+ */
+interface SubmodulePath {
+  readonly path: string;
+  /** Whether the index of the checkout holds the path as a link (mode 160000). */
+  readonly linked: boolean;
 }
 
 /** What an inspection of a checkout found. */
@@ -76,6 +92,37 @@ function git(args: string[], cwd: string, raw = false): Promise<string> {
 }
 
 /**
+ * Run git and return what it says, or nothing when it says nothing.
+ *
+ * The git config of a key that is not there is not a failure — it is the
+ * answer that there is no such key, and the code of the exit says it apart
+ * from a git that could not read its own configuration.
+ */
+function gitMaybeEmpty(args: string[], cwd: string): Promise<string> {
+  return new Promise((resolve, reject) => {
+    execFile(
+      'git',
+      args,
+      { cwd, maxBuffer: 32 * 1024 * 1024, timeout: 60_000, killSignal: 'SIGKILL' },
+      (error, stdout, stderr) => {
+        if (error) {
+          const code = (error as { code?: unknown }).code;
+          // The exit code of 1 is the answer of a git that found nothing.
+          if (code === 1) {
+            resolve('');
+            return;
+          }
+          const reason = String(stderr).trim() || error.message;
+          reject(new Error(`git ${args.join(' ')} failed: ${reason}`));
+          return;
+        }
+        resolve(String(stdout));
+      },
+    );
+  });
+}
+
+/**
  * The entries of `git status --porcelain -z`.
  *
  * The names are NUL separated: a name with a space, a quote or a newline in
@@ -106,12 +153,14 @@ function reasonOf(error: unknown): string {
  *
  * A submodule is a directory the git knows as a link: the index holds it
  * with the mode of a link (`160000`), and the paths of `.gitmodules` name
- * the ones that are declared. Both are read: a submodule that is declared
- * and not linked is a directory that may hold files, and a submodule that is
- * linked and not declared is one all the same.
+ * the ones that are declared. Both are read, and the two are kept apart:
+ * a path the index holds as a link is a submodule of the checkout, and the
+ * checkout owns it. A path that is only DECLARED is a directory the
+ * checkout does not own — it is read, and it is never emptied.
  */
-async function submodulesOf(dir: string, root: string): Promise<string[]> {
-  const found = new Set<string>();
+async function submodulesOf(dir: string, root: string): Promise<SubmodulePath[]> {
+  const linked = new Set<string>();
+  const declared = new Set<string>();
   // The names are FULL: they are the names of the repository, and the
   // repository of a submodule is a repository of its own. A name that is
   // relative to the directory the git was asked in is a name of the parent
@@ -133,41 +182,70 @@ async function submodulesOf(dir: string, root: string): Promise<string[]> {
         `the submodule ${name} is linked outside of the checkout ${root} — the state of it is not known`,
       );
     }
-    found.add(name);
+    linked.add(name);
   }
-  for (const declared of await declaredSubmodulesOf(root)) found.add(declared);
-  return [...found];
+  for (const name of await declaredSubmodulesOf(root)) declared.add(name);
+  const paths: SubmodulePath[] = [];
+  for (const name of linked) paths.push({ path: name, linked: true });
+  for (const name of declared) {
+    if (linked.has(name)) continue;
+    paths.push({ path: name, linked: false });
+  }
+  return paths;
 }
 
 /**
  * The submodules that `.gitmodules` declares.
  *
- * The file is the declaration of the submodules of a repository. A file that
- * cannot be read is a doubt: the state of the tree cannot be verified.
+ * The file is the declaration of the submodules of a repository, and the git
+ * is the one that reads it: a path with a space in it, a path with a quote
+ * in it and a path that is written in a subsection are all read the way the
+ * git reads them. A file that the git refuses to read is a doubt: the state
+ * of the tree cannot be verified.
  */
 async function declaredSubmodulesOf(dir: string): Promise<string[]> {
   const file = path.join(dir, '.gitmodules');
-  const text = await readFile(file, 'utf-8').catch((error: unknown) => {
+  const present = await lstat(file).catch((error: unknown) => {
     const code = (error as NodeJS.ErrnoException).code;
     if (code === 'ENOENT') return undefined;
     throw new Error(`the submodules of ${dir} cannot be read: ${reasonOf(error)}`);
   });
-  if (text === undefined) return [];
+  if (present === undefined) return [];
+  if (!present.isFile()) {
+    throw new Error(`the submodules of ${dir} cannot be read: ${file} is not a file`);
+  }
+  // The git reads the file: the keys of the submodules and the paths of them
+  // are read the way the git reads them, quotes and all.
+  const output = await gitMaybeEmpty(
+    ['config', '--null', '--file', file, '--get-regexp', '^submodule\\..*\\.path$'],
+    dir,
+  );
   const declared: string[] = [];
-  for (const line of text.split('\n')) {
-    const match = /^\s*path\s*=\s*(.+?)\s*$/.exec(line);
-    if (!match?.[1]) continue;
+  for (const record of output.split('\0')) {
+    if (record === '') continue;
+    // The record is a key, a line, and the path of the submodule.
+    const line = record.indexOf('\n');
+    if (line < 0) continue;
+    const name = record.slice(line + 1);
+    if (name === '') continue;
+    // A path with a line in it cannot be told from two records: the doubt is
+    // the refusal then.
+    if (name.includes('\n')) {
+      throw new Error(
+        `the submodules of ${dir} cannot be read: the path of a submodule holds a line in it`,
+      );
+    }
     // `.gitmodules` is a file of the checkout, and the file can say
     // anything: a path that leaves the checkout names a directory of
     // somewhere else, and a removal that follows it would empty the
     // repository of somewhere else. The declaration is a doubt then — the
     // state of the checkout is not known, and `unknown` is never `clean`.
-    if (!isContained(dir, match[1])) {
+    if (!isContained(dir, name)) {
       throw new Error(
-        `the submodule ${match[1]} is declared outside of the checkout ${dir} — the state of it is not known`,
+        `the submodule ${name} is declared outside of the checkout ${dir} — the state of it is not known`,
       );
     }
-    declared.push(match[1]);
+    declared.push(name);
   }
   return declared;
 }
@@ -188,6 +266,23 @@ function isContained(root: string, relative: string): boolean {
   const base = path.resolve(root);
   const resolved = path.resolve(base, relative);
   return resolved !== base && resolved.startsWith(base + path.sep);
+}
+
+/**
+ * Whether a directory really is under a checkout.
+ *
+ * The lexical check is not enough: a path that goes through a link is a
+ * path of somewhere else, and the git of that somewhere else is not the git
+ * of this checkout. Both paths are resolved first, and the resolved ones
+ * are compared.
+ */
+async function staysInside(root: string, at: string): Promise<boolean> {
+  const resolvedRoot = await realpath(root).catch(() => undefined);
+  const resolved = await realpath(at).catch(() => undefined);
+  if (!resolvedRoot || !resolved) return false;
+  const base = path.resolve(resolvedRoot);
+  const target = path.resolve(resolved);
+  return target === base || target.startsWith(base + path.sep);
 }
 
 /**
@@ -320,7 +415,7 @@ async function walk(
       submodules,
     };
   }
-  let paths: string[];
+  let paths: SubmodulePath[];
   try {
     paths = await submodulesOf(dir, root);
   } catch (error) {
@@ -333,8 +428,8 @@ async function walk(
     };
   }
   for (const submodule of paths) {
-    const at = path.join(root, submodule);
-    const name = `${prefix}${submodule}`;
+    const at = path.join(root, submodule.path);
+    const name = `${prefix}${submodule.path}`;
     const info = await lstat(at).catch((error: unknown) => {
       const code = (error as NodeJS.ErrnoException).code;
       if (code === 'ENOENT') return undefined;
@@ -356,6 +451,47 @@ async function walk(
         uninitialized,
         submodules,
       };
+    }
+    // The path is checked where it REALLY is: a directory that is reached
+    // through a link is a directory of somewhere else, and the state of it
+    // is not the state of this checkout.
+    if (!(await staysInside(root, at))) {
+      return {
+        verdict: 'unknown',
+        entries: [],
+        detail: `the submodule ${name} leads outside of the checkout ${root} — the state of it is not known`,
+        uninitialized,
+        submodules,
+      };
+    }
+    // A path that is only DECLARED is a directory the checkout does not own:
+    // the removal never empties it, and the git of it is never asked to
+    // remove anything. The state of it is not the state of a checkout, and
+    // a removal that does not know what it deletes deletes it anyway.
+    if (!submodule.linked) {
+      let holds: boolean;
+      try {
+        holds = await holdsFile(at);
+      } catch (error) {
+        return {
+          verdict: 'unknown',
+          entries: [],
+          detail: reasonOf(error),
+          uninitialized,
+          submodules,
+        };
+      }
+      if (holds) {
+        return {
+          verdict: 'residue',
+          entries: [`?? ${name}/`],
+          detail: '',
+          uninitialized,
+          submodules,
+        };
+      }
+      uninitialized.push(name);
+      continue;
     }
     if (await isRepository(at)) {
       submodules.push({ path: name, gitDir: await gitDirOf(at) });

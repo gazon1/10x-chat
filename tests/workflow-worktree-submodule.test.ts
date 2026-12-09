@@ -1,5 +1,15 @@
 import { execFile } from 'node:child_process';
-import { chmod, mkdir, mkdtemp, readdir, readFile, stat, writeFile } from 'node:fs/promises';
+import {
+  chmod,
+  mkdir,
+  mkdtemp,
+  readdir,
+  readFile,
+  rm,
+  stat,
+  symlink,
+  writeFile,
+} from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { promisify } from 'node:util';
@@ -316,6 +326,206 @@ describe('the removal of a worktree that holds a submodule', () => {
     expect(await readFile(path.join(outside, 'precious.txt'), 'utf-8')).toBe('mine\n');
     expect(await gitIn(outside, 'ls-files')).toContain('precious.txt');
     // The worktree of the workflow is whole too, and so is its registration.
+    expect((await stat(worktree)).isDirectory()).toBe(true);
+    const listed = await nodeWorkflowWorktrees.list(repo);
+    expect(listed.map((entry) => entry.path)).toContain(worktree);
+  });
+
+  it('does not follow a submodule that is a link to a repository outside of the checkout', async () => {
+    // The path of the submodule is inside the checkout — and the directory
+    // of it is a LINK to a repository somewhere else. A removal that follows
+    // the link empties the repository of somewhere else: the files of the
+    // developer are deleted by a git of another repository. The link is a
+    // doubt then: the state of the checkout is not known, and the removal
+    // refuses.
+    const dir = await mkdtemp(path.join(os.tmpdir(), '10x-chat-workflow-submodule-'));
+    const outside = path.join(dir, 'outside');
+    await mkdir(outside, { recursive: true });
+    await gitIn(outside, 'init', '--initial-branch=main');
+    await writeFile(path.join(outside, 'precious.txt'), 'mine\n', 'utf-8');
+    await gitIn(outside, 'add', '.');
+    await gitIn(outside, 'commit', '-m', 'the repository of the developer');
+    const outsideSha = await gitIn(outside, 'rev-parse', 'HEAD');
+
+    const repo = path.join(dir, 'repo');
+    await mkdir(repo, { recursive: true });
+    await gitIn(repo, 'init', '--initial-branch=main');
+    await writeFile(path.join(repo, 'src.txt'), 'one\n', 'utf-8');
+    await writeFile(
+      path.join(repo, '.gitmodules'),
+      ['[submodule "escape"]', '\tpath = escape', '\turl = ../outside', ''].join('\n'),
+      'utf-8',
+    );
+    await gitIn(repo, 'add', '.');
+    await gitIn(repo, 'commit', '-m', 'the submodule');
+    // The index holds the link of the submodule: the git of the parent knows
+    // it as a submodule, and the directory of it is the link below.
+    await gitIn(repo, 'update-index', '--add', '--cacheinfo', `160000,${outsideSha},escape`);
+    await gitIn(repo, 'commit', '-m', 'the link of the submodule');
+    const worktree = path.join(dir, 'the-worktree');
+    await gitIn(repo, 'worktree', 'add', '--quiet', '-b', 'the-branch', worktree);
+    // The worktree of the git holds the empty directory of the submodule: it
+    // is a LINK to the repository outside of it now.
+    await rm(path.join(worktree, 'escape'), { recursive: true, force: true });
+    await symlink(outside, path.join(worktree, 'escape'), 'dir');
+
+    await expect(nodeWorkflowWorktrees.remove(repo, worktree)).rejects.toThrow(/not known/);
+
+    // The repository of the developer is whole: its file is there, and the
+    // git of it still knows it.
+    expect(await readFile(path.join(outside, 'precious.txt'), 'utf-8')).toBe('mine\n');
+    expect(await gitIn(outside, 'ls-files')).toContain('precious.txt');
+    // The worktree of the workflow is whole too, and so is its registration.
+    expect((await stat(worktree)).isDirectory()).toBe(true);
+    const listed = await nodeWorkflowWorktrees.list(repo);
+    expect(listed.map((entry) => entry.path)).toContain(worktree);
+  });
+});
+
+/**
+ * The removal of a worktree that holds something the checkout does not own.
+ *
+ * The index of a checkout holds a submodule as a LINK: the checkout owns it,
+ * and the removal of the checkout empties it. A path that is only DECLARED
+ * in `.gitmodules` is a directory the checkout does not own — it is read,
+ * and it is never emptied. A path that leads OUTSIDE of the checkout is a
+ * directory of somewhere else, and the state of it is not known.
+ */
+describe('the removal of a worktree that holds a directory of its own', () => {
+  it('does not follow a submodule that is declared under a link to a repository outside', async () => {
+    // The checkout holds a LINK to the repository of the developer, and the
+    // declaration of a submodule names a path under that link: the path is
+    // inside the checkout on paper, and it is a directory of somewhere else
+    // on disk. The removal reads where the path REALLY is, and it refuses.
+    const dir = await mkdtemp(path.join(os.tmpdir(), '10x-chat-workflow-submodule-'));
+    const outside = path.join(dir, 'outside');
+    await mkdir(path.join(outside, 'project'), { recursive: true });
+    await gitIn(outside, 'init', '--initial-branch=main');
+    await writeFile(path.join(outside, 'precious.txt'), 'mine\n', 'utf-8');
+    await gitIn(outside, 'add', '.');
+    await gitIn(outside, 'commit', '-m', 'the repository of the developer');
+
+    const repo = path.join(dir, 'repo');
+    await mkdir(repo, { recursive: true });
+    await gitIn(repo, 'init', '--initial-branch=main');
+    await writeFile(path.join(repo, 'src.txt'), 'one\n', 'utf-8');
+    await writeFile(
+      path.join(repo, '.gitmodules'),
+      ['[submodule "under"]', '\tpath = external/project', '\turl = ../outside', ''].join('\n'),
+      'utf-8',
+    );
+    // The link is a part of the checkout: the state of the checkout is
+    // clean, and the path under the link is the only thing that is read.
+    await symlink(outside, path.join(repo, 'external'), 'dir');
+    await gitIn(repo, 'add', '.');
+    await gitIn(repo, 'commit', '-m', 'the declaration under the link');
+    const worktree = path.join(dir, 'the-worktree');
+    await gitIn(repo, 'worktree', 'add', '--quiet', '-b', 'the-branch', worktree);
+    await writeFile(path.join(outside, 'project', 'notes.md'), 'mine\n', 'utf-8');
+
+    await expect(nodeWorkflowWorktrees.remove(repo, worktree)).rejects.toThrow(
+      /leads outside of the checkout/,
+    );
+
+    // The repository of the developer is whole, and the worktree of the
+    // workflow is whole too.
+    expect(await readFile(path.join(outside, 'precious.txt'), 'utf-8')).toBe('mine\n');
+    expect(await readFile(path.join(outside, 'project', 'notes.md'), 'utf-8')).toBe('mine\n');
+    expect(await gitIn(outside, 'ls-files')).toContain('precious.txt');
+    expect((await stat(worktree)).isDirectory()).toBe(true);
+    const listed = await nodeWorkflowWorktrees.list(repo);
+    expect(listed.map((entry) => entry.path)).toContain(worktree);
+  });
+
+  it('never empties a repository that the checkout does not own', async () => {
+    // A repository INSIDE the worktree: it is not a submodule of the
+    // checkout — the index of the checkout holds no link to it — and the
+    // files of it are the work of the developer. The removal reads it and
+    // refuses; it never asks the git of it to remove anything.
+    const dir = await mkdtemp(path.join(os.tmpdir(), '10x-chat-workflow-submodule-'));
+    const other = path.join(dir, 'other');
+    await mkdir(other, { recursive: true });
+    await gitIn(other, 'init', '--initial-branch=main');
+    await writeFile(path.join(other, 'precious.txt'), 'mine\n', 'utf-8');
+    await gitIn(other, 'add', '.');
+    await gitIn(other, 'commit', '-m', 'the repository of the developer');
+
+    const repo = path.join(dir, 'repo');
+    await mkdir(repo, { recursive: true });
+    await gitIn(repo, 'init', '--initial-branch=main');
+    await writeFile(path.join(repo, 'src.txt'), 'one\n', 'utf-8');
+    await writeFile(
+      path.join(repo, '.gitmodules'),
+      ['[submodule "clone"]', '\tpath = deps', '\turl = ../other', ''].join('\n'),
+      'utf-8',
+    );
+    await gitIn(repo, 'add', '.');
+    await gitIn(repo, 'commit', '-m', 'the declaration of the clone');
+    const worktree = path.join(dir, 'the-worktree');
+    await gitIn(repo, 'worktree', 'add', '--quiet', '-b', 'the-branch', worktree);
+    // The clone of the developer: a repository inside the worktree, and the
+    // index of the checkout holds no link to it.
+    await gitIn(worktree, '-c', 'protocol.file.allow=always', 'clone', '--quiet', other, 'deps');
+
+    await expect(nodeWorkflowWorktrees.remove(repo, worktree)).rejects.toThrow(
+      /holds something that a removal would take with it/,
+    );
+
+    expect(await readFile(path.join(worktree, 'deps', 'precious.txt'), 'utf-8')).toBe('mine\n');
+    expect(await gitIn(path.join(worktree, 'deps'), 'ls-files')).toContain('precious.txt');
+    expect((await stat(worktree)).isDirectory()).toBe(true);
+  });
+
+  it('reads the declaration of a submodule with a space in its path', async () => {
+    // The git reads `.gitmodules`: a path with a space in it is a path, and
+    // the removal knows it — a directory that is declared and that is empty
+    // is a submodule that is not initialized, and the removal refuses.
+    const dir = await mkdtemp(path.join(os.tmpdir(), '10x-chat-workflow-submodule-'));
+    const repo = path.join(dir, 'repo');
+    await mkdir(repo, { recursive: true });
+    await gitIn(repo, 'init', '--initial-branch=main');
+    await writeFile(path.join(repo, 'src.txt'), 'one\n', 'utf-8');
+    await writeFile(
+      path.join(repo, '.gitmodules'),
+      ['[submodule "with a space"]', '\tpath = "dependencies/my module"', '\turl = ../x', ''].join(
+        '\n',
+      ),
+      'utf-8',
+    );
+    await gitIn(repo, 'add', '.');
+    await gitIn(repo, 'commit', '-m', 'the declaration with a space');
+    const worktree = path.join(dir, 'the-worktree');
+    await gitIn(repo, 'worktree', 'add', '--quiet', '-b', 'the-branch', worktree);
+    await mkdir(path.join(worktree, 'dependencies', 'my module'), { recursive: true });
+
+    await expect(nodeWorkflowWorktrees.remove(repo, worktree)).rejects.toThrow(
+      /dependencies\/my module is not initialized/,
+    );
+
+    expect((await stat(worktree)).isDirectory()).toBe(true);
+    const listed = await nodeWorkflowWorktrees.list(repo);
+    expect(listed.map((entry) => entry.path)).toContain(worktree);
+  });
+
+  it('refuses when the declaration of the submodules cannot be read', async () => {
+    // A `.gitmodules` that the git refuses to read is a doubt: the state of
+    // the checkout is not known, and a removal that does not know what it
+    // deletes deletes it anyway.
+    const dir = await mkdtemp(path.join(os.tmpdir(), '10x-chat-workflow-submodule-'));
+    const repo = path.join(dir, 'repo');
+    await mkdir(repo, { recursive: true });
+    await gitIn(repo, 'init', '--initial-branch=main');
+    await writeFile(path.join(repo, 'src.txt'), 'one\n', 'utf-8');
+    await writeFile(path.join(repo, '.gitmodules'), 'this is not a config\n', 'utf-8');
+    await gitIn(repo, 'add', '.');
+    await gitIn(repo, 'commit', '-m', 'the broken declaration');
+    const worktree = path.join(dir, 'the-worktree');
+    await gitIn(repo, 'worktree', 'add', '--quiet', '-b', 'the-branch', worktree);
+
+    await expect(nodeWorkflowWorktrees.remove(repo, worktree)).rejects.toThrow(
+      /the submodules of .* cannot be read/,
+    );
+
     expect((await stat(worktree)).isDirectory()).toBe(true);
     const listed = await nodeWorkflowWorktrees.list(repo);
     expect(listed.map((entry) => entry.path)).toContain(worktree);
