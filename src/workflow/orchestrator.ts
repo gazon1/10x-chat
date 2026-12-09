@@ -2132,16 +2132,6 @@ async function awaitWorker(record: WorkflowRecord, ctx: WorkflowContext): Promis
       await block(record, what, ctx);
       return true;
     }
-    if (head !== iteration.baseSha) {
-      await markDoubt(record, ctx, operation, iteration, 'the turn may have changed the worktree');
-      await move(
-        record,
-        'awaiting-review',
-        `the turn of the iteration ${iteration.index} may have changed the worktree — it is not asked again`,
-        ctx,
-      );
-      return true;
-    }
     // The commands of the interrupted turn: their number is in the ledger,
     // and a command whose end was never written down may have had an effect
     // OUTSIDE of the worktree — a push, a call of an API. The worktree is
@@ -2152,6 +2142,13 @@ async function awaitWorker(record: WorkflowRecord, ctx: WorkflowContext): Promis
     // The ledger holds a NUMBER and not a state: the agent may run several
     // commands at once, and a command that started and did not end is a
     // command nobody can account for — even when another command ended.
+    //
+    // The ledger is read BEFORE the head is compared with the base: a head
+    // that moved does not make the command that may still be running go
+    // away. Such a command may commit more of the worktree while the review
+    // reads it, and its effect outside of the worktree is unknown — the
+    // workflow does not go to the review beside a command nobody can
+    // account for.
     if (operation.command && operation.command.started !== operation.command.ended) {
       await markDoubt(
         record,
@@ -2165,6 +2162,20 @@ async function awaitWorker(record: WorkflowRecord, ctx: WorkflowContext): Promis
         'The turn of the agent was interrupted in the middle of a command — the command may have had an effect outside of the worktree, and the worktree holds no trace of it. ' +
           'The turn is not asked again: the workflow does not repeat a command that nobody can account for. ' +
           'Check what the command did, and resume the workflow with a new iteration.',
+        ctx,
+      );
+      return true;
+    }
+    // The head of the worktree moved and the agent is stopped: the change of
+    // the turn is there, and the review reads it. The turn is not asked
+    // again — the command that may still be running is not a reason to
+    // repeat it, it is a reason to stop and let a human look.
+    if (head !== iteration.baseSha) {
+      await markDoubt(record, ctx, operation, iteration, 'the turn may have changed the worktree');
+      await move(
+        record,
+        'awaiting-review',
+        `the turn of the iteration ${iteration.index} may have changed the worktree — it is not asked again`,
         ctx,
       );
       return true;

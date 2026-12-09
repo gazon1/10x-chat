@@ -2972,6 +2972,42 @@ describe('the development workflow', () => {
     expect(resumed.blocked).toMatch(/middle of a command/);
   });
 
+  it('does not go to the review when a command of the turn may still be running', async () => {
+    // The interrupted turn ran a command that did not end — and the head of
+    // the worktree moved: the command committed before it was interrupted.
+    // The head that moved is a proof that the turn may have changed the
+    // worktree, and it is NOT a proof that the command is over: the command
+    // may still be running, it may commit more of the worktree while the
+    // review reads it, and its effect outside of the worktree is unknown.
+    // The workflow does not go to the review beside a command nobody can
+    // account for.
+    const id = 'issue-59-moved';
+    const record = interruptedRecord(id);
+    record.operations[0]!.command = { started: 1, ended: 0 };
+    await saveWorkflow(record);
+
+    const git = new FakeGit();
+    git.head = 'the-head-of-the-turn';
+    const worktrees = new FakeWorktrees();
+    worktrees.worktrees.push({
+      path: record.worktree?.path ?? '',
+      branch: record.worktree?.branch ?? '',
+      head: 'the-head-of-the-turn',
+    });
+    const agent = agentOf({
+      turns: [{ events: [{ kind: 'text', text: 'the work is done' }] }],
+    });
+    await agent.start(bindingOf(record), 'the task of the run');
+    const ctx = contextOf(agent, git, worktrees, { scopes: stoppedScopes() });
+
+    const resumed = await resumeWorkflow(id, ctx);
+
+    expect(agent.prompts).toHaveLength(0);
+    expect(resumed.state).toBe('blocked');
+    expect(resumed.state).not.toBe('awaiting-review');
+    expect(resumed.blocked).toMatch(/middle of a command/);
+  });
+
   it('keeps a command that was killed in the ledger of the turn', async () => {
     // A command that was killed — a timeout, a cancellation — did not end:
     // it may have had its effect outside of the worktree, and nobody can
