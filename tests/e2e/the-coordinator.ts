@@ -33,8 +33,10 @@ import { ScriptedModel } from './scripted-model.js';
  *   it down in the ledger of its operations — this file never writes a scope
  *   itself, and the scenario never writes one either;
  * - in the mode `resume` it opens the same workflow of the same store and
- *   recovers it: the scope of the dead run is found in the ledger, stopped,
- *   and only THEN the agent of the retry starts.
+ *   recovers it: the scope of the dead run is found in the ledger and
+ *   stopped, and the agent of the retry starts ONLY when the recovery has
+ *   nothing left to doubt — a turn whose command nobody can account for is
+ *   not asked again, and the model is never called for it.
  *
  * It runs on Node: the checkpointer of the threads is over SQLite, and
  * SQLite is a native module that Bun cannot load.
@@ -128,7 +130,8 @@ const model = new ScriptedModel(async (call) => {
   }
   // The state of the scope of the dead run AT THE MOMENT the model is called:
   // the recovery has to stop it before the agent of the retry starts, and
-  // this is the proof of the order.
+  // this is the proof of the order. An empty list is the proof of the OTHER
+  // order too — the model was never called, so no second agent started.
   observed.push(await scopes.state(config.scope ?? ''));
   return new AIMessage({ content: 'the work is done' });
 });

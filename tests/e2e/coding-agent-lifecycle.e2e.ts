@@ -599,23 +599,29 @@ describe.skipIf(!required || process.platform !== 'linux')(
       const report = await resume.report();
       expect(report.error ?? '', `the coordinator said: ${resume.noise()}`).toBe('');
 
-      // The recovery goes on: the agent of the retry works, it changes
-      // nothing (the model of the scenario answers with words), and the
-      // workflow stops there — there is no change to review. The words of
-      // the block are the proof that the recovery went THROUGH the gate of
-      // the scope: a workflow that could not stop the scope never reaches the
-      // agent.
+      // The recovery goes THROUGH the gate of the scope and stops there. The
+      // command of the interrupted turn started and did not end, and a
+      // command that nobody can account for may have had an effect outside
+      // of the worktree: the turn is NOT asked again — the workflow does not
+      // repeat a command that nobody can account for — and a human decides
+      // what the command did. The words of the block are the proof that the
+      // recovery went through the gate of the scope AND read the ledger of
+      // the commands: a workflow that could not stop the scope never gets
+      // that far, and a workflow that does not know what its commands did
+      // never asks the turn again.
       expect(report.state).toBe('blocked');
-      expect(report.blocked ?? '').toMatch(/changed nothing/);
+      expect(report.blocked ?? '').toMatch(/interrupted in the middle of a command/);
       expect(report.blocked ?? '').not.toMatch(/scope/);
 
-      // The second agent started ONLY after the scope of the dead one was
-      // confirmed stopped: the launcher said `stopped` at the moment of the
-      // call, and it says so now.
-      expect(report.observed.length).toBeGreaterThan(0);
-      expect(report.observed.every((seen) => seen === 'stopped')).toBe(true);
-      expect(report.calls).toBe(report.observed.length);
+      // The scope of the dead CLI is stopped: the launcher says so, and the
+      // tree of the agent is not there any more.
       expect(await scopes.state(scopeOfTheDeadCli)).toBe('stopped');
+
+      // And NO second agent started: the model was never called, so the
+      // workflow did not ask the turn again beside a command it cannot
+      // account for.
+      expect(report.calls).toBe(0);
+      expect(report.observed).toEqual([]);
     }, 300_000);
 
     it('blocks the recovery when the launcher cannot confirm the scope', async () => {
