@@ -336,7 +336,9 @@ model reads the same output everywhere:
 | the run was refused | the output and `Error: <the reason of the refusal>` | `null` |
 
 The cleanup that is not confirmed is a **failure of the command**: a process of
-it may still be running, and the caller has to know that.
+it may still be running, and the caller has to know that. A cleanup that
+**failed** is a cleanup that was not confirmed: the command that ended with
+the code zero is not a success of the sandbox.
 
 The diagnostics of the command are part of the answer, so a cut stderr is a
 cut answer: the flag `truncated` says that the output the model reads is not

@@ -5185,6 +5185,46 @@ launcher has no handshake for the host, and the workflow blocks in that window
 instead of guessing. The handshake belongs to the launcher (`agent-isolation`),
 and the limitation is written down in [workflow.md](workflow.md).
 
+## 88. The thirty-second review of pull request #166 — a cleanup that failed that is read as a success
+
+The thirty-second round of the review of pull request #166 brought one finding
+of the correctness: the answer of a command whose cleanup **failed** was the
+success of the command.
+
+| # | The finding | Severity | The place |
+|---|------------|----------|-----------|
+| 1 | the answer of the sandbox looked at `orphaned` and `leftBehind` and not at `cleanupError` — a command that ended with the code zero and a cleanup that failed was a success | MINOR | `src/coding-agent/sandbox-results.ts` |
+
+**The finding is closed at the head.** A cleanup that **failed** is a cleanup
+that was not confirmed: the answer of the command is the failure of the
+cleanup (`null` and the diagnostic of it), and the command is not a success of
+the sandbox. The runner of the account of the agent keeps the failure of the
+cleanup beside the two other facts of the tree, and the sandbox reads all
+three.
+
+**The tests of the round**
+
+| # | Test | What it proves |
+|---|------|----------------|
+| 1 | `reports a cleanup that failed as a failure of the command` | a command whose cleanup failed is not a success: the exit code is `null` and the model is told that the cleanup is not confirmed |
+
+**The checks of the round**
+
+| # | Command | Result |
+|---|---------|--------|
+| 1 | `npx tsc --noEmit` | PASS |
+| 2 | `npx biome check .` | PASS |
+| 3 | `npx knip` | PASS |
+| 4 | `npx vitest run` | PASS — 78 files, 1730 tests |
+| 5 | `npm run test:node` | PASS — 1 file, 4 tests (the real checkpointer) |
+| 6 | `npm run build` | PASS |
+
+**Not covered:** the window between the publication of a scope by the launcher
+and the record of it in the workflow is still open — the protocol of the
+launcher has no handshake for the host, and the workflow blocks in that window
+instead of guessing. The handshake belongs to the launcher (`agent-isolation`),
+and the limitation is written down in [workflow.md](workflow.md).
+
 ## 80. The twenty-fourth review of pull request #166 — the ledger of the commands, the format of the record, and a submodule that is emptied only when the checkout owns it
 
 The twenty-fourth round of the review of pull request #166 ran two independent

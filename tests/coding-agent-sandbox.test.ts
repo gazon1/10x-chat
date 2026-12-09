@@ -440,6 +440,19 @@ describe('the sandbox of the coding agent', () => {
     expect(answer.output).toContain('cleanup of the command is not confirmed');
   });
 
+  it('reports a cleanup that failed as a failure of the command', async () => {
+    // The cleanup of the run failed and the group of the processes is not
+    // there any more: the command is not a success either — a process of it
+    // may still be running, and the model has to know it.
+    const { runner } = fakeRunner([
+      { code: 0, cleanupError: 'the tree of the run did not take the signal KILL' },
+    ]);
+    const sandbox = await createAgentAccountSandbox({ runner, worktree });
+    const answer = await sandbox.execute('echo hello');
+    expect(answer.exitCode).toBeNull();
+    expect(answer.output).toContain('cleanup of the command is not confirmed');
+  });
+
   it('lets the refusal of the launcher travel up', async () => {
     // A launcher that is missing, a policy that is not in force or a
     // worktree that is not approved refuses the run — the command of the
