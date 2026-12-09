@@ -5087,3 +5087,69 @@ and the record of it in the workflow is still open — the protocol of the
 launcher has no handshake for the host, and the workflow blocks in that window
 instead of guessing. The handshake belongs to the launcher (`agent-isolation`),
 and the limitation is written down in [workflow.md](workflow.md).
+
+## 82. The twenty-sixth review of pull request #166 — a submodule that is a link is not emptied
+
+The twenty-sixth round of the review of pull request #166 ran the role of the
+correctness over the head `354097a`. One finding came out of it, and it was
+about the window between the inspection of a checkout and the removal of the
+files of a submodule.
+
+| # | The finding | Severity | The place |
+|---|------------|----------|--------|
+| 1 | the path of a submodule was checked **lexically** only — a directory that was replaced by a link after the inspection made the removal empty a repository **somewhere else** | MAJOR | `src/workflow/worktree.ts` |
+
+**The path of a submodule is read again, and it is read on the disk.** The
+removal moves the worktree aside and then empties the submodules of it: the git
+of the submodule is asked to remove the files of its own worktree, and the work
+tree of the submodule is the directory of the quarantine. The check of the path
+was made on the **resolved** path — a lexical check — and the window between the
+inspection of the checkout and the removal of the files is a window: a process
+that replaces the directory of the submodule with a link to a repository
+somewhere else made the removal empty THAT repository — the files of the
+developer were deleted by a git of another repository.
+
+The directory of a submodule is now checked with `lstat` (a link is not a
+directory there) and its **resolved** path is compared with the resolved path of
+the quarantine — the same `realpath` the inspection of a checkout already uses.
+The check is made every time the directory is used: before the state of the
+submodule is read, before its files are removed and before the pointer of its
+git is unlinked. A doubt is a doubt: the removal refuses, the quarantine is kept
+WHOLE and the registration of the worktree is kept too, so the state can be
+inspected and the removal can be tried again.
+
+**The audit of the reuse of the round.** The check of a path uses the standard
+library of Node (`lstat`, `realpath`) — the same answer the inspection of a
+checkout gives, and a second abstraction of the filesystem would not make the
+answer more true. No new dependency was added, and the git is still the only
+thing that removes the tracked files.
+
+**The test of the round**
+
+| # | Test | What it proves |
+|---|------|----------------|
+| 1 | `does not empty a repository that took the place of a submodule` | a submodule whose directory is replaced by a link after the inspection is refused: the repository of somewhere else keeps its files, the registration of the worktree is kept |
+
+The test replaces the directory of the submodule with a link **while** the
+removal reads the state of it: the fake git swaps the directory when it is
+asked about the work-tree of the submodule, and the removal finds the link on
+the next check. Without the fix, the removal asks the git of the submodule to
+remove its tracked files, and the files of the repository of somewhere else go
+with them.
+
+**The checks of the round**
+
+| # | Command | Result |
+|---|---------|--------|
+| 1 | `npx tsc --noEmit` | PASS |
+| 2 | `npx biome check .` | PASS |
+| 3 | `npx knip` | PASS |
+| 4 | `npx vitest run` | PASS — 78 files, 1718 tests |
+| 5 | `npm run test:node` | PASS — 1 file, 3 tests (the real checkpointer) |
+| 6 | `npm run build` | PASS |
+
+**Not covered:** the window between the publication of a scope by the launcher
+and the record of it in the workflow is still open — the protocol of the
+launcher has no handshake for the host, and the workflow blocks in that window
+instead of guessing. The handshake belongs to the launcher (`agent-isolation`),
+and the limitation is written down in [workflow.md](workflow.md).
