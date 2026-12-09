@@ -72,6 +72,98 @@ describe('the command of the workflow (CLI)', () => {
 
     expect(res.code).toBe(0);
     expect(res.stdout).toContain('--new-review');
+    expect(res.stdout).toContain('--new-thread');
+  });
+
+  it('shows the history of a workflow in order, and as JSON on demand', async () => {
+    const home = await mkdtemp(path.join(os.tmpdir(), '10x-chat-workflow-cli-'));
+    const original = process.env.TEN_X_CHAT_HOME;
+    process.env.TEN_X_CHAT_HOME = home;
+    try {
+      await saveWorkflow(aRecord('issue-59-20260101000000-abcd1234'));
+      await appendEvent('issue-59-20260101000000-abcd1234', {
+        at: '2026-01-01T00:00:00.000Z',
+        state: 'created',
+        detail: 'the workflow was started',
+      });
+      await appendEvent('issue-59-20260101000000-abcd1234', {
+        at: '2026-01-01T00:01:00.000Z',
+        state: 'completed',
+        detail: 'the review approved the change',
+      });
+    } finally {
+      if (original === undefined) delete process.env.TEN_X_CHAT_HOME;
+      else process.env.TEN_X_CHAT_HOME = original;
+    }
+
+    const text = await runCli(['workflow', 'logs', 'issue-59-20260101000000-abcd1234'], {
+      TEN_X_CHAT_HOME: home,
+    });
+    expect(text.code).toBe(0);
+    const started = text.stdout.indexOf('the workflow was started');
+    const approved = text.stdout.indexOf('the review approved the change');
+    expect(started).toBeGreaterThanOrEqual(0);
+    expect(approved).toBeGreaterThan(started);
+
+    const json = await runCli(['workflow', 'logs', 'issue-59-20260101000000-abcd1234', '--json'], {
+      TEN_X_CHAT_HOME: home,
+    });
+    expect(json.code).toBe(0);
+    const lines = json.stdout
+      .trim()
+      .split('\n')
+      .map((line) => JSON.parse(line));
+    expect(lines.map((event: { detail: string }) => event.detail)).toEqual([
+      'the workflow was started',
+      'the review approved the change',
+    ]);
+  });
+
+  it('follows the history of a workflow until it is over', async () => {
+    const home = await mkdtemp(path.join(os.tmpdir(), '10x-chat-workflow-cli-'));
+    const original = process.env.TEN_X_CHAT_HOME;
+    process.env.TEN_X_CHAT_HOME = home;
+    try {
+      // The workflow is over already: the follow prints everything and ends.
+      await saveWorkflow(aRecord('issue-59-20260101000000-abcd1234'));
+      await appendEvent('issue-59-20260101000000-abcd1234', {
+        at: '2026-01-01T00:00:00.000Z',
+        state: 'completed',
+        detail: 'the review approved the change',
+      });
+    } finally {
+      if (original === undefined) delete process.env.TEN_X_CHAT_HOME;
+      else process.env.TEN_X_CHAT_HOME = original;
+    }
+
+    const res = await runCli(['workflow', 'logs', 'issue-59-20260101000000-abcd1234', '--follow'], {
+      TEN_X_CHAT_HOME: home,
+    });
+
+    expect(res.code).toBe(0);
+    expect(res.stdout).toContain('the review approved the change');
+  });
+
+  it('reports a workflow that is not there when it is asked for its history', async () => {
+    const home = await mkdtemp(path.join(os.tmpdir(), '10x-chat-workflow-cli-'));
+
+    const res = await runCli(['workflow', 'logs', 'issue-59-nothing'], { TEN_X_CHAT_HOME: home });
+
+    expect(res.code).toBe(1);
+    expect(res.output).toContain('Workflow not found');
+  });
+
+  it('refuses the controls that the runtime does not offer instead of emulating them', async () => {
+    const home = await mkdtemp(path.join(os.tmpdir(), '10x-chat-workflow-cli-'));
+
+    for (const control of ['steer', 'pause']) {
+      const res = await runCli(
+        ['workflow', control, 'issue-59-20260101000000-abcd1234', '--anything'],
+        { TEN_X_CHAT_HOME: home },
+      );
+      expect(res.code).toBe(1);
+      expect(res.output).toContain('is not supported');
+    }
   });
 
   it('reports a workflow that is not there', async () => {

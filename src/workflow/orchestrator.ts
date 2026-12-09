@@ -192,6 +192,16 @@ export interface WorkflowContext {
    * is that authorization.
    */
   allowNewReview?: boolean;
+  /**
+   * Whether the workflow may open a NEW thread of the agent.
+   *
+   * A workflow whose turn may have run and that has no thread on its record
+   * is a workflow whose history nobody can attach to: a resume that started a
+   * new thread would lose the work that was judged already and would run the
+   * first task again. The ordinary start opens the thread; a resume refuses
+   * it unless a human says so.
+   */
+  allowNewThread?: boolean;
 }
 
 /** The options of a new workflow. */
@@ -664,6 +674,7 @@ export function createWorkflowContext(options: {
   assertAuthenticated?: (cwd: string) => Promise<void>;
   ghEnv?: NodeJS.ProcessEnv;
   allowNewReview?: boolean;
+  allowNewThread?: boolean;
 }): WorkflowContext {
   return {
     ...(options.agent ? { agent: options.agent } : {}),
@@ -686,6 +697,7 @@ export function createWorkflowContext(options: {
     ...(options.assertAuthenticated ? { assertAuthenticated: options.assertAuthenticated } : {}),
     ...(options.ghEnv ? { ghEnv: options.ghEnv } : {}),
     ...(options.allowNewReview ? { allowNewReview: options.allowNewReview } : {}),
+    ...(options.allowNewThread ? { allowNewThread: options.allowNewThread } : {}),
   };
 }
 
@@ -1522,6 +1534,20 @@ async function openSession(
     );
   }
   if (record.threadId) return ctx.agent.resume(record.threadId, binding);
+  // A resume never opens a new thread behind the back of the user: a turn that
+  // may have run lives in a thread that the record does not name, and a new
+  // thread would lose the history of the work that was judged already and run
+  // the first task again. A turn that never started (`intent`) left nothing in
+  // a thread, so the thread is opened for it; a `--new-thread` is the explicit
+  // wish of a human.
+  const ranTurn = record.operations.some(
+    (operation) => operation.kind === 'agent-turn' && operation.state !== 'intent',
+  );
+  if (!ctx.allowNewThread && ranTurn) {
+    throw new WorkflowError(
+      'The workflow has no thread of the agent, but its ledger holds a turn that may have run — a new thread would lose the history of the work that was judged already. Run `resume --new-thread` if you really want a new one.',
+    );
+  }
   const task = buildSpec(record, await instructionsOf(ctx, binding.worktree));
   const session = await ctx.agent.start(binding, task);
   record.threadId = session.threadId;

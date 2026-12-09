@@ -1103,6 +1103,111 @@ state that the interrupted turn may have left and that nobody judged. The
 difference is the doubt: the retry inherits the doubt of the interrupted turn,
 and the next iteration inherits nothing but the worktree of the workflow.
 
+## The operator runbook
+
+### Prerequisites
+
+1. **`gh`**, authenticated (`gh auth status`). The Issue is read through it.
+2. **Git**, with an `origin` remote of the form `owner/name` in the checkout.
+   The worktrees of the workflow are worktrees of that git, under
+   `TEN_X_CHAT_WORKSPACE` (default `~/.10x-chat/worktrees`), outside of the
+   checkout of the developer.
+3. **The runtime of the agent** and its peers, installed where the package
+   resolves them: `deepagents`, the provider package of the model
+   (`@langchain/anthropic`) and the checkpointer
+   (`@langchain/langgraph-checkpoint-sqlite`). They are optional peers: the
+   chat and the review do not need them. `10x-chat doctor` says when one is
+   missing, unreadable, or holds no version.
+4. **The model of the agent** as a tool-calling chat model:
+   `TEN_X_CHAT_AGENT_MODEL` names it, `TEN_X_CHAT_AGENT_API_KEY` (or the secret
+   `agent.apiKey`) carries the key, `TEN_X_CHAT_AGENT_BASE_URL` names another
+   endpoint. `chatgpt-use` is not a tool-calling model: it is the reviewer.
+5. **The launcher of the agent account** for the isolated runs, with the
+   policy of a project (see [agent-isolation-host-preflight.md](agent-isolation-host-preflight.md)).
+   Without it, `TEN_X_CHAT_AGENT_ACCOUNT=off` is the loud opt-out of a
+   developer, and the run says which isolation it had.
+
+### Supported versions
+
+The runtime is pinned to the line that is tested: `deepagents` of the
+`>=1.17.0 <1.18.0` range (`deepagents@1.17.1` at the moment), the checkpointer
+`@langchain/langgraph-checkpoint-sqlite@1.1.1` and the provider
+`@langchain/anthropic@1.6.7`. The workflow refuses another version of the
+runtime at the bindings of the thread: a thread that was opened with one
+version is not opened with another one. The range lives in
+`CODING_AGENT_RUNTIME` (`src/core/doctor.ts`), and `10x-chat doctor` reports
+the installed one.
+
+### Watching a run
+
+```bash
+# The state of the workflow, with its Issue, its iterations and its last review.
+10x-chat workflow status <workflow-id>
+
+# The history of the events, in order.
+10x-chat workflow logs <workflow-id>
+
+# Keep printing the events until the workflow is over (Ctrl+C ends the follow).
+10x-chat workflow logs <workflow-id> --follow
+
+# One JSON event per line, for a script.
+10x-chat workflow logs <workflow-id> --json
+
+# The report of the whole run.
+10x-chat workflow report <workflow-id>
+```
+
+The follow ends on its own when the workflow reaches a terminal state and
+every line is read; a half-written line is not printed until its newline
+arrives, so an event is never printed twice and never cut.
+
+### What is not supported
+
+The pinned runtime offers no safe, documented way to send a message into a
+running turn or to pause one. `workflow steer` and `workflow pause` exist only
+to say so: they exit with a failure and a reason, and nothing is emulated. A
+turn runs to its end; `workflow stop` is the way to end the workflow.
+
+### Recovering a blocked workflow
+
+A `blocked` workflow is over: it never moves on its own. The reason is on the
+record (`workflow status`) and the recovery table above says what it means.
+The usual steps:
+
+- The worktree holds residue (ignored or untracked files): commit it so that
+  the review judges it, or remove it, and `workflow resume <id>`.
+- The agent could not be stopped, or a scope is unknown: stop it again
+  (`workflow stop <id>`) once the launcher answers, then resume.
+- The review may have reached the backend: `workflow resume <id> --new-review`
+  is the explicit authorization of a new review. It is the only way out of a
+  workflow that was blocked at the review.
+- The thread is missing but a turn may have run: `workflow resume <id>
+  --new-thread` is the explicit authorization of a new thread. Without it the
+  resume refuses: a new thread would lose the history of the work that was
+  judged already.
+
+`workflow stop` exits with `1` when it leaves the workflow blocked, and with
+`2` when the stop is not finished (another process works on the workflow): run
+`resume` to finish it, or `stop` again.
+
+### Known limitations
+
+- **Linux only** for the sandbox and the removal of a worktree: the lock of a
+  workflow is a unix socket and the process boundary of the agent is the
+  launcher of a Linux account.
+- **The network namespace is shared** with the host: the project policy of the
+  launcher controls the filesystem, and the isolation does not cut the network
+  ([threat-model.md](threat-model.md)).
+- **The hard stop of a scope is the launcher's**: a launcher that does not
+  advertise `session <id> --kill` is refused for a run of an agent-controlled
+  program, because the graceful stop alone would wait for the timeout of the
+  unit.
+- **A worktree is never removed by the workflow**: the removal is the request
+  of a human (`workflow worktree remove <path>`), and only when the workflow is
+  over and every scope of its agent is confirmed stopped.
+- **The residue is a decision of the human**: the workflow blocks and names
+  the files, it never cleans them.
+
 ## The seams
 
 The workflow depends on a few things that are replaceable, so that its own

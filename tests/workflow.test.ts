@@ -794,6 +794,8 @@ describe('the development workflow', () => {
       scopes?: WorkflowScopes;
       /** Whether a new review of the change is allowed. */
       allowNewReview?: boolean;
+      /** Whether a new thread of the agent is allowed. */
+      allowNewThread?: boolean;
     } = {},
   ): WorkflowContext {
     let tick = 0;
@@ -814,6 +816,7 @@ describe('the development workflow', () => {
       ...(options.scopes ? { scopes: options.scopes } : {}),
       ...(options.review ? { review: options.review } : {}),
       ...(options.allowNewReview ? { allowNewReview: options.allowNewReview } : {}),
+      ...(options.allowNewThread ? { allowNewThread: options.allowNewThread } : {}),
       ...(options.readInstructions ? { readInstructions: options.readInstructions } : {}),
       ...(options.ghEnv ? { ghEnv: options.ghEnv } : {}),
       ...(options.useRealGh
@@ -1453,6 +1456,61 @@ describe('the development workflow', () => {
     expect(seen).toHaveLength(1);
   });
 
+  it('never opens a new thread behind the back of the user when a turn may have run', async () => {
+    // The record lost its thread, but its ledger holds a turn: a resume that
+    // opened a new thread would lose the history of the work that was judged
+    // already and would run the first task again.
+    const id = 'issue-59-known';
+    const record = aRecord(id, 'implementation-running');
+    record.worktree = {
+      path: worktreePathOf(id),
+      branch: branchOf(id),
+      baseRef: 'main',
+      baseSha: 'base-sha',
+    };
+    record.iterations = [{ index: 1, startedAt: '2026-01-01T00:00:00.000Z', baseSha: 'base-sha' }];
+    record.issue.hash = 'hash-of-the-issue';
+    record.operations = [
+      {
+        id: `${id}:agent-turn:1:1`,
+        kind: 'agent-turn',
+        iteration: 1,
+        sequence: 1,
+        state: 'started',
+        // The scope is confirmed stopped: the reconciliation passes, and the
+        // turn is asked again in a thread that the record does not name.
+        scopes: ['scope-of-the-interrupted-turn'],
+      },
+    ];
+    await saveWorkflow(record);
+
+    const git = new FakeGit();
+    const worktrees = new FakeWorktrees();
+    worktrees.worktrees.push({
+      path: record.worktree.path,
+      branch: record.worktree.branch,
+      head: 'base-sha',
+    });
+    const agent = agentOf({ turns: [{ events: [{ kind: 'text', text: 'the work is done' }] }] });
+
+    await expect(
+      resumeWorkflow(id, contextOf(agent, git, worktrees, { scopes: stoppedScopes() })),
+    ).rejects.toThrow(/--new-thread/);
+    // Nothing of the agent ran: the refusal comes before the thread is opened.
+    expect(agent.prompts).toHaveLength(0);
+    // The refusal blocks the workflow (it cannot continue without a thread):
+    // the record is put back, and a human who says so opens the new thread.
+    // The worktree did not move, so the retry is a new operation of its own.
+    await saveWorkflow(record);
+    const resumed = await resumeWorkflow(
+      id,
+      contextOf(agent, git, worktrees, { allowNewThread: true, scopes: stoppedScopes() }),
+    );
+    expect(agent.prompts).toHaveLength(1);
+    expect(resumed.threadId).toBeTruthy();
+    expect(resumed.operations?.some((operation) => operation.sequence === 2)).toBe(true);
+  });
+
   it('asks the turn again with a new identity when the worktree did not move', async () => {
     // The turn was interrupted before it changed anything: it is safe to ask
     // again, and the retry is an operation of its own.
@@ -1499,6 +1557,8 @@ describe('the development workflow', () => {
       },
     });
     await agent.start(bindingOf(record), 'the task of the run');
+    record.threadId = agent.threads[0]?.threadId;
+    await saveWorkflow(record);
     const ctx = contextOf(agent, git, worktrees, { review, scopes: stoppedScopes() });
 
     const resumed = await resumeWorkflow(id, ctx);
@@ -2457,6 +2517,8 @@ describe('the development workflow', () => {
       turns: [{ events: [{ kind: 'text', text: 'the work is done' }] }],
     });
     await agent.start(bindingOf(record), 'the task of the run');
+    record.threadId = agent.threads[0]?.threadId;
+    await saveWorkflow(record);
     const ctx = contextOf(agent, git, worktrees, { scopes });
 
     const resumed = await resumeWorkflow(id, ctx);
@@ -2500,6 +2562,8 @@ describe('the development workflow', () => {
       turns: [{ events: [{ kind: 'text', text: 'the work is done' }] }],
     });
     await agent.start(bindingOf(record), 'the task of the run');
+    record.threadId = agent.threads[0]?.threadId;
+    await saveWorkflow(record);
     const ctx = contextOf(agent, git, worktrees, { scopes: stoppedScopes() });
 
     const resumed = await resumeWorkflow(id, ctx);
@@ -2551,6 +2615,8 @@ describe('the development workflow', () => {
       turns: [{ events: [{ kind: 'text', text: 'the work is done' }] }],
     });
     await agent.start(bindingOf(record), 'the task of the run');
+    record.threadId = agent.threads[0]?.threadId;
+    await saveWorkflow(record);
     const ctx = contextOf(agent, git, worktrees, { scopes });
 
     const resumed = await resumeWorkflow(id, ctx);
@@ -2582,6 +2648,8 @@ describe('the development workflow', () => {
       turns: [{ events: [{ kind: 'text', text: 'the work is done' }] }],
     });
     await agent.start(bindingOf(record), 'the task of the run');
+    record.threadId = agent.threads[0]?.threadId;
+    await saveWorkflow(record);
     const ctx = contextOf(agent, git, worktrees, { scopes: stoppedScopes() });
 
     const resumed = await resumeWorkflow(id, ctx);
@@ -2759,6 +2827,8 @@ describe('the development workflow', () => {
       },
     });
     await agent.start(bindingOf(record), 'the task of the run');
+    record.threadId = agent.threads[0]?.threadId;
+    await saveWorkflow(record);
     const ctx = contextOf(agent, git, worktrees, { scopes, review });
 
     const resumed = await resumeWorkflow(id, ctx);
@@ -2882,6 +2952,8 @@ describe('the development workflow', () => {
       },
     });
     await agent.start(bindingOf(record), 'the task of the run');
+    record.threadId = agent.threads[0]?.threadId;
+    await saveWorkflow(record);
     const ctx = contextOf(agent, git, worktrees, { scopes, review });
 
     const resumed = await resumeWorkflow(id, ctx);
