@@ -15,9 +15,9 @@ import {
   stopWorkflow,
   WorkflowError,
 } from '../workflow/orchestrator.js';
-import { loadWorkflow, readEvents } from '../workflow/store.js';
+import { loadWorkflow, readEvents, WorkflowNotFoundError } from '../workflow/store.js';
 import { isTerminal } from '../workflow/transitions.js';
-import { DEFAULT_AGENT } from '../workflow/types.js';
+import { DEFAULT_AGENT, type WorkflowRecord } from '../workflow/types.js';
 
 /**
  * The command of the development workflow.
@@ -228,23 +228,43 @@ function waitFor(ms: number, signal?: AbortSignal): Promise<void> {
  * buffer until its newline arrives, so an event is never printed twice and
  * never cut. The events are printed in the order they were appended (the
  * appends are single writes at the end of the file), and the follow ends when
- * the workflow reached a terminal state and every line was read. A workflow
- * that is not over yet keeps the follow open: a Ctrl+C ends it.
+ * the workflow reached a terminal state and its last event was printed. A
+ * workflow that is not over yet keeps the follow open: a Ctrl+C ends it.
  */
 async function followEvents(
   id: string,
   options: { json: boolean; signal?: AbortSignal },
 ): Promise<void> {
   let seen = 0;
+  // The polls that saw a terminal state and no new event. The record of the
+  // state and the event of it are two writes: a follow that ends on the first
+  // terminal state could miss the event that follows it.
+  let settled = 0;
   for (;;) {
     const events = await readEvents(id);
     // The read drops a broken or half-written line: only the whole events are
     // printed, and the offset counts what was printed.
-    for (const event of events.slice(seen)) console.log(formatEvent(event, options.json));
+    const fresh = events.slice(seen);
+    for (const event of fresh) console.log(formatEvent(event, options.json));
     seen = events.length;
     if (options.signal?.aborted) return;
-    const record = await loadWorkflow(id).catch(() => undefined);
-    if (!record || isTerminal(record.state)) return;
+    let record: WorkflowRecord | undefined;
+    try {
+      record = await loadWorkflow(id);
+    } catch (error) {
+      // A workflow that is gone ends the follow. Any other read failure is an
+      // error of the store and is reported, never taken for the end.
+      if (error instanceof WorkflowNotFoundError) return;
+      throw error;
+    }
+    if (isTerminal(record.state)) {
+      settled = fresh.length > 0 ? 0 : settled + 1;
+      // Two quiet polls after the terminal state: the event of it is written
+      // between the two, and a follow that never saw a new event ends too.
+      if (settled >= 2 || seen === 0) return;
+    } else {
+      settled = 0;
+    }
     await waitFor(FOLLOW_POLL_MS, options.signal);
   }
 }

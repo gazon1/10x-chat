@@ -1211,11 +1211,11 @@ describe.skipIf(!required || process.platform !== 'linux')(
               {
                 name: 'execute',
                 args: {
-                  // A real test command: it reads the file the model wrote and
-                  // fails when it is not the one it meant to write. Only the
-                  // builtins of the shell are used, so the command does not
-                  // depend on the PATH of the machine of the scenario.
-                  command: `/bin/sh -c "cd ${dir} && test -f check.mjs && printf '42\\n' > answer.txt && read answer < answer.txt && test \\"$answer\\" = 42 && echo 'the check passed'"`,
+                  // A real test command: it RUNS the file the model wrote, and
+                  // the check of it fails when the file is not the one it
+                  // meant to write. Only absolute paths are used, so the
+                  // command does not depend on the PATH of the machine.
+                  command: `/bin/sh -c "cd ${dir} && printf '42\\n' > answer.txt && ${process.execPath} check.mjs"`,
                 },
                 id: 'run-of-the-scenario',
               },
