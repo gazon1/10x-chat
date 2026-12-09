@@ -850,13 +850,48 @@ export async function ensureWorkspaceRoot(): Promise<string> {
   // group of the developer — may write (and that is not sticky) would let
   // them put another directory in the place of the root. A sticky parent —
   // /tmp is one — only lets the owner of the name replace it.
+  //
+  // The OWNER of the parent may replace the root whatever the rights of the
+  // parent are — the sticky bit does not stop the owner of the directory
+  // from removing the name of another one: only the owner of the name, the
+  // owner of the directory and the superuser may do it. The parent must
+  // therefore belong to the developer or to root, and root can do anything
+  // anyway.
   const parent = await stat(path.dirname(root)).catch(() => undefined);
-  if (parent && (parent.mode & 0o022) !== 0 && (parent.mode & 0o1000) === 0) {
+  const uid = process.platform === 'win32' ? undefined : process.getuid?.();
+  const refusal = parent ? workspaceParentRefusal(parent, uid) : undefined;
+  if (refusal) {
     throw new Error(
-      `the parent of the root of the worktrees may be written by the others: ${path.dirname(root)} — name another one with ${WORKSPACE_ENV}`,
+      `the parent of the root of the worktrees ${refusal}: ${path.dirname(root)} — name another one with ${WORKSPACE_ENV}`,
     );
   }
   return root;
+}
+
+/**
+ * The reason why the parent of the root of the worktrees may not be used —
+ * nothing when it may.
+ *
+ * The parent is the way in: the others may put another directory in the
+ * place of the root when they may write it, and the OWNER of the parent may
+ * replace the root whatever the rights of it are. A parent that belongs to
+ * neither the developer nor root is a parent that another user owns.
+ */
+export function workspaceParentRefusal(
+  parent: { mode: number; uid: number },
+  uid: number | undefined,
+): string | undefined {
+  // The sticky bit stops the others from replacing the root: only the owner
+  // of the name, the owner of the parent and the superuser may do it.
+  const sticky = (parent.mode & 0o1000) !== 0;
+  // The owner of the parent is the first question: the owner of a
+  // directory may replace the name of another one whatever the rights of
+  // the directory are — the sticky bit does not stop the owner.
+  if (uid !== undefined && parent.uid !== uid && parent.uid !== 0) {
+    return 'belongs to another user';
+  }
+  if (!sticky && (parent.mode & 0o022) !== 0) return 'may be written by the others';
+  return undefined;
 }
 
 /**

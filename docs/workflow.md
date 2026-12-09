@@ -103,8 +103,12 @@ brought back to `0700` on every use, and a root that cannot be brought back is
 not used. A root that belongs to **another user** is refused, a symbolic link
 in its place is refused, and a parent that the **others or the group** of the
 developer may write — and that is not sticky — is refused too: it is the way
-in. The helper of both (`src/core/private-dir.ts`) is the same one that keeps
-the directory of the checkpoints of the agents private.
+in. The **owner** of the parent is checked as well: the owner of a directory
+may replace the name of another one whatever the rights of the directory are
+— the sticky bit stops the others, not the owner — so the parent must belong
+to the developer or to root. The helper of both (`src/core/private-dir.ts`) is
+the same one that keeps the directory of the checkpoints of the agents
+private.
 
 The worktrees of the repository are read before a new one is created, and a
 worktree of the branch of the workflow that is already there is **adopted** — but

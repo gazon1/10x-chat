@@ -7,6 +7,7 @@ import {
   ownerOfPath,
   WORKSPACE_ENV,
   workspaceOwnerRefusal,
+  workspaceParentRefusal,
   workspaceRoot,
   worktreePathOf,
 } from '../src/workflow/worktree.js';
@@ -103,5 +104,33 @@ describe('the worktrees of the workflows', () => {
       /belongs to another user/,
     );
     expect(workspaceOwnerRefusal('/tmp/the-workspace', 1000, 1000)).toBeUndefined();
+  });
+
+  it('refuses a root whose parent belongs to another user', () => {
+    // The OWNER of the parent may replace the root whatever the rights of
+    // the parent are: the sticky bit does not stop the owner of a
+    // directory from removing the name of another one. The parent must
+    // therefore belong to the developer or to root.
+    expect(workspaceParentRefusal({ mode: 0o755, uid: 1001 }, 1000)).toMatch(
+      /belongs to another user/,
+    );
+    // The parent of the developer and the parent of root are both good.
+    expect(workspaceParentRefusal({ mode: 0o755, uid: 1000 }, 1000)).toBeUndefined();
+    expect(workspaceParentRefusal({ mode: 0o755, uid: 0 }, 1000)).toBeUndefined();
+    // A parent of another user is a refusal, whatever the rights of it are.
+    expect(workspaceParentRefusal({ mode: 0o777, uid: 1001 }, 1000)).toMatch(
+      /belongs to another user/,
+    );
+    // The rights of the parent are refused as well: the others may put
+    // another directory in the place of the root.
+    expect(workspaceParentRefusal({ mode: 0o777, uid: 1000 }, 1000)).toMatch(
+      /may be written by the others/,
+    );
+    // A sticky parent stops the others — and the ownership of it is still
+    // the question of the developer.
+    expect(workspaceParentRefusal({ mode: 0o1777, uid: 1000 }, 1000)).toBeUndefined();
+    expect(workspaceParentRefusal({ mode: 0o1777, uid: 1001 }, 1000)).toMatch(
+      /belongs to another user/,
+    );
   });
 });

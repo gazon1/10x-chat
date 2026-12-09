@@ -5225,6 +5225,45 @@ launcher has no handshake for the host, and the workflow blocks in that window
 instead of guessing. The handshake belongs to the launcher (`agent-isolation`),
 and the limitation is written down in [workflow.md](workflow.md).
 
+## 89. The thirty-third review of pull request #166 — the parent of the root of the worktrees belongs to somebody
+
+The thirty-third round of the review of pull request #166 brought one finding
+of the architecture: the parent of the root of the worktrees was checked for
+its **rights** and not for its **owner**.
+
+| # | The finding | Severity | The place |
+|---|------------|----------|-----------|
+| 1 | a parent that the others may not write but that belongs to another user was accepted — and the owner of a directory may replace the name of another one whatever the rights of the directory are: the sticky bit stops the others, not the owner | MAJOR | `src/workflow/worktree.ts` |
+
+**The finding is closed at the head.** The parent of the root of the worktrees
+must belong to the developer or to root, and the rights of it are refused as
+well when they are open to the others and the parent is not sticky. The rule
+is one function (`workspaceParentRefusal()`), and it is asked before the root
+is used.
+
+**The tests of the round**
+
+| # | Test | What it proves |
+|---|------|----------------|
+| 1 | `refuses a root whose parent belongs to another user` | a parent of another user is refused whatever the rights of it are; the parent of the developer and the parent of root are accepted; a parent that the others may write is refused, and a sticky parent is not |
+
+**The checks of the round**
+
+| # | Command | Result |
+|---|---------|--------|
+| 1 | `npx tsc --noEmit` | PASS |
+| 2 | `npx biome check .` | PASS |
+| 3 | `npx knip` | PASS |
+| 4 | `npx vitest run` | PASS — 78 files, 1731 tests |
+| 5 | `npm run test:node` | PASS — 1 file, 4 tests (the real checkpointer) |
+| 6 | `npm run build` | PASS |
+
+**Not covered:** the window between the publication of a scope by the launcher
+and the record of it in the workflow is still open — the protocol of the
+launcher has no handshake for the host, and the workflow blocks in that window
+instead of guessing. The handshake belongs to the launcher (`agent-isolation`),
+and the limitation is written down in [workflow.md](workflow.md).
+
 ## 80. The twenty-fourth review of pull request #166 — the ledger of the commands, the format of the record, and a submodule that is emptied only when the checkout owns it
 
 The twenty-fourth round of the review of pull request #166 ran two independent
