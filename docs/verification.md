@@ -5090,14 +5090,17 @@ and the limitation is written down in [workflow.md](workflow.md).
 
 ## 82. The twenty-sixth review of pull request #166 — a submodule that is a link is not emptied
 
-The twenty-sixth round of the review of pull request #166 ran the role of the
-correctness over the head `354097a`. One finding came out of it, and it was
-about the window between the inspection of a checkout and the removal of the
-files of a submodule.
+The twenty-sixth round of the review of pull request #166 ran two independent
+roles over the head `354097a` — the role of the correctness and the role of the
+architecture. Two findings came out of them: one is about the window between
+the inspection of a checkout and the removal of the files of a submodule, and
+the other is about the order of the two proofs of the recovery of an
+interrupted turn.
 
 | # | The finding | Severity | The place |
 |---|------------|----------|--------|
 | 1 | the path of a submodule was checked **lexically** only — a directory that was replaced by a link after the inspection made the removal empty a repository **somewhere else** | MAJOR | `src/workflow/worktree.ts` |
+| 2 | the recovery compared the **head** of the worktree with the base before it read the **ledger of the commands** — a command that may still be running did not stop the workflow when the head had moved | MAJOR | `src/workflow/orchestrator.ts` |
 
 **The path of a submodule is read again, and it is read on the disk.** The
 removal moves the worktree aside and then empties the submodules of it: the git
@@ -5124,11 +5127,25 @@ checkout gives, and a second abstraction of the filesystem would not make the
 answer more true. No new dependency was added, and the git is still the only
 thing that removes the tracked files.
 
-**The test of the round**
+**A command that may still be running is read before the head.** The
+recovery of an interrupted turn reads two proofs: the state of the worktree
+and the ledger of the commands. The ledger was read **after** the head was
+compared with the base, and a head that moved took the workflow to the review:
+a command that started and did not end — a command that may still be running,
+that may commit more of the worktree while the review reads it, and whose
+effect outside of the worktree is unknown — did not stop the workflow at all.
+The ledger is read **before** the head now: a command nobody can account for
+blocks the workflow, whatever the worktree holds. The turn is not asked again
+either way — a head that moved means the change of the turn goes to the review
+— but the workflow does not go to the review beside a command nobody can
+account for.
+
+**The tests of the round**
 
 | # | Test | What it proves |
 |---|------|----------------|
 | 1 | `does not empty a repository that took the place of a submodule` | a submodule whose directory is replaced by a link after the inspection is refused: the repository of somewhere else keeps its files, the registration of the worktree is kept |
+| 2 | `does not go to the review when a command of the turn may still be running` | an interrupted turn whose command did not end blocks the workflow, even when the head of the worktree moved |
 
 The test replaces the directory of the submodule with a link **while** the
 removal reads the state of it: the fake git swaps the directory when it is
@@ -5144,7 +5161,7 @@ with them.
 | 1 | `npx tsc --noEmit` | PASS |
 | 2 | `npx biome check .` | PASS |
 | 3 | `npx knip` | PASS |
-| 4 | `npx vitest run` | PASS — 78 files, 1718 tests |
+| 4 | `npx vitest run` | PASS — 78 files, 1719 tests |
 | 5 | `npm run test:node` | PASS — 1 file, 3 tests (the real checkpointer) |
 | 6 | `npm run build` | PASS |
 
