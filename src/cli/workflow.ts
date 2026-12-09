@@ -16,6 +16,7 @@ import {
   WorkflowError,
 } from '../workflow/orchestrator.js';
 import { loadWorkflow } from '../workflow/store.js';
+import { DEFAULT_AGENT } from '../workflow/types.js';
 
 /**
  * The command of the development workflow.
@@ -97,6 +98,41 @@ export function resumeBackendOf(
 }
 
 /**
+ * The old names of the agent — the dispatchers of Orca.
+ *
+ * The option `--agent` named the agent of Orca, and the workflow of the Issue
+ * runs one runtime now. The old names are kept as aliases of it, so that the
+ * scripts that pass one keep working, and any other name is refused with the
+ * name of the runtime that is there.
+ */
+const LEGACY_AGENT_NAMES = new Set(['codex']);
+
+/**
+ * The agent of the command line — the option is old and it is kept.
+ *
+ * The option is not removed: a script that names an agent must say what it
+ * wants, and the answer is either the runtime that is there or a refusal that
+ * names it. An arbitrary value is never taken silently — the workflow of the
+ * Issue runs one agent, and a name that is not it is a mistake of the script.
+ */
+export function agentOptionOf(value: string | undefined): {
+  agent?: string;
+  /** The old name that was given, when the name is an alias of the runtime. */
+  legacy?: string;
+} {
+  if (value === undefined) return {};
+  const name = value.trim();
+  if (name === '') {
+    throw new WorkflowError('The --agent option is empty — the name of the agent is missing.');
+  }
+  if (name === DEFAULT_AGENT) return { agent: DEFAULT_AGENT };
+  if (LEGACY_AGENT_NAMES.has(name)) return { agent: DEFAULT_AGENT, legacy: name };
+  throw new WorkflowError(
+    `The agent '${value}' is gone — the workflow of the Issue runs the ${DEFAULT_AGENT} runtime. Pass --agent ${DEFAULT_AGENT} or drop the option.`,
+  );
+}
+
+/**
  * The options of the start — the translation of the command line.
  *
  * The translation is a function of its own: the command line is the boundary
@@ -110,6 +146,7 @@ export function startOptionsOf(options: {
   maxIterations?: number;
   base?: string;
   wait?: number;
+  agent?: string;
 }): {
   issue: number;
   agent?: string;
@@ -122,6 +159,7 @@ export function startOptionsOf(options: {
   return {
     issue: options.issue,
     backendName: options.backend,
+    ...(options.agent ? { agent: options.agent } : {}),
     ...(options.model ? { model: options.model } : {}),
     ...(options.maxIterations !== undefined ? { maxIterations: options.maxIterations } : {}),
     ...(options.base ? { baseRef: options.base } : {}),
@@ -161,6 +199,10 @@ export function createWorkflowCommand(): Command {
     .option('--model <name>', 'The model the reviewers use')
     .option('--max-iterations <n>', 'The maximum number of iterations (default: 3)')
     .option(
+      '--agent <id>',
+      `The agent that implements the change (deprecated: the workflow runs the ${DEFAULT_AGENT} runtime — the old names are aliases of it)`,
+    )
+    .option(
       '--base <ref>',
       'The ref the worktree is created from (default: the default branch of origin)',
     )
@@ -197,6 +239,17 @@ export function createWorkflowCommand(): Command {
       let agent: CodingAgent | undefined;
       let failure: unknown;
       try {
+        // The name of the agent is old: the workflow runs one runtime, and the
+        // old names are aliases of it. A name that is neither is refused with
+        // the name of the runtime that is there.
+        const agentOption = agentOptionOf(options.agent as string | undefined);
+        if (agentOption.legacy) {
+          console.warn(
+            chalk.yellow(
+              `The agent '${agentOption.legacy}' is gone — the workflow of the Issue runs the ${DEFAULT_AGENT} runtime.`,
+            ),
+          );
+        }
         const { backend, label } = resolveBackend(options.backend as string | undefined);
         const config = await loadConfig();
         const backendProvider = providerOfBackend(
@@ -206,6 +259,7 @@ export function createWorkflowCommand(): Command {
         const translated = startOptionsOf({
           issue,
           backend: (options.backend as string | undefined) ?? 'chatgpt-use',
+          ...(agentOption.agent ? { agent: agentOption.agent } : {}),
           ...(options.model ? { model: options.model as string } : {}),
           ...(maxIterations !== undefined ? { maxIterations } : {}),
           ...(options.base ? { base: options.base as string } : {}),

@@ -4813,6 +4813,95 @@ launcher has no handshake for the host, and the workflow blocks in that window
 instead of guessing. The handshake belongs to the launcher (`agent-isolation`),
 and the limitation is written down in [workflow.md](workflow.md).
 
+## 84. The twenty-eighth review of pull request #166 — a stop that loses the tree of the agent, a record that is migrated, and an option that is kept
+
+The twenty-eighth round of the review of pull request #166 was made by two
+roles: the correctness and the security of the change, and its architecture
+and its scope. Three findings came out of it — one of the first role and two of
+the second.
+
+| # | The finding | Severity | The place |
+|---|------------|----------|-----------|
+| 1 | the stop of a workflow that became **terminal between the read of the record and the mark of the stop** cleaned up nothing — the tree of the agent was left running | MAJOR | `src/workflow/orchestrator.ts` |
+| 2 | the record of the **first format** was refused, not migrated — the workflows of the users of the old format were lost to the change | MAJOR | `src/workflow/store.ts` |
+| 3 | the option `--agent` of `workflow start` was **removed** — the scripts that named an agent of Orca broke before the workflow was even created | MAJOR | `src/cli/workflow.ts` |
+
+**The finding 1 is a race of the stop.** The stop reads the record, marks the
+workflow as stopping, and stops the agent. When the workflow became terminal
+between the read and the mark — another process finished it in the meantime —
+the mark answered that the workflow was over, and the stop returned without
+asking the launcher about the scopes of the agent. A terminal state of the
+workflow is **not** a proof that the processes of the agent are gone: the tree
+of a run of the agent outlives the turn that started it. The stop now cleans
+the scopes up in that window too — the same `cleanupScopesOfOver()` that the
+terminal state at the entry of the stop calls.
+
+**The finding 2 is a record that is read, not refused.** The first format of
+the record named a dispatcher of the agent and held no ledger of the
+operations: read as a record of the current format, it would say that no
+operation ever ran, and a workflow whose operations are unknown must not look
+like a workflow that never ran one — the second agent would start in the
+worktree of the first one. The refusal was safe and it was a loss: the
+workflows of the users of the old format were gone with the change. The record
+of the first format is now **migrated** (`src/workflow/migration.ts`): the
+identity of the workflow, its Issue, its iterations, its history and the names
+of the objects of Orca are preserved, and every turn of the agent becomes an
+operation whose facts are `unknown` — a doubt is never a proof, and the
+absence of an operation is not the absence of a run. A workflow whose agent ran
+is **blocked**: the turn of the agent may still be running, nobody holds the
+scope of it, and a second agent never starts in a worktree that another agent
+may still work in. A workflow whose agent never ran keeps its state: nothing
+happened, and nothing has to be doubted. A record that cannot be migrated
+safely is refused with the reason, and the file on the disk is left as it is.
+
+**The finding 3 is an option that is kept.** The option `--agent` named the
+dispatcher of Orca, and the workflow of the Issue runs one runtime now. The
+option is not removed: the old names (`codex`) are aliases of the runtime, and
+any other name is refused with the name of the runtime that is there — an
+arbitrary value is never taken silently, and a script that names an agent gets
+an answer instead of an unknown option.
+
+**The state of the head that came before this round.** The CI of the head of
+the round of the ledger (`0fb263a`, `f63b395`) was **red**: the job of
+`agent-account` failed, because the scenario of the lifecycle that recovers a
+workflow whose CLI died while the agent was working expected the wrong answer
+after the ledger of the commands was introduced — the interrupted turn is not
+asked again, and the workflow blocks with the reason of the interruption. The
+expectation of the scenario was corrected (`4fdc57c`), and the CI of that head
+is green. The local checks of the round could not see it: the lifecycle E2E
+runs in the CI only.
+
+**The tests of the round**
+
+| # | Test | What it proves |
+|---|------|----------------|
+| 1 | `cleans up the scopes of a workflow that became terminal while it was stopped` | the window between the read of the record and the mark of the stop is closed: the scope of the agent is asked and stopped even when the workflow was finished by another process |
+| 2 | `migrates a record of the format that named a dispatcher of the agent` | the record of the first format is read: its identity, its iterations and the names of Orca are preserved, the turn of the agent is an operation whose facts are `unknown`, and the workflow is blocked |
+| 3 | `migrates a record of the first format whose agent never ran` | a workflow that ran nothing keeps its state and continues: nothing happened, and nothing has to be doubted |
+| 4 | `refuses a record of the first format that cannot be read` | a record that cannot be migrated is refused with the reason, and the file on the disk is left as it is |
+| 5 | `keeps the option of the agent that named a dispatcher of Orca` | the old names are aliases of the runtime, and any other name is refused with the name of the runtime that is there |
+| 6 | `refuses a name of the agent that is not the runtime of the workflow` | the command line answers a script that names an agent: it does not break with an unknown option |
+
+**The checks of the round**
+
+| # | Command | Result |
+|---|---------|--------|
+| 1 | `npx tsc --noEmit` | PASS |
+| 2 | `npx biome check .` | PASS |
+| 3 | `npx knip` | PASS |
+| 4 | `npx vitest run` | PASS — 78 files, 1724 tests |
+| 5 | `npm run test:node` | PASS — 1 file, 3 tests (the real checkpointer) |
+| 6 | `npm run build` | PASS |
+
+**Not covered:** the window between the publication of a scope by the launcher
+and the record of it in the workflow is still open — the protocol of the
+launcher has no handshake for the host, and the workflow blocks in that window
+instead of guessing. The handshake belongs to the launcher (`agent-isolation`),
+and the limitation is written down in [workflow.md](workflow.md). The migration
+of the record of the first format is proved by the tests of the round and by
+the tests of the store — the records of the users of the old format are not
+read from a real store of a user here.
+
 ## 78. The twenty-second review of pull request #166 — a doubt of the git and a checkpointer that stays
 
 The twenty-second round of the review of pull request #166 found two defects in

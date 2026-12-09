@@ -3,6 +3,7 @@ import { constants } from 'node:fs';
 import { chmod, lstat, mkdir, open, readdir, rename, rm, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { getWorkflowDir, getWorkflowsDir } from '../paths.js';
+import { migrateLegacyRecord } from './migration.js';
 import type { WorkflowEvent, WorkflowRecord, WorkflowState } from './types.js';
 
 /**
@@ -23,7 +24,13 @@ import type { WorkflowEvent, WorkflowRecord, WorkflowState } from './types.js';
  * side effects of a run: read as a record of the second version, it would say
  * that no operation ever ran — and a workflow that never ran one is a
  * workflow that may be started again, while a workflow whose operations are
- * unknown must not. The old format is refused, not read.
+ * unknown must not.
+ *
+ * The old format is MIGRATED, not refused: the identity of the workflow, its
+ * iterations and its history are preserved, and the operations of a run of
+ * the old format are `unknown` — a doubt is never a proof, and the absence of
+ * an operation is not the absence of a run. A record that cannot be migrated
+ * is refused with the reason, and the file on the disk is left as it is.
  */
 const RECORD_VERSION = 2;
 
@@ -260,6 +267,25 @@ export async function loadWorkflow(id: string): Promise<WorkflowRecord> {
   }
   if (!isWorkflowRecord(parsed)) {
     const version = (parsed as { version?: unknown } | null)?.version;
+    if (version === 1) {
+      // The first format of the record is migrated, not refused: the identity
+      // of the workflow, its iterations and its history are preserved, and the
+      // facts that the first format did not hold are `unknown` — a doubt is
+      // never a proof, and the absence of an operation is not the absence of a
+      // run. A record that cannot be migrated is refused with the reason.
+      const migrated = migrateLegacyRecord(parsed);
+      if (!migrated) {
+        throw new Error(
+          `The workflow ${id} was written in the format 1 and cannot be migrated — the record cannot be read as a record of the current format. It is left as it is: look at it, and start a new workflow for the Issue.`,
+        );
+      }
+      if (!isWorkflowRecord(migrated)) {
+        throw new Error(
+          `The workflow ${id} was written in the format 1 and cannot be migrated — the migrated record is not a record of the current format. It is left as it is: look at it, and start a new workflow for the Issue.`,
+        );
+      }
+      return migrated;
+    }
     if (typeof version === 'number' && version !== RECORD_VERSION) {
       throw new Error(
         `The workflow ${id} was written in the format ${version} and cannot be resumed — the current format is ${RECORD_VERSION}. Start a new workflow for the Issue instead.`,

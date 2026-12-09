@@ -305,9 +305,38 @@ export interface WorkflowRecord {
    * is the proof that the workflow was blocked at the review of the change.
    */
   blockedStep?: 'review';
+  /**
+   * The data of the first format of the record — kept, never read.
+   *
+   * A record of the first format is read as a record of the second one: the
+   * iterations, the history and the identity of the workflow are preserved,
+   * and the facts that the first format did not hold are `unknown` — a doubt
+   * is never a proof. The names of the objects of Orca are kept here: they
+   * are of no use to the workflow, and they are the only trace of them that
+   * is left.
+   */
+  legacy?: {
+    /** The format the record was written in. */
+    format: 1;
+    /** The agent of the first format — a dispatcher of Orca. */
+    agent: string;
+    /** The identifiers of the objects of Orca. */
+    orca?: unknown;
+    /** The id of the worktree in Orca. */
+    worktreeId?: string;
+  };
   createdAt: string;
   updatedAt: string;
 }
+
+/**
+ * The default agent — the runtime that implements the change.
+ *
+ * It is the only one there is: the workflow asks the DeepAgents runtime for
+ * the turn of the agent, and the name of the agent is what the record and
+ * the report call it.
+ */
+export const DEFAULT_AGENT = 'deepagents';
 
 /** An event of the history of a workflow. */
 export interface WorkflowEvent {

@@ -40,6 +40,7 @@ import type {
   WorkflowReview,
   WorkflowState,
 } from './types.js';
+import { DEFAULT_AGENT } from './types.js';
 import {
   ensureWorkspaceRoot,
   type GitWorktree,
@@ -219,9 +220,6 @@ export interface WorkflowStartOptions {
 
 /** The default number of iterations — more of them block the workflow. */
 const DEFAULT_MAX_ITERATIONS = 3;
-
-/** The default agent — the runtime that implements the change. */
-const DEFAULT_AGENT = 'deepagents';
 
 /** How long the workflow waits for the agent by default. */
 const DEFAULT_WAIT_TIMEOUT_MS = 30 * 60 * 1000;
@@ -2168,8 +2166,9 @@ async function awaitWorker(record: WorkflowRecord, ctx: WorkflowContext): Promis
     }
     // The head of the worktree moved and the agent is stopped: the change of
     // the turn is there, and the review reads it. The turn is not asked
-    // again — the command that may still be running is not a reason to
-    // repeat it, it is a reason to stop and let a human look.
+    // again — the ledger of the commands is balanced by now, and a change
+    // that nobody can account for is a reason to stop and let a human look,
+    // not a reason to repeat the turn.
     if (head !== iteration.baseSha) {
       await markDoubt(record, ctx, operation, iteration, 'the turn may have changed the worktree');
       await move(
@@ -3648,7 +3647,14 @@ export async function stopWorkflow(id: string, ctx: WorkflowContext): Promise<Wo
   // that starts an agent at that moment sees the mark and does not start a
   // second agent in a workflow that is on its way out.
   const mark = await markStopping(record, ctx);
-  if (!mark.marked) return record;
+  if (!mark.marked) {
+    // The workflow became terminal while the stop was marking it: another
+    // process finished it in the meantime. The state of a workflow that is
+    // over does not move, and a terminal state is NOT a proof that the
+    // processes of the agent are gone — the scopes are cleaned up anyway.
+    if (mark.terminal) await cleanupScopesOfOver(record, ctx);
+    return record;
+  }
 
   if (await workflowIsRunning(id)) {
     // The process that works on the workflow stops the agent and cancels the

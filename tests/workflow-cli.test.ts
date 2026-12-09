@@ -5,7 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { promisify } from 'node:util';
 import { describe, expect, it } from 'vitest';
-import { exitCodeOf, resumeBackendOf, startOptionsOf } from '../src/cli/workflow.js';
+import { agentOptionOf, exitCodeOf, resumeBackendOf, startOptionsOf } from '../src/cli/workflow.js';
 import { hashRequirements } from '../src/pipeline/requirements.js';
 import { appendEvent, listWorkflows, loadWorkflow, saveWorkflow } from '../src/workflow/store.js';
 import type { WorkflowRecord } from '../src/workflow/types.js';
@@ -340,6 +340,33 @@ describe('the command of the workflow (CLI)', () => {
       issue: 59,
       backendName: 'chatgpt-use',
     });
+  });
+
+  it('keeps the option of the agent that named a dispatcher of Orca', () => {
+    // The option is old, and a script that passes one must not break: the
+    // old names are aliases of the runtime that is there.
+    expect(agentOptionOf(undefined)).toEqual({});
+    expect(agentOptionOf('deepagents')).toEqual({ agent: 'deepagents' });
+    expect(agentOptionOf('codex')).toEqual({ agent: 'deepagents', legacy: 'codex' });
+    // A name that is not the runtime is refused with the name of the runtime
+    // that is there: an arbitrary value is never taken silently.
+    expect(() => agentOptionOf('gpt')).toThrow(/deepagents/);
+    expect(() => agentOptionOf('')).toThrow(/missing/);
+  });
+
+  it('refuses a name of the agent that is not the runtime of the workflow', async () => {
+    // The option is not removed, and a name that is not the runtime is a
+    // refusal that names the runtime — not an unknown option that breaks the
+    // script before it says anything.
+    const home = await mkdtemp(path.join(os.tmpdir(), '10x-chat-workflow-cli-'));
+
+    const res = await runCli(['workflow', 'start', '--issue', '59', '--agent', 'gpt'], {
+      TEN_X_CHAT_HOME: home,
+    });
+
+    expect(res.code).toBe(1);
+    expect(res.output).toContain("The agent 'gpt' is gone");
+    expect(res.output).toContain('deepagents');
   });
 
   it('continues a workflow that has ended', async () => {

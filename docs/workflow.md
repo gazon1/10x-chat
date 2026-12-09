@@ -609,15 +609,29 @@ runtime is told that the end of the command is not known, and the outcome of the
 turn is `unknown`. A command that ran and ended is counted: it is a command the
 ledger accounts for.
 
-**The record has a format, and the format is not read backwards.** The second
-format of the record is the one of the ledger: the first one named a
-dispatcher of the agent and held no proof of the side effects of a run. A
-record of the first format is **refused** and not read as a record of the
-second one — read as one, it would say that no operation ever ran, and a
-workflow whose operations are unknown must not look like a workflow that never
-ran one: the second agent would start in the worktree of the first one. The
-refusal names the format that was found, and the way out is a new workflow
-for the Issue.
+**The record has a format, and the format is migrated, not refused.** The
+second format of the record is the one of the ledger: the first one named a
+dispatcher of the agent and held no proof of the side effects of a run. Read
+as a record of the second format, it would say that no operation ever ran, and
+a workflow whose operations are unknown must not look like a workflow that
+never ran one: the second agent would start in the worktree of the first one.
+
+A record of the first format is therefore **migrated**: the identity of the
+workflow, its Issue, its iterations, its history and the names of the objects
+of Orca are preserved, and every turn of the agent becomes an operation whose
+facts are `unknown` — a doubt is never a proof, and the absence of an
+operation is not the absence of a run. A workflow whose agent ran is
+**blocked**: the turn of the agent may still be running, nobody holds the
+scope of it, and a second agent never starts in a worktree that another agent
+may still work in. A workflow whose agent never ran keeps its state: nothing
+happened, and nothing has to be doubted. A record that cannot be migrated
+safely is refused with the reason, and the file on the disk is left as it is.
+
+**The option that named the agent of Orca is kept.** `workflow start --agent`
+named the dispatcher of Orca, and the workflow of the Issue runs one runtime
+now. The option is not removed: the old names (`codex`) are aliases of the
+runtime, and any other name is refused with the name of the runtime that is
+there — an arbitrary value is never taken silently.
 
 ## The iteration is a supervised work item
 

@@ -66,7 +66,14 @@ import { nodeWorkflowWorktrees, workspaceRoot, worktreePathOf } from '../src/wor
  * A proof that cannot be written down is not a proof: the store of the
  * workflows is mocked here so that a test can say that the write fails.
  */
-const store = vi.hoisted(() => ({ saveFails: false }));
+const store = vi.hoisted(() => ({
+  saveFails: false,
+  // The number of reads of the record — the race of the stop is armed with
+  // it: the second read of the record is the one of the mark of the stop.
+  loadCalls: 0,
+  // The record that a read returns instead of the one on the disk.
+  loadOverride: undefined as undefined | ((record: WorkflowRecord, call: number) => WorkflowRecord),
+}));
 
 vi.mock('../src/workflow/store.js', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../src/workflow/store.js')>();
@@ -75,6 +82,11 @@ vi.mock('../src/workflow/store.js', async (importOriginal) => {
     saveWorkflow: async (record: WorkflowRecord) => {
       if (store.saveFails) throw new Error('the disk of the workflows is full');
       return actual.saveWorkflow(record);
+    },
+    loadWorkflow: async (id: string) => {
+      const record = await actual.loadWorkflow(id);
+      store.loadCalls += 1;
+      return store.loadOverride ? store.loadOverride(record, store.loadCalls) : record;
     },
   };
 });
@@ -1674,6 +1686,63 @@ describe('the development workflow', () => {
     expect(stoppedRecord.state).toBe('blocked');
     expect(stoppedRecord.blocked).toMatch(/no scope down/);
     expect(asked).toEqual([]);
+  });
+
+  it('cleans up the scopes of a workflow that became terminal while it was stopped', async () => {
+    // Another process finished the workflow between the read of the record and
+    // the mark of the stop: the state of the workflow says that it is over,
+    // and a terminal state is NOT a proof that the processes of the agent are
+    // gone. The tree of the agent is cleaned up all the same.
+    const id = 'issue-59-known';
+    const record = aRecord(id, 'implementation-running');
+    record.iterations = [
+      {
+        index: 1,
+        startedAt: '2026-01-01T00:00:00.000Z',
+        baseSha: 'base-sha',
+        invocationId: `${id}-i1`,
+      },
+    ];
+    record.operations = [
+      {
+        id: `${id}:agent-turn:1:1`,
+        kind: 'agent-turn',
+        iteration: 1,
+        sequence: 1,
+        state: 'started',
+        scopes: ['scope-of-the-agent'],
+      },
+    ];
+    await saveWorkflow(record);
+
+    const git = new FakeGit();
+    const worktrees = new FakeWorktrees();
+    const stopped: string[] = [];
+    const scopes: WorkflowScopes = {
+      state: async () => 'running',
+      stop: async (scopeId: string) => {
+        stopped.push(scopeId);
+        return 'stopped';
+      },
+    };
+    const ctx = contextOf(agentOf(), git, worktrees, { scopes });
+
+    // The first read of the record is the one of the stop, and the second one
+    // is the one of the mark of the stop: the workflow is over by then.
+    store.loadCalls = 0;
+    store.loadOverride = (stored, call) =>
+      call === 1 ? stored : { ...stored, state: 'completed' };
+
+    try {
+      const stoppedRecord = await stopWorkflow(id, ctx);
+
+      // The scope of the agent was asked and stopped: the workflow was over,
+      // and the tree of the agent was cleaned up all the same.
+      expect(stopped).toEqual(['scope-of-the-agent']);
+      expect(stoppedRecord.state).toBe('completed');
+    } finally {
+      store.loadOverride = undefined;
+    }
   });
 
   it('cancels a workflow whose agent is confirmed stopped', async () => {
@@ -5051,14 +5120,40 @@ describe('the development workflow', () => {
     expect(worktrees.removed).toEqual([]);
   });
 
-  it('refuses a record of the format that named a dispatcher of the agent', async () => {
+  it('migrates a record of the format that named a dispatcher of the agent', async () => {
     // The first format of the record named the dispatcher of the agent and
     // held no ledger of the operations. Read as a record of the current
     // format, it would say that no operation ever ran — and a workflow whose
     // operations are unknown must not look like a workflow that never ran
     // one: the second agent would start in the worktree of the first one.
+    //
+    // The record is therefore migrated: the identity of the workflow, its
+    // iterations and the names of Orca are preserved, and the turn of the
+    // agent becomes an operation whose facts are unknown. The workflow is
+    // blocked: the agent of it may still work in the worktree.
     const id = 'issue-59-old-format';
-    const legacy = { ...aRecord(id, 'implementation-running'), version: 1 };
+    const legacy = {
+      ...aRecord(id, 'implementation-running'),
+      version: 1,
+      agent: 'codex',
+      orca: { repoId: 'repo-1', runId: 'run-1', dispatchId: 'dispatch-1' },
+      worktree: {
+        id: 'worktree-1',
+        path: worktreePathOf(id),
+        branch: branchOf(id),
+        baseRef: 'main',
+        baseSha: 'base-sha',
+      },
+      iterations: [
+        {
+          index: 1,
+          startedAt: '2026-01-01T00:00:00.000Z',
+          baseSha: 'base-sha',
+          dispatchId: 'dispatch-1',
+          agentOutcome: 'succeeded',
+        },
+      ],
+    };
     await mkdir(getWorkflowDir(id), { recursive: true, mode: 0o700 });
     await writeFile(
       path.join(getWorkflowDir(id), 'workflow.json'),
@@ -5066,7 +5161,58 @@ describe('the development workflow', () => {
       'utf-8',
     );
 
-    await expect(loadWorkflow(id)).rejects.toThrow(/format 1/);
+    const migrated = await loadWorkflow(id);
+
+    // The identity of the workflow, its iterations and the names of Orca are
+    // preserved.
+    expect(migrated.id).toBe(id);
+    expect(migrated.iterations).toHaveLength(1);
+    expect(migrated.worktree?.path).toBe(worktreePathOf(id));
+    expect(migrated.legacy?.orca).toEqual(legacy.orca);
+    expect(migrated.legacy?.agent).toBe('codex');
+    expect(migrated.legacy?.worktreeId).toBe('worktree-1');
+    // The turn of the agent is an operation whose facts are unknown — the
+    // absence of an operation is not the absence of a run.
+    expect(migrated.operations).toHaveLength(1);
+    expect(migrated.operations[0]?.state).toBe('unknown');
+    expect(migrated.operations[0]?.submission).toBe('unknown');
+    // The workflow is blocked: the agent of it may still work in the
+    // worktree, and a second agent never starts there.
+    expect(migrated.state).toBe('blocked');
+    expect(migrated.blocked).toMatch(/first format/);
+  });
+
+  it('migrates a record of the first format whose agent never ran', async () => {
+    // The workflow of the first format never asked its agent: nothing ran,
+    // nothing is in doubt, and the workflow continues where it stopped.
+    const id = 'issue-59-old-format-empty';
+    const legacy = { ...aRecord(id, 'issue-loaded'), version: 1, agent: 'codex' };
+    await mkdir(getWorkflowDir(id), { recursive: true, mode: 0o700 });
+    await writeFile(
+      path.join(getWorkflowDir(id), 'workflow.json'),
+      JSON.stringify(legacy),
+      'utf-8',
+    );
+
+    const migrated = await loadWorkflow(id);
+
+    expect(migrated.state).toBe('issue-loaded');
+    expect(migrated.operations).toEqual([]);
+    expect(migrated.blocked).toBeUndefined();
+  });
+
+  it('refuses a record of the first format that cannot be read', async () => {
+    // A record that cannot be migrated is not migrated: it is refused with
+    // the reason, and the file on the disk is left as it is.
+    const id = 'issue-59-old-format-broken';
+    await mkdir(getWorkflowDir(id), { recursive: true, mode: 0o700 });
+    await writeFile(
+      path.join(getWorkflowDir(id), 'workflow.json'),
+      JSON.stringify({ version: 1, id, state: 'implementation-running' }),
+      'utf-8',
+    );
+
+    await expect(loadWorkflow(id)).rejects.toThrow(/cannot be migrated/);
   });
 
   it('refuses a record that lost its ledger of the operations', async () => {
