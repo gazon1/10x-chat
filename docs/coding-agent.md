@@ -504,6 +504,14 @@ the disk — is a state that is unknown, and it stops the resume: a thread whose
 binding cannot be read is never bound to another worktree behind the back of
 the caller.
 
+**A binding that is lost is never reconstructed either.** A thread whose
+binding is not on the disk and whose **checkpoint** is on the disk is a thread
+whose worktree cannot be proven any more: the history of the work of the agent
+is there, and the file that says which tree it belongs to is not. Such a
+thread is **not** rebound — the resume is refused, and a human decides what
+the thread was doing. A thread with no checkpoint at all is a new thread, and
+it is bound.
+
 **A cleanup that is not confirmed is `unknown`.** The end of the stream of the
 graph is not the end of the work: a run whose cleanup could not be confirmed
 leaves the outcome `unknown`, and the turn that was cut off is not a turn that

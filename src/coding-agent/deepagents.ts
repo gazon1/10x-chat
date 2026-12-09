@@ -1,4 +1,4 @@
-import { readFile, rename, writeFile } from 'node:fs/promises';
+import { readFile, rename, stat, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import type { CreateDeepAgentParams } from 'deepagents';
 import type { AgentAccountRunner } from '../backend/agent-account-runner.js';
@@ -365,6 +365,31 @@ function bindingPath(threadId: CodingThreadId, dir: string): string {
   return path.join(dir, `${threadId}.binding.json`);
 }
 
+/** The path of the file that keeps the checkpoint of a thread. */
+function checkpointPath(threadId: CodingThreadId, dir: string): string {
+  return path.join(dir, `${threadId}.sqlite`);
+}
+
+/**
+ * Whether the checkpoint of a thread is on the disk.
+ *
+ * The checkpoint is the history of the work of the agent: a thread whose
+ * checkpoint is there was bound to a worktree, and nobody may bind it to
+ * another one without a proof. A checkpoint that cannot be read is a state
+ * that is unknown: it is a refusal, and never the absence of a checkpoint.
+ */
+async function checkpointExists(threadId: CodingThreadId, dir: string): Promise<boolean> {
+  try {
+    const info = await stat(checkpointPath(threadId, dir));
+    return info.isFile();
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return false;
+    throw new Error(
+      `The checkpoint of the thread '${threadId}' cannot be read — ${error instanceof Error ? error.message : String(error)}`,
+    );
+  }
+}
+
 /** The bindings of a thread — nothing when the thread was never bound. */
 async function readBinding(
   threadId: CodingThreadId,
@@ -510,7 +535,7 @@ export async function createDeepAgentsCodingAgent(
       return entry;
     }
     const { SqliteSaver } = await loadSaver();
-    const file = path.join(options.checkpointDir, `${threadId}.sqlite`);
+    const file = checkpointPath(threadId, options.checkpointDir);
     const saver = SqliteSaver.fromConnString(file);
     // The connection of SQLite is in `db`: the release of the checkpointer
     // closes it there. A close that is called twice is a close that is done
@@ -871,6 +896,16 @@ export async function createDeepAgentsCodingAgent(
       const refusal = bindingRefusal(stored, binding);
       if (refusal) throw new Error(refusal);
       return;
+    }
+    // No binding on the disk: the thread was never bound — or its binding
+    // was lost. A thread whose CHECKPOINT is there holds the history of the
+    // work of the agent, and the worktree it belongs to cannot be proven
+    // any more: the thread is not rebound, and the resume is refused. A
+    // thread with no checkpoint at all is a new thread, and it is bound.
+    if (await checkpointExists(threadId, options.checkpointDir)) {
+      throw new Error(
+        `The bindings of the thread '${threadId}' are not on the disk and its checkpoint is — the worktree of the thread cannot be proven, and the thread is not rebound to another one.`,
+      );
     }
     await writeBinding(threadId, options.checkpointDir, storedOf(binding));
   };

@@ -1,4 +1,4 @@
-import { mkdtemp, readFile, stat, writeFile } from 'node:fs/promises';
+import { mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { BaseChatModel } from '@langchain/core/language_models/chat_models';
@@ -253,5 +253,44 @@ describe('the runtime of the coding agent (the real checkpointer, Node)', () => 
       /bound to worktree/,
     );
     await agent.close();
+  });
+
+  it('refuses a thread whose binding was lost and whose real checkpoint is there', async () => {
+    // The binding of a thread says which worktree it belongs to, and the
+    // checkpoint of the thread is the history of the work of the agent. A
+    // binding that is lost and a checkpoint that is there is a thread whose
+    // worktree cannot be proven: it is not rebound, and the history of the
+    // agent does not travel into another worktree.
+    const worktree = await mkdtemp(path.join(os.tmpdir(), '10x-chat-agent-'));
+    const checkpointDir = await mkdtemp(path.join(os.tmpdir(), '10x-chat-checkpoints-'));
+    const model = new ScriptedModel([{ kind: 'done', text: 'the work is done' }]);
+    const agent = await createDeepAgentsCodingAgent({
+      model,
+      runner: aRunner,
+      checkpointDir,
+      createSandbox: aSandbox('scope-of-the-run', []),
+    });
+
+    const session = await agent.start(aBinding(worktree), 'the task');
+    await runTurn(session, { invocationId: 'inv-4', prompt: 'the task' });
+    // The real checkpoint of the thread is on the disk, and the binding of
+    // it was lost.
+    expect((await stat(path.join(checkpointDir, `${session.threadId}.sqlite`))).isFile()).toBe(
+      true,
+    );
+    await rm(path.join(checkpointDir, `${session.threadId}.binding.json`));
+    await agent.close();
+
+    const reopened = await createDeepAgentsCodingAgent({
+      model: new ScriptedModel([]),
+      runner: aRunner,
+      checkpointDir,
+      createSandbox: aSandbox('scope-of-the-second-run', []),
+    });
+
+    await expect(reopened.resume(session.threadId, aBinding(worktree))).rejects.toThrow(
+      /cannot be proven/,
+    );
+    await reopened.close();
   });
 });

@@ -4963,6 +4963,57 @@ launcher has no handshake for the host, and the workflow blocks in that window
 instead of guessing. The handshake belongs to the launcher (`agent-isolation`),
 and the limitation is written down in [workflow.md](workflow.md).
 
+## 86. The thirtieth review of pull request #166 — a stop that is asked again and again, and a thread that is rebound without a proof
+
+The thirtieth round of the review of pull request #166 brought two findings:
+one of the architecture and one of the correctness. The first one is a stop
+that is asked at every poll, the second one is a thread whose binding was lost
+and whose worktree is taken from the caller.
+
+| # | The finding | Severity | The place |
+|---|------------|----------|-----------|
+| 1 | the deadline of the abandonment was **moved at every poll** — a runtime that answers the stop at once and a turn that ignores the abort kept the workflow waiting for ever | MAJOR | `src/workflow/orchestrator.ts` |
+| 2 | a thread whose binding was **lost** and whose **checkpoint** is on the disk was rebound — the history of the agent travelled into another worktree | MAJOR | `src/coding-agent/deepagents.ts` |
+
+**Both findings are closed at the head.** The stop of a turn is a transition and
+not a poll: the runtime is asked **once**, and the bound of the abandonment is
+counted from that ask. The workflow gives the turn up when the bound is over,
+whatever the runtime answered — the outcome of the turn is `unknown`, and
+nobody can say that the agent of the workflow is stopped. The lock of the
+workflow is not held for ever.
+
+A thread whose binding is not on the disk and whose **checkpoint** is on the
+disk is a thread whose worktree cannot be proven any more: it is **not**
+rebound, and the resume is refused. A thread with no checkpoint at all is a
+new thread, and it is bound. The check is a refusal in the direction of the
+project: a doubt is never an answer, and a missing file is never a proof that
+nothing happened.
+
+**The tests of the round**
+
+| # | Test | What it proves |
+|---|------|----------------|
+| 1 | `gives the turn up when the runtime answers the stop and the turn does not end` | a runtime that answers the stop at once and a turn that ignores the abort do not hold the workflow: the turn is given up, and the stop is asked **once** |
+| 2 | `refuses a thread whose binding was lost and whose checkpoint is there` | a thread with a lost binding and a checkpoint is not rebound |
+| 3 | `refuses a thread whose binding was lost and whose real checkpoint is there` | the same, with the **real** checkpointer of SQLite |
+
+**The checks of the round**
+
+| # | Command | Result |
+|---|---------|--------|
+| 1 | `npx tsc --noEmit` | PASS |
+| 2 | `npx biome check .` | PASS |
+| 3 | `npx knip` | PASS |
+| 4 | `npx vitest run` | PASS — 78 files, 1728 tests |
+| 5 | `npm run test:node` | PASS — 1 file, 4 tests (the real checkpointer) |
+| 6 | `npm run build` | PASS |
+
+**Not covered:** the window between the publication of a scope by the launcher
+and the record of it in the workflow is still open — the protocol of the
+launcher has no handshake for the host, and the workflow blocks in that window
+instead of guessing. The handshake belongs to the launcher (`agent-isolation`),
+and the limitation is written down in [workflow.md](workflow.md).
+
 ## 78. The twenty-second review of pull request #166 — a doubt of the git and a checkpointer that stays
 
 The twenty-second round of the review of pull request #166 found two defects in

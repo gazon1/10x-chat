@@ -690,6 +690,15 @@ answer of the stop is `unknown`, and nobody can say that the agent of the
 workflow is stopped. The scopes of the turn are the ones a stop can reach, and
 the recovery of the workflow reconciles them.
 
+**A stop is asked once.** The stop of a turn is a transition and not a poll:
+the runtime is asked **once**, and the bound of the abandonment is counted
+from that ask. A runtime that answers the stop at once and a turn that
+ignores the abort do not give the workflow the right to wait for ever — a
+deadline that is moved at every poll is a deadline that never expires, and
+the workflow would hold its lock for ever. When the bound is over, the
+workflow gives the turn up: the outcome is `unknown`, and nobody can say that
+the agent of the workflow is stopped.
+
 ## The agent works in the worktree of the workflow
 
 The agent of the workflow works in the worktree of the workflow, and the

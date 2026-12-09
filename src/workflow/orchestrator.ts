@@ -1579,6 +1579,8 @@ async function waitForAgent(
   let gaveBack = false;
   /** The answer of the stop of the turn — the proof that the work is over. */
   let cancellation: CodingAgentCancellation | undefined;
+  /** Whether the runtime was already asked to stop the turn. */
+  let cancelRequested = false;
   /**
    * The end of the turn as the runtime sees it — the scopes of the turn and
    * the proof that it is over.
@@ -1595,6 +1597,30 @@ async function waitForAgent(
     const ended = session.outcome(turn.invocationId);
     if (!ended) return { ended: false };
     return { scopes: ended.scopes, ended: turnIsOver(ended, answer) };
+  };
+  /**
+   * Ask the runtime to stop the turn — ONCE.
+   *
+   * The stop of a turn is a transition and not a poll: the runtime is asked
+   * once, and the bound of the abandonment is counted from that ask. A
+   * runtime that answers at once and a turn that does not end do not give
+   * the workflow the right to wait for ever: the deadline of the
+   * abandonment is set ONCE and it expires — a deadline that is moved at
+   * every poll is a deadline that never expires, and the workflow would
+   * hold its lock for ever.
+   */
+  const requestCancellation = async (): Promise<CodingAgentCancellation> => {
+    if (!cancelRequested) {
+      cancelRequested = true;
+      abandon = Date.now() + abandonMs;
+      controller.abort();
+      cancellation = await within(
+        session.cancel(turn.invocationId).catch((): CodingAgentCancellation => 'unknown'),
+        abandonMs,
+        'unknown' as CodingAgentCancellation,
+      );
+    }
+    return cancellation ?? 'unknown';
   };
   // The Issue is read while the agent works: a requirement that changed
   // during the implementation invalidates the context the agent works on.
@@ -1672,24 +1698,15 @@ async function waitForAgent(
       // The stop of another process reaches the turn through the record.
       const stored = await storedRecord(record.id);
       if (stored?.state === 'stopping' || stored?.state === 'cancelled') {
-        controller.abort();
-        abandon = Date.now() + abandonMs;
-        cancellation = await within(
-          session.cancel(turn.invocationId).catch((): CodingAgentCancellation => 'unknown'),
-          abandonMs,
-          'unknown' as CodingAgentCancellation,
-        );
+        // The stop of another process reaches the turn through the record:
+        // the runtime is asked ONCE, and the bound of the abandonment is
+        // counted from that ask.
+        await requestCancellation();
       } else if (ctx.now().getTime() >= deadline) {
         // The workflow gives the turn back: the turn is stopped, and nobody
         // knows how far it got.
         gaveBack = true;
-        controller.abort();
-        abandon = Date.now() + abandonMs;
-        cancellation = await within(
-          session.cancel(turn.invocationId).catch((): CodingAgentCancellation => 'unknown'),
-          abandonMs,
-          'unknown' as CodingAgentCancellation,
-        );
+        await requestCancellation();
       }
       if (Date.now() >= abandon) {
         // The turn did not end: the workflow gives it up.

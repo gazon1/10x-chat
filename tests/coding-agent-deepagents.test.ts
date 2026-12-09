@@ -1,4 +1,4 @@
-import { chmod, mkdtemp, stat, symlink, writeFile } from 'node:fs/promises';
+import { chmod, mkdtemp, rm, stat, symlink, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { describe, expect, it } from 'vitest';
@@ -293,6 +293,43 @@ describe('the DeepAgents runtime of the coding agent', () => {
     });
 
     await expect(again.resume(binding.workflowId, binding)).rejects.toThrow(/cannot be read/);
+    await again.close();
+  });
+
+  it('refuses a thread whose binding was lost and whose checkpoint is there', async () => {
+    // The binding of a thread is what says which worktree it belongs to. A
+    // binding that is not on the disk and a checkpoint that IS on the disk
+    // is a thread whose worktree cannot be proven any more: the thread is
+    // not rebound to another worktree, and the history of the agent does
+    // not travel from one worktree into another.
+    const worktree = await mkdtemp(path.join(os.tmpdir(), '10x-chat-agent-'));
+    const checkpointDir = await mkdtemp(path.join(os.tmpdir(), '10x-chat-checkpoints-'));
+    const binding = aBinding(worktree);
+    {
+      const agent = await createDeepAgentsCodingAgent({
+        model: {} as never,
+        runner: aRunner,
+        checkpointDir,
+        createSaver: () => ({}),
+        createGraph: () => aGraph(),
+      });
+      await agent.start(binding, 'the task');
+      await agent.close();
+    }
+    // The checkpoint of the thread is there — the history of the work of the
+    // agent — and the binding of it was lost.
+    await writeFile(path.join(checkpointDir, `${binding.workflowId}.sqlite`), 'the checkpoint');
+    await rm(path.join(checkpointDir, `${binding.workflowId}.binding.json`));
+
+    const again = await createDeepAgentsCodingAgent({
+      model: {} as never,
+      runner: aRunner,
+      checkpointDir,
+      createSaver: () => ({}),
+      createGraph: () => aGraph(),
+    });
+
+    await expect(again.resume(binding.workflowId, binding)).rejects.toThrow(/cannot be proven/);
     await again.close();
   });
 

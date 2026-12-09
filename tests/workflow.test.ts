@@ -578,6 +578,44 @@ function agentOf(
 }
 
 /**
+ * A runtime that answers the stop at once and whose turn does not end.
+ *
+ * The turn ignores the abort of the workflow — the stream stays pending —
+ * and the stop is answered with `requested`: the runtime says that it was
+ * asked, and the turn is still there. The workflow must give the turn up
+ * instead of asking again and again: a deadline that is moved at every poll
+ * is a deadline that never expires, and the workflow would hold its lock
+ * for ever.
+ */
+function agentThatIgnoresTheAbort(): { agent: CodingAgent; stops: () => number } {
+  const fake = createFakeCodingAgent({ turns: [{ waits: true }] });
+  let stops = 0;
+  const wrap = (session: CodingAgentSession): CodingAgentSession => ({
+    threadId: session.threadId,
+    binding: session.binding,
+    run: () =>
+      (async function* (): AsyncGenerator<never, never> {
+        await new Promise<void>(() => undefined);
+      })(),
+    outcome: () => undefined,
+    cancel: async () => {
+      stops += 1;
+      return 'requested';
+    },
+  });
+  return {
+    agent: {
+      start: async (binding: CodingAgentBinding, task: string) =>
+        wrap(await fake.start(binding, task)),
+      resume: async (threadId: string, binding: CodingAgentBinding) =>
+        wrap(await fake.resume(threadId, binding)),
+      close: () => fake.close(),
+    },
+    stops: () => stops,
+  };
+}
+
+/**
  * The turn of the agent has begun.
  *
  * A stop of another process must land while the agent holds the turn: a
@@ -1225,6 +1263,35 @@ describe('the development workflow', () => {
     // that may have reached the model is never asked again.
     expect(record.iterations[0]?.agentOutcome).toBe('unknown');
     expect(record.operations?.[0]?.state).toBe('unknown');
+  });
+
+  it('gives the turn up when the runtime answers the stop and the turn does not end', async () => {
+    // A runtime that answers the stop at once and a turn that ignores the
+    // abort: the stop is asked ONCE, the bound of the abandonment is counted
+    // from that ask, and the workflow gives the turn up when the bound is
+    // over. A deadline that is moved at every poll never expires, and the
+    // workflow would hold its lock for ever.
+    const git = new FakeGit();
+    const worktrees = new FakeWorktrees();
+    const runtime = agentThatIgnoresTheAbort();
+    let tick = 0;
+    const ctx = contextOf(runtime.agent, git, worktrees, {
+      waitTimeoutMs: 1000,
+      abandonMs: 50,
+      now: () => new Date(Date.UTC(2026, 0, 1, 0, 0, tick++)),
+    });
+
+    const started = Date.now();
+    const record = await startWorkflow({ issue: 59, backend: createFakeBackend() }, ctx);
+
+    // The workflow returned: it did not wait for the turn for ever.
+    expect(Date.now() - started).toBeLessThan(10_000);
+    expect(record.state).toBe('implementation-running');
+    expect(record.iterations[0]?.agentOutcome).toBe('unknown');
+    expect(record.operations?.[0]?.state).toBe('unknown');
+    // The stop was asked once: a stop that is asked again at every poll is a
+    // poll, and the bound of the abandonment moves with it.
+    expect(runtime.stops()).toBe(1);
   });
 
   it('asks the turn again with the same identity when it never reached the model', async () => {
