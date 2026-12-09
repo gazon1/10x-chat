@@ -2972,6 +2972,35 @@ describe('the development workflow', () => {
     expect(resumed.blocked).toMatch(/middle of a command/);
   });
 
+  it('keeps a command that was killed in the ledger of the turn', async () => {
+    // A command that was killed — a timeout, a cancellation — did not end:
+    // it may have had its effect outside of the worktree, and nobody can
+    // say that it is over. The end of it is not counted, so the ledger keeps
+    // it, and the recovery of the workflow blocks instead of asking the turn
+    // again.
+    const git = new FakeGit();
+    const worktrees = new FakeWorktrees();
+    const { review } = fakeReview(git, [{ verdict: 'APPROVE', reason: 'the change is correct' }]);
+    const agent = agentOf({
+      turns: [
+        {
+          commands: [{ command: 'the command of the model', phase: 'intent' }],
+          events: [{ kind: 'text', text: 'the work is done' }],
+        },
+      ],
+      onTurn: () => {
+        git.head = 'head-sha-1';
+      },
+    });
+    const ctx = contextOf(agent, git, worktrees, { review });
+
+    const record = await startWorkflow({ issue: 59, backend: createFakeBackend() }, ctx);
+
+    // The command is in the ledger, and its end is not: the workflow knows
+    // that a command may still be running.
+    expect(record.operations?.[0]?.command).toEqual({ started: 1, ended: 0 });
+  });
+
   it('does not start a second agent when two processes resume the same workflow', async () => {
     const git = new FakeGit();
     const worktrees = new FakeWorktrees();

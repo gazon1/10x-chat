@@ -4942,3 +4942,148 @@ and the record of it in the workflow is still open — the protocol of the
 launcher has no handshake for the host, and the workflow blocks in that window
 instead of guessing. The handshake belongs to the launcher (`agent-isolation`),
 and the limitation is written down in [workflow.md](workflow.md).
+
+## 80. The twenty-fourth review of pull request #166 — the ledger of the commands, the format of the record, and a submodule that is emptied only when the checkout owns it
+
+The twenty-fourth round of the review of pull request #166 ran two independent
+roles over the head `a17d671` — the role of the correctness and the role of the
+architecture, each in a conversation of its own — and the findings of the round
+were adjudicated one by one.
+
+| # | The finding | Severity | The verdict of the round | The place |
+|---|------------|----------|--------------------------|-----------|
+| 1 | a path of a submodule that is only **declared** in `.gitmodules` was emptied with the git of the repository it names — the files of a repository the workflow never owned were deleted | BLOCKING | fixed | `src/workflow/residue.ts` |
+| 2 | a path of a submodule that goes through a **link** was followed — the directory of somewhere else was emptied | BLOCKING | fixed | `src/workflow/residue.ts` |
+| 3 | the declaration of the submodules was read with a **regular expression** — a path with a space in it or a quote in it was read wrong | MINOR | fixed — the git reads the file | `src/workflow/residue.ts` |
+| 4 | the ignored files of the checkout of an iteration are inherited by the **next** iteration | MAJOR | a decision, not a defect — see below | `src/workflow/orchestrator.ts` |
+| 5 | an error of `git ls-files` was read as an **empty** list of tracked files | P2 | already fixed (`9501712`) | `src/workflow/worktree.ts` |
+| 6 | the `close()` of the runtime **lost** the checkpointer of a turn that did not end in time | P2 | already fixed (`05d8881`) | `src/coding-agent/deepagents.ts` |
+| 7 | the publication of a scope and the record of it are not crash-atomic | MAJOR | an accepted limitation — the handshake belongs to the launcher | `src/coding-agent/sandbox.ts` |
+
+**A submodule is emptied only when the checkout owns it.** The index of a
+checkout holds a submodule as a **link** (the mode `160000`): the checkout owns
+that directory, and the removal of the checkout empties it with the git of the
+submodule. A path that is only **declared** in `.gitmodules` is a directory the
+checkout does not own — a clone of the developer, a directory of anything else —
+and the removal **reads** it and never empties it: no `git rm` of another
+repository is ever run on the word of a declaration. And the path is checked
+where it really is: a path that goes through a **link** is a directory of
+somewhere else, and the removal refuses it. The declaration itself is read by
+the **git** (`git config --file .gitmodules`), so a path with a space in it, a
+path with a quote in it and a subsection are read the way the git reads them, and
+a `.gitmodules` that the git refuses to read is a **doubt** — the removal is
+refused.
+
+**The ignored files of the next iteration are inherited — on purpose.** The
+recovery of an interrupted turn reads the worktree with `--ignored` and blocks
+when it holds a file that no review reads: the state of the first agent would
+otherwise be inherited by the second one, and nobody judged it. The **next
+iteration** is a different thing: it continues in the same worktree by design,
+and a file the git ignores (the `node_modules/` of a project) is not a state
+that anybody judges — a worktree that blocks on it would block on every
+project with a `.gitignore`. The rule is about the recovery of an interrupted
+turn, and not about the next iteration, and it is written down in
+[workflow.md](workflow.md).
+
+**The window of the launcher stays open — and it stays a limitation.** The
+launcher publishes the id of a scope before the program of the agent starts, and
+the id reaches the workflow only when the process of the turn reads it: a
+coordinator that dies in that window leaves a scope that nobody holds. The
+workflow does not guess then — it blocks, and no second agent starts in a
+worktree that another agent may still work in. The closing of the window belongs
+to the **launcher** (`agent-isolation`): an ACK of the host before the program of
+the agent starts, or a durable registry of the scopes of an invocation. A second
+registry inside 10x-chat would duplicate the responsibility of the launcher, and
+the limitation is accepted as a remaining risk.
+
+**The tests of the round**
+
+| # | Test | What it proves |
+|---|------|----------------|
+| 1 | `does not follow a submodule that is declared under a link to a repository outside` | the removal is refused, the repository of the developer is whole, and the worktree and its registration are whole |
+| 2 | `never empties a repository that the checkout does not own` | a clone inside the worktree is refused and is whole |
+| 3 | `reads the declaration of a submodule with a space in its path` | the declaration is read the way the git reads it |
+| 4 | `refuses when the declaration of the submodules cannot be read` | a broken `.gitmodules` is a doubt, and the removal is refused |
+| 5 | `writes the state of a command down before it runs and after it ends` | the state of the command is on the disk before the command runs |
+| 6 | `refuses the command when its state could not be written down` | a command whose state is not on the disk does not run, and the next one does not run either |
+| 7 | `does not ask the turn again when it was interrupted in the middle of a command` | the recovery asks no second turn |
+| 8 | `refuses a record of the format that named a dispatcher of the agent` | a record of the old format is refused, and the refusal names the format that was found |
+| 9 | `refuses a record that lost its ledger of the operations` | a lost ledger is never an empty one |
+
+**The checks of the round**
+
+| # | Command | Result |
+|---|---------|--------|
+| 1 | `npx tsc --noEmit` | PASS |
+| 2 | `npx biome check .` | PASS |
+| 3 | `npx knip` | PASS |
+| 4 | `npx vitest run` | PASS — 78 files, 1713 tests |
+| 5 | `npm run test:node` | PASS — 1 file, 3 tests (the real checkpointer) |
+| 6 | `npm run build` | PASS |
+
+## 81. The twenty-fifth review of pull request #166 — the ledger of the commands holds a number, and a killed command does not end
+
+The twenty-fifth round of the review of pull request #166 ran two independent
+roles over the head `47dbac1` — the role of the correctness and the role of the
+architecture, each in a conversation of its own. Two findings came out of them,
+and both of them were about the ledger of the commands of the agent.
+
+| # | The finding | Severity | The place |
+|---|------------|----------|-----------|
+| 1 | the ledger held **one** state for the commands of the agent, and the agent may run **several** commands at once — the end of one command overwrote the intent of another one, and the recovery read a command that was still running as a command that had ended | MAJOR | `src/workflow/types.ts`, `src/workflow/orchestrator.ts` |
+| 2 | a command that was **killed** (a timeout, a cancellation) was counted as ended — it may have had its effect outside of the worktree, and the recovery did not know it | MAJOR | `src/coding-agent/sandbox.ts` |
+
+**The ledger of the commands holds a number and not a state.** The ledger of
+the operation of the agent holds how many commands **started** and how many of
+them **ended**: the difference between the two numbers is the number of the
+commands that may still be running. A state of one command was overwritten by
+the end of another one, and the recovery read a command that was still running
+as a command that had ended — the turn was asked again, and the command that
+was still running had its effect outside of the worktree a second time. The
+counters only grow, and a write that races with another write shows the
+difference of the moment of the write: a command that runs while another one
+ends is a command nobody can account for. The recovery blocks when the
+difference is not zero.
+
+**A command that was killed did not end.** A command that was killed — a
+timeout, a cancellation — may have had its effect outside of the worktree, and
+nobody can say that it is over: the end of it is **not** counted, the ledger
+keeps it, the runtime is told that the end of the command is not known (the
+outcome of the turn is `unknown`), and the recovery blocks the workflow. A
+command that ran and ended is counted — it is a command the ledger accounts
+for.
+
+**The audit of the reuse of the round.** The declaration of the submodules is
+read by the **git** (`git config --file .gitmodules`) — a parser of the
+project's own would be a second answer to the same question. The inspection of
+the filesystem uses the standard library (`lstat`, `realpath`, `readdir`) — an
+abstraction of the filesystem would not make the answer more true. The ledger
+of the commands is the ledger of the workflow and it stays: a library of
+retries cannot know whether an external effect happened, and the whole point of
+the ledger is that it does not guess. No new dependency was added.
+
+**The tests of the round**
+
+| # | Test | What it proves |
+|---|------|----------------|
+| 1 | `counts the commands of the agent that run at the same time` | the ledger holds the number of the commands that started and the number of the ones that ended |
+| 2 | `does not ask the turn again when a command of it may still be running` | a command that started and did not end blocks the recovery, even when another command ended |
+| 3 | `keeps a command that was killed in the ledger of the turn` | the end of a killed command is not counted |
+| 4 | `does not count the end of a command that was killed` | the sandbox counts the end of a command only when it really ended, and the turn is told that it is not known |
+
+**The checks of the round**
+
+| # | Command | Result |
+|---|---------|--------|
+| 1 | `npx tsc --noEmit` | PASS |
+| 2 | `npx biome check .` | PASS |
+| 3 | `npx knip` | PASS |
+| 4 | `npx vitest run` | PASS — 78 files, 1717 tests |
+| 5 | `npm run test:node` | PASS — 1 file, 3 tests (the real checkpointer) |
+| 6 | `npm run build` | PASS |
+
+**Not covered:** the window between the publication of a scope by the launcher
+and the record of it in the workflow is still open — the protocol of the
+launcher has no handshake for the host, and the workflow blocks in that window
+instead of guessing. The handshake belongs to the launcher (`agent-isolation`),
+and the limitation is written down in [workflow.md](workflow.md).
