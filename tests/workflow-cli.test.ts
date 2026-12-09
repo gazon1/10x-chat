@@ -26,7 +26,7 @@ const exec = promisify(execFile);
 /** A record of a workflow — the state of a run that has ended. */
 function aRecord(id: string): WorkflowRecord {
   return {
-    version: 1,
+    version: 2,
     id,
     state: 'completed',
     repository: 'gazon1/10x-chat',
@@ -48,6 +48,7 @@ function aRecord(id: string): WorkflowRecord {
     backend: 'chatgpt-use',
     maxIterations: 3,
     iterations: [],
+    operations: [],
     createdAt: '2026-01-01T00:00:00.000Z',
     updatedAt: '2026-01-01T00:00:00.000Z',
   };

@@ -15,8 +15,17 @@ import type { WorkflowEvent, WorkflowRecord, WorkflowState } from './types.js';
  * half-written one.
  */
 
-/** The version of the format of the record. */
-const RECORD_VERSION = 1;
+/**
+ * The version of the format of the record.
+ *
+ * The second version is the one of the ledger of the operations. A record of
+ * the first version named a dispatcher of the agent and held no proof of the
+ * side effects of a run: read as a record of the second version, it would say
+ * that no operation ever ran — and a workflow that never ran one is a
+ * workflow that may be started again, while a workflow whose operations are
+ * unknown must not. The old format is refused, not read.
+ */
+const RECORD_VERSION = 2;
 
 /** The states a record may name. */
 const STATES: WorkflowState[] = [
@@ -170,6 +179,10 @@ function isWorkflowRecord(value: unknown): value is WorkflowRecord {
     return false;
   }
   if (!Array.isArray(record.iterations)) return false;
+  // The ledger of the operations is a part of the format: a record of the
+  // second version without it is a record that lost its evidence, and a lost
+  // ledger is never an empty one.
+  if (!Array.isArray(record.operations)) return false;
   if (typeof record.createdAt !== 'string' || Number.isNaN(Date.parse(record.createdAt))) {
     return false;
   }
@@ -246,6 +259,12 @@ export async function loadWorkflow(id: string): Promise<WorkflowRecord> {
     );
   }
   if (!isWorkflowRecord(parsed)) {
+    const version = (parsed as { version?: unknown } | null)?.version;
+    if (typeof version === 'number' && version !== RECORD_VERSION) {
+      throw new Error(
+        `The workflow ${id} was written in the format ${version} and cannot be resumed — the current format is ${RECORD_VERSION}. Start a new workflow for the Issue instead.`,
+      );
+    }
     throw new Error(`The workflow ${id} is broken: its record has another format`);
   }
   return parsed;

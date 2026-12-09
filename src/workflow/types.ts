@@ -164,6 +164,19 @@ export interface WorkflowOperation {
   /** The state of the operation. */
   state: WorkflowOperationState;
   /**
+   * The state of the last command of the agent — and nothing else.
+   *
+   * A command of the agent can have an effect OUTSIDE of the worktree: a
+   * push, a call of an API. The worktree does not hold the trace of such an
+   * effect, and a recovery that asks the turn again repeats it. The ledger
+   * holds the state of the last command: `intent` when the command may be
+   * running and `completed` when its end was written down.
+   *
+   * The command itself is NOT written down: a command may carry a secret of
+   * the developer in its arguments.
+   */
+  command?: { state: 'intent' | 'completed' };
+  /**
    * Whether the turn of the agent is proven over.
    *
    * The state of the operation says what MAY have happened; this says what
@@ -207,8 +220,17 @@ export interface WorkflowOperation {
 
 /** The record of a workflow — the file on the disk. */
 export interface WorkflowRecord {
-  /** The version of the format of the record. */
-  version: 1;
+  /**
+   * The version of the format of the record.
+   *
+   * The second version of the format is the one of the ledger of the
+   * operations: the first version named a dispatcher of the agent and held
+   * no proof of the side effects of a run. A record of the first version is
+   * NOT read as a record of the second one: it holds no evidence of the
+   * operations of the workflow, and a workflow without that evidence must
+   * not look like a workflow that never ran one.
+   */
+  version: 2;
   /** The id of the workflow — the name of its directory. */
   id: string;
   /** The state of the workflow. */
@@ -234,7 +256,7 @@ export interface WorkflowRecord {
    * be asked again with the same identity, and an operation that may have
    * reached it is never asked again — it needs a human.
    */
-  operations?: WorkflowOperation[];
+  operations: WorkflowOperation[];
   /** The agent that implements the change. */
   agent: string;
   /** The ref the worktree is created from — the default branch of origin. */

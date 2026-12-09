@@ -569,6 +569,30 @@ The submission of an operation is told apart as well — `not_submitted`,
 `submitted` and `unknown` — and it is the word that says whether the operation
 reached the model.
 
+**The state of the last command of the agent is in the ledger too.** A command
+of the agent can have an effect **outside** of the worktree — a push, a call
+of an API — and the worktree holds no trace of such an effect: the worktree
+is clean after the command, and a clean worktree is not a proof that the
+command did not happen. The sandbox writes the state of the command down
+before it runs (`intent`) and when it ends (`completed`), and the answer of
+the write is awaited both times: a command whose state is not on the disk does
+not run, and the next command does not run either. The recovery reads the
+state before it asks a turn again: a command that was interrupted in the
+middle blocks the workflow — the workflow does not repeat a command that
+nobody can account for, and a human decides what the command did. The command
+itself is **not** written down: a command may carry a secret of the developer
+in its arguments.
+
+**The record has a format, and the format is not read backwards.** The second
+format of the record is the one of the ledger: the first one named a
+dispatcher of the agent and held no proof of the side effects of a run. A
+record of the first format is **refused** and not read as a record of the
+second one — read as one, it would say that no operation ever ran, and a
+workflow whose operations are unknown must not look like a workflow that never
+ran one: the second agent would start in the worktree of the first one. The
+refusal names the format that was found, and the way out is a new workflow
+for the Issue.
+
 ## The iteration is a supervised work item
 
 Every iteration of the workflow is its own **work item**: the corrections of a
@@ -938,6 +962,7 @@ step of the review is the gate that says that the Issue did not drift.
 | The scope of the interrupted turn is still there | The scope is stopped through the launcher, and the state **after** the stop is the evidence. The turn is asked again only after that. |
 | The scope of the interrupted turn cannot be asked | The workflow blocks — nobody can say that the agent is stopped, and a second agent must not start in a worktree that another agent may still work in. |
 | The turn may have reached the model and the worktree is dirty | The workflow blocks — the changes that were never committed are work as well, and a head that did not move does not prove that the turn changed nothing. The changes are **not** removed: they are committed (so that the review can judge them) or removed by a human, and the workflow is resumed. |
+| The turn was interrupted in the middle of a command | The workflow blocks — the command may have had an effect outside of the worktree, and the worktree holds no trace of it. The turn is **not** asked again: the workflow does not repeat a command that nobody can account for, and a human decides what the command did. |
 | The worktree holds files that the git ignores | The workflow blocks — a file that the git ignores is a change that **no review reads**, and a retry that starts beside it inherits a state nobody judged. The check comes **before** the head is read: a head that moved does not make the residue safe. The files are **not** removed: there may be the data of the user in them, and a human decides what happens to them. |
 | The head of the worktree cannot be read | The workflow blocks — a state that cannot be read is not a clean worktree, and a second agent never starts in a worktree whose state nobody could prove. |
 | The state of the worktree cannot be read | The workflow blocks — the same rule: a failed read is a doubt, never a proof of a clean worktree. |
@@ -987,6 +1012,19 @@ turn whose worktree **moved** as well: the commit of the agent goes to the
 review, the review reads the committed state only, and the next agent of the
 workflow would start beside the files that nobody judged — so the residue is
 read before the head, and it blocks the workflow either way.
+
+**The rule is about the recovery of an interrupted turn, and not about the
+next iteration.** The next iteration of a workflow works in the **same**
+worktree — that is the design of the loop: the work of the agent is one work
+tree from the first iteration to the last, and the branch belongs to the
+workflow. A file that the git ignores is never part of a change that a review
+judges (the review reads the committed state), so the next iteration inherits
+it without a block — otherwise every project with a `.gitignore` would need a
+human between two iterations of the same run. What the rule protects is the
+**retry of a turn that was interrupted**: a retry must not start beside a
+state that the interrupted turn may have left and that nobody judged. The
+difference is the doubt: the retry inherits the doubt of the interrupted turn,
+and the next iteration inherits nothing but the worktree of the workflow.
 
 ## The seams
 

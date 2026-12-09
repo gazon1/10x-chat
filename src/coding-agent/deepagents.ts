@@ -14,7 +14,10 @@ import type {
   CodingInvocationId,
   CodingThreadId,
 } from './contract.js';
+import { DEEPAGENTS_RUNTIME } from './runtime-version.js';
 import { createAgentAccountSandbox } from './sandbox.js';
+
+export { DEEPAGENTS_RUNTIME };
 
 /**
  * The DeepAgents runtime of the coding agent.
@@ -29,9 +32,6 @@ import { createAgentAccountSandbox } from './sandbox.js';
  * runtime — the graph, the checkpointer, the sandbox — live in the
  * composition, and never in the record of a workflow.
  */
-
-/** The version of the runtime — it is a part of the bindings of a thread. */
-export const DEEPAGENTS_RUNTIME = 'deepagents';
 
 /** How long the close of the runtime waits for a turn that does not end. */
 const DEFAULT_CLOSE_TIMEOUT_MS = 5_000;
@@ -127,6 +127,7 @@ export interface DeepAgentsOptions {
     worktree: string;
     signal: AbortSignal;
     onScope: (scopeId: string) => void;
+    onCommand: (command: string, phase: 'intent' | 'completed') => Promise<void>;
     onUnconfirmed: (reason: string) => void;
   }) => Promise<unknown>;
   /** The factory of the graph — the seam of the tests. */
@@ -672,6 +673,18 @@ export async function createDeepAgentsCodingAgent(
                 // holds — a scope that is lost is a tree of processes that
                 // nobody could stop.
                 return handOver(id);
+              },
+              // The state of a command of the model is written down by the
+              // workflow: a command can have an effect outside of the
+              // worktree, and the recovery of an interrupted turn reads the
+              // state of the last command before it asks the turn again.
+              onCommand: async (
+                command: string,
+                phase: 'intent' | 'completed',
+              ): Promise<void> => {
+                const note = turn.onCommand?.(command, phase);
+                if (!note) return;
+                await note;
               },
               onUnconfirmed: (reason: string): void => {
                 unconfirmed ??= reason;

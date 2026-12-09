@@ -485,7 +485,7 @@ describe.skipIf(!required || process.platform !== 'linux')(
       const id = crashId;
       const now = new Date().toISOString();
       const record: WorkflowRecord = {
-        version: 1,
+        version: 2,
         id,
         state: 'implementation-running',
         repository,
@@ -630,7 +630,7 @@ describe.skipIf(!required || process.platform !== 'linux')(
       const now = new Date().toISOString();
       const unknownScope = madeUpScope;
       const record: WorkflowRecord = {
-        version: 1,
+        version: 2,
         id,
         state: 'implementation-running',
         repository,
@@ -709,7 +709,7 @@ describe.skipIf(!required || process.platform !== 'linux')(
       const id = noScopeId;
       const now = new Date().toISOString();
       const record: WorkflowRecord = {
-        version: 1,
+        version: 2,
         id,
         state: 'implementation-running',
         repository,
@@ -785,7 +785,7 @@ describe.skipIf(!required || process.platform !== 'linux')(
       const id = doubtId;
       const now = new Date().toISOString();
       const record: WorkflowRecord = {
-        version: 1,
+        version: 2,
         id,
         state: 'implementation-running',
         repository,
@@ -867,7 +867,7 @@ describe.skipIf(!required || process.platform !== 'linux')(
       const id = lostScopeId;
       const now = new Date().toISOString();
       const record: WorkflowRecord = {
-        version: 1,
+        version: 2,
         id,
         state: 'implementation-running',
         repository,
@@ -993,7 +993,7 @@ describe.skipIf(!required || process.platform !== 'linux')(
       const id = cleanupId;
       const now = new Date().toISOString();
       const record: WorkflowRecord = {
-        version: 1,
+        version: 2,
         id,
         state: 'implementation-running',
         repository,
@@ -1204,7 +1204,7 @@ describe.skipIf(!required || process.platform !== 'linux')(
       // the turn is `started`, and the scope of its run is on the disk.
       const now = new Date().toISOString();
       const record: WorkflowRecord = {
-        version: 1,
+        version: 2,
         id: workflowId,
         state: 'implementation-running',
         repository,
@@ -1287,7 +1287,7 @@ describe.skipIf(!required || process.platform !== 'linux')(
       const now = new Date().toISOString();
       const id = stopId;
       const record: WorkflowRecord = {
-        version: 1,
+        version: 2,
         id,
         state: 'implementation-running',
         repository,

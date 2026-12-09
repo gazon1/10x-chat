@@ -4,6 +4,7 @@ import { createAgentAccountScopes } from '../backend/agent-account-scopes.js';
 import { getBackend, listBackends, providerOfBackend } from '../backend/index.js';
 import type { CodingAgent } from '../coding-agent/contract.js';
 import { createProductionCodingAgent } from '../coding-agent/production.js';
+import { DEEPAGENTS_RUNTIME } from '../coding-agent/runtime-version.js';
 import { loadConfig } from '../config.js';
 import {
   createWorkflowContext,
@@ -218,6 +219,9 @@ export function createWorkflowCommand(): Command {
           scopes: createAgentAccountScopes(),
           backendLabel: label,
           backendName: translated.backendName,
+          // The version of the runtime is a part of the bindings of the
+          // thread: a resume with another version of the runtime is refused.
+          runtimeVersion: DEEPAGENTS_RUNTIME,
           ...(options.model ? { model: options.model as string } : {}),
           ...(chatgptProject ? { chatgptProject } : {}),
           ...(wait !== undefined ? { waitTimeoutMs: wait } : {}),
@@ -329,6 +333,9 @@ export function createWorkflowCommand(): Command {
           scopes: createAgentAccountScopes(),
           backendLabel: label,
           backendName: chosen.backend,
+          // The version of the runtime is a part of the bindings of the
+          // thread: a resume with another version of the runtime is refused.
+          runtimeVersion: DEEPAGENTS_RUNTIME,
           ...(chosen.model ? { model: chosen.model } : {}),
           ...(stored.chatgptProject ? { chatgptProject: stored.chatgptProject } : {}),
           ...(wait !== undefined ? { waitTimeoutMs: wait } : {}),

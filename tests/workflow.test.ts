@@ -781,7 +781,7 @@ describe('the development workflow', () => {
   /** A record of a workflow that was interrupted in a state. */
   function aRecord(id: string, state: WorkflowRecord['state']): WorkflowRecord {
     return {
-      version: 1,
+      version: 2,
       id,
       state,
       repository: 'gazon1/10x-chat',
@@ -797,6 +797,7 @@ describe('the development workflow', () => {
       backend: 'fake',
       maxIterations: 3,
       iterations: [],
+      operations: [],
       createdAt: '2026-01-01T00:00:00.000Z',
       updatedAt: '2026-01-01T00:00:00.000Z',
     };
@@ -2412,6 +2413,43 @@ describe('the development workflow', () => {
       (operation) => operation.kind === 'agent-turn' && operation.iteration === 1,
     );
     expect(turns.map((operation) => operation.sequence)).toEqual([1, 2]);
+  });
+
+  it('does not ask the turn again when it was interrupted in the middle of a command', async () => {
+    // The interrupted turn was in the middle of a command: the state of the
+    // command was written down as an INTENT, and its end was never written
+    // down. A command can have an effect outside of the worktree — a push, a
+    // call of an API — and the worktree holds no trace of it: the turn is not
+    // asked again, and a human decides what the command did.
+    const id = 'issue-59-known';
+    const record = interruptedRecord(id);
+    record.operations[0]!.command = { state: 'intent' };
+    await saveWorkflow(record);
+
+    const git = new FakeGit();
+    const worktrees = new FakeWorktrees();
+    worktrees.worktrees.push({
+      path: record.worktree?.path ?? '',
+      branch: record.worktree?.branch ?? '',
+      head: 'base-sha',
+    });
+    const agent = agentOf({
+      turns: [{ events: [{ kind: 'text', text: 'the work is done' }] }],
+    });
+    await agent.start(bindingOf(record), 'the task of the run');
+    const ctx = contextOf(agent, git, worktrees, { scopes: stoppedScopes() });
+
+    const resumed = await resumeWorkflow(id, ctx);
+
+    expect(agent.prompts).toHaveLength(0);
+    expect(resumed.state).toBe('blocked');
+    expect(resumed.blocked).toMatch(/middle of a command/);
+    // The turn is not asked again: no new operation of the agent is on the
+    // disk.
+    const turns = resumed.operations.filter(
+      (operation) => operation.kind === 'agent-turn' && operation.iteration === 1,
+    );
+    expect(turns.map((operation) => operation.sequence)).toEqual([1]);
   });
 
   it('does not review a worktree that holds an ignored file even when the head moved', async () => {
@@ -4884,5 +4922,39 @@ describe('the development workflow', () => {
     }
 
     expect(worktrees.removed).toEqual([]);
+  });
+
+  it('refuses a record of the format that named a dispatcher of the agent', async () => {
+    // The first format of the record named the dispatcher of the agent and
+    // held no ledger of the operations. Read as a record of the current
+    // format, it would say that no operation ever ran — and a workflow whose
+    // operations are unknown must not look like a workflow that never ran
+    // one: the second agent would start in the worktree of the first one.
+    const id = 'issue-59-old-format';
+    const legacy = { ...aRecord(id, 'implementation-running'), version: 1 };
+    await mkdir(getWorkflowDir(id), { recursive: true, mode: 0o700 });
+    await writeFile(
+      path.join(getWorkflowDir(id), 'workflow.json'),
+      JSON.stringify(legacy),
+      'utf-8',
+    );
+
+    await expect(loadWorkflow(id)).rejects.toThrow(/format 1/);
+  });
+
+  it('refuses a record that lost its ledger of the operations', async () => {
+    // A record of the current format without the ledger is a record that
+    // lost its evidence — and a lost ledger is never an empty one.
+    const id = 'issue-59-without-ledger';
+    const { operations, ...withoutLedger } = aRecord(id, 'implementation-running');
+    await mkdir(getWorkflowDir(id), { recursive: true, mode: 0o700 });
+    await writeFile(
+      path.join(getWorkflowDir(id), 'workflow.json'),
+      JSON.stringify(withoutLedger),
+      'utf-8',
+    );
+
+    await expect(loadWorkflow(id)).rejects.toThrow(/another format/);
+    expect(operations).toEqual([]);
   });
 });

@@ -458,8 +458,10 @@ function mergeRecords(stored: WorkflowRecord, mine: WorkflowRecord): WorkflowRec
   if (worktree) merged.worktree = worktree;
   const threadId = stored.threadId ?? mine.threadId;
   if (threadId) merged.threadId = threadId;
-  const operations = stored.operations ?? mine.operations;
-  if (operations) merged.operations = operations;
+  // The ledger of the operations is evidence: the copy that holds more of it
+  // is the copy that knows more about the run.
+  merged.operations =
+    stored.operations.length >= mine.operations.length ? stored.operations : mine.operations;
   if (!stored.issue?.hash && mine.issue?.hash) merged.issue = mine.issue;
   return merged;
 }
@@ -1340,7 +1342,7 @@ function operationsOf(
   kind: WorkflowOperation['kind'],
   iteration: number,
 ): WorkflowOperation[] {
-  return (record.operations ?? []).filter(
+  return record.operations.filter(
     (operation) => operation.kind === kind && operation.iteration === iteration,
   );
 }
@@ -1396,7 +1398,7 @@ function newOperation(
     sequence,
     state: 'intent',
   };
-  record.operations = [...(record.operations ?? []), operation];
+  record.operations = [...record.operations, operation];
   return operation;
 }
 
@@ -1534,6 +1536,8 @@ async function waitForAgent(
     operation: WorkflowOperation;
     /** The handoff of a scope of the launcher — the workflow writes it down. */
     onScope?: (scopeId: string) => Promise<void>;
+    /** The state of a command of the agent — the workflow writes it down. */
+    onCommand?: (command: string, phase: 'intent' | 'completed') => Promise<void>;
   },
 ): Promise<{
   outcome: CodingAgentOutcome;
@@ -1570,6 +1574,7 @@ async function waitForAgent(
     // The handoff of a scope goes to the runtime: the scope of a run of the
     // agent is written down while the turn runs.
     ...(turn.onScope ? { onScope: turn.onScope } : {}),
+    ...(turn.onCommand ? { onCommand: turn.onCommand } : {}),
   });
   let pending: Promise<IteratorResult<CodingAgentEvent, CodingAgentOutcome>> = stream.next();
   let abandon = Number.POSITIVE_INFINITY;
@@ -1807,6 +1812,39 @@ async function noteScope(
     // the failure is raised: a turn goes on with a scope that nobody holds
     // only to lose the tree of the agent of the worktree.
     operation.detail = `the scope ${scopeId} of the run of the agent could not be written down — ${error instanceof Error ? error.message : String(error)}`;
+    throw error;
+  }
+}
+
+/**
+ * Write the state of a command of the agent down — the trace of an effect
+ * that the worktree does not hold.
+ *
+ * A command of the agent can have an effect outside of the worktree: a push,
+ * a call of an API. The worktree is clean after such a command, and a
+ * recovery that asks the turn again repeats the effect. The state of the
+ * command is written down while the turn runs: `intent` before the command
+ * starts, `completed` when it ends.
+ *
+ * The command itself is not written down — a command may carry a secret of
+ * the developer in its arguments.
+ */
+async function noteCommand(
+  record: WorkflowRecord,
+  ctx: WorkflowContext,
+  operation: WorkflowOperation,
+  phase: 'intent' | 'completed',
+): Promise<void> {
+  if (operation.command?.state === phase) return;
+  operation.command = { state: phase };
+  try {
+    await persistOperations(record, ctx);
+  } catch (error) {
+    // The state of the command is not on the disk: the state stays in the
+    // record of the process — the write of the record carries it again — and
+    // the failure is raised: a command that nobody can account for is a
+    // command that nobody may repeat.
+    operation.detail = `the state of the command of the agent could not be written down — ${error instanceof Error ? error.message : String(error)}`;
     throw error;
   }
 }
@@ -2089,6 +2127,29 @@ async function awaitWorker(record: WorkflowRecord, ctx: WorkflowContext): Promis
       );
       return true;
     }
+    // The command of the interrupted turn: its state is in the ledger, and a
+    // command whose end was never written down may have had an effect OUTSIDE
+    // of the worktree — a push, a call of an API. The worktree is clean
+    // after such a command, and a clean worktree is not a proof that the
+    // command did not happen: the turn is not asked again, and a human
+    // decides what the command did.
+    if (operation.command?.state === 'intent') {
+      await markDoubt(
+        record,
+        ctx,
+        operation,
+        iteration,
+        'the turn was interrupted in the middle of a command',
+      );
+      await block(
+        record,
+        'The turn of the agent was interrupted in the middle of a command — the command may have had an effect outside of the worktree, and the worktree holds no trace of it. ' +
+          'The turn is not asked again: the workflow does not repeat a command that nobody can account for. ' +
+          'Check what the command did, and resume the workflow with a new iteration.',
+        ctx,
+      );
+      return true;
+    }
     // The worktree did not move and the agent is stopped: the turn is safe to
     // ask again. The retry is a new operation with the next sequence — the
     // identity of the operation that may have run stays on the disk. The
@@ -2119,6 +2180,14 @@ async function awaitWorker(record: WorkflowRecord, ctx: WorkflowContext): Promis
     // processes that nobody could stop.
     onScope: async (scopeId: string): Promise<void> => {
       await noteScope(record, ctx, operation, scopeId);
+    },
+    // The state of a command of the agent is DURABLE: the runtime waits for
+    // the answer of it before the command runs and before the next one does,
+    // and the answer is the proof that the state of the command is on the
+    // disk. A command that nobody can account for is a command that nobody
+    // may repeat.
+    onCommand: async (_command: string, phase: 'intent' | 'completed'): Promise<void> => {
+      await noteCommand(record, ctx, operation, phase);
     },
   });
   const outcome = result.outcome;
@@ -2983,7 +3052,7 @@ export async function startWorkflow(
       );
     }
     const created: WorkflowRecord = {
-      version: 1,
+      version: 2,
       id: `issue-${options.issue}-${now.replace(/[-:.TZ]/g, '').slice(0, 14)}-${randomUUID().slice(0, 8)}`,
       state: 'created',
       repository,
@@ -3003,6 +3072,9 @@ export async function startWorkflow(
       ...(options.baseRef ? { baseRef: options.baseRef } : {}),
       maxIterations: options.maxIterations ?? DEFAULT_MAX_ITERATIONS,
       iterations: [],
+      // The ledger of the operations starts empty: a workflow that has not
+      // run an operation yet has an empty ledger, and the record says so.
+      operations: [],
       createdAt: now,
       updatedAt: now,
     };
@@ -3070,7 +3142,7 @@ async function activeWorkflowOf(
     } catch (error) {
       if (!id.startsWith(`issue-${issue}-`)) continue;
       throw new WorkflowError(
-        `The workflow ${id} of the Issue ${issue} cannot be read — ${error instanceof Error ? error.message : String(error)}. It is left as it is, and no second workflow of the Issue is started.`,
+        `The workflow ${id} of the Issue ${issue} cannot be read — ${error instanceof Error ? error.message : String(error)}. It is left as it is, and no second workflow of the Issue is started. A record of an older format is not resumed and not stopped: remove it after looking at it.`,
       );
     }
     if (!record) continue;
@@ -3294,7 +3366,7 @@ async function finishStop(record: WorkflowRecord, ctx: WorkflowContext): Promise
  */
 function scopesOf(record: WorkflowRecord): string[] {
   const scopes = new Set<string>();
-  for (const operation of record.operations ?? []) {
+  for (const operation of record.operations) {
     for (const id of operation.scopes ?? []) scopes.add(id);
   }
   return [...scopes];
@@ -3345,7 +3417,7 @@ function mayStillBeRunning(operation: WorkflowOperation): boolean {
  * of the account. Only a turn that may still be running is in doubt.
  */
 function turnsInDoubtWithoutScope(record: WorkflowRecord): WorkflowOperation[] {
-  return (record.operations ?? []).filter(
+  return record.operations.filter(
     (operation) => mayStillBeRunning(operation) && (operation.scopes ?? []).length === 0,
   );
 }
@@ -3460,9 +3532,7 @@ async function persistScopeStop(
  * the same operation is.
  */
 function scopeConfirmed(record: WorkflowRecord, id: string): boolean {
-  return (record.operations ?? []).some((operation) =>
-    (operation.stoppedScopes ?? []).includes(id),
-  );
+  return record.operations.some((operation) => (operation.stoppedScopes ?? []).includes(id));
 }
 
 /**
@@ -3472,7 +3542,7 @@ function scopeConfirmed(record: WorkflowRecord, id: string): boolean {
  * proof of one scope is never the proof of another one.
  */
 function markScopeStopped(record: WorkflowRecord, id: string): void {
-  for (const operation of record.operations ?? []) {
+  for (const operation of record.operations) {
     if (!(operation.scopes ?? []).includes(id)) continue;
     operation.stoppedScopes = [...new Set([...(operation.stoppedScopes ?? []), id])];
   }
@@ -3841,7 +3911,7 @@ export function renderWorkflowReport(record: WorkflowRecord): string {
 
   lines.push('## The operations');
   lines.push('');
-  const operations = record.operations ?? [];
+  const operations = record.operations;
   if (operations.length === 0) {
     lines.push('The workflow named no external operation.');
   }

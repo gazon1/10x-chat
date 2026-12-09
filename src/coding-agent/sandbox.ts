@@ -101,6 +101,19 @@ export interface AgentAccountSandboxOptions {
    */
   readonly onScope?: (scopeId: string) => void | Promise<void>;
   /**
+   * A command of the agent is about to run — or it has run.
+   *
+   * The command of the model can have an effect outside of the worktree: a
+   * push, a call of an API. The worktree does not hold the trace of it, and
+   * a recovery that asks the turn again repeats the effect. The caller
+   * writes the state of the command down, and the sandbox waits for the
+   * answer before the command runs and before the next one does.
+   *
+   * A write that fails refuses the command: a command that nobody can
+   * account for is a command that nobody may repeat.
+   */
+  readonly onCommand?: (command: string, phase: 'intent' | 'completed') => void | Promise<void>;
+  /**
    * The cleanup of a run could not be confirmed.
    *
    * A run that leaves a process behind is not a run that is over: the caller
@@ -271,6 +284,15 @@ export async function createAgentAccountSandbox(
      * agent does not run anything else in the worktree.
      */
     #scopeLost: string | undefined;
+    /**
+     * The reason why the state of a command was lost.
+     *
+     * A command that is not written down is a command that nobody can
+     * account for: it may have had an effect outside of the worktree, and a
+     * recovery that asks the turn again repeats it. The sandbox refuses every
+     * command after it.
+     */
+    #ledgerLost: string | undefined;
 
     constructor(sandboxOptions: AgentAccountSandboxOptions, sandboxRoot: string) {
       super();
@@ -357,6 +379,14 @@ export async function createAgentAccountSandbox(
       // A scope that could not be written down is a tree of processes that
       // nobody could stop: the agent does not run another command.
       if (this.#scopeLost !== undefined) throw new Error(this.#scopeLost);
+      // A command that could not be written down is a command that nobody
+      // may repeat: the agent does not run another command.
+      if (this.#ledgerLost !== undefined) throw new Error(this.#ledgerLost);
+      // The intent of the command is written down BEFORE the command runs:
+      // a command that has an effect outside of the worktree leaves no trace
+      // in it, and the end of it is not known either when the process dies
+      // in the middle of it.
+      await this.#noteCommand(command, 'intent');
       // The stderr of the run is watched for the id of the scope: the
       // launcher publishes it before the program of the agent starts, and a
       // scope that is known is a scope that a stop can reach.
@@ -422,6 +452,11 @@ export async function createAgentAccountSandbox(
           result.cleanupError ?? 'the cleanup of the run of the agent was not confirmed',
         );
       }
+      // The end of the command is written down as well: a command that ran
+      // and whose end nobody knows is a command that may still be running.
+      // The answer of the run is refused when the run was not isolated —
+      // but the command RAN, and the ledger says so.
+      await this.#noteCommand(command, 'completed');
       if (result.isolationLevel !== 'project') {
         throw new Error(
           'The run of the command did not have the isolation of a project — the launcher did not apply ' +
@@ -436,6 +471,30 @@ export async function createAgentAccountSandbox(
         );
       }
       return result;
+    }
+
+    /**
+     * Write the state of a command down — and refuse the run when it fails.
+     *
+     * The answer of the caller is the proof that the state of the command is
+     * on the disk: a state that is not written down is a state that nobody
+     * knows, and the command that follows it would run beside a doubt.
+     */
+    async #noteCommand(command: string, phase: 'intent' | 'completed'): Promise<void> {
+      const note = this.#options.onCommand;
+      if (!note) return;
+      try {
+        await note(command, phase);
+      } catch (error) {
+        const reason = error instanceof Error ? error.message : String(error);
+        // The state of the command is lost: the command does not run (or its
+        // end is not known), and the next command does not run either.
+        this.#ledgerLost = `the state of the command of the agent could not be written down — ${reason}`;
+        // The turn is not over then: the caller is told instead of hearing
+        // that the work of the agent is done.
+        this.#options.onUnconfirmed?.(this.#ledgerLost);
+        throw new Error(this.#ledgerLost);
+      }
     }
 
     async execute(command: string): Promise<ExecuteResponse> {

@@ -242,6 +242,57 @@ describe('the sandbox of the coding agent', () => {
     expect(runs).toBe(1);
   });
 
+  it('writes the state of a command down before it runs and after it ends', async () => {
+    // A command of the agent can have an effect outside of the worktree: a
+    // push, a call of an API. The worktree holds no trace of it, and the
+    // state of the command is the only trace there is: `intent` before the
+    // command runs, `completed` when it ends.
+    const { runner, calls } = fakeRunner();
+    const states: string[] = [];
+    const sandbox = await createAgentAccountSandbox({
+      runner,
+      worktree,
+      onCommand: async (command: string, phase: 'intent' | 'completed') => {
+        states.push(`${phase}:${command}:${calls.length}`);
+      },
+    });
+
+    await sandbox.execute('echo hello');
+
+    // The intent of the command is written down while the runner has not
+    // been called yet, and the end of it after the call.
+    expect(states).toEqual(['intent:echo hello:0', 'completed:echo hello:1']);
+    expect(calls).toHaveLength(1);
+  });
+
+  it('refuses the command when its state could not be written down', async () => {
+    // A command that nobody can account for is a command that nobody may
+    // repeat: the command does not run, and the next command does not run
+    // either.
+    const { runner, calls } = fakeRunner();
+    const sandbox = await createAgentAccountSandbox({
+      runner,
+      worktree,
+      onCommand: async () => {
+        throw new Error('the disk is full');
+      },
+    });
+
+    const first = await sandbox.execute('the command of the model');
+
+    expect(first.exitCode).toBeNull();
+    expect(first.output).toMatch(/could not be written down/);
+    expect(first.output).toMatch(/the disk is full/);
+    // The command did not run at all: the runner is not called.
+    expect(calls).toHaveLength(0);
+
+    // The second command does not run either.
+    const second = await sandbox.execute('another command of the model');
+    expect(second.exitCode).toBeNull();
+    expect(second.output).toMatch(/could not be written down/);
+    expect(calls).toHaveLength(0);
+  });
+
   it('says that the diagnostics were cut off', async () => {
     // The diagnostics of the command are part of the answer: a command that
     // wrote more diagnostics than the capture holds has an answer that is

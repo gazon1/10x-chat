@@ -171,6 +171,23 @@ export interface CodingAgentTurn {
    * with a scope that nobody holds.
    */
   readonly onScope?: (scopeId: string) => Promise<void>;
+  /**
+   * A command of the agent is about to run — or it has run.
+   *
+   * A command of the agent can have an effect OUTSIDE of the worktree: a
+   * push, a call of an API, a message to a service. The worktree does not
+   * hold the trace of such an effect, and a recovery that asks the turn
+   * again repeats it.
+   *
+   * The runtime calls it before the command starts and waits for its answer:
+   * the answer is the proof that the command is on the disk. The end of the
+   * command is written down the same way — a command whose end is not on the
+   * disk is a command whose effect is unknown, and nobody may repeat it.
+   *
+   * The command itself is not written down by the caller: a command may
+   * carry a secret of the developer in its arguments.
+   */
+  readonly onCommand?: (command: string, phase: 'intent' | 'completed') => Promise<void>;
 }
 
 /**
