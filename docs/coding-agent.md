@@ -528,6 +528,14 @@ the generator of the turn may still use it, and a checkpointer that is closed
 under a running thread is a broken thread. The release that is not confirmed
 is reported, and the caller of the close sees it.
 
+**A checkpointer that was not released stays in the runtime.** The close that
+gave up on a turn does not drop the checkpointer of its thread: the turn may
+end later, and a close that comes after it releases the checkpointer then. A
+checkpointer that leaves the runtime is a checkpointer that nobody may close
+any more — the protection of a running graph would become the loss of the
+possibility of the cleanup. The same is true of a release that **failed**: it
+is not a release, the checkpointer stays, and the next close tries again.
+
 ### The composition root
 
 `src/coding-agent/production.ts` names the model, the boundary of the commands

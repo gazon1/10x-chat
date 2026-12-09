@@ -104,6 +104,18 @@ export interface DeepAgentsOptions {
    */
   createSaver?: (threadId: CodingThreadId) => unknown;
   /**
+   * The release of a checkpointer — the seam of the tests.
+   *
+   * The real release is `releaseSaver()`: it closes the connection of
+   * SQLite in `db`. A test that needs to SEE the release of a checkpointer
+   * names its own — the release is what the close of the runtime does at the
+   * end, and a test of the close has to see it.
+   *
+   * A release that fails is NOT a release: the checkpointer stays in the map
+   * of the runtime, and a close that comes later tries again.
+   */
+  releaseSaver?: (saver: unknown) => void | Promise<void>;
+  /**
    * The factory of the sandbox of the turn — the seam of the tests.
    *
    * The sandbox is the boundary of the agent: every filesystem and shell
@@ -479,9 +491,19 @@ export async function createDeepAgentsCodingAgent(
     const existing = savers.get(threadId);
     if (existing) return existing;
     if (options.createSaver) {
+      const saver = options.createSaver(threadId);
+      // The release of a checkpointer of the tests is the one the seam
+      // names: the real release closes the connection of SQLite, and the
+      // tests of the close of the runtime have to see the release.
+      const release = options.releaseSaver ?? ((): void => {});
+      let released = false;
       const entry: SaverEntry = {
-        saver: options.createSaver(threadId),
-        close: async (): Promise<void> => {},
+        saver,
+        close: async (): Promise<void> => {
+          if (released) return;
+          await release(saver);
+          released = true;
+        },
       };
       savers.set(threadId, entry);
       return entry;
@@ -497,8 +519,11 @@ export async function createDeepAgentsCodingAgent(
       saver,
       close: async (): Promise<void> => {
         if (released) return;
-        released = true;
         releaseSaver(saver);
+        // The flag is set AFTER the release: a release that failed is not a
+        // release, and the checkpointer may be released again by a close
+        // that comes later.
+        released = true;
       },
     };
     savers.set(threadId, entry);
@@ -941,15 +966,25 @@ export async function createDeepAgentsCodingAgent(
           failures.push(
             `the turn of the thread '${threadId}' did not end — its checkpointer was not released`,
           );
+          // The saver STAYS in the map: the turn may end later, and a close
+          // that comes after it releases the checkpointer of that thread. A
+          // saver that is dropped from the map is a checkpointer that nobody
+          // may close any more — the protection of a running graph would
+          // become the loss of the possibility of the cleanup.
           continue;
         }
         try {
           await entry.close();
+          // The checkpointer is released: it leaves the map, and it is not
+          // released twice.
+          savers.delete(threadId);
         } catch (error) {
           failures.push(error instanceof Error ? error.message : String(error));
+          // A release that failed STAYS in the map too: the release may be
+          // tried again, and a saver that is dropped from the map is a
+          // checkpointer that nobody may close any more.
         }
       }
-      savers.clear();
       if (failures.length > 0) {
         throw new Error(
           `The checkpointer of the coding agent was not released: ${failures.join('; ')}`,

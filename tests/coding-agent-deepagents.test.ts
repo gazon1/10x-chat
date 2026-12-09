@@ -70,6 +70,18 @@ function aHangingGraph(): DeepAgentGraph {
   };
 }
 
+/** A graph that answers after a while — it outlives the close of the runtime. */
+function aLateGraph(delayMs: number): DeepAgentGraph {
+  return {
+    async stream() {
+      return (async function* () {
+        await new Promise((resolve) => setTimeout(resolve, delayMs));
+        yield { messages: [{ role: 'user', content: 'the task' }] };
+      })();
+    },
+  };
+}
+
 describe('the DeepAgents runtime of the coding agent', () => {
   it('runs the turn of the thread and answers with its outcome', async () => {
     const worktree = await mkdtemp(path.join(os.tmpdir(), '10x-chat-agent-'));
@@ -744,5 +756,77 @@ describe('the DeepAgents runtime of the coding agent', () => {
     // And it says that the turn did not end.
     expect(refusal).toBeInstanceOf(Error);
     expect((refusal as Error).message).toMatch(/did not end/);
+  });
+
+  it('keeps the checkpointer of a turn that ends after the close gave up on it', async () => {
+    // The graph of the turn outlives the close: the close gives up on it,
+    // and the checkpointer of its thread is NOT released — the graph may
+    // still use it. The checkpointer STAYS in the runtime: a close that
+    // comes after the turn ended releases it. A checkpointer that is dropped
+    // from the runtime is a checkpointer that nobody may close any more.
+    const worktree = await mkdtemp(path.join(os.tmpdir(), '10x-chat-agent-'));
+    const checkpointDir = await mkdtemp(path.join(os.tmpdir(), '10x-chat-checkpoints-'));
+    let releases = 0;
+    const agent = await createDeepAgentsCodingAgent({
+      model: {} as never,
+      runner: aRunner,
+      checkpointDir,
+      createSaver: () => ({}),
+      releaseSaver: () => {
+        releases += 1;
+      },
+      createGraph: () => aLateGraph(400),
+      closeTimeoutMs: 100,
+    });
+    const session = await agent.start(aBinding(worktree), 'the task');
+    const stream = session.run({ invocationId: 'inv-late', prompt: 'the task' });
+    void stream.next();
+    await new Promise((resolve) => setTimeout(resolve, 20));
+
+    // The close gives up on the turn and says so.
+    await expect(agent.close()).rejects.toThrow(/did not end/);
+    // And the checkpointer of the thread is NOT released: the graph may
+    // still use it.
+    expect(releases).toBe(0);
+
+    // The turn ends later — and a close that comes after it releases the
+    // checkpointer that the first close kept.
+    await new Promise((resolve) => setTimeout(resolve, 600));
+    await agent.close();
+    expect(releases).toBe(1);
+  });
+
+  it('keeps the checkpointer whose release failed, so that the release may be tried again', async () => {
+    // A release that failed is not a release: the checkpointer stays in the
+    // runtime, and the next close tries again. A checkpointer that is
+    // dropped from the runtime is a checkpointer that nobody may close any
+    // more.
+    const worktree = await mkdtemp(path.join(os.tmpdir(), '10x-chat-agent-'));
+    const checkpointDir = await mkdtemp(path.join(os.tmpdir(), '10x-chat-checkpoints-'));
+    let attempts = 0;
+    const agent = await createDeepAgentsCodingAgent({
+      model: {} as never,
+      runner: aRunner,
+      checkpointDir,
+      createSaver: () => ({}),
+      releaseSaver: () => {
+        attempts += 1;
+        if (attempts === 1) throw new Error('the connection of SQLite is busy');
+      },
+      createGraph: () => aGraph(),
+    });
+    const session = await agent.start(aBinding(worktree), 'the task');
+    const stream = session.run({ invocationId: 'inv-release', prompt: 'the task' });
+    for (;;) {
+      const step = await stream.next();
+      if (step.done) break;
+    }
+
+    await expect(agent.close()).rejects.toThrow(/was not released/);
+    expect(attempts).toBe(1);
+
+    // The close that comes after it releases the checkpointer.
+    await agent.close();
+    expect(attempts).toBe(2);
   });
 });

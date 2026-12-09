@@ -1,5 +1,5 @@
 import { execFile } from 'node:child_process';
-import { mkdir, mkdtemp, readFile, stat, writeFile } from 'node:fs/promises';
+import { chmod, mkdir, mkdtemp, readdir, readFile, stat, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { promisify } from 'node:util';
@@ -7,6 +7,44 @@ import { describe, expect, it } from 'vitest';
 import { nodeWorkflowWorktrees } from '../src/workflow/worktree.js';
 
 const execFileAsync = promisify(execFile);
+
+/**
+ * A git that cannot read the tracked files of a submodule.
+ *
+ * The git of the submodule is broken: it cannot say what is tracked in it.
+ * The rest of the git is the real one — the repository, the worktree and the
+ * files of the developer are the real ones, and only the read of the
+ * tracked files of the submodule fails.
+ *
+ * The function that is returned puts the PATH of the machine back.
+ */
+async function gitThatCannotListTheTrackedFilesOfASubmodule(): Promise<() => void> {
+  const { stdout: found } = await execFileAsync('which', ['git']);
+  const real = String(found).trim();
+  const dir = await mkdtemp(path.join(os.tmpdir(), '10x-chat-fake-git-'));
+  const bin = path.join(dir, 'git');
+  await writeFile(
+    bin,
+    [
+      '#!/bin/sh',
+      'for a in "$@"; do',
+      '  if [ "$a" = "--git-dir" ]; then',
+      '    echo "fatal: the index of the submodule cannot be read" >&2',
+      '    exit 128',
+      '  fi',
+      'done',
+      `exec ${real} "$@"`,
+      '',
+    ].join('\n'),
+    'utf-8',
+  );
+  await chmod(bin, 0o755);
+  const before = process.env.PATH;
+  process.env.PATH = `${dir}:${before ?? ''}`;
+  return () => {
+    process.env.PATH = before;
+  };
+}
 
 /** Run git and return what it says. */
 async function gitIn(cwd: string, ...args: string[]): Promise<string> {
@@ -211,4 +249,40 @@ describe('the removal of a worktree that holds a submodule', () => {
     const listed = await nodeWorkflowWorktrees.list(repo);
     expect(listed.map((entry) => entry.path)).toContain(worktree);
   });
+
+  it('does not remove a worktree whose submodule cannot say what is tracked in it', async () => {
+    // The git of the submodule is broken: it cannot read its own index. An
+    // error of the git is NOT an empty list of tracked files — the state of
+    // the submodule is not known then, and nothing is removed on the word of
+    // a git that could not answer: the pointer of the submodule stays, and
+    // the files of the developer stay with it.
+    const dir = await mkdtemp(path.join(os.tmpdir(), '10x-chat-workflow-submodule-'));
+    const { repo, worktree } = await repositoryWithSubmodule(dir);
+    const restore = await gitThatCannotListTheTrackedFilesOfASubmodule();
+    try {
+      await expect(nodeWorkflowWorktrees.remove(repo, worktree)).rejects.toThrow(
+        /the tracked files of the submodule sub could not be read/,
+      );
+    } finally {
+      restore();
+    }
+
+    // The worktree was moved aside, and it is kept WHOLE: the pointer of the
+    // submodule is there, and the files of the submodule with it.
+    const quarantine = await quarantineOf(dir);
+    expect((await stat(path.join(quarantine, 'sub', '.git'))).isFile()).toBe(true);
+    expect((await stat(path.join(quarantine, 'sub', 'inner.txt'))).isFile()).toBe(true);
+    // The registration of the worktree is kept too: the worktree can be put
+    // back by hand, and the removal can be tried again.
+    const listed = await nodeWorkflowWorktrees.list(repo);
+    expect(listed.map((entry) => entry.path)).toContain(worktree);
+  });
 });
+
+/** The quarantine of a removal — the directory the worktree was moved to. */
+async function quarantineOf(dir: string): Promise<string> {
+  const names = await readdir(dir);
+  const quarantine = names.find((name) => name.startsWith('.quarantine-'));
+  if (!quarantine) throw new Error('the worktree was not moved aside');
+  return path.join(dir, quarantine);
+}

@@ -4812,3 +4812,58 @@ and the record of it in the workflow is still open — the protocol of the
 launcher has no handshake for the host, and the workflow blocks in that window
 instead of guessing. The handshake belongs to the launcher (`agent-isolation`),
 and the limitation is written down in [workflow.md](workflow.md).
+
+## 78. The twenty-second review of pull request #166 — a doubt of the git and a checkpointer that stays
+
+The twenty-second round of the review of pull request #166 found two defects in
+the head `df9205b`: the removal of a worktree read a failure of `git ls-files`
+as an empty list of tracked files, and the close of the runtime dropped the
+checkpointer of a thread whose turn did not end in time.
+
+| # | The finding | Severity | The place |
+|---|------------|----------|-----------|
+| 1 | an error of `git ls-files` was read as "there are no tracked files" | P2 | `src/workflow/worktree.ts` |
+| 2 | the close of the runtime dropped the checkpointer of a thread whose turn did not end | P2 | `src/coding-agent/deepagents.ts` |
+
+**An error of the git is not an empty answer.** `git ls-files` names the tracked
+files of a checkout, and a git that cannot read its own index — a broken
+gitdir, a directory that cannot be read, a right that is missing — does not say
+that the checkout holds no tracked file. The tracked files of the worktree and
+of **every** submodule of it are read now, **before** anything is removed, and
+a read that fails is a doubt: the quarantine stays **whole**, with the pointer of
+the git and with the registration of the worktree. The worktree can be put
+back by hand, and the removal can be tried again when the git can answer.
+`unknown` is never `clean`.
+
+**A checkpointer that was not released stays in the runtime.** The close that
+gave up on a turn does not drop the checkpointer of its thread: the turn may end
+later, and a close that comes after it releases the checkpointer then. The same
+is true of a release that failed — it is not a release, and the next close
+tries again. A checkpointer that leaves the runtime is a checkpointer that
+nobody may close any more.
+
+**The tests of the round**
+
+| # | Test | What it proves |
+|---|------|----------------|
+| 1 | `does not remove a worktree whose git cannot say what is tracked in it` | the error of the git stops the removal: the files and the pointer of the git are kept in the quarantine, the registration of the worktree is kept, and the worktree is put back by hand |
+| 2 | `does not remove a worktree whose submodule cannot say what is tracked in it` | the pointer of the submodule is not unlinked, the files of the submodule stay, and the registration of the worktree is kept |
+| 3 | `keeps the checkpointer of a turn that ends after the close gave up on it` | the checkpointer is not released while the graph may use it, and a close that comes after the turn ended releases it |
+| 4 | `keeps the checkpointer whose release failed, so that the release may be tried again` | a release that failed is not a release: the checkpointer stays, and the next close tries again |
+
+**The checks of the round**
+
+| # | Command | Result |
+|---|---------|--------|
+| 1 | `bun run typecheck` | PASS |
+| 2 | `bunx biome check . --diagnostic-level=error` | PASS |
+| 3 | `bun run knip` | PASS |
+| 4 | `bunx vitest run` | PASS — 78 files, 1702 tests |
+| 5 | `node ./node_modules/vitest/vitest.mjs run --config vitest.node.config.ts` | PASS — 1 file, 3 tests (the real checkpointer) |
+| 6 | `bun run build` | PASS |
+
+**Not covered:** the window between the publication of a scope by the launcher
+and the record of it in the workflow is still open — the protocol of the
+launcher has no handshake for the host, and the workflow blocks in that window
+instead of guessing. The handshake belongs to the launcher (`agent-isolation`),
+and the limitation is written down in [workflow.md](workflow.md).

@@ -6,6 +6,7 @@ import {
   mkdtemp,
   readdir,
   readFile,
+  rename,
   rm,
   stat,
   symlink,
@@ -183,6 +184,42 @@ async function gitThatRefusesToRemoveAWorktree(): Promise<() => void> {
       'if [ "$1" = "worktree" ] && [ "$2" = "remove" ]; then',
       '  echo "fatal: the worktree is locked" >&2',
       '  exit 1',
+      'fi',
+      `exec ${real} "$@"`,
+      '',
+    ].join('\n'),
+    'utf-8',
+  );
+  await chmod(bin, 0o755);
+  const before = process.env.PATH;
+  process.env.PATH = `${dir}:${before ?? ''}`;
+  return () => {
+    process.env.PATH = before;
+  };
+}
+
+/**
+ * A git that cannot read the tracked files of a checkout.
+ *
+ * The git of the worktree is broken: it cannot say what is tracked in it.
+ * The rest of the git is the real one — the repository, the worktree and the
+ * files of the developer are the real ones, and only the read of the tracked
+ * files fails.
+ *
+ * The function that is returned puts the PATH of the machine back.
+ */
+async function gitThatCannotListTheTrackedFiles(): Promise<() => void> {
+  const { stdout: found } = await execFileAsync('which', ['git']);
+  const real = String(found).trim();
+  const dir = await mkdtemp(path.join(os.tmpdir(), '10x-chat-fake-git-'));
+  const bin = path.join(dir, 'git');
+  await writeFile(
+    bin,
+    [
+      '#!/bin/sh',
+      'if [ "$#" -eq 1 ] && [ "$1" = "ls-files" ]; then',
+      '  echo "fatal: the index of the repository cannot be read" >&2',
+      '  exit 128',
       'fi',
       `exec ${real} "$@"`,
       '',
@@ -4276,6 +4313,47 @@ describe('the development workflow', () => {
     // and the registration of it is gone with it.
     const listed = await nodeWorkflowWorktrees.list(repo);
     expect(listed.map((entry) => entry.path)).not.toContain(worktree);
+  });
+
+  it('does not remove a worktree whose git cannot say what is tracked in it', async () => {
+    // The git of the worktree is broken: it cannot read its own index. An
+    // error of the git is NOT an empty list of tracked files — the state of
+    // the worktree is not known then, and nothing is removed on the word of
+    // a git that could not answer.
+    const dir = await mkdtemp(path.join(os.tmpdir(), '10x-chat-workflow-worktree-'));
+    const repo = path.join(dir, 'repo');
+    await mkdir(repo, { recursive: true });
+    await gitIn(repo, 'init', '--initial-branch=main');
+    await writeFile(path.join(repo, 'src.txt'), 'one\n', 'utf-8');
+    await gitIn(repo, 'add', '.');
+    await gitIn(repo, 'commit', '-m', 'first');
+    const worktree = path.join(dir, 'the-worktree');
+    await gitIn(repo, 'worktree', 'add', '--quiet', '-b', 'the-branch', worktree);
+    const restore = await gitThatCannotListTheTrackedFiles();
+    try {
+      await expect(nodeWorkflowWorktrees.remove(repo, worktree)).rejects.toThrow(
+        /the tracked files of it could not be read/,
+      );
+    } finally {
+      restore();
+    }
+
+    // The worktree was moved aside, and it is kept WHOLE: the files of the
+    // developer and the pointer of the git are there.
+    const names = await readdir(dir);
+    const quarantine = names.find((name) => name.startsWith('.quarantine-'));
+    expect(quarantine).toBeDefined();
+    const kept = path.join(dir, quarantine ?? '');
+    expect(await readFile(path.join(kept, 'src.txt'), 'utf-8')).toBe('one\n');
+    expect((await stat(path.join(kept, '.git'))).isFile()).toBe(true);
+    // The registration of the worktree is kept too: the worktree can be put
+    // back by hand, and the removal can be tried again.
+    const listed = await nodeWorkflowWorktrees.list(repo);
+    expect(listed.map((entry) => entry.path)).toContain(worktree);
+    // And the worktree is whole: it is put back, and the git reads it.
+    await rename(kept, worktree);
+    expect(await gitIn(worktree, 'status', '--porcelain')).toBe('');
+    expect(await readFile(path.join(worktree, 'src.txt'), 'utf-8')).toBe('one\n');
   });
 
   it('refuses to remove the checkout of the repository', async () => {

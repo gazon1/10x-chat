@@ -312,6 +312,30 @@ function samePath(left: string, right: string): boolean {
 }
 
 /**
+ * The tracked files of a checkout — and whether the git could say.
+ *
+ * The answer of the git is either the list of the tracked files or a
+ * failure, and the two are NOT the same thing: a git that cannot read its
+ * own index — a gitdir that is broken, a directory that cannot be read, a
+ * right that is missing — does not say that the checkout holds no tracked
+ * file. A removal that reads a failure as an empty list removes the files it
+ * cannot see, and the state of the repository is not known then: `unknown`
+ * is never `clean`.
+ */
+async function trackedFilesOf(
+  args: string[],
+  cwd: string,
+): Promise<{ ok: true; files: string } | { ok: false; reason: string }> {
+  return git(args, cwd).then(
+    (files) => ({ ok: true as const, files }),
+    (error: unknown) => ({
+      ok: false as const,
+      reason: error instanceof Error ? error.message : String(error),
+    }),
+  );
+}
+
+/**
  * Empty the submodules of a worktree that was moved aside.
  *
  * A submodule is a repository of its own: the git of the worktree removes
@@ -331,20 +355,44 @@ function samePath(left: string, right: string): boolean {
 async function emptySubmodules(
   quarantine: string,
   submodules: SubmoduleRef[],
-): Promise<{ ok: boolean; reason?: string }> {
+): Promise<{ ok: true } | { ok: false; reason: string; whole: boolean }> {
   const ordered = [...submodules].sort((left, right) => right.path.length - left.path.length);
+  // The state of every submodule is read FIRST, and nothing is removed
+  // before it is known: a git that cannot say what is tracked in its
+  // submodule is a git whose state is not known, and the pointer of that
+  // submodule is NOT removed on the word of a git that could not answer.
+  // The quarantine is untouched then — it is whole, and the worktree can be
+  // put back by hand.
+  const tracked: string[] = [];
   for (const submodule of ordered) {
+    const listed = await trackedFilesOf(
+      [
+        '--git-dir',
+        submodule.gitDir,
+        '--work-tree',
+        path.join(quarantine, submodule.path),
+        'ls-files',
+      ],
+      quarantine,
+    );
+    if (!listed.ok) {
+      return {
+        ok: false,
+        whole: true,
+        reason: `the tracked files of the submodule ${submodule.path} could not be read — ${listed.reason}`,
+      };
+    }
+    tracked.push(listed.files);
+  }
+  for (const [index, submodule] of ordered.entries()) {
     const at = path.join(quarantine, submodule.path);
     // The tracked files of the submodule go: they are recoverable from the
     // commit of the submodule. The git refuses to remove a tracked file that
     // was changed — and it removes nothing at all then.
     // A submodule without tracked files has nothing to remove, and the git
     // refuses the removal of nothing.
-    const tracked = await git(
-      ['--git-dir', submodule.gitDir, '--work-tree', at, 'ls-files'],
-      quarantine,
-    ).catch(() => '');
-    if (tracked !== '') {
+    const files = tracked[index] ?? '';
+    if (files !== '') {
       const removed = await git(
         ['--git-dir', submodule.gitDir, '--work-tree', at, 'rm', '-r', '--quiet', '--', '.'],
         quarantine,
@@ -355,6 +403,7 @@ async function emptySubmodules(
       if (!removed) {
         return {
           ok: false,
+          whole: false,
           reason: `the tracked files of the submodule ${submodule.path} could not be removed`,
         };
       }
@@ -367,6 +416,7 @@ async function emptySubmodules(
     if (left === undefined || left.length > 0) {
       return {
         ok: false,
+        whole: false,
         reason: `the submodule ${submodule.path} still holds something that a removal would take with it`,
       };
     }
@@ -560,6 +610,18 @@ export const nodeWorkflowWorktrees: WorkflowWorktrees = {
         `the worktree ${target} was not removed — it was moved aside to ${quarantine}, and it does not carry the pointer of a worktree of ${repoPath}. It is kept there, and the registration of it is kept too.`,
       );
     }
+    // The tracked files of the worktree are read BEFORE anything is removed:
+    // a git that cannot say what is tracked in the worktree is a git whose
+    // state is not known, and nothing is removed on the word of a git that
+    // could not answer. The quarantine is whole then — the registration of
+    // the worktree and the pointer of the git stay where they are, and the
+    // worktree can be put back by hand.
+    const tracked = await trackedFilesOf(['ls-files'], quarantine);
+    if (!tracked.ok) {
+      throw new Error(
+        `the worktree ${target} was not removed — it was moved aside to ${quarantine}, and the tracked files of it could not be read — ${tracked.reason}. It is kept there, and the registration of it is kept too.`,
+      );
+    }
     // The submodules of the worktree are emptied HERE, in the quarantine: a
     // submodule is a repository of its own, and the git of the worktree does
     // not delete the files of it — `git rm` of the parent removes the LINK
@@ -574,6 +636,16 @@ export const nodeWorkflowWorktrees: WorkflowWorktrees = {
     // to be EMPTY for the quarantine to go.
     const emptied = await emptySubmodules(quarantine, residue.submodules);
     if (!emptied.ok) {
+      if (emptied.whole) {
+        // Nothing was removed: the quarantine is whole, and so is the
+        // registration of the worktree. The state of the git is not known,
+        // and a removal that does not know what it deletes deletes it
+        // anyway — the worktree can be put back by hand, and the removal can
+        // be tried again when the git can answer.
+        throw new Error(
+          `the worktree ${target} was not removed — it was moved aside to ${quarantine}, and ${emptied.reason} — it is kept there, and the registration of it is kept too.`,
+        );
+      }
       const kept = await keepQuarantine(repoPath, target, quarantine);
       throw new Error(
         `the worktree ${target} was not removed — it was moved aside to ${quarantine}, and ${emptied.reason} — it is kept there${kept}`,
@@ -605,8 +677,7 @@ export const nodeWorkflowWorktrees: WorkflowWorktrees = {
     // A worktree without a tracked file has nothing to remove, and the git
     // refuses the removal of nothing: the list of the tracked files is read
     // first.
-    const tracked = await git(['ls-files'], quarantine).catch(() => '');
-    if (tracked !== '') {
+    if (tracked.files !== '') {
       const removed = await git(['rm', '-r', '--quiet', '--', '.'], quarantine).then(
         () => true,
         () => false,

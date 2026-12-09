@@ -232,6 +232,17 @@ gone holds nothing: the removal only cleans the registration of the git, and
 the git does it by itself. The removal is never asked again with a force, and
 it never falls back to `rm -rf`.
 
+**An error of the git is not an empty answer.** `git ls-files` says which
+files of a checkout are tracked — and a git that cannot read its own index (a
+broken gitdir, a directory that cannot be read, a right that is missing) does
+not say that the checkout holds no tracked file. Such an error is a **doubt**,
+and it stops the removal: the tracked files of the worktree and of every
+submodule of it are read **before** anything is removed, and a read that
+fails leaves the quarantine **whole** — with the pointer of the git and with
+the registration of the worktree. The worktree can be put back by hand, and
+the removal can be tried again when the git can answer. `unknown` is never
+`clean`.
+
 **The removal works on the directory it checked.** The git commands of a
 removal run in the directory of the worktree, and a **link** is not a
 directory: the commands would run in the directory the link names — the
