@@ -293,6 +293,18 @@ export async function createAgentAccountSandbox(
      * command after it.
      */
     #ledgerLost: string | undefined;
+    /**
+     * The reason why the cleanup of a run was not confirmed.
+     *
+     * A run whose cleanup was not confirmed may have left a tree of
+     * processes behind: the end of the command is not known, and the tree
+     * may still be working in the worktree. The end of such a command is
+     * NOT counted — the ledger keeps it, and a recovery that asks the turn
+     * again does not repeat it — and the sandbox refuses every command
+     * after it: a command that runs beside a tree that nobody could stop
+     * is a command nobody may account for.
+     */
+    #unconfirmed: string | undefined;
 
     constructor(sandboxOptions: AgentAccountSandboxOptions, sandboxRoot: string) {
       super();
@@ -382,6 +394,10 @@ export async function createAgentAccountSandbox(
       // A command that could not be written down is a command that nobody
       // may repeat: the agent does not run another command.
       if (this.#ledgerLost !== undefined) throw new Error(this.#ledgerLost);
+      // A run whose cleanup was not confirmed may have left a tree of
+      // processes behind: the agent does not run another command beside a
+      // tree that nobody could stop.
+      if (this.#unconfirmed !== undefined) throw new Error(this.#unconfirmed);
       // The intent of the command is written down BEFORE the command runs:
       // a command that has an effect outside of the worktree leaves no trace
       // in it, and the end of it is not known either when the process dies
@@ -445,13 +461,6 @@ export async function createAgentAccountSandbox(
         this.#scopeLost = `The scope of the run of the agent could not be written down — the run is refused: ${reason}`;
         throw new Error(this.#scopeLost);
       }
-      if (result.orphaned === true || result.cleanupError !== undefined) {
-        // The tree of the run may be there: the caller is told instead of
-        // hearing that the work of the agent is over.
-        this.#options.onUnconfirmed?.(
-          result.cleanupError ?? 'the cleanup of the run of the agent was not confirmed',
-        );
-      }
       // The end of the command is written down as well: a command that ran
       // and whose end nobody knows is a command that may still be running.
       // The answer of the run is refused when the run was not isolated —
@@ -461,7 +470,22 @@ export async function createAgentAccountSandbox(
       // say that it is over. The end of it is NOT counted, the ledger keeps
       // the command in it, and the turn is not a turn that succeeded.
       const killed = result.timedOut === true || result.cancelled === true;
-      if (killed) {
+      // A run whose CLEANUP was not confirmed did not end either: the tree
+      // of it may be there, and nobody can say that it is over. Its end is
+      // not counted either — a ledger that counts it is a ledger that says
+      // that the command is over, and a recovery would ask the turn again
+      // and repeat the effect of the command.
+      const unconfirmed = result.orphaned === true || result.cleanupError !== undefined;
+      if (unconfirmed) {
+        // The tree of the run may be there: the caller is told instead of
+        // hearing that the work of the agent is over — and the sandbox does
+        // not run another command beside it.
+        const reason = result.cleanupError ?? 'the tree of the run may still be there';
+        this.#unconfirmed = `The cleanup of the run of the agent was not confirmed — the run is refused: ${reason}`;
+        this.#options.onUnconfirmed?.(
+          `the cleanup of the run of the agent was not confirmed — ${reason}`,
+        );
+      } else if (killed) {
         this.#options.onUnconfirmed?.(
           'the command of the agent was killed — its end is not known, and its effect may be outside of the worktree',
         );

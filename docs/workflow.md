@@ -609,6 +609,15 @@ runtime is told that the end of the command is not known, and the outcome of the
 turn is `unknown`. A command that ran and ended is counted: it is a command the
 ledger accounts for.
 
+A command whose **cleanup was not confirmed** did not end either: the tree of
+the run may still be there, and nobody can say that the command is over. The
+end of such a command is **not** counted — the ledger keeps it, and the
+recovery blocks the workflow instead of asking the turn again and repeating
+the effect of the command. The sandbox **refuses every command after it**: a
+command that runs beside a tree that nobody could stop is a command nobody may
+account for. The runtime is told that the cleanup was not confirmed, and the
+outcome of the turn is `unknown`.
+
 **The record has a format, and the format is migrated, not refused.** The
 second format of the record is the one of the ledger: the first one named a
 dispatcher of the agent and held no proof of the side effects of a run. Read
@@ -626,6 +635,11 @@ scope of it, and a second agent never starts in a worktree that another agent
 may still work in. A workflow whose agent never ran keeps its state: nothing
 happened, and nothing has to be doubted. A record that cannot be migrated
 safely is refused with the reason, and the file on the disk is left as it is.
+The **outcome of an iteration** of a migrated record is `unknown` too: the
+record of the first format held no proof of the turn of the agent, and an
+iteration that kept the outcome it had would contradict the ledger beside it —
+the report of the workflow would tell a human that the agent succeeded while
+the record says that nobody can say what it did.
 
 **The option that named the agent of Orca is kept.** `workflow start --agent`
 named the dispatcher of Orca, and the workflow of the Issue runs one runtime

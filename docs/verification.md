@@ -4902,6 +4902,67 @@ of the record of the first format is proved by the tests of the round and by
 the tests of the store — the records of the users of the old format are not
 read from a real store of a user here.
 
+## 85. The twenty-ninth review of pull request #166 — a cleanup that was not confirmed, and a report that contradicts its own ledger
+
+The twenty-ninth round of the review of pull request #166 brought two findings
+of the architecture and one of the correctness — all three of them are the
+same mistake read in three places: **an end that nobody can prove is read as
+an end**.
+
+| # | The finding | Severity | The place |
+|---|------------|----------|-----------|
+| 1 | a command whose cleanup was **not confirmed** was counted as **ended** in the ledger — a recovery read a command that may still run as a command that is over, and asked the turn again | MAJOR | `src/coding-agent/sandbox.ts` |
+| 2 | a command whose cleanup was not confirmed did **not** stop the sandbox — the next command ran beside a tree that nobody could stop | MAJOR | `src/coding-agent/sandbox.ts` |
+| 3 | a migrated record kept the **outcome** of an iteration (`succeeded`) beside operations that say `unknown` — the report told a human that the agent succeeded while the ledger said that nobody can say what it did | MINOR | `src/workflow/migration.ts` |
+
+**All three findings are closed at the head, and they are closed by the rule of
+the project: a doubt is never an answer.** The sandbox now reads the cleanup
+of the run **before** it counts the end of the command: a run whose cleanup was
+not confirmed (`orphaned`, `cleanupError`) did not end, and the end of its
+command is **not** counted — the ledger keeps the command, and the recovery
+blocks the workflow instead of asking the turn again and repeating the effect
+of a command that may still be running. The sandbox **refuses every command
+after such a run**: a command that runs beside a tree that nobody could stop is
+a command that nobody may account for, and the refusal is the same refusal the
+sandbox already makes when a scope or a state of a command is lost.
+
+The migration reads the outcome of an iteration together with the operation it
+belongs to: an iteration of a migrated record has the outcome `unknown`, the
+operation beside it is `unknown`, and the report of the workflow cannot
+contradict the ledger of its own workflow any more.
+
+**The audit of the reuse of the round.** Nothing was added: the flag of the
+sandbox is a flag of the sandbox, the count of the ledger is the count of the
+ledger, and the migration reads the fields of the record it migrates. The
+answer of the unconfirmed cleanup was already computed by the runner — the
+sandbox only reads it, and the recovery of the workflow already knew what to
+do with a command whose end was not counted.
+
+**The tests of the round**
+
+| # | Test | What it proves |
+|---|------|----------------|
+| 1 | `does not count the end of a command whose cleanup was not confirmed` | the end of a command whose cleanup was not confirmed is not counted, the turn is told that the cleanup is in doubt, and the second command never reaches the runner |
+| 2 | `does not count the end of a command whose cleanup failed` | a cleanup that failed is a cleanup that was not confirmed: the end is not counted and the next command does not run |
+| 3 | `migrates a record of the format that named a dispatcher of the agent` | the outcome of an iteration of a migrated record is `unknown`, beside the operation that says the same thing |
+
+**The checks of the round**
+
+| # | Command | Result |
+|---|---------|--------|
+| 1 | `npx tsc --noEmit` | PASS |
+| 2 | `npx biome check .` | PASS |
+| 3 | `npx knip` | PASS |
+| 4 | `npx vitest run` | PASS — 78 files, 1726 tests |
+| 5 | `npm run test:node` | PASS — 1 file, 3 tests (the real checkpointer) |
+| 6 | `npm run build` | PASS |
+
+**Not covered:** the window between the publication of a scope by the launcher
+and the record of it in the workflow is still open — the protocol of the
+launcher has no handshake for the host, and the workflow blocks in that window
+instead of guessing. The handshake belongs to the launcher (`agent-isolation`),
+and the limitation is written down in [workflow.md](workflow.md).
+
 ## 78. The twenty-second review of pull request #166 — a doubt of the git and a checkpointer that stays
 
 The twenty-second round of the review of pull request #166 found two defects in

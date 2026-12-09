@@ -146,6 +146,15 @@ export function migrateLegacyRecord(parsed: unknown): WorkflowRecord | undefined
   }
 
   const agentRan = legacy.iterations.length > 0;
+  // The outcome of the agent of an iteration is `unknown` after the
+  // migration: the record of the first format held no proof of the turn of
+  // the agent, and the operations of the migrated record say so. An
+  // iteration that keeps the outcome it had would contradict the ledger
+  // beside it — and the report of the workflow would tell a human that the
+  // agent succeeded while the record says that nobody can say what it did.
+  const iterations = legacy.iterations.map((iteration) =>
+    iteration.agentOutcome ? { ...iteration, agentOutcome: 'unknown' as const } : iteration,
+  );
   const state: WorkflowRecord['state'] = agentRan ? 'blocked' : legacy.state;
   const blocked = agentRan
     ? `The workflow was written in the first format of the record: the agent of it was a dispatcher of Orca, and the record held no proof of the operations of the run. ` +
@@ -177,7 +186,7 @@ export function migrateLegacyRecord(parsed: unknown): WorkflowRecord | undefined
     ...(legacy.model ? { model: legacy.model } : {}),
     ...(legacy.chatgptProject ? { chatgptProject: legacy.chatgptProject } : {}),
     maxIterations: legacy.maxIterations,
-    iterations: legacy.iterations,
+    iterations,
     ...(legacy.revision !== undefined ? { revision: legacy.revision } : {}),
     ...(blocked ? { blocked } : {}),
     legacy: {

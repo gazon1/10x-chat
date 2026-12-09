@@ -321,6 +321,68 @@ describe('the sandbox of the coding agent', () => {
     expect(doubts.join(' ')).toMatch(/was killed/);
   });
 
+  it('does not count the end of a command whose cleanup was not confirmed', async () => {
+    // A run whose cleanup was not confirmed may have left a tree of
+    // processes behind: nobody can say that the command is over. Its end is
+    // NOT written down — the ledger keeps the command, and a recovery that
+    // asks the turn again does not repeat it — and the sandbox refuses every
+    // command after it: a command that runs beside a tree that nobody could
+    // stop is a command that nobody may account for.
+    const { runner, calls } = fakeRunner([{ code: 0, orphaned: true }]);
+    const states: string[] = [];
+    const doubts: string[] = [];
+    const sandbox = await createAgentAccountSandbox({
+      runner,
+      worktree,
+      onCommand: async (command: string, phase: 'intent' | 'completed') => {
+        states.push(`${phase}:${command}`);
+      },
+      onUnconfirmed: (reason: string) => {
+        doubts.push(reason);
+      },
+    });
+
+    const first = await sandbox.execute('the command of the model');
+
+    // The command started, and its end is not counted.
+    expect(states).toEqual(['intent:the command of the model']);
+    expect(calls).toHaveLength(1);
+    expect(doubts.join(' ')).toMatch(/not confirmed/);
+    expect(first.output).toContain('cleanup of the command is not confirmed');
+
+    // The second command does not reach the runner: the tree of the first
+    // one may still be there.
+    const second = await sandbox.execute('another command of the model');
+    expect(second.exitCode).toBeNull();
+    expect(second.output).toMatch(/not confirmed/);
+    expect(calls).toHaveLength(1);
+  });
+
+  it('does not count the end of a command whose cleanup failed', async () => {
+    // The cleanup of the run failed: the tree of it may be there as well.
+    // The end of the command is not counted, and the next command does not
+    // run.
+    const { runner, calls } = fakeRunner([
+      { code: 0, cleanupError: 'the tree of the run did not take the signal KILL' },
+    ]);
+    const states: string[] = [];
+    const sandbox = await createAgentAccountSandbox({
+      runner,
+      worktree,
+      onCommand: async (command: string, phase: 'intent' | 'completed') => {
+        states.push(`${phase}:${command}`);
+      },
+    });
+
+    await sandbox.execute('the command of the model');
+
+    expect(states).toEqual(['intent:the command of the model']);
+    const second = await sandbox.execute('another command of the model');
+    expect(second.exitCode).toBeNull();
+    expect(second.output).toMatch(/not confirmed/);
+    expect(calls).toHaveLength(1);
+  });
+
   it('says that the diagnostics were cut off', async () => {
     // The diagnostics of the command are part of the answer: a command that
     // wrote more diagnostics than the capture holds has an answer that is

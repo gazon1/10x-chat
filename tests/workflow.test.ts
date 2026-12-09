@@ -5176,6 +5176,12 @@ describe('the development workflow', () => {
     expect(migrated.operations).toHaveLength(1);
     expect(migrated.operations[0]?.state).toBe('unknown');
     expect(migrated.operations[0]?.submission).toBe('unknown');
+    // The outcome of the iteration is unknown too: the record of the first
+    // format held no proof of the turn of the agent, and an iteration that
+    // kept its outcome would contradict the ledger beside it — the report
+    // would tell a human that the agent succeeded while the record says
+    // that nobody can say what it did.
+    expect(migrated.iterations[0]?.agentOutcome).toBe('unknown');
     // The workflow is blocked: the agent of it may still work in the
     // worktree, and a second agent never starts there.
     expect(migrated.state).toBe('blocked');
