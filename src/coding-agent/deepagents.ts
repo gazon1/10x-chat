@@ -678,10 +678,7 @@ export async function createDeepAgentsCodingAgent(
               // workflow: a command can have an effect outside of the
               // worktree, and the recovery of an interrupted turn reads the
               // state of the last command before it asks the turn again.
-              onCommand: async (
-                command: string,
-                phase: 'intent' | 'completed',
-              ): Promise<void> => {
+              onCommand: async (command: string, phase: 'intent' | 'completed'): Promise<void> => {
                 const note = turn.onCommand?.(command, phase);
                 if (!note) return;
                 await note;

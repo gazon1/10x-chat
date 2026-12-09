@@ -1,6 +1,6 @@
 import { execFile } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
-import { lstat, readdir, readFile, rename, rmdir, stat, unlink } from 'node:fs/promises';
+import { lstat, readdir, readFile, realpath, rename, rmdir, stat, unlink } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { ensurePrivateDirectory, privateDirectoryRefusal } from '../core/private-dir.js';
@@ -352,6 +352,61 @@ async function trackedFilesOf(
  * The empty string when every submodule is empty, the reason of the refusal
  * when one of them is not.
  */
+/**
+ * The directory of a submodule, if it is a real directory inside the quarantine.
+ *
+ * The lexical check of a path is not enough: a path that goes through a link
+ * is a path of somewhere else, and the git of that somewhere else is not the
+ * git of the worktree that was moved aside. The directory is checked with
+ * `lstat` (a link is not a directory there) and its resolved path is compared
+ * with the resolved path of the quarantine.
+ *
+ * The check is made every time the directory is used — before the state of
+ * the submodule is read, before its files are removed and before the pointer
+ * of its git is unlinked: a directory that is replaced by a link in the
+ * window between two of them is a directory of somewhere else, and the
+ * removal does not empty a repository that the workflow never touched.
+ */
+async function submoduleDirectoryOf(
+  quarantine: string,
+  relative: string,
+): Promise<{ ok: true; at: string } | { ok: false; reason: string }> {
+  const base = path.resolve(quarantine);
+  const at = path.join(quarantine, relative);
+  const resolved = path.resolve(at);
+  if (!resolved.startsWith(base + path.sep)) {
+    return {
+      ok: false,
+      reason: `the submodule ${relative} is outside of the worktree that was moved aside`,
+    };
+  }
+  const info = await lstat(at).catch(() => undefined);
+  if (!info) {
+    return { ok: false, reason: `the submodule ${relative} is gone` };
+  }
+  if (info.isSymbolicLink()) {
+    return { ok: false, reason: `the submodule ${relative} is a link, not a directory` };
+  }
+  if (!info.isDirectory()) {
+    return { ok: false, reason: `the submodule ${relative} is not a directory` };
+  }
+  const resolvedBase = await realpath(quarantine).catch(() => undefined);
+  const resolvedAt = await realpath(at).catch(() => undefined);
+  if (!resolvedBase || !resolvedAt) {
+    return {
+      ok: false,
+      reason: `the directory of the submodule ${relative} could not be resolved`,
+    };
+  }
+  if (!resolvedAt.startsWith(path.resolve(resolvedBase) + path.sep)) {
+    return {
+      ok: false,
+      reason: `the submodule ${relative} is outside of the worktree that was moved aside`,
+    };
+  }
+  return { ok: true, at };
+}
+
 async function emptySubmodules(
   quarantine: string,
   submodules: SubmoduleRef[],
@@ -371,24 +426,16 @@ async function emptySubmodules(
     // touched. The check is made here as well as in the inspection — the
     // removal of a submodule is a removal of files, and it is made only on
     // a path that is inside the worktree that was moved aside.
-    const at = path.join(quarantine, submodule.path);
-    const base = path.resolve(quarantine);
-    const resolved = path.resolve(at);
-    if (!resolved.startsWith(base + path.sep)) {
+    const directory = await submoduleDirectoryOf(quarantine, submodule.path);
+    if (!directory.ok) {
       return {
         ok: false,
         whole: true,
-        reason: `the submodule ${submodule.path} is outside of the worktree that was moved aside`,
+        reason: directory.reason,
       };
     }
     const listed = await trackedFilesOf(
-      [
-        '--git-dir',
-        submodule.gitDir,
-        '--work-tree',
-        path.join(quarantine, submodule.path),
-        'ls-files',
-      ],
+      ['--git-dir', submodule.gitDir, '--work-tree', directory.at, 'ls-files'],
       quarantine,
     );
     if (!listed.ok) {
@@ -401,7 +448,15 @@ async function emptySubmodules(
     tracked.push(listed.files);
   }
   for (const [index, submodule] of ordered.entries()) {
-    const at = path.join(quarantine, submodule.path);
+    // The directory is checked AGAIN, right before it is used: it was a
+    // directory of the worktree that was moved aside when the state of it was
+    // read, and it is checked again here because the removal of files is a
+    // removal of files of SOMEWHERE ELSE when the directory is a link now.
+    const directory = await submoduleDirectoryOf(quarantine, submodule.path);
+    if (!directory.ok) {
+      return { ok: false, whole: true, reason: directory.reason };
+    }
+    const at = directory.at;
     // The tracked files of the submodule go: they are recoverable from the
     // commit of the submodule. The git refuses to remove a tracked file that
     // was changed — and it removes nothing at all then.
@@ -423,6 +478,14 @@ async function emptySubmodules(
           reason: `the tracked files of the submodule ${submodule.path} could not be removed`,
         };
       }
+    }
+    // The pointer of the git of the submodule goes with them, and it goes
+    // only out of a directory that is still the directory of the submodule:
+    // a link in the place of the directory would make the unlink reach a file
+    // of somewhere else.
+    const again = await submoduleDirectoryOf(quarantine, submodule.path);
+    if (!again.ok) {
+      return { ok: false, whole: true, reason: again.reason };
     }
     // The pointer of the git of the submodule goes with them: the directory
     // of the submodule has to be empty for the quarantine to go, and the

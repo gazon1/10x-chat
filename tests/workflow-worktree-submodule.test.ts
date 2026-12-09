@@ -56,6 +56,58 @@ async function gitThatCannotListTheTrackedFilesOfASubmodule(): Promise<() => voi
   };
 }
 
+/**
+ * A git that finds the directory of a submodule replaced by a link.
+ *
+ * The worktree is moved aside before the removal reads the submodules of it,
+ * and the window between the inspection and the removal is a window: a
+ * process that replaces the directory of a submodule with a link to a
+ * repository somewhere else makes the removal empty THAT repository — the
+ * git of the submodule is asked to remove the files of its worktree, and the
+ * worktree is a link now.
+ *
+ * The fake git swaps the directory when it is asked about the work-tree of a
+ * submodule, and it swaps it once: the removal must find the link and
+ * refuse.
+ */
+async function gitThatReplacesTheDirectoryOfASubmoduleWithALink(
+  target: string,
+): Promise<() => void> {
+  const { stdout: found } = await execFileAsync('which', ['git']);
+  const real = String(found).trim();
+  const dir = await mkdtemp(path.join(os.tmpdir(), '10x-chat-fake-git-'));
+  const bin = path.join(dir, 'git');
+  await writeFile(
+    bin,
+    [
+      '#!/bin/sh',
+      'prev=""',
+      'for a in "$@"; do',
+      '  if [ "$prev" = "--work-tree" ]; then',
+      '    case "$a" in',
+      '      */sub)',
+      '        if [ ! -L "$a" ]; then',
+      '          rm -rf "$a"',
+      "          ln -s '" + target + '\' "$a"',
+      '        fi',
+      '        ;;',
+      '    esac',
+      '  fi',
+      '  prev="$a"',
+      'done',
+      'exec ' + real + ' "$@"',
+      '',
+    ].join('\n'),
+    'utf-8',
+  );
+  await chmod(bin, 0o755);
+  const before = process.env.PATH;
+  process.env.PATH = dir + ':' + (before ?? '');
+  return () => {
+    process.env.PATH = before;
+  };
+}
+
 /** Run git and return what it says. */
 async function gitIn(cwd: string, ...args: string[]): Promise<string> {
   const { stdout } = await execFileAsync(
@@ -284,6 +336,46 @@ describe('the removal of a worktree that holds a submodule', () => {
     expect((await stat(path.join(quarantine, 'sub', 'inner.txt'))).isFile()).toBe(true);
     // The registration of the worktree is kept too: the worktree can be put
     // back by hand, and the removal can be tried again.
+    const listed = await nodeWorkflowWorktrees.list(repo);
+    expect(listed.map((entry) => entry.path)).toContain(worktree);
+  });
+
+  it('does not empty a repository that took the place of a submodule', async () => {
+    // The window between the inspection of the checkout and the removal of
+    // the files of a submodule is a window: a process that replaces the
+    // directory of the submodule with a link to a repository somewhere else
+    // makes the removal empty THAT repository — the git of the submodule is
+    // asked to remove the files of its worktree, and the worktree is a link
+    // now. The removal reads where the directory REALLY is, right before it
+    // removes anything, and it refuses.
+    const dir = await mkdtemp(path.join(os.tmpdir(), '10x-chat-workflow-submodule-'));
+    const { repo, worktree } = await repositoryWithSubmodule(dir);
+    const outside = path.join(dir, 'outside');
+    await mkdir(outside, { recursive: true });
+    await gitIn(outside, 'init', '--initial-branch=main');
+    await writeFile(path.join(outside, 'precious.txt'), 'mine\n', 'utf-8');
+    // A file with the name of a tracked file of the submodule: the removal
+    // that follows the link removes the files of the submodule, and it finds
+    // this one under that name.
+    await writeFile(path.join(outside, 'inner.txt'), 'inner\n', 'utf-8');
+    await gitIn(outside, 'add', '.');
+    await gitIn(outside, 'commit', '-m', 'the repository of the developer');
+    const restore = await gitThatReplacesTheDirectoryOfASubmoduleWithALink(outside);
+    try {
+      await expect(nodeWorkflowWorktrees.remove(repo, worktree)).rejects.toThrow(
+        /is a link, not a directory/,
+      );
+    } finally {
+      restore();
+    }
+
+    // The repository of the developer is whole: its file is there, and the
+    // git of it still knows it.
+    expect(await readFile(path.join(outside, 'precious.txt'), 'utf-8')).toBe('mine\n');
+    expect(await readFile(path.join(outside, 'inner.txt'), 'utf-8')).toBe('inner\n');
+    expect(await gitIn(outside, 'ls-files')).toContain('precious.txt');
+    // The worktree of the workflow is kept, and so is its registration: the
+    // state of it can be inspected and the removal can be tried again.
     const listed = await nodeWorkflowWorktrees.list(repo);
     expect(listed.map((entry) => entry.path)).toContain(worktree);
   });
