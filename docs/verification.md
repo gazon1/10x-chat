@@ -5170,3 +5170,74 @@ and the record of it in the workflow is still open — the protocol of the
 launcher has no handshake for the host, and the workflow blocks in that window
 instead of guessing. The handshake belongs to the launcher (`agent-isolation`),
 and the limitation is written down in [workflow.md](workflow.md).
+
+## 83. The twenty-seventh review of pull request #166 — a doubt of the git and a checkpointer that stays
+
+The twenty-seventh round of the review of pull request #166 brought two
+findings of the same kind: an answer that is not an answer is read as an
+answer. The first one is about the removal of a worktree — the failure of a
+`git ls-files` is read as a list of tracked files that is empty. The second one
+is about the close of the runtime — a turn that did not end in time takes its
+checkpointer with it, and nobody may close it any more.
+
+| # | The finding | Severity | The place |
+|---|------------|----------|-----------|
+| 1 | the failure of a `git ls-files` was read as **an empty list** of tracked files — the removal went on and dropped the registration of the worktree | P2 | `src/workflow/worktree.ts` |
+| 2 | the close of the runtime **dropped the saver** of a thread whose turn did not end in time — a checkpointer that nobody may close any more | P2 | `src/coding-agent/deepagents.ts` |
+
+**Both findings are closed at the head, and they are closed by the rule of the
+project: a doubt is never an answer.** The list of the tracked files of a
+checkout is read through a function that separates the two answers — the
+`trackedFilesOf()` of `src/workflow/worktree.ts` gives the list of the files or
+the reason of the refusal, and never the empty list of a git that could not
+answer. The removal of the root of the worktree reads that list **before** it
+removes anything, and the removal of a submodule reads the list of every
+submodule **before** it removes anything of any of them: a submodule whose git
+cannot say what is tracked in it is a submodule whose `.git` pointer is not
+unlinked, and the quarantine of the worktree is kept WHOLE — with the files of
+the developer, with the pointer of the git and with the registration of the
+worktree, so that the removal can be tried again when the git can answer.
+
+The saver of a thread is not dropped by the close of the runtime either. A
+close is **bounded** — a graph that ignores the abort of the turn must not hold
+the command of the user for ever — and the checkpointer of a thread whose turn
+did not end is **not released**: the graph may still use it. The saver **stays
+in the runtime** then, and a close that comes after the turn ended releases it.
+A release that failed stays in the runtime too: the release may be tried again,
+and a saver that is dropped from the map is a checkpointer that nobody may close
+any more.
+
+**The audit of the reuse of the round.** Nothing was added: the answer of the
+git is read by the git, and the lifecycle of the checkpointer is the lifecycle
+of the runtime that owns it. The tree is the head of the pull request — a
+variant that held the directory of a submodule in a child process (a pin of the
+directory, so that a link that takes its place cannot redirect the removal) was
+**dropped**: it changed the answer of the removal and the answer of the tests,
+it added a process boundary to the path of the cleanup, and no finding of the
+round asked for it.
+
+**The tests of the round**
+
+| # | Test | What it proves |
+|---|------|----------------|
+| 1 | `does not remove a worktree whose git cannot say what is tracked in it` | the failure of the `ls-files` of the root is a refusal: the quarantine is kept whole, the registration of the worktree is kept, and the worktree can be put back by hand |
+| 2 | `does not remove a worktree whose submodule cannot say what is tracked in it` | the failure of the `ls-files` of a submodule does not unlink its `.git` pointer and does not drop the registration of the worktree |
+| 3 | `keeps the checkpointer of a turn that ends after the close gave up on it` | a close that gives up on a turn does not release the checkpointer of its thread, and the close that comes after the turn ended releases it |
+| 4 | `keeps the checkpointer whose release failed, so that the release may be tried again` | a release that failed is not a release: the saver stays, and the next close tries again |
+
+**The checks of the round**
+
+| # | Command | Result |
+|---|---------|--------|
+| 1 | `npx tsc --noEmit` | PASS |
+| 2 | `npx biome check .` | PASS |
+| 3 | `npx knip` | PASS |
+| 4 | `npx vitest run` | PASS — 78 files, 1719 tests |
+| 5 | `npm run test:node` | PASS — 1 file, 3 tests (the real checkpointer) |
+| 6 | `npm run build` | PASS |
+
+**Not covered:** the window between the publication of a scope by the launcher
+and the record of it in the workflow is still open — the protocol of the
+launcher has no handshake for the host, and the workflow blocks in that window
+instead of guessing. The handshake belongs to the launcher (`agent-isolation`),
+and the limitation is written down in [workflow.md](workflow.md).
