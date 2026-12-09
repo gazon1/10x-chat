@@ -1,11 +1,9 @@
 import path from 'node:path';
 import {
   AGENT_ACCOUNT_BIN_ENV,
-  checkEnded,
   groupAlive,
-  hardStopIn,
   KILL_SIGNAL,
-  PROBE_TIMEOUT_MS,
+  launcherSessionCapability,
   resolveLauncher,
   STOP_TIMEOUT_MS,
 } from './launcher-client.js';
@@ -264,20 +262,9 @@ export function createAgentAccountRunner(
    */
   let sessions: Promise<SessionCapability> | undefined;
   const sessionCapabilityOf = (program: string): Promise<SessionCapability> => {
-    sessions ??= (async (): Promise<SessionCapability> => {
-      try {
-        const help = await host.run(program, ['session', '--help'], {
-          timeoutMs: PROBE_TIMEOUT_MS,
-        });
-        if (!checkEnded(help) || help.code !== 0) return { api: false, hardStop: false };
-        // The help of the verb is the contract the launcher offers: the
-        // hard stop of a scope is a flag of it, and a launcher that does
-        // not advertise it has none.
-        return { api: true, hardStop: hardStopIn(`${help.stdout}\n${help.stderr}`) };
-      } catch {
-        return { api: false, hardStop: false };
-      }
-    })();
+    // The capabilities of the launcher are read by the client of the
+    // launcher — one answer for every caller of it.
+    sessions ??= launcherSessionCapability(host, program);
     return sessions;
   };
 

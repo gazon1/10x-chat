@@ -4867,3 +4867,78 @@ and the record of it in the workflow is still open — the protocol of the
 launcher has no handshake for the host, and the workflow blocks in that window
 instead of guessing. The handshake belongs to the launcher (`agent-isolation`),
 and the limitation is written down in [workflow.md](workflow.md).
+
+## 79. The twenty-third review of pull request #166 — a submodule path that stays under the checkout, and one answer about the launcher
+
+The twenty-third round of the review of pull request #166 ran two independent
+roles over the head `9501712` — the role of the correctness and the role of the
+architecture, each in a conversation of its own. Three findings came out of
+them.
+
+| # | The finding | Severity | The place |
+|---|------------|----------|-----------|
+| 1 | a submodule that is declared **outside** of the checkout was emptied with the git of that other repository — the tracked files of the developer were deleted | BLOCKING | `src/workflow/residue.ts`, `src/workflow/worktree.ts` |
+| 2 | the publication of a scope and the record of it are not crash-atomic | MAJOR | `src/coding-agent/sandbox.ts` |
+| 3 | the capabilities of the launcher were measured in three places | MINOR | `src/backend/agent-account-runner.ts`, `src/backend/agent-account-scopes.ts` |
+
+**A path of a submodule stays under the checkout that holds it.** `.gitmodules`
+is a file of the checkout, and a file can say anything: a path that leaves the
+checkout — an absolute path, a `..` in it — names a directory of somewhere
+else. The removal of a submodule runs `git rm` with the git of **that**
+repository and with a work tree outside of the worktree, and the tracked files
+of the developer were deleted by it. The reproduction of the round: a
+repository of the developer beside the worktree, a `.gitmodules` that declares
+`path = ../outside`, and the removal of the worktree — the file of the
+developer was **gone** and the index of its repository was empty.
+
+A declared path and a linked path are read now, and a path that leaves the
+checkout is a **doubt**: the inspection of the residue answers `unknown`, the
+removal is refused, and nothing is removed. The removal follows no path
+outside the worktree it moved aside — the check is made in the inspection and
+in the removal itself. `unknown` is never `clean`, and a doubt about a path is
+never a path.
+
+**One answer about the launcher.** The capabilities of the launcher — the API
+of the session and the hard stop of a scope — were measured in three places:
+the probe, the runner of a run and the recovery of a scope. They are measured
+now by one owner, `launcherSessionCapability()` of
+`src/backend/launcher-client.ts`, and every caller reads that one answer: the
+launcher cannot be understood in two ways, and a change of its contract cannot
+be reflected in the runner and forgotten in the recovery.
+
+**The publication of a scope is not crash-atomic — and it stays that way on
+purpose.** The launcher publishes the id of the scope before the program of the
+agent starts, and the id reaches the workflow only when the process of the turn
+reads it: a coordinator that dies in that window leaves a scope that nobody
+holds. The workflow does not guess then — it blocks, and no second agent starts
+in a worktree that another agent may still work in. The review confirmed the
+window and confirmed that the documentation says so
+([agent-account-runner.md](agent-account-runner.md), the section about the
+handshake of the scope). The closing of the window belongs to the **launcher**:
+an ACK of the host before the program of the agent starts, or a durable
+registry of the scopes of an invocation. A second registry inside 10x-chat
+would duplicate the responsibility of the launcher, and the limitation is
+accepted by the owner of the change as a remaining risk.
+
+**The tests of the round**
+
+| # | Test | What it proves |
+|---|------|----------------|
+| 1 | `does not follow a submodule that is declared outside of the checkout` | the removal is refused, the file of the developer is there, the index of its repository still knows it, and the worktree and its registration are whole |
+
+**The checks of the round**
+
+| # | Command | Result |
+|---|---------|--------|
+| 1 | `bun run typecheck` | PASS |
+| 2 | `bunx biome check . --diagnostic-level=error` | PASS |
+| 3 | `bun run knip` | PASS |
+| 4 | `bunx vitest run` | PASS — 78 files, 1703 tests |
+| 5 | `node ./node_modules/vitest/vitest.mjs run --config vitest.node.config.ts` | PASS — 1 file, 3 tests (the real checkpointer) |
+| 6 | `bun run build` | PASS |
+
+**Not covered:** the window between the publication of a scope by the launcher
+and the record of it in the workflow is still open — the protocol of the
+launcher has no handshake for the host, and the workflow blocks in that window
+instead of guessing. The handshake belongs to the launcher (`agent-isolation`),
+and the limitation is written down in [workflow.md](workflow.md).

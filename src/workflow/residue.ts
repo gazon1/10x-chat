@@ -123,7 +123,17 @@ async function submodulesOf(dir: string, root: string): Promise<string[]> {
     const tab = record.indexOf('\t');
     if (tab < 0) continue;
     const mode = record.slice(0, tab).split(' ')[0];
-    if (mode === '160000') found.add(record.slice(tab + 1));
+    if (mode !== '160000') continue;
+    const name = record.slice(tab + 1);
+    // A link of a submodule is a path UNDER the checkout that holds it: a
+    // path that leaves it is not a path of this checkout, and a removal
+    // that follows it would empty another repository.
+    if (!isContained(root, name)) {
+      throw new Error(
+        `the submodule ${name} is linked outside of the checkout ${root} — the state of it is not known`,
+      );
+    }
+    found.add(name);
   }
   for (const declared of await declaredSubmodulesOf(root)) found.add(declared);
   return [...found];
@@ -146,9 +156,38 @@ async function declaredSubmodulesOf(dir: string): Promise<string[]> {
   const declared: string[] = [];
   for (const line of text.split('\n')) {
     const match = /^\s*path\s*=\s*(.+?)\s*$/.exec(line);
-    if (match?.[1]) declared.push(match[1]);
+    if (!match?.[1]) continue;
+    // `.gitmodules` is a file of the checkout, and the file can say
+    // anything: a path that leaves the checkout names a directory of
+    // somewhere else, and a removal that follows it would empty the
+    // repository of somewhere else. The declaration is a doubt then — the
+    // state of the checkout is not known, and `unknown` is never `clean`.
+    if (!isContained(dir, match[1])) {
+      throw new Error(
+        `the submodule ${match[1]} is declared outside of the checkout ${dir} — the state of it is not known`,
+      );
+    }
+    declared.push(match[1]);
   }
   return declared;
+}
+
+/**
+ * Whether a relative path stays under a directory.
+ *
+ * A path of a submodule is a path UNDER the checkout that holds it: an
+ * absolute path, a path with a `..` in it and a path that resolves outside
+ * of the checkout name somewhere else, and the git of that somewhere else
+ * is not the git of this checkout. The check is made on the RESOLVED path,
+ * because `a/../../b` resolves outside of the checkout while it does not
+ * begin with a `..`.
+ */
+function isContained(root: string, relative: string): boolean {
+  if (relative === '') return false;
+  if (path.isAbsolute(relative)) return false;
+  const base = path.resolve(root);
+  const resolved = path.resolve(base, relative);
+  return resolved !== base && resolved.startsWith(base + path.sep);
 }
 
 /**

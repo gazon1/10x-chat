@@ -365,6 +365,22 @@ async function emptySubmodules(
   // put back by hand.
   const tracked: string[] = [];
   for (const submodule of ordered) {
+    // The path of a submodule is a path UNDER the quarantine: a path that
+    // leaves it names a directory of somewhere else, and the git of that
+    // somewhere else would empty a repository that the workflow never
+    // touched. The check is made here as well as in the inspection — the
+    // removal of a submodule is a removal of files, and it is made only on
+    // a path that is inside the worktree that was moved aside.
+    const at = path.join(quarantine, submodule.path);
+    const base = path.resolve(quarantine);
+    const resolved = path.resolve(at);
+    if (!resolved.startsWith(base + path.sep)) {
+      return {
+        ok: false,
+        whole: true,
+        reason: `the submodule ${submodule.path} is outside of the worktree that was moved aside`,
+      };
+    }
     const listed = await trackedFilesOf(
       [
         '--git-dir',

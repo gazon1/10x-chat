@@ -243,6 +243,17 @@ the registration of the worktree. The worktree can be put back by hand, and
 the removal can be tried again when the git can answer. `unknown` is never
 `clean`.
 
+**A path of a submodule stays under the checkout that holds it.** `.gitmodules`
+is a file of the checkout, and a file can say anything: a path that leaves the
+checkout — an absolute path, a `..` in it — names a directory of somewhere
+else. The git of that somewhere else would then empty a repository that the
+workflow never touched: the removal of the submodule runs `git rm` with the
+git of the other repository and with a work tree outside of the worktree. Such
+a declaration is a **doubt**, and the inspection refuses the removal: the
+state of the checkout is not known when it names a path outside of itself. The
+removal follows no path outside the worktree it moved aside, and the check is
+made twice — in the inspection of the residue and in the removal itself.
+
 **The removal works on the directory it checked.** The git commands of a
 removal run in the directory of the worktree, and a **link** is not a
 directory: the commands would run in the directory the link names — the

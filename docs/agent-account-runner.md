@@ -252,6 +252,14 @@ agent-account session <id> --kill    → the state AFTER the hard stop (the laun
   for the scope: the run of an agent-controlled program is **refused** (see
   the next section).
 
+- The capabilities of the launcher are measured **once, by one owner**:
+  `launcherSessionCapability()` of `src/backend/launcher-client.ts` asks
+  `agent-account session --help` and answers `{ api, hardStop }`. The run of
+  an agent, the probe of the launcher and the recovery of a scope read that
+  one answer — the launcher is never understood in two ways, and a change of
+  its contract cannot be reflected in the runner and forgotten in the
+  recovery.
+
 ### The launch and the scope: two units of the cleanup
 
 The **launch** is the launcher of the account — a host-side program of the

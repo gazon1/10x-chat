@@ -277,6 +277,49 @@ describe('the removal of a worktree that holds a submodule', () => {
     const listed = await nodeWorkflowWorktrees.list(repo);
     expect(listed.map((entry) => entry.path)).toContain(worktree);
   });
+
+  it('does not follow a submodule that is declared outside of the checkout', async () => {
+    // `.gitmodules` is a file of the checkout, and it can say anything: a
+    // path that leaves the checkout names a directory of somewhere else.
+    // A removal that follows it empties the repository of somewhere else —
+    // the files of the developer are deleted by a git of another repository.
+    // The declaration is a doubt then: the state of the checkout is not
+    // known, and the removal refuses.
+    const dir = await mkdtemp(path.join(os.tmpdir(), '10x-chat-workflow-submodule-'));
+    const outside = path.join(dir, 'outside');
+    await mkdir(outside, { recursive: true });
+    await gitIn(outside, 'init', '--initial-branch=main');
+    await writeFile(path.join(outside, 'precious.txt'), 'mine\n', 'utf-8');
+    await gitIn(outside, 'add', '.');
+    await gitIn(outside, 'commit', '-m', 'the repository of the developer');
+
+    const repo = path.join(dir, 'repo');
+    await mkdir(repo, { recursive: true });
+    await gitIn(repo, 'init', '--initial-branch=main');
+    await writeFile(path.join(repo, 'src.txt'), 'one\n', 'utf-8');
+    await writeFile(
+      path.join(repo, '.gitmodules'),
+      ['[submodule "escape"]', '\tpath = ../outside', '\turl = ../outside', ''].join('\n'),
+      'utf-8',
+    );
+    await gitIn(repo, 'add', '.');
+    await gitIn(repo, 'commit', '-m', 'the declaration that escapes');
+    const worktree = path.join(dir, 'the-worktree');
+    await gitIn(repo, 'worktree', 'add', '--quiet', '-b', 'the-branch', worktree);
+
+    await expect(nodeWorkflowWorktrees.remove(repo, worktree)).rejects.toThrow(
+      /declared outside of the checkout/,
+    );
+
+    // The repository of the developer is whole: its file is there, and the
+    // git of it still knows it.
+    expect(await readFile(path.join(outside, 'precious.txt'), 'utf-8')).toBe('mine\n');
+    expect(await gitIn(outside, 'ls-files')).toContain('precious.txt');
+    // The worktree of the workflow is whole too, and so is its registration.
+    expect((await stat(worktree)).isDirectory()).toBe(true);
+    const listed = await nodeWorkflowWorktrees.list(repo);
+    expect(listed.map((entry) => entry.path)).toContain(worktree);
+  });
 });
 
 /** The quarantine of a removal — the directory the worktree was moved to. */

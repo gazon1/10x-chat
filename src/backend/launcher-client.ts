@@ -507,19 +507,12 @@ export async function probeAgentAccount(
     probe.problems.push(`the launcher did not answer its help: ${errorMessage(error)}`);
   }
   // The session API: the lifecycle of the scope that owns a run.
-  try {
-    const session = await runner.run(trust.path, ['session', '--help'], {
-      timeoutMs: PROBE_TIMEOUT_MS,
-    });
-    probe.sessionApi = checkEnded(session) && session.code === 0;
-    // The hard stop of a scope is a flag of the verb of the session: the
-    // help of it is the contract the launcher offers, and a launcher that
-    // does not advertise it has none.
-    probe.hardStop = probe.sessionApi && hardStopIn(`${session.stdout}\n${session.stderr}`);
-  } catch {
-    probe.sessionApi = false;
-    probe.hardStop = false;
-  }
+  const capability = await launcherSessionCapability(runner, trust.path);
+  probe.sessionApi = capability.api;
+  // The hard stop of a scope is a flag of the verb of the session: the help
+  // of it is the contract the launcher offers, and a launcher that does not
+  // advertise it has none.
+  probe.hardStop = capability.api && capability.hardStop;
   // The verdict of the launcher on the invariants of the isolation, and the
   // identity of the account it names.
   try {
@@ -749,6 +742,47 @@ export async function stopSession(
  */
 export function hardStopIn(help: string): boolean {
   return /(^|[^\w-])--kill([^\w-]|$)/.test(help);
+}
+
+/**
+ * What the launcher of the account can do with its scopes.
+ *
+ * The session API is the lifecycle of the scope that owns a run, and the
+ * hard stop is the verb that ends a scope that a graceful stop does not.
+ * Both are MEASURED, never declared: the help of the verb is the contract
+ * the launcher offers.
+ */
+export interface LauncherSessionCapability {
+  /** The launcher answers the verb of the session. */
+  api: boolean;
+  /** The launcher offers the hard stop of a scope. */
+  hardStop: boolean;
+}
+
+/**
+ * The capabilities of the launcher of the account — measured once.
+ *
+ * There is ONE answer to the question of what the launcher can do, and
+ * every caller of the launcher reads it here: the run of an agent and the
+ * recovery of a scope must not understand the launcher in two ways. The
+ * capability is a property of the PROGRAM, so it is asked once per
+ * launcher and not once per run.
+ */
+export async function launcherSessionCapability(
+  runner: ProcessRunner,
+  program: string,
+): Promise<LauncherSessionCapability> {
+  try {
+    const help = await runner.run(program, ['session', '--help'], {
+      timeoutMs: PROBE_TIMEOUT_MS,
+    });
+    // A help that did not END is not a contract: whatever it wrote before
+    // it died, the launcher never offered it.
+    if (!checkEnded(help) || help.code !== 0) return { api: false, hardStop: false };
+    return { api: true, hardStop: hardStopIn(`${help.stdout}\n${help.stderr}`) };
+  } catch {
+    return { api: false, hardStop: false };
+  }
 }
 
 /**

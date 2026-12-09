@@ -1,4 +1,10 @@
-import { killSession, resolveLauncher, stateOfSession, stopSession } from './launcher-client.js';
+import {
+  killSession,
+  launcherSessionCapability,
+  resolveLauncher,
+  stateOfSession,
+  stopSession,
+} from './launcher-client.js';
 import { nodeProcessRunner } from './process-runner.js';
 
 /**
@@ -59,17 +65,12 @@ export function createAgentAccountScopes(
   };
 
   const offersHardStop = (): Promise<boolean> => {
-    hardStop ??= program().then(async (path) => {
-      try {
-        const help = await nodeProcessRunner.run(path, ['session', '--help'], {
-          timeoutMs: 15_000,
-        });
-        const text = `${help.stdout}\n${help.stderr}`;
-        return /(^|[^\w-])--kill([^\w-]|$)/.test(text);
-      } catch {
-        return false;
-      }
-    });
+    // The capabilities of the launcher are read by the client of the
+    // launcher — one answer for every caller of it, and the run of an agent
+    // and the recovery of a scope cannot understand it in two ways.
+    hardStop ??= program().then(
+      async (path) => (await launcherSessionCapability(nodeProcessRunner, path)).hardStop,
+    );
     return hardStop;
   };
 
