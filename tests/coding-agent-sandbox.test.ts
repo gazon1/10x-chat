@@ -293,6 +293,34 @@ describe('the sandbox of the coding agent', () => {
     expect(calls).toHaveLength(0);
   });
 
+  it('does not count the end of a command that was killed', async () => {
+    // A command that was killed — a timeout, a cancellation — did not end:
+    // it may have had its effect outside of the worktree, and nobody can
+    // say that it is over. The end of it is NOT written down, so the ledger
+    // keeps it, and the turn is not a turn that succeeded.
+    const { runner, calls } = fakeRunner([{ timedOut: true, code: null }]);
+    const states: string[] = [];
+    const doubts: string[] = [];
+    const sandbox = await createAgentAccountSandbox({
+      runner,
+      worktree,
+      onCommand: async (command: string, phase: 'intent' | 'completed') => {
+        states.push(`${phase}:${command}`);
+      },
+      onUnconfirmed: (reason: string) => {
+        doubts.push(reason);
+      },
+    });
+
+    await sandbox.execute('the command of the model');
+
+    // The command started, and its end is not counted.
+    expect(states).toEqual(['intent:the command of the model']);
+    expect(calls).toHaveLength(1);
+    // And the turn is told that the end of it is not known.
+    expect(doubts.join(' ')).toMatch(/was killed/);
+  });
+
   it('says that the diagnostics were cut off', async () => {
     // The diagnostics of the command are part of the answer: a command that
     // wrote more diagnostics than the capture holds has an answer that is

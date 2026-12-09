@@ -1822,9 +1822,16 @@ async function noteScope(
  *
  * A command of the agent can have an effect outside of the worktree: a push,
  * a call of an API. The worktree is clean after such a command, and a
- * recovery that asks the turn again repeats the effect. The state of the
- * command is written down while the turn runs: `intent` before the command
- * starts, `completed` when it ends.
+ * recovery that asks the turn again repeats the effect. The ledger of the
+ * commands is written down while the turn runs: a command that starts is
+ * counted before it runs, and a command that ends is counted when it ends.
+ *
+ * The agent may run SEVERAL commands at once, and the ledger holds a NUMBER
+ * and not a state: the difference between the commands that started and the
+ * commands that ended is the number of the commands that may still be
+ * running. A state of one command would be overwritten by the end of
+ * another one — and a command that runs while another one ends is a
+ * command nobody can account for.
  *
  * The command itself is not written down — a command may carry a secret of
  * the developer in its arguments.
@@ -1835,8 +1842,16 @@ async function noteCommand(
   operation: WorkflowOperation,
   phase: 'intent' | 'completed',
 ): Promise<void> {
-  if (operation.command?.state === phase) return;
-  operation.command = { state: phase };
+  const ledger = operation.command ?? { started: 0, ended: 0 };
+  // The counters only grow: the number of the commands that started and the
+  // number of the ones that ended. A write that races with another write
+  // shows the difference of the moment of the write, and the difference is
+  // the number of the commands that may still be running — a command that
+  // is running is never hidden by the end of another one.
+  operation.command =
+    phase === 'intent'
+      ? { started: ledger.started + 1, ended: ledger.ended }
+      : { started: ledger.started, ended: ledger.ended + 1 };
   try {
     await persistOperations(record, ctx);
   } catch (error) {
@@ -2127,13 +2142,17 @@ async function awaitWorker(record: WorkflowRecord, ctx: WorkflowContext): Promis
       );
       return true;
     }
-    // The command of the interrupted turn: its state is in the ledger, and a
-    // command whose end was never written down may have had an effect OUTSIDE
-    // of the worktree — a push, a call of an API. The worktree is clean
-    // after such a command, and a clean worktree is not a proof that the
-    // command did not happen: the turn is not asked again, and a human
+    // The commands of the interrupted turn: their number is in the ledger,
+    // and a command whose end was never written down may have had an effect
+    // OUTSIDE of the worktree — a push, a call of an API. The worktree is
+    // clean after such a command, and a clean worktree is not a proof that
+    // the command did not happen: the turn is not asked again, and a human
     // decides what the command did.
-    if (operation.command?.state === 'intent') {
+    //
+    // The ledger holds a NUMBER and not a state: the agent may run several
+    // commands at once, and a command that started and did not end is a
+    // command nobody can account for — even when another command ended.
+    if (operation.command && operation.command.started !== operation.command.ended) {
       await markDoubt(
         record,
         ctx,

@@ -164,18 +164,24 @@ export interface WorkflowOperation {
   /** The state of the operation. */
   state: WorkflowOperationState;
   /**
-   * The state of the last command of the agent — and nothing else.
+   * The commands of the agent that run — and nothing else.
    *
    * A command of the agent can have an effect OUTSIDE of the worktree: a
    * push, a call of an API. The worktree does not hold the trace of such an
    * effect, and a recovery that asks the turn again repeats it. The ledger
-   * holds the state of the last command: `intent` when the command may be
-   * running and `completed` when its end was written down.
+   * holds how many commands started and how many of them ended: the agent
+   * may run SEVERAL commands at once, and the difference between the two
+   * numbers is the number of the commands that may still be running.
    *
    * The command itself is NOT written down: a command may carry a secret of
    * the developer in its arguments.
    */
-  command?: { state: 'intent' | 'completed' };
+  command?: {
+    /** The commands that the agent started. */
+    readonly started: number;
+    /** The commands whose end was written down. */
+    readonly ended: number;
+  };
   /**
    * Whether the turn of the agent is proven over.
    *

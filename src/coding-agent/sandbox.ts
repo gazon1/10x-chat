@@ -456,7 +456,22 @@ export async function createAgentAccountSandbox(
       // and whose end nobody knows is a command that may still be running.
       // The answer of the run is refused when the run was not isolated —
       // but the command RAN, and the ledger says so.
-      await this.#noteCommand(command, 'completed');
+      // A command that was KILLED — a timeout, a cancellation — did not end:
+      // it may have had its effect outside of the worktree, and nobody can
+      // say that it is over. The end of it is NOT counted, the ledger keeps
+      // the command in it, and the turn is not a turn that succeeded.
+      const killed = result.timedOut === true || result.cancelled === true;
+      if (killed) {
+        this.#options.onUnconfirmed?.(
+          'the command of the agent was killed — its end is not known, and its effect may be outside of the worktree',
+        );
+      } else {
+        // The end of the command is written down as well: a command that ran
+        // and whose end nobody knows is a command that may still be running.
+        // The answer of the run is refused when the run was not isolated —
+        // but the command RAN, and the ledger says so.
+        await this.#noteCommand(command, 'completed');
+      }
       if (result.isolationLevel !== 'project') {
         throw new Error(
           'The run of the command did not have the isolation of a project — the launcher did not apply ' +

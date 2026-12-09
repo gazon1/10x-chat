@@ -583,19 +583,31 @@ The submission of an operation is told apart as well — `not_submitted`,
 `submitted` and `unknown` — and it is the word that says whether the operation
 reached the model.
 
-**The state of the last command of the agent is in the ledger too.** A command
+**The commands of the agent that run are in the ledger too.** A command
 of the agent can have an effect **outside** of the worktree — a push, a call
 of an API — and the worktree holds no trace of such an effect: the worktree
 is clean after the command, and a clean worktree is not a proof that the
-command did not happen. The sandbox writes the state of the command down
-before it runs (`intent`) and when it ends (`completed`), and the answer of
-the write is awaited both times: a command whose state is not on the disk does
-not run, and the next command does not run either. The recovery reads the
-state before it asks a turn again: a command that was interrupted in the
-middle blocks the workflow — the workflow does not repeat a command that
-nobody can account for, and a human decides what the command did. The command
-itself is **not** written down: a command may carry a secret of the developer
-in its arguments.
+command did not happen. The sandbox counts a command before it runs and counts
+it again when it ends, and the answer of the write is awaited both times: a
+command whose count is not on the disk does not run, and the next command does
+not run either. The ledger holds a **number** and not a state: the agent may
+run **several commands at once**, and the difference between the commands that
+started and the commands that ended is the number of the commands that may
+still be running — a state of one command would be overwritten by the end of
+another one, and a command that runs while another one ends is a command
+nobody can account for. The recovery reads the ledger before it asks a turn
+again: a command that was interrupted in the middle blocks the workflow — the
+workflow does not repeat a command that nobody can account for, and a human
+decides what the command did. The command itself is **not** written down: a
+command may carry a secret of the developer in its arguments.
+
+A command that was **killed** — a timeout, a cancellation — did not end: it may
+have had its effect outside of the worktree, and nobody can say that it is
+over. The end of such a command is **not** counted: the ledger keeps it, the
+recovery blocks the workflow, and the turn is not a turn that succeeded — the
+runtime is told that the end of the command is not known, and the outcome of the
+turn is `unknown`. A command that ran and ended is counted: it is a command the
+ledger accounts for.
 
 **The record has a format, and the format is not read backwards.** The second
 format of the record is the one of the ledger: the first one named a

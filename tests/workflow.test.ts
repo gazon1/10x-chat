@@ -2416,14 +2416,14 @@ describe('the development workflow', () => {
   });
 
   it('does not ask the turn again when it was interrupted in the middle of a command', async () => {
-    // The interrupted turn was in the middle of a command: the state of the
-    // command was written down as an INTENT, and its end was never written
-    // down. A command can have an effect outside of the worktree — a push, a
-    // call of an API — and the worktree holds no trace of it: the turn is not
-    // asked again, and a human decides what the command did.
+    // The interrupted turn was in the middle of a command: the command was
+    // counted as started, and its end was never counted. A command can have
+    // an effect outside of the worktree — a push, a call of an API — and the
+    // worktree holds no trace of it: the turn is not asked again, and a human
+    // decides what the command did.
     const id = 'issue-59-known';
     const record = interruptedRecord(id);
-    record.operations[0]!.command = { state: 'intent' };
+    record.operations[0]!.command = { started: 1, ended: 0 };
     await saveWorkflow(record);
 
     const git = new FakeGit();
@@ -2908,6 +2908,68 @@ describe('the development workflow', () => {
     // over.
     expect(record.operations?.[0]?.scopes).toEqual(['scope-of-the-agent']);
     expect(record.operations?.[0]?.stoppedScopes).toEqual(['scope-of-the-agent']);
+  });
+
+  it('counts the commands of the agent that run at the same time', async () => {
+    // The agent may run SEVERAL commands at once: the ledger holds a number
+    // and not a state, and the difference between the commands that started
+    // and the commands that ended is the number of the commands that may
+    // still be running. A state of one command would be overwritten by the
+    // end of another one.
+    const git = new FakeGit();
+    const worktrees = new FakeWorktrees();
+    const { review } = fakeReview(git, [{ verdict: 'APPROVE', reason: 'the change is correct' }]);
+    const agent = agentOf({
+      turns: [
+        {
+          commands: [
+            { command: 'the first command', phase: 'intent' },
+            { command: 'the second command', phase: 'intent' },
+            { command: 'the second command', phase: 'completed' },
+          ],
+          events: [{ kind: 'text', text: 'the work is done' }],
+        },
+      ],
+      onTurn: () => {
+        git.head = 'head-sha-1';
+      },
+    });
+    const ctx = contextOf(agent, git, worktrees, { review });
+
+    const record = await startWorkflow({ issue: 59, backend: createFakeBackend() }, ctx);
+
+    // One command is still running: the ledger says so.
+    expect(record.operations?.[0]?.command).toEqual({ started: 2, ended: 1 });
+  });
+
+  it('does not ask the turn again when a command of it may still be running', async () => {
+    // The interrupted turn ran two commands: one of them ended, and the
+    // other one did not. The command that did not end may have had an effect
+    // outside of the worktree, and the end of the other one proves nothing
+    // about it: the turn is not asked again.
+    const id = 'issue-59-known';
+    const record = interruptedRecord(id);
+    record.operations[0]!.command = { started: 2, ended: 1 };
+    await saveWorkflow(record);
+
+    const git = new FakeGit();
+    const worktrees = new FakeWorktrees();
+    worktrees.worktrees.push({
+      path: record.worktree?.path ?? '',
+      branch: record.worktree?.branch ?? '',
+      head: 'base-sha',
+    });
+    const agent = agentOf({
+      turns: [{ events: [{ kind: 'text', text: 'the work is done' }] }],
+    });
+    await agent.start(bindingOf(record), 'the task of the run');
+    const ctx = contextOf(agent, git, worktrees, { scopes: stoppedScopes() });
+
+    const resumed = await resumeWorkflow(id, ctx);
+
+    expect(agent.prompts).toHaveLength(0);
+    expect(resumed.state).toBe('blocked');
+    expect(resumed.blocked).toMatch(/middle of a command/);
   });
 
   it('does not start a second agent when two processes resume the same workflow', async () => {
