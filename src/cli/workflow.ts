@@ -117,12 +117,12 @@ const LEGACY_AGENT_NAMES = new Set(['codex']);
 const FOLLOW_POLL_MS = 500;
 
 /**
- * How long a follow keeps polling after the count says that the history is
- * complete.
+ * How long a follow keeps polling after the workflow reached a terminal state
+ * without a new event.
  *
- * The record and the event of a state are two writes: the count is complete
- * while the event of a terminal state may still be on its way. One poll of
- * grace covers the window, without waiting for ever on a stored count.
+ * The record and the event of a state are two writes: the terminal state is on
+ * the disk while its event may still be on its way. One poll of grace covers
+ * the window, and the history is best effort, so the wait is bounded.
  */
 const END_GRACE_MS = 1_000;
 

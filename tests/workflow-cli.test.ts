@@ -1,6 +1,6 @@
 import { execFile, spawn } from 'node:child_process';
 import { existsSync } from 'node:fs';
-import { chmod, mkdir, mkdtemp, readFile, writeFile } from 'node:fs/promises';
+import { chmod, mkdir, mkdtemp, open, readFile, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { promisify } from 'node:util';
@@ -178,7 +178,7 @@ describe('the command of the workflow (CLI)', () => {
       printed.push(String(line));
     });
     try {
-      // A legacy terminal record: no events.jsonl and no count.
+      // A legacy terminal record: no events.jsonl yet.
       await saveWorkflow(aRecord(id));
       const started = Date.now();
       await followEvents(id, { json: true, pollMs: 10, endGraceMs: 100 });
@@ -222,8 +222,8 @@ describe('the command of the workflow (CLI)', () => {
 
   it('prints an event that is written within the grace after the terminal state', async () => {
     // The real protocol: the record turns terminal first, the event of it is
-    // appended after. The count is reached before the event, so the end has a
-    // grace of one poll in which the event is still read.
+    // appended after. The end has a grace of one poll in which the event is
+    // still read.
     const home = await mkdtemp(path.join(os.tmpdir(), '10x-chat-workflow-cli-'));
     const original = process.env.TEN_X_CHAT_HOME;
     process.env.TEN_X_CHAT_HOME = home;
@@ -260,8 +260,8 @@ describe('the command of the workflow (CLI)', () => {
   }, 20_000);
 
   it('ends a follow of a terminal workflow as soon as the history is complete', async () => {
-    // The guaranteed completion: a terminal workflow whose count covers its
-    // history ends the follow instead of waiting for ever.
+    // The guaranteed completion: a terminal workflow whose history is whole
+    // ends the follow instead of waiting for ever.
     const home = await mkdtemp(path.join(os.tmpdir(), '10x-chat-workflow-cli-'));
     const original = process.env.TEN_X_CHAT_HOME;
     process.env.TEN_X_CHAT_HOME = home;
@@ -555,6 +555,67 @@ describe('the command of the workflow (CLI)', () => {
       if (original === undefined) delete process.env.TEN_X_CHAT_HOME;
       else process.env.TEN_X_CHAT_HOME = original;
     }
+  });
+
+  it('repairs a torn history of a large journal without reading it whole', async () => {
+    // The repair finds the last newline from the end: it must not read the
+    // whole history, or the cost of every append grows with the journal.
+    const home = await mkdtemp(path.join(os.tmpdir(), '10x-chat-workflow-cli-'));
+    const original = process.env.TEN_X_CHAT_HOME;
+    process.env.TEN_X_CHAT_HOME = home;
+    const id = 'issue-59-20260101000000-abcd1234';
+    const file = path.join(home, 'workflows', id, 'events.jsonl');
+    // The store of the workflow is there before the probe of the handle.
+    await mkdir(path.dirname(file), { recursive: true });
+    // One event, then a large whole journal, then a torn tail.
+    const event = JSON.stringify({
+      at: '2026-01-01T00:00:00.000Z',
+      state: 'created',
+      detail: 'the first event',
+    });
+    const filler = `${JSON.stringify({ at: '2026-01-01T00:00:00.000Z', state: 'created', detail: 'x'.repeat(200) })}\n`;
+    const big = filler.repeat(5000); // ~1 MB
+    let bytesRead = 0;
+    // The real method is kept and called with the handle as its receiver: the
+    // spy only counts what the repair really reads. `FileHandle` is not a
+    // runtime value of fs/promises, so the prototype comes from a throwaway
+    // handle of another file.
+    const probe = await open(path.join(home, 'probe'), 'w');
+    const handlePrototype = Object.getPrototypeOf(probe) as { read: unknown };
+    const realRead = handlePrototype.read as (
+      this: unknown,
+      ...inner: unknown[]
+    ) => Promise<{ bytesRead: number }>;
+    await probe.close();
+    const spy = vi
+      .spyOn(handlePrototype as { read: (...args: never[]) => Promise<never> }, 'read')
+      .mockImplementation(async function (this: unknown, ...args: unknown[]) {
+        const result = await realRead.apply(this, args);
+        bytesRead += result?.bytesRead ?? 0;
+        return result as never;
+      });
+    let events: Awaited<ReturnType<typeof readEvents>> = [];
+    try {
+      await saveWorkflow(aRecord(id));
+      await writeFile(file, `${event}\n${big}{"at":"2026-01-01T00:00:01.000Z","sta`, 'utf-8');
+      await appendEvent(id, {
+        at: '2026-01-01T00:00:02.000Z',
+        state: 'completed',
+        detail: 'the second event',
+      });
+      events = await readEvents(id);
+    } finally {
+      spy.mockRestore();
+      if (original === undefined) delete process.env.TEN_X_CHAT_HOME;
+      else process.env.TEN_X_CHAT_HOME = original;
+    }
+    // The repair read a block of the tail through read(), not the megabyte of
+    // the journal: a repair that loaded the whole file would count nothing (it
+    // uses readFile) or count everything.
+    expect(bytesRead).toBeGreaterThan(0);
+    expect(bytesRead).toBeLessThan(big.length / 2);
+    expect(events[0]?.detail).toBe('the first event');
+    expect(events[events.length - 1]?.detail).toBe('the second event');
   });
 
   it('refuses the controls that the runtime does not offer instead of emulating them', async () => {

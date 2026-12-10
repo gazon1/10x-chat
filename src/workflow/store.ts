@@ -398,50 +398,52 @@ export async function appendEvent(id: string, event: WorkflowEvent): Promise<voi
  * Cut the unfinished tail of the history back to its last whole line.
  *
  * An append always writes whole lines, so a tail that does not end with a
- * newline is the tail of a writer that died. The repair cuts the bytes after
- * the last newline, and checks only that last whole line: a line that does not
- * parse is cut too. The work is proportional to the tail, not to the history.
+ * newline is the tail of a writer that died. The repair finds the last newline
+ * by reading the file backwards in blocks, and cuts the bytes after it. It
+ * never reads the whole history: the work is proportional to the tail.
  */
 async function repairHistoryTail(file: string): Promise<void> {
-  let content: Buffer;
+  let handle: Awaited<ReturnType<typeof open>>;
   try {
-    const handle = await open(
-      file,
-      constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK,
-    );
-    try {
-      content = await handle.readFile();
-    } finally {
-      await handle.close();
-    }
+    handle = await open(file, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code === 'ENOENT') return;
     throw error;
   }
-  // The last newline: everything after it is an unfinished line.
-  const lastNewline = content.lastIndexOf(0x0a);
-  let keep = lastNewline + 1;
-  if (keep > 0) {
-    // The line before it must be whole: a cut in the middle of a JSON value
-    // may still end with a newline from an older append.
-    const before = content.lastIndexOf(0x0a, keep - 2);
-    const line = content.subarray(before + 1, keep - 1).toString('utf-8');
-    if (line.trim() !== '') {
-      try {
-        JSON.parse(line);
-      } catch {
-        keep = before + 1;
+  let size = 0;
+  let keep = 0;
+  try {
+    ({ size } = await handle.stat());
+    // Read backwards in blocks until the last newline is found. A file that
+    // ends with a newline finds it in the first block, at its end.
+    let position = size;
+    while (position > 0) {
+      const length = Math.min(READ_BLOCK_BYTES, position);
+      position -= length;
+      const block = Buffer.alloc(length);
+      const { bytesRead } = await handle.read(block, 0, length, position);
+      if (bytesRead === 0) break;
+      const newline = block.subarray(0, bytesRead).lastIndexOf(0x0a);
+      if (newline !== -1) {
+        keep = position + newline + 1;
+        break;
       }
     }
-  }
-  if (keep === content.length) return;
-  const handle = await open(file, constants.O_WRONLY | constants.O_NOFOLLOW);
-  try {
-    await handle.truncate(keep);
   } finally {
     await handle.close();
   }
+  // The last line is whole: there is nothing to cut.
+  if (keep === size) return;
+  const writer = await open(file, constants.O_WRONLY | constants.O_NOFOLLOW);
+  try {
+    await writer.truncate(keep);
+  } finally {
+    await writer.close();
+  }
 }
+
+/** The block of a backward read of the tail of the history. */
+const READ_BLOCK_BYTES = 64 * 1024;
 
 /**
  * The history of a workflow — the events, in the order they happened.
@@ -523,7 +525,10 @@ export async function readEventsSince(
       }
       const length = info.size - offset;
       buffer = Buffer.alloc(length);
-      await handle.read(buffer, 0, length, offset);
+      // The file may be shorter than stat() said: only the bytes that were
+      // really read are parsed, so the offset never runs past the file.
+      const { bytesRead } = await handle.read(buffer, 0, length, offset);
+      buffer = buffer.subarray(0, bytesRead);
     } finally {
       await handle.close();
     }
