@@ -397,12 +397,10 @@ export async function appendEvent(id: string, event: WorkflowEvent): Promise<voi
 /**
  * Cut the unfinished tail of the history back to its last whole line.
  *
- * The file is read as BYTES: the position of a line is a byte offset, the same
- * unit `truncate()` takes, and a line with Unicode in it has more bytes than
- * characters. A line is whole when it ends with a newline and parses as JSON.
- * The repair keeps the longest prefix of whole lines and cuts the rest: a
- * history that is whole is left as it is, and a history that was cut twice is
- * cut back to its last good line.
+ * An append always writes whole lines, so a tail that does not end with a
+ * newline is the tail of a writer that died. The repair cuts the bytes after
+ * the last newline, and checks only that last whole line: a line that does not
+ * parse is cut too. The work is proportional to the tail, not to the history.
  */
 async function repairHistoryTail(file: string): Promise<void> {
   let content: Buffer;
@@ -420,19 +418,21 @@ async function repairHistoryTail(file: string): Promise<void> {
     if ((error as NodeJS.ErrnoException).code === 'ENOENT') return;
     throw error;
   }
-  let keep = 0;
-  let start = 0;
-  for (;;) {
-    const newline = content.indexOf(0x0a, start);
-    if (newline === -1) break;
-    const line = content.subarray(start, newline).toString('utf-8');
-    try {
-      JSON.parse(line);
-    } catch {
-      break;
+  // The last newline: everything after it is an unfinished line.
+  const lastNewline = content.lastIndexOf(0x0a);
+  let keep = lastNewline + 1;
+  if (keep > 0) {
+    // The line before it must be whole: a cut in the middle of a JSON value
+    // may still end with a newline from an older append.
+    const before = content.lastIndexOf(0x0a, keep - 2);
+    const line = content.subarray(before + 1, keep - 1).toString('utf-8');
+    if (line.trim() !== '') {
+      try {
+        JSON.parse(line);
+      } catch {
+        keep = before + 1;
+      }
     }
-    keep = newline + 1;
-    start = newline + 1;
   }
   if (keep === content.length) return;
   const handle = await open(file, constants.O_WRONLY | constants.O_NOFOLLOW);
@@ -507,7 +507,7 @@ export async function readEventsSince(
   offset: number,
 ): Promise<{ events: WorkflowEvent[]; offset: number }> {
   const file = eventsPath(id);
-  let content: string;
+  let buffer: Buffer;
   try {
     await refuseLinks(file);
     await enforcePrivacy(file);
@@ -522,9 +522,8 @@ export async function readEventsSince(
         return { events: [], offset: info.size < offset ? 0 : offset };
       }
       const length = info.size - offset;
-      const buffer = Buffer.alloc(length);
+      buffer = Buffer.alloc(length);
       await handle.read(buffer, 0, length, offset);
-      content = buffer.toString('utf-8');
     } finally {
       await handle.close();
     }
@@ -535,13 +534,14 @@ export async function readEventsSince(
     );
   }
   const events: WorkflowEvent[] = [];
-  let consumed = offset;
+  // The positions are the ones of the buffer: a newline is a byte, and the
+  // offset of the next read is a byte offset of the file. A line is decoded
+  // only when it is whole, so a broken UTF-8 sequence never moves the offset.
   let start = 0;
   for (;;) {
-    const newline = content.indexOf('\n', start);
+    const newline = buffer.indexOf(0x0a, start);
     if (newline === -1) break;
-    const line = content.slice(start, newline);
-    consumed += Buffer.byteLength(line, 'utf-8') + 1;
+    const line = buffer.subarray(start, newline).toString('utf-8');
     start = newline + 1;
     if (line.trim() === '') continue;
     try {
@@ -553,5 +553,6 @@ export async function readEventsSince(
       // A broken line is a line that was cut: the events around it still count.
     }
   }
-  return { events, offset: consumed };
+  // The tail that has no newline yet is left for the next read.
+  return { events, offset: offset + start };
 }

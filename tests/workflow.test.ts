@@ -76,6 +76,9 @@ const store = vi.hoisted(() => ({
   loadCalls: 0,
   // The record that a read returns instead of the one on the disk.
   loadOverride: undefined as undefined | ((record: WorkflowRecord, call: number) => WorkflowRecord),
+  // The history cannot be written: it is diagnostic, and it must not stop the
+  // workflow.
+  eventsFail: false,
 }));
 
 vi.mock('../src/workflow/store.js', async (importOriginal) => {
@@ -94,6 +97,10 @@ vi.mock('../src/workflow/store.js', async (importOriginal) => {
       const record = await actual.loadWorkflow(id);
       store.loadCalls += 1;
       return store.loadOverride ? store.loadOverride(record, store.loadCalls) : record;
+    },
+    appendEvent: async (id: string, event: Parameters<typeof actual.appendEvent>[1]) => {
+      if (store.eventsFail) throw new Error('the history of the workflows cannot be written');
+      return actual.appendEvent(id, event);
     },
   };
 });
@@ -4012,6 +4019,36 @@ describe('the development workflow', () => {
       'completed',
     ]);
     expect(isTerminal(record.state)).toBe(true);
+  });
+
+  it('does not stop the workflow when the history cannot be written', async () => {
+    // The history is diagnostic: the record is the source of truth, and a
+    // failure of the history is a lost diagnostic, never a failed transition.
+    const git = new FakeGit();
+    const worktrees = new FakeWorktrees();
+    const { review } = fakeReview(git, [{ verdict: 'APPROVE', reason: 'the change is correct' }]);
+    const agent = agentOf({
+      turns: [{ events: [{ kind: 'text', text: 'the work is done' }] }],
+      onTurn: () => {
+        git.head = 'head-sha-1';
+      },
+    });
+    const ctx = contextOf(agent, git, worktrees, { review });
+    const errors = vi.spyOn(console, 'error').mockImplementation(() => undefined);
+    store.eventsFail = true;
+    try {
+      const record = await startWorkflow({ issue: 59, backend: createFakeBackend() }, ctx);
+      // The workflow completed although not one event could be written.
+      expect(record.state).toBe('completed');
+      // It said so, instead of hiding the lost history.
+      expect(errors).toHaveBeenCalled();
+      expect(String(errors.mock.calls[0]?.[0])).toMatch(
+        /history of the workflow .* could not be written/,
+      );
+    } finally {
+      store.eventsFail = false;
+      errors.mockRestore();
+    }
   });
 
   /**

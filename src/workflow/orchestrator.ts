@@ -32,6 +32,7 @@ import {
 import { assertTransition, isTerminal } from './transitions.js';
 import { outcomeOfResolution, resolutionOfOutcome, resolveTurn } from './turn.js';
 import type {
+  WorkflowEvent,
   WorkflowFinding,
   WorkflowIteration,
   WorkflowOperation,
@@ -632,7 +633,7 @@ async function block(
     blocked = true;
   });
   if (!blocked) return false;
-  await appendEvent(record.id, {
+  await recordEvent(record.id, {
     at: record.updatedAt,
     state: 'blocked',
     detail: reason,
@@ -742,6 +743,25 @@ async function defaultReview(
   });
 }
 
+/**
+ * Append an event to the history of the workflow, without failing the run.
+ *
+ * The history is best effort: the record of the workflow is the source of
+ * truth, and it is already written when this is called. A history that cannot
+ * be written is a diagnostic that is lost, never a transition that is undone:
+ * the failure is reported on stderr and the workflow goes on.
+ */
+async function recordEvent(id: string, event: WorkflowEvent): Promise<void> {
+  try {
+    await appendEvent(id, event);
+  } catch (error) {
+    const detail = error instanceof Error ? error.message : String(error);
+    console.error(
+      `Warning: the history of the workflow ${id} could not be written (${detail}) — the workflow goes on, the record is the source of truth.`,
+    );
+  }
+}
+
 /** Move the workflow to another state — and write it down. */
 async function move(
   record: WorkflowRecord,
@@ -752,7 +772,7 @@ async function move(
   // The move and the write happen together: another process may have stopped
   // the workflow in the meantime, and the state on the disk is the truth.
   await writeRecord(record, ctx, state);
-  await appendEvent(record.id, { at: record.updatedAt, state, detail });
+  await recordEvent(record.id, { at: record.updatedAt, state, detail });
 }
 
 /** The last iteration of a workflow. */
@@ -3174,11 +3194,11 @@ export async function advanceWorkflow(
     if (isTerminal(record.state)) {
       await writeReport(record).catch(async (error) => {
         const detail = error instanceof Error ? error.message : String(error);
-        await appendEvent(record.id, {
+        await recordEvent(record.id, {
           at: ctx.now().toISOString(),
           state: record.state,
           detail: `the report of the workflow could not be written — ${detail}`,
-        }).catch(() => undefined);
+        });
       });
     }
   }
@@ -3254,7 +3274,7 @@ export async function startWorkflow(
       updatedAt: now,
     };
     await saveWorkflow(created);
-    await appendEvent(created.id, {
+    await recordEvent(created.id, {
       at: now,
       state: 'created',
       detail: 'the workflow was started',
@@ -3400,7 +3420,7 @@ async function markStopping(
     marked = true;
   });
   if (marked) {
-    await appendEvent(record.id, {
+    await recordEvent(record.id, {
       at: record.updatedAt,
       state: 'stopping',
       detail: 'the workflow is being stopped',
@@ -3435,7 +3455,7 @@ async function noteStop(
     }
     Object.assign(record, target);
   });
-  await appendEvent(record.id, {
+  await recordEvent(record.id, {
     at: record.updatedAt,
     state: record.state,
     detail,
@@ -3480,7 +3500,7 @@ async function cancelOnDisk(record: WorkflowRecord, ctx: WorkflowContext): Promi
     }
     Object.assign(record, target);
   });
-  await appendEvent(record.id, {
+  await recordEvent(record.id, {
     at: record.updatedAt,
     state: record.state,
     detail: 'the workflow was stopped',
@@ -3922,7 +3942,7 @@ export async function removeWorkflowWorktree(
       // record knows that the runs of the agent are over.
       await persistOperations(current, ctx);
       await ctx.worktrees.remove(repoPath, target);
-      await appendEvent(current.id, {
+      await recordEvent(current.id, {
         at: current.updatedAt,
         state: current.state,
         detail: `the worktree ${target} of the workflow was removed by hand`,

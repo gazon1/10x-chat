@@ -1120,6 +1120,130 @@ esac
     }
   });
 
+  it('continues a workflow blocked for its thread only with --new-thread', async () => {
+    const home = await mkdtemp(path.join(os.tmpdir(), '10x-chat-workflow-cli-'));
+    const bin = path.join(home, 'bin');
+    const checkout = path.join(home, 'checkout');
+    const workspace = path.join(home, 'workspace');
+    await mkdir(bin, { recursive: true });
+    await mkdir(checkout, { recursive: true });
+    await exec('git', ['init', '-b', 'main', checkout]);
+    await exec('git', ['-C', checkout, 'commit', '--allow-empty', '-m', 'the first commit'], {
+      env: {
+        ...process.env,
+        GIT_AUTHOR_NAME: 'Test',
+        GIT_AUTHOR_EMAIL: 'test@example.com',
+        GIT_COMMITTER_NAME: 'Test',
+        GIT_COMMITTER_EMAIL: 'test@example.com',
+      },
+    });
+    await exec('git', [
+      '-C',
+      checkout,
+      'remote',
+      'add',
+      'origin',
+      'https://github.com/gazon1/10x-chat.git',
+    ]);
+    const id = 'issue-59-20260101000000-abcd1234';
+    const worktree = path.join(workspace, id);
+    await exec('git', [
+      '-C',
+      checkout,
+      'worktree',
+      'add',
+      '-b',
+      `10x-chat/${id}`,
+      worktree,
+      'main',
+    ]);
+    const { stdout } = await exec('git', ['-C', worktree, 'rev-parse', 'HEAD']);
+    const sha = stdout.trim();
+
+    const original = process.env.TEN_X_CHAT_HOME;
+    process.env.TEN_X_CHAT_HOME = home;
+    try {
+      // The record of a workflow that was blocked because a turn may have run
+      // while its thread was missing.
+      await saveWorkflow({
+        ...aRecord(id),
+        state: 'blocked',
+        blockedStep: 'thread',
+        blocked: 'The workflow has no thread of the agent, but its ledger holds a turn.',
+        issue: {
+          ...aRecord(id).issue,
+          hash: hashRequirements('The issue of the workflow', 'The body of the issue.'),
+        },
+        worktree: { path: worktree, branch: `10x-chat/${id}`, baseRef: 'main', baseSha: sha },
+        iterations: [{ index: 1, startedAt: '2026-01-01T00:00:00.000Z', baseSha: sha }],
+        operations: [
+          {
+            id: `${id}:agent-turn:1:1`,
+            kind: 'agent-turn',
+            iteration: 1,
+            sequence: 1,
+            state: 'started',
+          },
+        ],
+      });
+    } finally {
+      if (original === undefined) delete process.env.TEN_X_CHAT_HOME;
+      else process.env.TEN_X_CHAT_HOME = original;
+    }
+
+    const env = {
+      TEN_X_CHAT_HOME: home,
+      TEN_X_CHAT_WORKSPACE: workspace,
+      PATH: `${bin}:${process.env.PATH ?? ''}`,
+    };
+    // Without the flag the block stays: the workflow is not continued.
+    const refused = await runCli(['workflow', 'resume', id, '--wait', '200'], env, undefined, {
+      cwd: checkout,
+    });
+    expect(refused.code).toBe(1);
+    expect(refused.stdout).toContain(`${id}: blocked`);
+
+    // With the flag the block of the thread is lifted and the workflow
+    // continues: it reaches the next check, the scope of the turn that may have
+    // run and that nobody can confirm on this machine, and blocks there with
+    // THAT reason instead of the missing thread.
+    const continued = await runCli(
+      ['workflow', 'resume', id, '--new-thread', '--wait', '200'],
+      env,
+      undefined,
+      { cwd: checkout },
+    );
+    expect(continued.code).toBe(1);
+    expect(continued.output).not.toMatch(/no thread of the agent/);
+    expect(continued.output).toMatch(/may still be running and wrote no scope down/);
+
+    // The flag does not lift another block: a workflow blocked at the review
+    // stays blocked.
+    const originalHome = process.env.TEN_X_CHAT_HOME;
+    process.env.TEN_X_CHAT_HOME = home;
+    try {
+      await saveWorkflow({
+        ...(await loadWorkflow(id)),
+        state: 'blocked',
+        blocked: 'the review did not pass',
+        blockedStep: 'review',
+      });
+    } finally {
+      if (originalHome === undefined) delete process.env.TEN_X_CHAT_HOME;
+      else process.env.TEN_X_CHAT_HOME = originalHome;
+    }
+    const other = await runCli(
+      ['workflow', 'resume', id, '--new-thread', '--wait', '200'],
+      env,
+      undefined,
+      {
+        cwd: checkout,
+      },
+    );
+    expect(other.code).toBe(1);
+    expect(other.stdout).toContain(`${id}: blocked`);
+  }, 60_000);
+
   it('removes a worktree when the user asks for it', async () => {
     // The workflow never removes a worktree on its own accord — the removal
     // is a request of a human, and the command of the worktree does it.
