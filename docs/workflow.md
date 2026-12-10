@@ -1157,9 +1157,19 @@ the installed one.
 10x-chat workflow report <workflow-id>
 ```
 
-The follow ends on its own when the workflow reaches a terminal state and
-every line is read; a half-written line is not printed until its newline
-arrives, so an event is never printed twice and never cut.
+The follow ends on its own when the workflow reaches a terminal state and no
+new event arrived for a bounded time (one second by default); a half-written
+line is not printed until its newline arrives, so an event is never printed
+twice and never cut. Ctrl+C ends it at once, with the exit code 130.
+
+**The history is best effort.** `workflow.json` is the source of truth of the
+state of a run; `events.jsonl` is a diagnostic history that is written after
+it, in another file. A process that dies between the two writes leaves the
+terminal event missing for ever, and the follow cannot tell that apart from a
+slow append: it stops after the bounded wait. The history is also repaired on
+the next append (a torn tail is cut back to its last whole line, by bytes), so
+one crash never poisons the events that follow. `workflow status` and
+`workflow report` read the record, not the history, and are always complete.
 
 ### What is not supported
 

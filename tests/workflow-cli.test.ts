@@ -17,10 +17,8 @@ import {
   appendEvent,
   listWorkflows,
   loadWorkflow,
-  readEventCount,
   readEvents,
   saveWorkflow,
-  writeEventCount,
 } from '../src/workflow/store.js';
 import type { WorkflowRecord } from '../src/workflow/types.js';
 import { CLI_ENTRY, runCli, TSX_LOADER } from './e2e/helpers.js';
@@ -167,10 +165,10 @@ describe('the command of the workflow (CLI)', () => {
     expect(res.output).toContain('Workflow not found');
   });
 
-  it('does not end a follow of an empty history on the terminal state alone', async () => {
-    // The record of the state and the event of it are two writes: a follow that
-    // ends on the terminal state alone would miss the event that follows it.
-    // It waits instead, and a Ctrl+C is the way out when nothing comes.
+  it('ends a follow of an empty history after a bounded wait', async () => {
+    // The history is best effort: a terminal workflow whose history is empty
+    // waits a bounded time for the event of the terminal state and then ends.
+    // It never waits without a bound.
     const home = await mkdtemp(path.join(os.tmpdir(), '10x-chat-workflow-cli-'));
     const original = process.env.TEN_X_CHAT_HOME;
     process.env.TEN_X_CHAT_HOME = home;
@@ -179,23 +177,13 @@ describe('the command of the workflow (CLI)', () => {
     const log = vi.spyOn(console, 'log').mockImplementation((line: unknown) => {
       printed.push(String(line));
     });
-    const controller = new AbortController();
     try {
-      // The workflow is over, and its history is empty.
+      // A legacy terminal record: no events.jsonl and no count.
       await saveWorkflow(aRecord(id));
-      const follow = followEvents(id, { json: true, pollMs: 10, signal: controller.signal });
-      // Many polls see the terminal state and no event, and the follow is
-      // still waiting.
-      await new Promise((resolve) => setTimeout(resolve, 100));
-      expect(follow).toBeInstanceOf(Promise);
-      let ended = false;
-      void follow.then(() => {
-        ended = true;
-      });
-      await new Promise((resolve) => setTimeout(resolve, 10));
-      expect(ended).toBe(false);
-      controller.abort();
-      await follow;
+      const started = Date.now();
+      await followEvents(id, { json: true, pollMs: 10, endGraceMs: 100 });
+      // It ended by itself, after the grace and not before it.
+      expect(Date.now() - started).toBeGreaterThanOrEqual(100);
     } finally {
       log.mockRestore();
       if (original === undefined) delete process.env.TEN_X_CHAT_HOME;
@@ -495,8 +483,45 @@ describe('the command of the workflow (CLI)', () => {
 
       const events = await readEvents(id);
       expect(events.map((event) => event.detail)).toEqual(['the first event', 'the second event']);
-      // The count matches the whole history.
-      expect(await readEventCount(id)).toBe(2);
+    } finally {
+      if (original === undefined) delete process.env.TEN_X_CHAT_HOME;
+      else process.env.TEN_X_CHAT_HOME = original;
+    }
+  });
+
+  it('repairs a torn history that holds Unicode without losing a byte', async () => {
+    // The repair works in bytes: the position of a line is a byte offset, the
+    // same unit truncate() takes. A line with Cyrillic or an emoji has more
+    // bytes than characters, and a character-based offset would cut into the
+    // previous event.
+    const home = await mkdtemp(path.join(os.tmpdir(), '10x-chat-workflow-cli-'));
+    const original = process.env.TEN_X_CHAT_HOME;
+    process.env.TEN_X_CHAT_HOME = home;
+    const id = 'issue-59-20260101000000-abcd1234';
+    try {
+      await saveWorkflow(aRecord(id));
+      await appendEvent(id, {
+        at: '2026-01-01T00:00:00.000Z',
+        state: 'created',
+        detail: 'готово 🚀',
+      });
+      const file = path.join(home, 'workflows', id, 'events.jsonl');
+      const whole = await readFile(file, 'utf-8');
+      // A torn tail after the whole Unicode event.
+      await writeFile(file, `${whole}{"at":"2026-01-01T00:00:01.000Z","detail":"обор`, 'utf-8');
+
+      await appendEvent(id, {
+        at: '2026-01-01T00:00:02.000Z',
+        state: 'completed',
+        detail: 'done',
+      });
+
+      // The first event is byte-for-byte the one that was written, and both
+      // events are read apart.
+      const content = await readFile(file, 'utf-8');
+      expect(content.startsWith(`${whole}{"at":"2026-01-01T00:00:02.000Z"`)).toBe(true);
+      const events = await readEvents(id);
+      expect(events.map((event) => event.detail)).toEqual(['готово 🚀', 'done']);
     } finally {
       if (original === undefined) delete process.env.TEN_X_CHAT_HOME;
       else process.env.TEN_X_CHAT_HOME = original;

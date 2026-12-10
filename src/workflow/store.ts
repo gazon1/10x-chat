@@ -351,9 +351,14 @@ export async function writeWorkflowFile(
  * The history is a part of the evidence of the run: it stays in the store, it
  * is a file of the owner alone, and it is never a link to another file.
  *
- * The appends of one workflow are serialized by a lock: the repair of the tail,
- * the append and the count of the events are one step, and two writers that
- * interleave would lose an event or write a count that does not match.
+ * The appends of one workflow are serialized by a lock: the repair of the tail
+ * and the append are one step, and two writers that interleave would glue one
+ * line onto the other.
+ *
+ * The history is diagnostic: the record of the workflow (`workflow.json`) is
+ * the source of truth of the state, and a reader that reads the history does
+ * not rely on it for the state of a run. A terminal event may be missing after
+ * a crash between the two writes, and the documentation says so.
  */
 export async function appendEvent(id: string, event: WorkflowEvent): Promise<void> {
   const dir = getWorkflowDir(id);
@@ -384,15 +389,6 @@ export async function appendEvent(id: string, event: WorkflowEvent): Promise<voi
     } finally {
       await handle.close();
     }
-    // The count is written AFTER the event: a reader that has it knows that the
-    // history it read is complete. It is the count of the events on the disk,
-    // never the old count plus one (a count that was reserved ahead would stay
-    // ahead for ever). A count that cannot be written is not fatal for the
-    // event, and a reader that has no count waits for the history to settle
-    // instead of being told that it is complete.
-    await readEvents(id)
-      .then((events) => writeEventCount(id, events.length))
-      .catch(() => undefined);
   } finally {
     await lock.release();
   }
@@ -401,20 +397,22 @@ export async function appendEvent(id: string, event: WorkflowEvent): Promise<voi
 /**
  * Cut the unfinished tail of the history back to its last whole line.
  *
- * A line is whole when it ends with a newline and parses as an event. The
- * repair keeps the longest prefix of whole lines and cuts the rest: a history
- * that is whole is left as it is, and a history that was cut twice is cut back
- * to its last good line.
+ * The file is read as BYTES: the position of a line is a byte offset, the same
+ * unit `truncate()` takes, and a line with Unicode in it has more bytes than
+ * characters. A line is whole when it ends with a newline and parses as JSON.
+ * The repair keeps the longest prefix of whole lines and cuts the rest: a
+ * history that is whole is left as it is, and a history that was cut twice is
+ * cut back to its last good line.
  */
 async function repairHistoryTail(file: string): Promise<void> {
-  let content: string;
+  let content: Buffer;
   try {
     const handle = await open(
       file,
       constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK,
     );
     try {
-      content = await handle.readFile('utf-8');
+      content = await handle.readFile();
     } finally {
       await handle.close();
     }
@@ -423,18 +421,18 @@ async function repairHistoryTail(file: string): Promise<void> {
     throw error;
   }
   let keep = 0;
-  let offset = 0;
-  for (const line of content.split('\n')) {
-    const next = offset + line.length + 1;
-    // The last segment has no newline after it: it is not a whole line.
-    if (next > content.length) break;
+  let start = 0;
+  for (;;) {
+    const newline = content.indexOf(0x0a, start);
+    if (newline === -1) break;
+    const line = content.subarray(start, newline).toString('utf-8');
     try {
       JSON.parse(line);
     } catch {
       break;
     }
-    keep = next;
-    offset = next;
+    keep = newline + 1;
+    start = newline + 1;
   }
   if (keep === content.length) return;
   const handle = await open(file, constants.O_WRONLY | constants.O_NOFOLLOW);
@@ -556,56 +554,4 @@ export async function readEventsSince(
     }
   }
   return { events, offset: consumed };
-}
-
-/**
- * The file of the count of the history.
- *
- * The count is kept beside the history: `appendEvent()` writes the count of
- * the event AFTER the event is on the disk, so a reader that has the count can
- * tell a history that is complete from one whose last event is still being
- * written. A file that is not there is 0.
- */
-function countPath(id: string): string {
-  return path.join(getWorkflowDir(id), 'events.count');
-}
-
-/** The number of events that are on the disk, or 0 when nothing was written. */
-export async function readEventCount(id: string): Promise<number> {
-  const file = countPath(id);
-  try {
-    await refuseLinks(file);
-    await enforcePrivacy(file);
-    const handle = await open(
-      file,
-      constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK,
-    );
-    try {
-      const raw = (await handle.readFile('utf-8')).trim();
-      const value = Number(raw);
-      return Number.isSafeInteger(value) && value >= 0 ? value : 0;
-    } finally {
-      await handle.close();
-    }
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return 0;
-    throw new Error(
-      `Cannot read the count of the history of the workflow ${id}: ${error instanceof Error ? error.message : String(error)}`,
-    );
-  }
-}
-
-/**
- * Write the count of the events of a workflow.
- *
- * It is written AFTER the event, never before: a count that is ahead of the
- * history would let a reader believe that an event is there when it is not.
- * A count that cannot be written is not fatal for the event (the event is on
- * the disk), but it is returned to the caller: a reader then waits for the
- * history to settle instead of being told that it is complete.
- */
-export async function writeEventCount(id: string, count: number): Promise<void> {
-  const file = countPath(id);
-  await refuseLinks(file);
-  await writeAtomic(file, `${count}\n`);
 }

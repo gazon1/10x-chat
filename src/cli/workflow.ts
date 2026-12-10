@@ -17,7 +17,6 @@ import {
 } from '../workflow/orchestrator.js';
 import {
   loadWorkflow,
-  readEventCount,
   readEvents,
   readEventsSince,
   WorkflowNotFoundError,
@@ -247,13 +246,13 @@ function waitFor(ms: number, signal?: AbortSignal): Promise<void> {
  * line that has no newline yet is left for the next read, so an event is never
  * printed twice and never cut.
  *
- * The count of the history is written after every event by `appendEvent()`,
- * so a terminal record is followed until the count says that every event is on
- * the disk. A count that cannot be read (an older store) falls back to two
- * quiet polls after the terminal state, once something was printed. And the
- * record and the event of it are two writes: when the count is reached but the
- * record just turned terminal, one more poll is made before the end
- * (`END_GRACE_MS`), so an event written right after the record is not missed.
+ * The history is BEST EFFORT: the record of the workflow is the source of
+ * truth, and the history is a diagnostic that is written after it, in another
+ * file. A process that dies between the two writes leaves the terminal event
+ * missing for ever, and no wait can tell that apart from a slow append. The
+ * follow therefore ends after the terminal state and a bounded wait
+ * (`END_GRACE_MS`) without a new event, and it ends the same way on an empty
+ * history: it never waits without a bound.
  */
 export async function followEvents(
   id: string,
@@ -262,16 +261,12 @@ export async function followEvents(
   const pollMs = options.pollMs ?? FOLLOW_POLL_MS;
   const endGraceMs = options.endGraceMs ?? END_GRACE_MS;
   let offset = 0;
-  let seen = 0;
-  // The polls that saw a terminal state and no new event (the fallback), and
-  // whether the end was already within reach once.
-  let settled = 0;
-  let graceUntil = 0;
+  // When the terminal state was first seen with nothing new after it.
+  let quietSince = 0;
   for (;;) {
     const read = await readEventsSince(id, offset);
     offset = read.offset;
     for (const event of read.events) console.log(formatEvent(event, options.json));
-    seen += read.events.length;
     if (options.signal?.aborted) return;
     let record: WorkflowRecord;
     try {
@@ -282,24 +277,16 @@ export async function followEvents(
       if (error instanceof WorkflowNotFoundError) return;
       throw error;
     }
-    if (isTerminal(record.state)) {
-      const count = await readEventCount(id);
-      // The history is complete when the count covers it (or, for an older
-      // store without a count, after two quiet polls once something printed).
-      const complete = count > 0 ? seen >= count : seen > 0 && settled >= 2;
-      if (complete) {
-        if (graceUntil === 0) {
-          graceUntil = Date.now() + endGraceMs;
-        } else if (Date.now() >= graceUntil) {
-          return;
-        }
-      } else {
-        graceUntil = 0;
-      }
-      settled = read.events.length > 0 ? 0 : settled + 1;
+    if (!isTerminal(record.state)) {
+      quietSince = 0;
+    } else if (read.events.length > 0) {
+      // The terminal record just got an event: the wait starts again.
+      quietSince = Date.now();
     } else {
-      settled = 0;
-      graceUntil = 0;
+      // The terminal record and nothing new: wait a bounded time for the event
+      // of the terminal state, then stop.
+      if (quietSince === 0) quietSince = Date.now();
+      if (Date.now() - quietSince >= endGraceMs) return;
     }
     await waitFor(pollMs, options.signal);
   }
