@@ -21,11 +21,13 @@ const TRANSITIONS: Record<WorkflowState, WorkflowState[]> = {
   // agent in a workflow that is on its way out.
   stopping: ['cancelled', 'blocked'],
   completed: [],
-  // A blocked workflow is over for everybody — `isTerminal()` says so. The one
-  // way out of it is the workflow that was blocked at the review of the
-  // change: the user may allow a new review, and the workflow continues at
-  // the review of it. Nothing else moves a blocked workflow.
-  blocked: ['awaiting-review'],
+  // A blocked workflow is over for everybody — `isTerminal()` says so. The ways
+  // out are the ones a human allows: the workflow that was blocked at the
+  // review of the change continues at the review of it (`--new-review`), and
+  // the one that was blocked for the missing thread of the agent continues at
+  // the implementation that opens it (`--new-thread`). Nothing else moves a
+  // blocked workflow.
+  blocked: ['awaiting-review', 'implementation-running'],
   cancelled: [],
 };
 

@@ -77,6 +77,20 @@ export class WorkflowError extends Error {
   }
 }
 
+/**
+ * The turn may have run, but the record names no thread of the agent.
+ *
+ * It is a refusal that a human may lift with `resume --new-thread`: the block
+ * it causes carries `blockedStep: 'thread'`, and only that block is continued
+ * by the flag.
+ */
+export class MissingThreadError extends WorkflowError {
+  constructor(message: string) {
+    super(message);
+    this.name = 'MissingThreadError';
+  }
+}
+
 /** What the review of an iteration is asked to do. */
 export interface WorkflowReviewRequest {
   /** The checkout of the worktree — the only place that is reviewed. */
@@ -595,7 +609,7 @@ async function block(
   record: WorkflowRecord,
   reason: string,
   ctx: WorkflowContext,
-  step?: 'review',
+  step?: 'review' | 'thread',
 ): Promise<boolean> {
   let blocked = false;
   await withStateLock(record.id, async () => {
@@ -1544,7 +1558,7 @@ async function openSession(
     (operation) => operation.kind === 'agent-turn' && operation.state !== 'intent',
   );
   if (!ctx.allowNewThread && ranTurn) {
-    throw new WorkflowError(
+    throw new MissingThreadError(
       'The workflow has no thread of the agent, but its ledger holds a turn that may have run — a new thread would lose the history of the work that was judged already. Run `resume --new-thread` if you really want a new one.',
     );
   }
@@ -3135,7 +3149,14 @@ export async function advanceWorkflow(
         }
         if (!isTerminal(record.state)) {
           try {
-            await block(record, reason, ctx);
+            // The reason of the block is a part of the record: a block that a
+            // human may lift names the step they lift it with.
+            await block(
+              record,
+              reason,
+              ctx,
+              error instanceof MissingThreadError ? 'thread' : undefined,
+            );
           } catch (blockError) {
             const detail = blockError instanceof Error ? blockError.message : String(blockError);
             throw new WorkflowError(`${reason} (the workflow could not be blocked: ${detail})`);
@@ -3314,6 +3335,19 @@ export async function resumeWorkflow(id: string, ctx: WorkflowContext): Promise<
   // and another process may have continued the workflow in the meantime.
   return withWorkflowLock(id, async () => {
     const record = await loadWorkflow(id);
+    if (record.state === 'blocked' && ctx.allowNewThread && record.blockedStep === 'thread') {
+      // The workflow was blocked because a turn may have run while the record
+      // named no thread of the agent, and the user allowed a new thread: the
+      // workflow continues where the thread is opened. It is the ONLY way out
+      // of THAT block, and it needs the explicit wish of the user.
+      await move(
+        record,
+        'implementation-running',
+        'the user allowed a new thread of the agent — the turn that may have run is not repeated as if it never ran',
+        ctx,
+      );
+      return advanceWorkflow(record, ctx);
+    }
     if (record.state === 'blocked' && ctx.allowNewReview && record.blockedStep === 'review') {
       // The workflow was blocked at the review of the change — a review that
       // may have reached the backend and was never answered — and the user

@@ -370,6 +370,15 @@ export async function appendEvent(id: string, event: WorkflowEvent): Promise<voi
   } finally {
     await handle.close();
   }
+  // The count is written AFTER the event: a reader that has it knows that the
+  // history it read is complete. It is the count of the events on the disk,
+  // never the old count plus one (a count that was reserved ahead would stay
+  // ahead for ever). A count that cannot be written is not fatal for the event,
+  // and a reader that has no count waits for the history to settle instead of
+  // being told that it is complete.
+  await readEvents(id)
+    .then((events) => writeEventCount(id, events.length))
+    .catch(() => undefined);
 }
 
 /**
@@ -420,4 +429,56 @@ export async function readEvents(id: string): Promise<WorkflowEvent[]> {
     }
   }
   return events;
+}
+
+/**
+ * How many events the history of a workflow holds.
+ *
+ * The count is kept beside the history: `appendEvent()` writes the count of
+ * the event AFTER the event is on the disk, so a reader that has the count can
+ * tell a history that is complete from one whose last event is still being
+ * written. A file that is not there is 0.
+ */
+function countPath(id: string): string {
+  return path.join(getWorkflowDir(id), 'events.count');
+}
+
+/** The number of events that are on the disk, or 0 when nothing was written. */
+export async function readEventCount(id: string): Promise<number> {
+  const file = countPath(id);
+  try {
+    await refuseLinks(file);
+    await enforcePrivacy(file);
+    const handle = await open(
+      file,
+      constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK,
+    );
+    try {
+      const raw = (await handle.readFile('utf-8')).trim();
+      const value = Number(raw);
+      return Number.isSafeInteger(value) && value >= 0 ? value : 0;
+    } finally {
+      await handle.close();
+    }
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return 0;
+    throw new Error(
+      `Cannot read the count of the history of the workflow ${id}: ${error instanceof Error ? error.message : String(error)}`,
+    );
+  }
+}
+
+/**
+ * Write the count of the events of a workflow.
+ *
+ * It is written AFTER the event, never before: a count that is ahead of the
+ * history would let a reader believe that an event is there when it is not.
+ * A count that cannot be written is not fatal for the event (the event is on
+ * the disk), but it is returned to the caller: a reader then waits for the
+ * history to settle instead of being told that it is complete.
+ */
+export async function writeEventCount(id: string, count: number): Promise<void> {
+  const file = countPath(id);
+  await refuseLinks(file);
+  await writeAtomic(file, `${count}\n`);
 }

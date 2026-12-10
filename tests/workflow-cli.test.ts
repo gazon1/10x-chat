@@ -13,7 +13,13 @@ import {
   startOptionsOf,
 } from '../src/cli/workflow.js';
 import { hashRequirements } from '../src/pipeline/requirements.js';
-import { appendEvent, listWorkflows, loadWorkflow, saveWorkflow } from '../src/workflow/store.js';
+import {
+  appendEvent,
+  listWorkflows,
+  loadWorkflow,
+  saveWorkflow,
+  writeEventCount,
+} from '../src/workflow/store.js';
 import type { WorkflowRecord } from '../src/workflow/types.js';
 import { runCli } from './e2e/helpers.js';
 
@@ -224,9 +230,10 @@ describe('the command of the workflow (CLI)', () => {
     expect(printed.join('\n')).toContain('the review approved the change');
   });
 
-  it('prints the terminal event that comes after the first read', async () => {
-    // The race in its narrow form: the first read already sees the terminal
-    // state, and the event is appended while the follow is polling.
+  it('does not end a non-empty follow before the last event the count names', async () => {
+    // The crash window: the terminal state is on the disk and the event of it
+    // is not. Two quiet polls are not a proof of completeness, but the count
+    // is: the follow waits until the history holds every event it names.
     const home = await mkdtemp(path.join(os.tmpdir(), '10x-chat-workflow-cli-'));
     const original = process.env.TEN_X_CHAT_HOME;
     process.env.TEN_X_CHAT_HOME = home;
@@ -242,15 +249,18 @@ describe('the command of the workflow (CLI)', () => {
         state: 'implementation-running',
         detail: 'the agent of the iteration 1 was started',
       });
-      const follow = followEvents(id, { json: true, pollMs: 50 });
-      // The event arrives while the follow polls, after it read the terminal
-      // state once.
-      await new Promise((resolve) => setTimeout(resolve, 20));
-      await appendEvent(id, {
-        at: '2026-01-01T00:01:00.000Z',
-        state: 'completed',
-        detail: 'the review approved the change',
-      });
+      // The terminal state is written, and the event of it is not: the count
+      // already names it, as a writer that reserved it would. The follow
+      // cannot end here, so the append below always lands while it waits.
+      await writeEventCount(id, 2);
+      const follow = followEvents(id, { json: true, pollMs: 1 });
+      setTimeout(() => {
+        void appendEvent(id, {
+          at: '2026-01-01T00:01:00.000Z',
+          state: 'completed',
+          detail: 'the review approved the change',
+        });
+      }, 100);
       await follow;
     } finally {
       log.mockRestore();
@@ -258,6 +268,66 @@ describe('the command of the workflow (CLI)', () => {
       else process.env.TEN_X_CHAT_HOME = original;
     }
     expect(printed.join('\n')).toContain('the review approved the change');
+  }, 20_000);
+
+  it('ends a follow of a terminal workflow as soon as the history is complete', async () => {
+    // The guaranteed completion: a terminal workflow whose count covers its
+    // history ends the follow instead of waiting for ever.
+    const home = await mkdtemp(path.join(os.tmpdir(), '10x-chat-workflow-cli-'));
+    const original = process.env.TEN_X_CHAT_HOME;
+    process.env.TEN_X_CHAT_HOME = home;
+    const id = 'issue-59-20260101000000-abcd1234';
+    const log = vi.spyOn(console, 'log').mockImplementation(() => undefined);
+    try {
+      await saveWorkflow(aRecord(id));
+      await appendEvent(id, {
+        at: '2026-01-01T00:00:00.000Z',
+        state: 'completed',
+        detail: 'the review approved the change',
+      });
+      // It resolves on its own: no abort, no timeout.
+      await followEvents(id, { json: true, pollMs: 1 });
+    } finally {
+      log.mockRestore();
+      if (original === undefined) delete process.env.TEN_X_CHAT_HOME;
+      else process.env.TEN_X_CHAT_HOME = original;
+    }
+  }, 10_000);
+
+  it('prints every event of a finished workflow and then ends', async () => {
+    // A workflow that is over: the follow prints the whole history, in order,
+    // and ends on its own.
+    const home = await mkdtemp(path.join(os.tmpdir(), '10x-chat-workflow-cli-'));
+    const original = process.env.TEN_X_CHAT_HOME;
+    process.env.TEN_X_CHAT_HOME = home;
+    const id = 'issue-59-20260101000000-abcd1234';
+    const printed: string[] = [];
+    const log = vi.spyOn(console, 'log').mockImplementation((line: unknown) => {
+      printed.push(String(line));
+    });
+    try {
+      await saveWorkflow(aRecord(id));
+      await appendEvent(id, {
+        at: '2026-01-01T00:00:00.000Z',
+        state: 'implementation-running',
+        detail: 'the agent of the iteration 1 was started',
+      });
+      await appendEvent(id, {
+        at: '2026-01-01T00:01:00.000Z',
+        state: 'completed',
+        detail: 'the review approved the change',
+      });
+      await followEvents(id, { json: true, pollMs: 10 });
+    } finally {
+      log.mockRestore();
+      if (original === undefined) delete process.env.TEN_X_CHAT_HOME;
+      else process.env.TEN_X_CHAT_HOME = original;
+    }
+    const details = printed.map((line) => JSON.parse(line).detail);
+    expect(details).toEqual([
+      'the agent of the iteration 1 was started',
+      'the review approved the change',
+    ]);
   });
 
   it('refuses the controls that the runtime does not offer instead of emulating them', async () => {

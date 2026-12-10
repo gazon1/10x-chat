@@ -303,8 +303,11 @@ export interface WorkflowRecord {
    * review that may have reached the backend was never answered may be
    * continued by the user: `resume --new-review` is the wish, and this field
    * is the proof that the workflow was blocked at the review of the change.
+   * The same holds for a turn that may have run without a thread on the
+   * record: `resume --new-thread` is the wish, and `'thread'` is the proof
+   * that the workflow was blocked for the missing thread of the agent.
    */
-  blockedStep?: 'review';
+  blockedStep?: 'review' | 'thread';
   /**
    * The data of the first format of the record — kept, never read.
    *

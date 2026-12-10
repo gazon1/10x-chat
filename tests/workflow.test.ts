@@ -1498,17 +1498,52 @@ describe('the development workflow', () => {
     ).rejects.toThrow(/--new-thread/);
     // Nothing of the agent ran: the refusal comes before the thread is opened.
     expect(agent.prompts).toHaveLength(0);
-    // The refusal blocks the workflow (it cannot continue without a thread):
-    // the record is put back, and a human who says so opens the new thread.
-    // The worktree did not move, so the retry is a new operation of its own.
-    await saveWorkflow(record);
+    // The refusal blocks the workflow with a reason a human may lift, and the
+    // identifiers of the operations are kept.
+    const refused = await loadWorkflow(id);
+    expect(refused.state).toBe('blocked');
+    expect(refused.blockedStep).toBe('thread');
+    expect(refused.blocked).toMatch(/no thread of the agent/);
+    // The operation that may have run keeps its identity and its state: it
+    // is not reset as if it never ran.
+    expect(refused.operations[0]?.id).toBe(`${id}:agent-turn:1:1`);
+    expect(refused.operations[0]?.state).not.toBe('intent');
+    // A human who says so continues the SAME workflow: no record is rewritten
+    // by hand, and the turn that may have run is not repeated as if it never
+    // had.
     const resumed = await resumeWorkflow(
       id,
       contextOf(agent, git, worktrees, { allowNewThread: true, scopes: stoppedScopes() }),
     );
     expect(agent.prompts).toHaveLength(1);
     expect(resumed.threadId).toBeTruthy();
-    expect(resumed.operations?.some((operation) => operation.sequence === 2)).toBe(true);
+    // The first operation keeps its identity, and the retry is a new one.
+    expect(resumed.operations.map((operation) => operation.id)).toEqual([
+      `${id}:agent-turn:1:1`,
+      `${id}:agent-turn:1:2`,
+    ]);
+    expect(resumed.operations[0]?.state).not.toBe('intent');
+  });
+
+  it('does not lift an arbitrary block with --new-thread', async () => {
+    // The flag is the key of ONE block: a workflow that was blocked for another
+    // reason is not continued by it.
+    const id = 'issue-59-known';
+    await saveWorkflow({
+      ...aRecord(id, 'blocked'),
+      blocked: 'the review did not pass',
+      blockedStep: 'review',
+    });
+    const agent = agentOf();
+    const resumed = await resumeWorkflow(
+      id,
+      contextOf(agent, new FakeGit(), new FakeWorktrees(), {
+        allowNewThread: true,
+        scopes: stoppedScopes(),
+      }),
+    );
+    expect(resumed.state).toBe('blocked');
+    expect(agent.prompts).toHaveLength(0);
   });
 
   it('asks the turn again with a new identity when the worktree did not move', async () => {

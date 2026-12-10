@@ -15,7 +15,12 @@ import {
   stopWorkflow,
   WorkflowError,
 } from '../workflow/orchestrator.js';
-import { loadWorkflow, readEvents, WorkflowNotFoundError } from '../workflow/store.js';
+import {
+  loadWorkflow,
+  readEventCount,
+  readEvents,
+  WorkflowNotFoundError,
+} from '../workflow/store.js';
 import { isTerminal } from '../workflow/transitions.js';
 import { DEFAULT_AGENT, type WorkflowRecord } from '../workflow/types.js';
 
@@ -230,16 +235,15 @@ function waitFor(ms: number, signal?: AbortSignal): Promise<void> {
  * The file is read again by its offset: a half-written line stays in the
  * buffer until its newline arrives, so an event is never printed twice and
  * never cut. The events are printed in the order they were appended (the
- * appends are single writes at the end of the file), and the follow ends when
- * the workflow reached a terminal state and its last event was printed. A
- * workflow that is not over yet keeps the follow open: a Ctrl+C ends it.
+ * appends are single writes at the end of the file).
  *
- * The record of the state and the event of it are two writes (`move()` writes
- * the record first and appends the event after), so a terminal state is not a
- * proof that the history is complete: the follow waits for two quiet polls
- * after it, and only once it printed something. An empty history is not a
- * proof either — a follow that saw no event keeps waiting, because the event of
- * the terminal state may still be on its way.
+ * The follow ends on a CONFIRMED history, not on a guess. `appendEvent()`
+ * writes the event and then the count of the history, so a terminal record is
+ * followed until the count says that every event is on the disk. When the
+ * count cannot be read (an older store), the follow falls back to two quiet
+ * polls after the terminal state, once it printed something: a weaker
+ * guarantee, because a process that died between the record and the event
+ * leaves no trace of the event it never wrote.
  */
 export async function followEvents(
   id: string,
@@ -247,7 +251,7 @@ export async function followEvents(
 ): Promise<void> {
   const pollMs = options.pollMs ?? FOLLOW_POLL_MS;
   let seen = 0;
-  // The polls that saw a terminal state and no new event.
+  // The polls that saw a terminal state and no new event (the fallback).
   let settled = 0;
   for (;;) {
     const events = await readEvents(id);
@@ -267,11 +271,18 @@ export async function followEvents(
       throw error;
     }
     if (isTerminal(record.state)) {
-      settled = fresh.length > 0 ? 0 : settled + 1;
-      // The event of the terminal state is written after the record: the
-      // follow ends only once it printed something and two polls saw nothing
-      // new. A history that is empty is not a history that is complete.
-      if (seen > 0 && settled >= 2) return;
+      // The count of the history is written after every event: once it covers
+      // what was read, no event of this workflow is still on its way.
+      const count = await readEventCount(id);
+      if (count > 0) {
+        if (seen >= count) return;
+      } else {
+        // No count to trust (an older store): two quiet polls after the
+        // terminal state, once something was printed. The empty history waits
+        // for its first event.
+        if (seen > 0 && settled >= 2) return;
+        settled = fresh.length > 0 ? 0 : settled + 1;
+      }
     } else {
       settled = 0;
     }
