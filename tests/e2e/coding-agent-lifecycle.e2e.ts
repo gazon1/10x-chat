@@ -1176,6 +1176,95 @@ describe.skipIf(!required || process.platform !== 'linux')(
       await runtime.close();
     }, 300_000);
 
+    it('does the work: a real edit and a real test command in the worktree', async () => {
+      // The two things a coding agent does: it WRITES a file and it RUNS a
+      // command. Both go through the sandbox of the account of the agent (the
+      // filesystem tools of the runtime and the shell of the launcher), so the
+      // scenario proves that the work of the model is really done in the
+      // worktree of the workflow and not in the process that asked for it.
+      const dir = `the-work-of-${Date.now()}`;
+      const script = path.join(worktree, dir, 'check.mjs');
+      const model = new ScriptedModel((call) => {
+        if (call === 1) {
+          return new AIMessage({
+            content: '',
+            tool_calls: [
+              {
+                name: 'write_file',
+                args: {
+                  file_path: script,
+                  content:
+                    "import { readFileSync } from 'node:fs';\n" +
+                    "const text = readFileSync(new URL('./answer.txt', import.meta.url), 'utf-8');\n" +
+                    "if (text.trim() !== '42') throw new Error(`the answer is ${text}`);\n" +
+                    "console.log('the check passed');\n",
+                },
+                id: 'write-of-the-scenario',
+              },
+            ],
+          });
+        }
+        if (call === 2) {
+          return new AIMessage({
+            content: '',
+            tool_calls: [
+              {
+                name: 'execute',
+                args: {
+                  // A real test command: it RUNS the file the model wrote, and
+                  // the check of it fails when the file is not the one it
+                  // meant to write. Only absolute paths are used, so the
+                  // command does not depend on the PATH of the machine.
+                  command: `/bin/sh -c "cd ${dir} && printf '42\\n' > answer.txt && ${process.execPath} check.mjs"`,
+                },
+                id: 'run-of-the-scenario',
+              },
+            ],
+          });
+        }
+        return new AIMessage({ content: 'the work is done' });
+      });
+      const runtime = await createDeepAgentsCodingAgent({
+        model,
+        runner: projectRunner as NonNullable<typeof projectRunner>,
+        checkpointDir,
+      });
+      const id = `issue-59-work-${Date.now()}`;
+      const session = await runtime.start(
+        {
+          workflowId: id,
+          repository,
+          worktree,
+          baseCommit: baseSha,
+          runtimeVersion: DEEPAGENTS_RUNTIME,
+        },
+        'write a check and run it',
+      );
+      const turn = session.run({ invocationId: `${id}-i1`, prompt: 'write a check and run it' });
+      const iterator = turn[Symbol.asyncIterator]();
+      const texts: string[] = [];
+      let outcome: CodingAgentOutcome | undefined;
+      for (;;) {
+        const step = await iterator.next();
+        if (step.done) {
+          outcome = step.value;
+          break;
+        }
+        if (step.value.kind === 'text') texts.push(step.value.text);
+      }
+      await runtime.close();
+
+      // The turn ended with the work of the model, and the command it ran
+      // was a success: the check passed.
+      expect(wordsOf(outcome as CodingAgentOutcome)).toMatch(/^completed/);
+      expect(texts.join('\n')).toContain('the check passed');
+      // The file the model wrote is in the WORKTREE, written by the sandbox.
+      const written = await readFile(script, 'utf-8');
+      expect(written).toContain('the answer');
+      // The command of the model wrote beside it: the shell really ran.
+      expect((await readFile(path.join(worktree, dir, 'answer.txt'), 'utf-8')).trim()).toBe('42');
+    }, 300_000);
+
     it('reopens the checkpoint of the thread and finds its history', async () => {
       const model = new ScriptedModel(() => new AIMessage({ content: 'the second turn is done' }));
       const runtime = await createDeepAgentsCodingAgent({

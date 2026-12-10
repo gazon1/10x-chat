@@ -32,6 +32,7 @@ import {
 import { assertTransition, isTerminal } from './transitions.js';
 import { outcomeOfResolution, resolutionOfOutcome, resolveTurn } from './turn.js';
 import type {
+  WorkflowEvent,
   WorkflowFinding,
   WorkflowIteration,
   WorkflowOperation,
@@ -74,6 +75,20 @@ export class WorkflowError extends Error {
   constructor(message: string) {
     super(message);
     this.name = 'WorkflowError';
+  }
+}
+
+/**
+ * The turn may have run, but the record names no thread of the agent.
+ *
+ * It is a refusal that a human may lift with `resume --new-thread`: the block
+ * it causes carries `blockedStep: 'thread'`, and only that block is continued
+ * by the flag.
+ */
+export class MissingThreadError extends WorkflowError {
+  constructor(message: string) {
+    super(message);
+    this.name = 'MissingThreadError';
   }
 }
 
@@ -192,6 +207,16 @@ export interface WorkflowContext {
    * is that authorization.
    */
   allowNewReview?: boolean;
+  /**
+   * Whether the workflow may open a NEW thread of the agent.
+   *
+   * A workflow whose turn may have run and that has no thread on its record
+   * is a workflow whose history nobody can attach to: a resume that started a
+   * new thread would lose the work that was judged already and would run the
+   * first task again. The ordinary start opens the thread; a resume refuses
+   * it unless a human says so.
+   */
+  allowNewThread?: boolean;
 }
 
 /** The options of a new workflow. */
@@ -585,7 +610,7 @@ async function block(
   record: WorkflowRecord,
   reason: string,
   ctx: WorkflowContext,
-  step?: 'review',
+  step?: 'review' | 'thread',
 ): Promise<boolean> {
   let blocked = false;
   await withStateLock(record.id, async () => {
@@ -608,7 +633,7 @@ async function block(
     blocked = true;
   });
   if (!blocked) return false;
-  await appendEvent(record.id, {
+  await recordEvent(record.id, {
     at: record.updatedAt,
     state: 'blocked',
     detail: reason,
@@ -664,6 +689,7 @@ export function createWorkflowContext(options: {
   assertAuthenticated?: (cwd: string) => Promise<void>;
   ghEnv?: NodeJS.ProcessEnv;
   allowNewReview?: boolean;
+  allowNewThread?: boolean;
 }): WorkflowContext {
   return {
     ...(options.agent ? { agent: options.agent } : {}),
@@ -686,6 +712,7 @@ export function createWorkflowContext(options: {
     ...(options.assertAuthenticated ? { assertAuthenticated: options.assertAuthenticated } : {}),
     ...(options.ghEnv ? { ghEnv: options.ghEnv } : {}),
     ...(options.allowNewReview ? { allowNewReview: options.allowNewReview } : {}),
+    ...(options.allowNewThread ? { allowNewThread: options.allowNewThread } : {}),
   };
 }
 
@@ -716,6 +743,25 @@ async function defaultReview(
   });
 }
 
+/**
+ * Append an event to the history of the workflow, without failing the run.
+ *
+ * The history is best effort: the record of the workflow is the source of
+ * truth, and it is already written when this is called. A history that cannot
+ * be written is a diagnostic that is lost, never a transition that is undone:
+ * the failure is reported on stderr and the workflow goes on.
+ */
+async function recordEvent(id: string, event: WorkflowEvent): Promise<void> {
+  try {
+    await appendEvent(id, event);
+  } catch (error) {
+    const detail = error instanceof Error ? error.message : String(error);
+    console.error(
+      `Warning: the history of the workflow ${id} could not be written (${detail}) — the workflow goes on, the record is the source of truth.`,
+    );
+  }
+}
+
 /** Move the workflow to another state — and write it down. */
 async function move(
   record: WorkflowRecord,
@@ -726,7 +772,7 @@ async function move(
   // The move and the write happen together: another process may have stopped
   // the workflow in the meantime, and the state on the disk is the truth.
   await writeRecord(record, ctx, state);
-  await appendEvent(record.id, { at: record.updatedAt, state, detail });
+  await recordEvent(record.id, { at: record.updatedAt, state, detail });
 }
 
 /** The last iteration of a workflow. */
@@ -1522,6 +1568,20 @@ async function openSession(
     );
   }
   if (record.threadId) return ctx.agent.resume(record.threadId, binding);
+  // A resume never opens a new thread behind the back of the user: a turn that
+  // may have run lives in a thread that the record does not name, and a new
+  // thread would lose the history of the work that was judged already and run
+  // the first task again. A turn that never started (`intent`) left nothing in
+  // a thread, so the thread is opened for it; a `--new-thread` is the explicit
+  // wish of a human.
+  const ranTurn = record.operations.some(
+    (operation) => operation.kind === 'agent-turn' && operation.state !== 'intent',
+  );
+  if (!ctx.allowNewThread && ranTurn) {
+    throw new MissingThreadError(
+      'The workflow has no thread of the agent, but its ledger holds a turn that may have run — a new thread would lose the history of the work that was judged already. Run `resume --new-thread` if you really want a new one.',
+    );
+  }
   const task = buildSpec(record, await instructionsOf(ctx, binding.worktree));
   const session = await ctx.agent.start(binding, task);
   record.threadId = session.threadId;
@@ -3109,7 +3169,14 @@ export async function advanceWorkflow(
         }
         if (!isTerminal(record.state)) {
           try {
-            await block(record, reason, ctx);
+            // The reason of the block is a part of the record: a block that a
+            // human may lift names the step they lift it with.
+            await block(
+              record,
+              reason,
+              ctx,
+              error instanceof MissingThreadError ? 'thread' : undefined,
+            );
           } catch (blockError) {
             const detail = blockError instanceof Error ? blockError.message : String(blockError);
             throw new WorkflowError(`${reason} (the workflow could not be blocked: ${detail})`);
@@ -3127,11 +3194,11 @@ export async function advanceWorkflow(
     if (isTerminal(record.state)) {
       await writeReport(record).catch(async (error) => {
         const detail = error instanceof Error ? error.message : String(error);
-        await appendEvent(record.id, {
+        await recordEvent(record.id, {
           at: ctx.now().toISOString(),
           state: record.state,
           detail: `the report of the workflow could not be written — ${detail}`,
-        }).catch(() => undefined);
+        });
       });
     }
   }
@@ -3207,7 +3274,7 @@ export async function startWorkflow(
       updatedAt: now,
     };
     await saveWorkflow(created);
-    await appendEvent(created.id, {
+    await recordEvent(created.id, {
       at: now,
       state: 'created',
       detail: 'the workflow was started',
@@ -3288,6 +3355,19 @@ export async function resumeWorkflow(id: string, ctx: WorkflowContext): Promise<
   // and another process may have continued the workflow in the meantime.
   return withWorkflowLock(id, async () => {
     const record = await loadWorkflow(id);
+    if (record.state === 'blocked' && ctx.allowNewThread && record.blockedStep === 'thread') {
+      // The workflow was blocked because a turn may have run while the record
+      // named no thread of the agent, and the user allowed a new thread: the
+      // workflow continues where the thread is opened. It is the ONLY way out
+      // of THAT block, and it needs the explicit wish of the user.
+      await move(
+        record,
+        'implementation-running',
+        'the user allowed a new thread of the agent — the turn that may have run is not repeated as if it never ran',
+        ctx,
+      );
+      return advanceWorkflow(record, ctx);
+    }
     if (record.state === 'blocked' && ctx.allowNewReview && record.blockedStep === 'review') {
       // The workflow was blocked at the review of the change — a review that
       // may have reached the backend and was never answered — and the user
@@ -3340,7 +3420,7 @@ async function markStopping(
     marked = true;
   });
   if (marked) {
-    await appendEvent(record.id, {
+    await recordEvent(record.id, {
       at: record.updatedAt,
       state: 'stopping',
       detail: 'the workflow is being stopped',
@@ -3375,7 +3455,7 @@ async function noteStop(
     }
     Object.assign(record, target);
   });
-  await appendEvent(record.id, {
+  await recordEvent(record.id, {
     at: record.updatedAt,
     state: record.state,
     detail,
@@ -3420,7 +3500,7 @@ async function cancelOnDisk(record: WorkflowRecord, ctx: WorkflowContext): Promi
     }
     Object.assign(record, target);
   });
-  await appendEvent(record.id, {
+  await recordEvent(record.id, {
     at: record.updatedAt,
     state: record.state,
     detail: 'the workflow was stopped',
@@ -3862,7 +3942,7 @@ export async function removeWorkflowWorktree(
       // record knows that the runs of the agent are over.
       await persistOperations(current, ctx);
       await ctx.worktrees.remove(repoPath, target);
-      await appendEvent(current.id, {
+      await recordEvent(current.id, {
         at: current.updatedAt,
         state: current.state,
         detail: `the worktree ${target} of the workflow was removed by hand`,

@@ -5,12 +5,12 @@ import os from 'node:os';
 import path from 'node:path';
 
 export const REPO_ROOT = path.resolve(import.meta.dirname, '..', '..');
-const CLI_ENTRY = path.join(REPO_ROOT, 'src', 'bin', 'cli.ts');
+export const CLI_ENTRY = path.join(REPO_ROOT, 'src', 'bin', 'cli.ts');
 /**
  * The loader of TypeScript — an absolute path, so the CLI starts in any
  * directory: the resolution of a bare `tsx` follows the working directory.
  */
-const TSX_LOADER = path.join(REPO_ROOT, 'node_modules', 'tsx', 'dist', 'loader.mjs');
+export const TSX_LOADER = path.join(REPO_ROOT, 'node_modules', 'tsx', 'dist', 'loader.mjs');
 
 export interface CliResult {
   code: number;

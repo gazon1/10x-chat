@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { constants } from 'node:fs';
 import { chmod, lstat, mkdir, open, readdir, rename, rm, writeFile } from 'node:fs/promises';
 import path from 'node:path';
+import { acquireLock } from '../core/lock.js';
 import { getWorkflowDir, getWorkflowsDir } from '../paths.js';
 import { migrateLegacyRecord } from './migration.js';
 import type { WorkflowEvent, WorkflowRecord, WorkflowState } from './types.js';
@@ -349,6 +350,15 @@ export async function writeWorkflowFile(
  *
  * The history is a part of the evidence of the run: it stays in the store, it
  * is a file of the owner alone, and it is never a link to another file.
+ *
+ * The appends of one workflow are serialized by a lock: the repair of the tail
+ * and the append are one step, and two writers that interleave would glue one
+ * line onto the other.
+ *
+ * The history is diagnostic: the record of the workflow (`workflow.json`) is
+ * the source of truth of the state, and a reader that reads the history does
+ * not rely on it for the state of a run. A terminal event may be missing after
+ * a crash between the two writes, and the documentation says so.
  */
 export async function appendEvent(id: string, event: WorkflowEvent): Promise<void> {
   const dir = getWorkflowDir(id);
@@ -359,18 +369,81 @@ export async function appendEvent(id: string, event: WorkflowEvent): Promise<voi
   await refuseLinks(file);
   await privateDir(dir);
   await enforcePrivacy(file);
-  const handle = await open(
-    file,
-    constants.O_WRONLY | constants.O_APPEND | constants.O_CREAT | constants.O_NOFOLLOW,
-    0o600,
-  );
+  const lock = await acquireLock(dir, 'events.lock', {
+    timeoutMs: 30_000,
+    hint: 'Another process is writing the history of this workflow — try again in a moment.',
+  });
   try {
-    if (process.platform !== 'win32') await handle.chmod(0o600);
-    await handle.writeFile(`${JSON.stringify(event)}\n`, 'utf-8');
+    // A process that died in the middle of an append left a line without its
+    // newline: the next append would land in that same line and make it
+    // unreadable too. The tail is cut back to its last whole line first.
+    await repairHistoryTail(file);
+    const handle = await open(
+      file,
+      constants.O_WRONLY | constants.O_APPEND | constants.O_CREAT | constants.O_NOFOLLOW,
+      0o600,
+    );
+    try {
+      if (process.platform !== 'win32') await handle.chmod(0o600);
+      await handle.writeFile(`${JSON.stringify(event)}\n`, 'utf-8');
+    } finally {
+      await handle.close();
+    }
+  } finally {
+    await lock.release();
+  }
+}
+
+/**
+ * Cut the unfinished tail of the history back to its last whole line.
+ *
+ * An append always writes whole lines, so a tail that does not end with a
+ * newline is the tail of a writer that died. The repair finds the last newline
+ * by reading the file backwards in blocks, and cuts the bytes after it. It
+ * never reads the whole history: the work is proportional to the tail.
+ */
+async function repairHistoryTail(file: string): Promise<void> {
+  let handle: Awaited<ReturnType<typeof open>>;
+  try {
+    handle = await open(file, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return;
+    throw error;
+  }
+  let size = 0;
+  let keep = 0;
+  try {
+    ({ size } = await handle.stat());
+    // Read backwards in blocks until the last newline is found. A file that
+    // ends with a newline finds it in the first block, at its end.
+    let position = size;
+    while (position > 0) {
+      const length = Math.min(READ_BLOCK_BYTES, position);
+      position -= length;
+      const block = Buffer.alloc(length);
+      const { bytesRead } = await handle.read(block, 0, length, position);
+      if (bytesRead === 0) break;
+      const newline = block.subarray(0, bytesRead).lastIndexOf(0x0a);
+      if (newline !== -1) {
+        keep = position + newline + 1;
+        break;
+      }
+    }
   } finally {
     await handle.close();
   }
+  // The last line is whole: there is nothing to cut.
+  if (keep === size) return;
+  const writer = await open(file, constants.O_WRONLY | constants.O_NOFOLLOW);
+  try {
+    await writer.truncate(keep);
+  } finally {
+    await writer.close();
+  }
 }
+
+/** The block of a backward read of the tail of the history. */
+const READ_BLOCK_BYTES = 64 * 1024;
 
 /**
  * The history of a workflow — the events, in the order they happened.
@@ -420,4 +493,71 @@ export async function readEvents(id: string): Promise<WorkflowEvent[]> {
     }
   }
   return events;
+}
+
+/**
+ * The events that were appended after a byte offset.
+ *
+ * The follow of a history reads only what is new: the offset is the byte
+ * position that was consumed, and a line that has no newline yet is left for
+ * the next read (its offset is returned unchanged, so it is read again whole).
+ * A file that is shorter than the offset was replaced or truncated, and the
+ * read starts over from the beginning.
+ */
+export async function readEventsSince(
+  id: string,
+  offset: number,
+): Promise<{ events: WorkflowEvent[]; offset: number }> {
+  const file = eventsPath(id);
+  let buffer: Buffer;
+  try {
+    await refuseLinks(file);
+    await enforcePrivacy(file);
+    const handle = await open(
+      file,
+      constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK,
+    );
+    try {
+      const info = await handle.stat();
+      if (info.size <= offset) {
+        // Nothing new, or the file was replaced by a shorter one.
+        return { events: [], offset: info.size < offset ? 0 : offset };
+      }
+      const length = info.size - offset;
+      buffer = Buffer.alloc(length);
+      // The file may be shorter than stat() said: only the bytes that were
+      // really read are parsed, so the offset never runs past the file.
+      const { bytesRead } = await handle.read(buffer, 0, length, offset);
+      buffer = buffer.subarray(0, bytesRead);
+    } finally {
+      await handle.close();
+    }
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return { events: [], offset: 0 };
+    throw new Error(
+      `Cannot read the history of the workflow ${id}: ${error instanceof Error ? error.message : String(error)}`,
+    );
+  }
+  const events: WorkflowEvent[] = [];
+  // The positions are the ones of the buffer: a newline is a byte, and the
+  // offset of the next read is a byte offset of the file. A line is decoded
+  // only when it is whole, so a broken UTF-8 sequence never moves the offset.
+  let start = 0;
+  for (;;) {
+    const newline = buffer.indexOf(0x0a, start);
+    if (newline === -1) break;
+    const line = buffer.subarray(start, newline).toString('utf-8');
+    start = newline + 1;
+    if (line.trim() === '') continue;
+    try {
+      const parsed = JSON.parse(line) as WorkflowEvent;
+      if (typeof parsed?.at === 'string' && typeof parsed?.detail === 'string') {
+        events.push(parsed);
+      }
+    } catch {
+      // A broken line is a line that was cut: the events around it still count.
+    }
+  }
+  // The tail that has no newline yet is left for the next read.
+  return { events, offset: offset + start };
 }

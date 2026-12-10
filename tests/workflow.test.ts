@@ -76,6 +76,9 @@ const store = vi.hoisted(() => ({
   loadCalls: 0,
   // The record that a read returns instead of the one on the disk.
   loadOverride: undefined as undefined | ((record: WorkflowRecord, call: number) => WorkflowRecord),
+  // The history cannot be written: it is diagnostic, and it must not stop the
+  // workflow.
+  eventsFail: false,
 }));
 
 vi.mock('../src/workflow/store.js', async (importOriginal) => {
@@ -94,6 +97,10 @@ vi.mock('../src/workflow/store.js', async (importOriginal) => {
       const record = await actual.loadWorkflow(id);
       store.loadCalls += 1;
       return store.loadOverride ? store.loadOverride(record, store.loadCalls) : record;
+    },
+    appendEvent: async (id: string, event: Parameters<typeof actual.appendEvent>[1]) => {
+      if (store.eventsFail) throw new Error('the history of the workflows cannot be written');
+      return actual.appendEvent(id, event);
     },
   };
 });
@@ -794,6 +801,8 @@ describe('the development workflow', () => {
       scopes?: WorkflowScopes;
       /** Whether a new review of the change is allowed. */
       allowNewReview?: boolean;
+      /** Whether a new thread of the agent is allowed. */
+      allowNewThread?: boolean;
     } = {},
   ): WorkflowContext {
     let tick = 0;
@@ -814,6 +823,7 @@ describe('the development workflow', () => {
       ...(options.scopes ? { scopes: options.scopes } : {}),
       ...(options.review ? { review: options.review } : {}),
       ...(options.allowNewReview ? { allowNewReview: options.allowNewReview } : {}),
+      ...(options.allowNewThread ? { allowNewThread: options.allowNewThread } : {}),
       ...(options.readInstructions ? { readInstructions: options.readInstructions } : {}),
       ...(options.ghEnv ? { ghEnv: options.ghEnv } : {}),
       ...(options.useRealGh
@@ -1453,6 +1463,96 @@ describe('the development workflow', () => {
     expect(seen).toHaveLength(1);
   });
 
+  it('never opens a new thread behind the back of the user when a turn may have run', async () => {
+    // The record lost its thread, but its ledger holds a turn: a resume that
+    // opened a new thread would lose the history of the work that was judged
+    // already and would run the first task again.
+    const id = 'issue-59-known';
+    const record = aRecord(id, 'implementation-running');
+    record.worktree = {
+      path: worktreePathOf(id),
+      branch: branchOf(id),
+      baseRef: 'main',
+      baseSha: 'base-sha',
+    };
+    record.iterations = [{ index: 1, startedAt: '2026-01-01T00:00:00.000Z', baseSha: 'base-sha' }];
+    record.issue.hash = 'hash-of-the-issue';
+    record.operations = [
+      {
+        id: `${id}:agent-turn:1:1`,
+        kind: 'agent-turn',
+        iteration: 1,
+        sequence: 1,
+        state: 'started',
+        // The scope is confirmed stopped: the reconciliation passes, and the
+        // turn is asked again in a thread that the record does not name.
+        scopes: ['scope-of-the-interrupted-turn'],
+      },
+    ];
+    await saveWorkflow(record);
+
+    const git = new FakeGit();
+    const worktrees = new FakeWorktrees();
+    worktrees.worktrees.push({
+      path: record.worktree.path,
+      branch: record.worktree.branch,
+      head: 'base-sha',
+    });
+    const agent = agentOf({ turns: [{ events: [{ kind: 'text', text: 'the work is done' }] }] });
+
+    await expect(
+      resumeWorkflow(id, contextOf(agent, git, worktrees, { scopes: stoppedScopes() })),
+    ).rejects.toThrow(/--new-thread/);
+    // Nothing of the agent ran: the refusal comes before the thread is opened.
+    expect(agent.prompts).toHaveLength(0);
+    // The refusal blocks the workflow with a reason a human may lift, and the
+    // identifiers of the operations are kept.
+    const refused = await loadWorkflow(id);
+    expect(refused.state).toBe('blocked');
+    expect(refused.blockedStep).toBe('thread');
+    expect(refused.blocked).toMatch(/no thread of the agent/);
+    // The operation that may have run keeps its identity and its state: it
+    // is not reset as if it never ran.
+    expect(refused.operations[0]?.id).toBe(`${id}:agent-turn:1:1`);
+    expect(refused.operations[0]?.state).not.toBe('intent');
+    // A human who says so continues the SAME workflow: no record is rewritten
+    // by hand, and the turn that may have run is not repeated as if it never
+    // had.
+    const resumed = await resumeWorkflow(
+      id,
+      contextOf(agent, git, worktrees, { allowNewThread: true, scopes: stoppedScopes() }),
+    );
+    expect(agent.prompts).toHaveLength(1);
+    expect(resumed.threadId).toBeTruthy();
+    // The first operation keeps its identity, and the retry is a new one.
+    expect(resumed.operations.map((operation) => operation.id)).toEqual([
+      `${id}:agent-turn:1:1`,
+      `${id}:agent-turn:1:2`,
+    ]);
+    expect(resumed.operations[0]?.state).not.toBe('intent');
+  });
+
+  it('does not lift an arbitrary block with --new-thread', async () => {
+    // The flag is the key of ONE block: a workflow that was blocked for another
+    // reason is not continued by it.
+    const id = 'issue-59-known';
+    await saveWorkflow({
+      ...aRecord(id, 'blocked'),
+      blocked: 'the review did not pass',
+      blockedStep: 'review',
+    });
+    const agent = agentOf();
+    const resumed = await resumeWorkflow(
+      id,
+      contextOf(agent, new FakeGit(), new FakeWorktrees(), {
+        allowNewThread: true,
+        scopes: stoppedScopes(),
+      }),
+    );
+    expect(resumed.state).toBe('blocked');
+    expect(agent.prompts).toHaveLength(0);
+  });
+
   it('asks the turn again with a new identity when the worktree did not move', async () => {
     // The turn was interrupted before it changed anything: it is safe to ask
     // again, and the retry is an operation of its own.
@@ -1499,6 +1599,8 @@ describe('the development workflow', () => {
       },
     });
     await agent.start(bindingOf(record), 'the task of the run');
+    record.threadId = agent.threads[0]?.threadId;
+    await saveWorkflow(record);
     const ctx = contextOf(agent, git, worktrees, { review, scopes: stoppedScopes() });
 
     const resumed = await resumeWorkflow(id, ctx);
@@ -2457,6 +2559,8 @@ describe('the development workflow', () => {
       turns: [{ events: [{ kind: 'text', text: 'the work is done' }] }],
     });
     await agent.start(bindingOf(record), 'the task of the run');
+    record.threadId = agent.threads[0]?.threadId;
+    await saveWorkflow(record);
     const ctx = contextOf(agent, git, worktrees, { scopes });
 
     const resumed = await resumeWorkflow(id, ctx);
@@ -2500,6 +2604,8 @@ describe('the development workflow', () => {
       turns: [{ events: [{ kind: 'text', text: 'the work is done' }] }],
     });
     await agent.start(bindingOf(record), 'the task of the run');
+    record.threadId = agent.threads[0]?.threadId;
+    await saveWorkflow(record);
     const ctx = contextOf(agent, git, worktrees, { scopes: stoppedScopes() });
 
     const resumed = await resumeWorkflow(id, ctx);
@@ -2551,6 +2657,8 @@ describe('the development workflow', () => {
       turns: [{ events: [{ kind: 'text', text: 'the work is done' }] }],
     });
     await agent.start(bindingOf(record), 'the task of the run');
+    record.threadId = agent.threads[0]?.threadId;
+    await saveWorkflow(record);
     const ctx = contextOf(agent, git, worktrees, { scopes });
 
     const resumed = await resumeWorkflow(id, ctx);
@@ -2582,6 +2690,8 @@ describe('the development workflow', () => {
       turns: [{ events: [{ kind: 'text', text: 'the work is done' }] }],
     });
     await agent.start(bindingOf(record), 'the task of the run');
+    record.threadId = agent.threads[0]?.threadId;
+    await saveWorkflow(record);
     const ctx = contextOf(agent, git, worktrees, { scopes: stoppedScopes() });
 
     const resumed = await resumeWorkflow(id, ctx);
@@ -2759,6 +2869,8 @@ describe('the development workflow', () => {
       },
     });
     await agent.start(bindingOf(record), 'the task of the run');
+    record.threadId = agent.threads[0]?.threadId;
+    await saveWorkflow(record);
     const ctx = contextOf(agent, git, worktrees, { scopes, review });
 
     const resumed = await resumeWorkflow(id, ctx);
@@ -2882,6 +2994,8 @@ describe('the development workflow', () => {
       },
     });
     await agent.start(bindingOf(record), 'the task of the run');
+    record.threadId = agent.threads[0]?.threadId;
+    await saveWorkflow(record);
     const ctx = contextOf(agent, git, worktrees, { scopes, review });
 
     const resumed = await resumeWorkflow(id, ctx);
@@ -3905,6 +4019,36 @@ describe('the development workflow', () => {
       'completed',
     ]);
     expect(isTerminal(record.state)).toBe(true);
+  });
+
+  it('does not stop the workflow when the history cannot be written', async () => {
+    // The history is diagnostic: the record is the source of truth, and a
+    // failure of the history is a lost diagnostic, never a failed transition.
+    const git = new FakeGit();
+    const worktrees = new FakeWorktrees();
+    const { review } = fakeReview(git, [{ verdict: 'APPROVE', reason: 'the change is correct' }]);
+    const agent = agentOf({
+      turns: [{ events: [{ kind: 'text', text: 'the work is done' }] }],
+      onTurn: () => {
+        git.head = 'head-sha-1';
+      },
+    });
+    const ctx = contextOf(agent, git, worktrees, { review });
+    const errors = vi.spyOn(console, 'error').mockImplementation(() => undefined);
+    store.eventsFail = true;
+    try {
+      const record = await startWorkflow({ issue: 59, backend: createFakeBackend() }, ctx);
+      // The workflow completed although not one event could be written.
+      expect(record.state).toBe('completed');
+      // It said so, instead of hiding the lost history.
+      expect(errors).toHaveBeenCalled();
+      expect(String(errors.mock.calls[0]?.[0])).toMatch(
+        /history of the workflow .* could not be written/,
+      );
+    } finally {
+      store.eventsFail = false;
+      errors.mockRestore();
+    }
   });
 
   /**

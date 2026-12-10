@@ -15,8 +15,14 @@ import {
   stopWorkflow,
   WorkflowError,
 } from '../workflow/orchestrator.js';
-import { loadWorkflow } from '../workflow/store.js';
-import { DEFAULT_AGENT } from '../workflow/types.js';
+import {
+  loadWorkflow,
+  readEvents,
+  readEventsSince,
+  WorkflowNotFoundError,
+} from '../workflow/store.js';
+import { isTerminal } from '../workflow/transitions.js';
+import { DEFAULT_AGENT, type WorkflowRecord } from '../workflow/types.js';
 
 /**
  * The command of the development workflow.
@@ -107,6 +113,19 @@ export function resumeBackendOf(
  */
 const LEGACY_AGENT_NAMES = new Set(['codex']);
 
+/** How often a follow reads the history of a workflow again. */
+const FOLLOW_POLL_MS = 500;
+
+/**
+ * How long a follow keeps polling after the workflow reached a terminal state
+ * without a new event.
+ *
+ * The record and the event of a state are two writes: the terminal state is on
+ * the disk while its event may still be on its way. One poll of grace covers
+ * the window, and the history is best effort, so the wait is bounded.
+ */
+const END_GRACE_MS = 1_000;
+
 /**
  * The agent of the command line — the option is old and it is kept.
  *
@@ -184,6 +203,93 @@ export function exitCodeOf(state: string): number {
 function printState(record: { id: string; state: string; blocked?: string }): void {
   console.log(`${record.id}: ${record.state}`);
   if (record.blocked) console.log(chalk.yellow(record.blocked));
+}
+
+/**
+ * One line of the history of a workflow.
+ *
+ * The text is the human one, the JSON is the same event the store holds: a
+ * script reads the history without parsing the formatting of a terminal.
+ */
+function formatEvent(event: { at: string; state: string; detail: string }, json: boolean): string {
+  if (json) return JSON.stringify(event);
+  return `${chalk.dim(event.at)} ${chalk.bold(event.state)} ${event.detail}`;
+}
+
+/**
+ * Wait for a while, or until the wait is aborted.
+ *
+ * The wait of the follow is the wait of a stream that has no event yet: it is
+ * ended at once when the consumer goes away, so that the read of the history
+ * does not outlive the process that asked for it.
+ */
+function waitFor(ms: number, signal?: AbortSignal): Promise<void> {
+  return new Promise((resolve) => {
+    if (signal?.aborted) return resolve();
+    // The timer is what keeps the command going: it is NOT unref'd. An
+    // unref'd timer lets the process exit between two polls when nothing else
+    // holds the event loop, and a follow would end before it read again.
+    const timer = setTimeout(done, ms);
+    function done(): void {
+      clearTimeout(timer);
+      signal?.removeEventListener('abort', done);
+      resolve();
+    }
+    signal?.addEventListener('abort', done, { once: true });
+  });
+}
+
+/**
+ * Follow the history of a workflow until it is over.
+ *
+ * The history is read by its byte offset: only the new lines are parsed, and a
+ * line that has no newline yet is left for the next read, so an event is never
+ * printed twice and never cut.
+ *
+ * The history is BEST EFFORT: the record of the workflow is the source of
+ * truth, and the history is a diagnostic that is written after it, in another
+ * file. A process that dies between the two writes leaves the terminal event
+ * missing for ever, and no wait can tell that apart from a slow append. The
+ * follow therefore ends after the terminal state and a bounded wait
+ * (`END_GRACE_MS`) without a new event, and it ends the same way on an empty
+ * history: it never waits without a bound.
+ */
+export async function followEvents(
+  id: string,
+  options: { json: boolean; signal?: AbortSignal; pollMs?: number; endGraceMs?: number },
+): Promise<void> {
+  const pollMs = options.pollMs ?? FOLLOW_POLL_MS;
+  const endGraceMs = options.endGraceMs ?? END_GRACE_MS;
+  let offset = 0;
+  // When the terminal state was first seen with nothing new after it.
+  let quietSince = 0;
+  for (;;) {
+    const read = await readEventsSince(id, offset);
+    offset = read.offset;
+    for (const event of read.events) console.log(formatEvent(event, options.json));
+    if (options.signal?.aborted) return;
+    let record: WorkflowRecord;
+    try {
+      record = await loadWorkflow(id);
+    } catch (error) {
+      // A workflow that is gone ends the follow. Any other read failure is an
+      // error of the store and is reported, never taken for the end.
+      if (error instanceof WorkflowNotFoundError) return;
+      throw error;
+    }
+    if (!isTerminal(record.state)) {
+      quietSince = 0;
+    } else if (read.events.length > 0) {
+      // The terminal record just got an event: the wait starts again.
+      quietSince = Date.now();
+    } else {
+      // The terminal record and nothing new: wait a bounded time for the event
+      // of the terminal state, then stop.
+      if (quietSince === 0) quietSince = Date.now();
+      if (Date.now() - quietSince >= endGraceMs) return;
+    }
+    await waitFor(pollMs, options.signal);
+  }
 }
 
 export function createWorkflowCommand(): Command {
@@ -358,6 +464,10 @@ export function createWorkflowCommand(): Command {
       '--new-review',
       'Allow a new review of the change — the review that may have reached the backend is not asked again without it',
     )
+    .option(
+      '--new-thread',
+      'Allow a new thread of the agent when the record names none but its ledger holds a turn — the history of the work is lost',
+    )
     .action(async (id: string, options) => {
       let agent: CodingAgent | undefined;
       let failure: unknown;
@@ -396,6 +506,9 @@ export function createWorkflowCommand(): Command {
           // A review that may have reached the backend is never asked again:
           // the flag is the authorization of a human for a new one.
           ...(options.newReview ? { allowNewReview: true } : {}),
+          // A thread that is not on the record but whose turn may have run is
+          // never silently another thread: the flag is the wish of a human.
+          ...(options.newThread ? { allowNewThread: true } : {}),
         });
         const record = await resumeWorkflow(id, ctx);
         printState(record);
@@ -434,6 +547,17 @@ export function createWorkflowCommand(): Command {
         // agent that still works in the worktree could not be stopped, and
         // the workflow needs a human.
         process.exitCode = exitCodeOf(record.state);
+        if (record.state === 'stopping') {
+          // The stop did not finish: another process works on the workflow
+          // and the agent may still be running. The state is not a success,
+          // and the exit code says that a human has to look.
+          console.log(
+            chalk.yellow(
+              'The stop is not finished yet — the process that works on the workflow stops the agent. Run `resume` to finish it, or `stop` again.',
+            ),
+          );
+          process.exitCode = 2;
+        }
       } catch (error) {
         console.error(
           chalk.red(`Error: ${error instanceof Error ? error.message : String(error)}`),
@@ -457,6 +581,68 @@ export function createWorkflowCommand(): Command {
         process.exit(1);
       }
     });
+
+  cmd
+    .command('logs')
+    .description('Show the history of a workflow — the events of the run, in order')
+    .argument('<workflow-id>', 'The id of the workflow')
+    .option('-f, --follow', 'Keep printing the events until the workflow is over')
+    .option('--json', 'Print every event as the JSON line the store holds')
+    .action(async (id: string, options) => {
+      const controller = new AbortController();
+      let interrupted = false;
+      const interrupt = (): void => {
+        interrupted = true;
+        controller.abort();
+      };
+      try {
+        // The history is read first: a workflow that is not there is an error,
+        // and the follow of it is not started.
+        await loadWorkflow(id);
+        if (!options.follow) {
+          for (const event of await readEvents(id)) {
+            console.log(formatEvent(event, options.json === true));
+          }
+          return;
+        }
+        process.once('SIGINT', interrupt);
+        await followEvents(id, { json: options.json === true, signal: controller.signal });
+        // A follow that a Ctrl+C ended is a manual cancellation: the shell and
+        // the scripts tell it apart from a follow that ended by itself.
+        if (interrupted) process.exitCode = 130;
+      } catch (error) {
+        console.error(
+          chalk.red(`Error: ${error instanceof Error ? error.message : String(error)}`),
+        );
+        process.exit(1);
+      } finally {
+        process.removeListener('SIGINT', interrupt);
+      }
+    });
+
+  // The controls the pinned runtime does not offer are named, not emulated: a
+  // command that does nothing would look like one that worked.
+  for (const [name, why] of [
+    [
+      'steer',
+      'the pinned runtime has no safe, documented way to send a message into a running turn',
+    ],
+    [
+      'pause',
+      'the workflow has no pause — a turn runs to its end, and `stop` is the way to end the workflow',
+    ],
+  ] as const) {
+    cmd
+      .command(name)
+      .description(`Unsupported: ${why}`)
+      .argument('<workflow-id>', 'The id of the workflow')
+      .allowUnknownOption()
+      .allowExcessArguments()
+      .action(() => {
+        console.error(chalk.red(`The '${name}' control is not supported: ${why}.`));
+        process.exit(1);
+      });
+  }
 
   const worktree = cmd
     .command('worktree')
