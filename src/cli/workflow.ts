@@ -19,6 +19,7 @@ import {
   loadWorkflow,
   readEventCount,
   readEvents,
+  readEventsSince,
   WorkflowNotFoundError,
 } from '../workflow/store.js';
 import { isTerminal } from '../workflow/transitions.js';
@@ -115,6 +116,16 @@ const LEGACY_AGENT_NAMES = new Set(['codex']);
 
 /** How often a follow reads the history of a workflow again. */
 const FOLLOW_POLL_MS = 500;
+
+/**
+ * How long a follow keeps polling after the count says that the history is
+ * complete.
+ *
+ * The record and the event of a state are two writes: the count is complete
+ * while the event of a terminal state may still be on its way. One poll of
+ * grace covers the window, without waiting for ever on a stored count.
+ */
+const END_GRACE_MS = 1_000;
 
 /**
  * The agent of the command line — the option is old and it is kept.
@@ -216,10 +227,10 @@ function formatEvent(event: { at: string; state: string; detail: string }, json:
 function waitFor(ms: number, signal?: AbortSignal): Promise<void> {
   return new Promise((resolve) => {
     if (signal?.aborted) return resolve();
+    // The timer is what keeps the command going: it is NOT unref'd. An
+    // unref'd timer lets the process exit between two polls when nothing else
+    // holds the event loop, and a follow would end before it read again.
     const timer = setTimeout(done, ms);
-    // The wait of a follow is not work that keeps the process alive: a follow
-    // that was ended by its terminal state never holds the command open.
-    timer.unref?.();
     function done(): void {
       clearTimeout(timer);
       signal?.removeEventListener('abort', done);
@@ -232,34 +243,35 @@ function waitFor(ms: number, signal?: AbortSignal): Promise<void> {
 /**
  * Follow the history of a workflow until it is over.
  *
- * The file is read again by its offset: a half-written line stays in the
- * buffer until its newline arrives, so an event is never printed twice and
- * never cut. The events are printed in the order they were appended (the
- * appends are single writes at the end of the file).
+ * The history is read by its byte offset: only the new lines are parsed, and a
+ * line that has no newline yet is left for the next read, so an event is never
+ * printed twice and never cut.
  *
- * The follow ends on a CONFIRMED history, not on a guess. `appendEvent()`
- * writes the event and then the count of the history, so a terminal record is
- * followed until the count says that every event is on the disk. When the
- * count cannot be read (an older store), the follow falls back to two quiet
- * polls after the terminal state, once it printed something: a weaker
- * guarantee, because a process that died between the record and the event
- * leaves no trace of the event it never wrote.
+ * The count of the history is written after every event by `appendEvent()`,
+ * so a terminal record is followed until the count says that every event is on
+ * the disk. A count that cannot be read (an older store) falls back to two
+ * quiet polls after the terminal state, once something was printed. And the
+ * record and the event of it are two writes: when the count is reached but the
+ * record just turned terminal, one more poll is made before the end
+ * (`END_GRACE_MS`), so an event written right after the record is not missed.
  */
 export async function followEvents(
   id: string,
-  options: { json: boolean; signal?: AbortSignal; pollMs?: number },
+  options: { json: boolean; signal?: AbortSignal; pollMs?: number; endGraceMs?: number },
 ): Promise<void> {
   const pollMs = options.pollMs ?? FOLLOW_POLL_MS;
+  const endGraceMs = options.endGraceMs ?? END_GRACE_MS;
+  let offset = 0;
   let seen = 0;
-  // The polls that saw a terminal state and no new event (the fallback).
+  // The polls that saw a terminal state and no new event (the fallback), and
+  // whether the end was already within reach once.
   let settled = 0;
+  let graceUntil = 0;
   for (;;) {
-    const events = await readEvents(id);
-    // The read drops a broken or half-written line: only the whole events are
-    // printed, and the offset counts what was printed.
-    const fresh = events.slice(seen);
-    for (const event of fresh) console.log(formatEvent(event, options.json));
-    seen = events.length;
+    const read = await readEventsSince(id, offset);
+    offset = read.offset;
+    for (const event of read.events) console.log(formatEvent(event, options.json));
+    seen += read.events.length;
     if (options.signal?.aborted) return;
     let record: WorkflowRecord;
     try {
@@ -271,20 +283,23 @@ export async function followEvents(
       throw error;
     }
     if (isTerminal(record.state)) {
-      // The count of the history is written after every event: once it covers
-      // what was read, no event of this workflow is still on its way.
       const count = await readEventCount(id);
-      if (count > 0) {
-        if (seen >= count) return;
+      // The history is complete when the count covers it (or, for an older
+      // store without a count, after two quiet polls once something printed).
+      const complete = count > 0 ? seen >= count : seen > 0 && settled >= 2;
+      if (complete) {
+        if (graceUntil === 0) {
+          graceUntil = Date.now() + endGraceMs;
+        } else if (Date.now() >= graceUntil) {
+          return;
+        }
       } else {
-        // No count to trust (an older store): two quiet polls after the
-        // terminal state, once something was printed. The empty history waits
-        // for its first event.
-        if (seen > 0 && settled >= 2) return;
-        settled = fresh.length > 0 ? 0 : settled + 1;
+        graceUntil = 0;
       }
+      settled = read.events.length > 0 ? 0 : settled + 1;
     } else {
       settled = 0;
+      graceUntil = 0;
     }
     await waitFor(pollMs, options.signal);
   }
@@ -588,7 +603,11 @@ export function createWorkflowCommand(): Command {
     .option('--json', 'Print every event as the JSON line the store holds')
     .action(async (id: string, options) => {
       const controller = new AbortController();
-      const interrupt = (): void => controller.abort();
+      let interrupted = false;
+      const interrupt = (): void => {
+        interrupted = true;
+        controller.abort();
+      };
       try {
         // The history is read first: a workflow that is not there is an error,
         // and the follow of it is not started.
@@ -601,6 +620,9 @@ export function createWorkflowCommand(): Command {
         }
         process.once('SIGINT', interrupt);
         await followEvents(id, { json: options.json === true, signal: controller.signal });
+        // A follow that a Ctrl+C ended is a manual cancellation: the shell and
+        // the scripts tell it apart from a follow that ended by itself.
+        if (interrupted) process.exitCode = 130;
       } catch (error) {
         console.error(
           chalk.red(`Error: ${error instanceof Error ? error.message : String(error)}`),

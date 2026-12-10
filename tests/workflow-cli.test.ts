@@ -1,4 +1,4 @@
-import { execFile } from 'node:child_process';
+import { execFile, spawn } from 'node:child_process';
 import { existsSync } from 'node:fs';
 import { chmod, mkdir, mkdtemp, readFile, writeFile } from 'node:fs/promises';
 import os from 'node:os';
@@ -17,11 +17,13 @@ import {
   appendEvent,
   listWorkflows,
   loadWorkflow,
+  readEventCount,
+  readEvents,
   saveWorkflow,
   writeEventCount,
 } from '../src/workflow/store.js';
 import type { WorkflowRecord } from '../src/workflow/types.js';
-import { runCli } from './e2e/helpers.js';
+import { CLI_ENTRY, runCli, TSX_LOADER } from './e2e/helpers.js';
 
 const exec = promisify(execFile);
 
@@ -230,10 +232,10 @@ describe('the command of the workflow (CLI)', () => {
     expect(printed.join('\n')).toContain('the review approved the change');
   });
 
-  it('does not end a non-empty follow before the last event the count names', async () => {
-    // The crash window: the terminal state is on the disk and the event of it
-    // is not. Two quiet polls are not a proof of completeness, but the count
-    // is: the follow waits until the history holds every event it names.
+  it('prints an event that is written within the grace after the terminal state', async () => {
+    // The real protocol: the record turns terminal first, the event of it is
+    // appended after. The count is reached before the event, so the end has a
+    // grace of one poll in which the event is still read.
     const home = await mkdtemp(path.join(os.tmpdir(), '10x-chat-workflow-cli-'));
     const original = process.env.TEN_X_CHAT_HOME;
     process.env.TEN_X_CHAT_HOME = home;
@@ -241,6 +243,17 @@ describe('the command of the workflow (CLI)', () => {
     const printed: string[] = [];
     const log = vi.spyOn(console, 'log').mockImplementation((line: unknown) => {
       printed.push(String(line));
+      // The event lands right after the follow read the terminal record:
+      // within the grace, and before the end.
+      if (printed.length === 1) {
+        setTimeout(() => {
+          void appendEvent(id, {
+            at: '2026-01-01T00:01:00.000Z',
+            state: 'completed',
+            detail: 'the review approved the change',
+          });
+        }, 5);
+      }
     });
     try {
       await saveWorkflow(aRecord(id));
@@ -249,19 +262,7 @@ describe('the command of the workflow (CLI)', () => {
         state: 'implementation-running',
         detail: 'the agent of the iteration 1 was started',
       });
-      // The terminal state is written, and the event of it is not: the count
-      // already names it, as a writer that reserved it would. The follow
-      // cannot end here, so the append below always lands while it waits.
-      await writeEventCount(id, 2);
-      const follow = followEvents(id, { json: true, pollMs: 1 });
-      setTimeout(() => {
-        void appendEvent(id, {
-          at: '2026-01-01T00:01:00.000Z',
-          state: 'completed',
-          detail: 'the review approved the change',
-        });
-      }, 100);
-      await follow;
+      await followEvents(id, { json: true, pollMs: 10, endGraceMs: 100 });
     } finally {
       log.mockRestore();
       if (original === undefined) delete process.env.TEN_X_CHAT_HOME;
@@ -328,6 +329,207 @@ describe('the command of the workflow (CLI)', () => {
       'the agent of the iteration 1 was started',
       'the review approved the change',
     ]);
+  });
+
+  it('stays alive in a real process while the workflow is not over, then ends', async () => {
+    // The follow runs in a real CLI process: a timer that does not hold the
+    // event loop would let the process exit between two polls, and nothing in
+    // the test runner would show it.
+    const home = await mkdtemp(path.join(os.tmpdir(), '10x-chat-workflow-cli-'));
+    const original = process.env.TEN_X_CHAT_HOME;
+    process.env.TEN_X_CHAT_HOME = home;
+    const id = 'issue-59-20260101000000-abcd1234';
+    try {
+      await saveWorkflow({ ...aRecord(id), state: 'implementation-running' });
+      await appendEvent(id, {
+        at: '2026-01-01T00:00:00.000Z',
+        state: 'implementation-running',
+        detail: 'the agent of the iteration 1 was started',
+      });
+    } finally {
+      if (original === undefined) delete process.env.TEN_X_CHAT_HOME;
+      else process.env.TEN_X_CHAT_HOME = original;
+    }
+
+    // The child has no handle of its own that would keep it alive: stdin is
+    // closed, and its stdout and stderr are pipes of the test. With an unref'd
+    // timer the event loop is empty between two polls, and the follow exits
+    // before the next read.
+    const child = spawn(
+      process.env.NODE_BINARY ?? 'node',
+      ['--import', TSX_LOADER, CLI_ENTRY, 'workflow', 'logs', id, '--follow', '--json'],
+      { env: { ...process.env, TEN_X_CHAT_HOME: home }, stdio: ['ignore', 'pipe', 'pipe'] },
+    );
+    let stdout = '';
+    child.stdout.on('data', (chunk) => {
+      stdout += chunk;
+    });
+    child.stderr.on('data', () => undefined);
+    try {
+      // The workflow is not over: the process is still there after several
+      // poll intervals (the default one is 500 ms).
+      await new Promise((resolve) => setTimeout(resolve, 2000));
+      expect(child.exitCode).toBeNull();
+      expect(child.signalCode).toBeNull();
+
+      // The terminal state and its event are written: the follow prints the
+      // event and the process ends by itself.
+      const stored = await (async () => {
+        const previous = process.env.TEN_X_CHAT_HOME;
+        process.env.TEN_X_CHAT_HOME = home;
+        try {
+          return await loadWorkflow(id);
+        } finally {
+          if (previous === undefined) delete process.env.TEN_X_CHAT_HOME;
+          else process.env.TEN_X_CHAT_HOME = previous;
+        }
+      })();
+      await (async () => {
+        const previous = process.env.TEN_X_CHAT_HOME;
+        process.env.TEN_X_CHAT_HOME = home;
+        try {
+          await saveWorkflow({ ...stored, state: 'completed' });
+          await appendEvent(id, {
+            at: '2026-01-01T00:01:00.000Z',
+            state: 'completed',
+            detail: 'the review approved the change',
+          });
+        } finally {
+          if (previous === undefined) delete process.env.TEN_X_CHAT_HOME;
+          else process.env.TEN_X_CHAT_HOME = previous;
+        }
+      })();
+      const code = await new Promise<number | null>((resolve) => child.on('close', resolve));
+      expect(code).toBe(0);
+      expect(stdout).toContain('the review approved the change');
+    } finally {
+      if (child.exitCode === null) child.kill('SIGKILL');
+    }
+  }, 30_000);
+
+  it('ends a real follow interrupted by Ctrl+C with the code 130', async () => {
+    const home = await mkdtemp(path.join(os.tmpdir(), '10x-chat-workflow-cli-'));
+    const original = process.env.TEN_X_CHAT_HOME;
+    process.env.TEN_X_CHAT_HOME = home;
+    const id = 'issue-59-20260101000000-abcd1234';
+    try {
+      // A workflow that never ends on its own: the follow waits for a signal.
+      await saveWorkflow({ ...aRecord(id), state: 'implementation-running' });
+      await appendEvent(id, {
+        at: '2026-01-01T00:00:00.000Z',
+        state: 'implementation-running',
+        detail: 'the agent of the iteration 1 was started',
+      });
+    } finally {
+      if (original === undefined) delete process.env.TEN_X_CHAT_HOME;
+      else process.env.TEN_X_CHAT_HOME = original;
+    }
+
+    const child = spawn(
+      process.env.NODE_BINARY ?? 'node',
+      ['--import', TSX_LOADER, CLI_ENTRY, 'workflow', 'logs', id, '--follow'],
+      { env: { ...process.env, TEN_X_CHAT_HOME: home }, stdio: ['ignore', 'pipe', 'pipe'] },
+    );
+    let stdout = '';
+    child.stdout.on('data', (chunk) => {
+      stdout += chunk;
+    });
+    child.stderr.on('data', () => undefined);
+    try {
+      // The signal lands while the follow is waiting, not before it started:
+      // the first event is printed, and the follow polls after it.
+      const deadline = Date.now() + 20_000;
+      while (
+        !stdout.includes('the agent of the iteration 1 was started') &&
+        Date.now() < deadline
+      ) {
+        await new Promise((resolve) => setTimeout(resolve, 50));
+      }
+      await new Promise((resolve) => setTimeout(resolve, 700));
+      child.kill('SIGINT');
+      const code = await new Promise<number | null>((resolve) => {
+        const timer = setTimeout(() => {
+          child.kill('SIGKILL');
+          resolve(null);
+        }, 30_000);
+        child.on('close', (value) => {
+          clearTimeout(timer);
+          resolve(value);
+        });
+      });
+      // The manual cancellation is not a success, and the process did not hang.
+      expect(code).toBe(130);
+    } finally {
+      if (child.exitCode === null) child.kill('SIGKILL');
+    }
+  }, 60_000);
+
+  it('repairs a torn history before the next event and keeps the old ones', async () => {
+    // A process that died in the middle of an append leaves a line without its
+    // newline. The next append must not land in that same line, or the two
+    // events are lost for the reader.
+    const home = await mkdtemp(path.join(os.tmpdir(), '10x-chat-workflow-cli-'));
+    const original = process.env.TEN_X_CHAT_HOME;
+    process.env.TEN_X_CHAT_HOME = home;
+    const id = 'issue-59-20260101000000-abcd1234';
+    try {
+      await saveWorkflow(aRecord(id));
+      await appendEvent(id, {
+        at: '2026-01-01T00:00:00.000Z',
+        state: 'created',
+        detail: 'the first event',
+      });
+      const file = path.join(home, 'workflows', id, 'events.jsonl');
+      // The torn tail of a dead writer.
+      await writeFile(
+        file,
+        `${await readFile(file, 'utf-8')}{"at":"2026-01-01T00:00:01.000Z","sta`,
+        'utf-8',
+      );
+
+      await appendEvent(id, {
+        at: '2026-01-01T00:00:02.000Z',
+        state: 'implementation-running',
+        detail: 'the second event',
+      });
+
+      const events = await readEvents(id);
+      expect(events.map((event) => event.detail)).toEqual(['the first event', 'the second event']);
+      // The count matches the whole history.
+      expect(await readEventCount(id)).toBe(2);
+    } finally {
+      if (original === undefined) delete process.env.TEN_X_CHAT_HOME;
+      else process.env.TEN_X_CHAT_HOME = original;
+    }
+  });
+
+  it('repairs a history that tore again while it was being repaired', async () => {
+    // The repair is idempotent: a history that was cut twice is cut back to its
+    // last whole line, and the append that follows is whole.
+    const home = await mkdtemp(path.join(os.tmpdir(), '10x-chat-workflow-cli-'));
+    const original = process.env.TEN_X_CHAT_HOME;
+    process.env.TEN_X_CHAT_HOME = home;
+    const id = 'issue-59-20260101000000-abcd1234';
+    try {
+      await saveWorkflow(aRecord(id));
+      await appendEvent(id, { at: '2026-01-01T00:00:00.000Z', state: 'created', detail: 'one' });
+      const file = path.join(home, 'workflows', id, 'events.jsonl');
+      const whole = await readFile(file, 'utf-8');
+      // A torn line, then another torn line after it.
+      await writeFile(file, `${whole}{"at":"x","sta${whole}{"at":"y","det`, 'utf-8');
+
+      await appendEvent(id, {
+        at: '2026-01-01T00:00:02.000Z',
+        state: 'completed',
+        detail: 'two',
+      });
+
+      const events = await readEvents(id);
+      expect(events.map((event) => event.detail)).toEqual(['one', 'two']);
+    } finally {
+      if (original === undefined) delete process.env.TEN_X_CHAT_HOME;
+      else process.env.TEN_X_CHAT_HOME = original;
+    }
   });
 
   it('refuses the controls that the runtime does not offer instead of emulating them', async () => {
