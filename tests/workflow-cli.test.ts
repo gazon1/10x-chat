@@ -159,9 +159,44 @@ describe('the command of the workflow (CLI)', () => {
     expect(res.output).toContain('Workflow not found');
   });
 
-  it('waits for the terminal event of a workflow that has no history yet', async () => {
+  it('does not end a follow of an empty history on the terminal state alone', async () => {
     // The record of the state and the event of it are two writes: a follow that
     // ends on the terminal state alone would miss the event that follows it.
+    // It waits instead, and a Ctrl+C is the way out when nothing comes.
+    const home = await mkdtemp(path.join(os.tmpdir(), '10x-chat-workflow-cli-'));
+    const original = process.env.TEN_X_CHAT_HOME;
+    process.env.TEN_X_CHAT_HOME = home;
+    const id = 'issue-59-20260101000000-abcd1234';
+    const printed: string[] = [];
+    const log = vi.spyOn(console, 'log').mockImplementation((line: unknown) => {
+      printed.push(String(line));
+    });
+    const controller = new AbortController();
+    try {
+      // The workflow is over, and its history is empty.
+      await saveWorkflow(aRecord(id));
+      const follow = followEvents(id, { json: true, pollMs: 10, signal: controller.signal });
+      // Many polls see the terminal state and no event, and the follow is
+      // still waiting.
+      await new Promise((resolve) => setTimeout(resolve, 100));
+      expect(follow).toBeInstanceOf(Promise);
+      let ended = false;
+      void follow.then(() => {
+        ended = true;
+      });
+      await new Promise((resolve) => setTimeout(resolve, 10));
+      expect(ended).toBe(false);
+      controller.abort();
+      await follow;
+    } finally {
+      log.mockRestore();
+      if (original === undefined) delete process.env.TEN_X_CHAT_HOME;
+      else process.env.TEN_X_CHAT_HOME = original;
+    }
+    expect(printed).toEqual([]);
+  });
+
+  it('prints the terminal event of an empty history when it arrives', async () => {
     const home = await mkdtemp(path.join(os.tmpdir(), '10x-chat-workflow-cli-'));
     const original = process.env.TEN_X_CHAT_HOME;
     process.env.TEN_X_CHAT_HOME = home;
@@ -171,12 +206,10 @@ describe('the command of the workflow (CLI)', () => {
       printed.push(String(line));
     });
     try {
-      // The workflow is over, and its history is empty for now: the event of
-      // the terminal state is written after the record.
       await saveWorkflow(aRecord(id));
-      const follow = followEvents(id, { json: true, pollMs: 50 });
-      // The event arrives after the first read of the follow.
-      await new Promise((resolve) => setTimeout(resolve, 10));
+      const follow = followEvents(id, { json: true, pollMs: 10 });
+      // The event arrives after several empty polls.
+      await new Promise((resolve) => setTimeout(resolve, 50));
       await appendEvent(id, {
         at: '2026-01-01T00:00:00.000Z',
         state: 'completed',
@@ -188,7 +221,6 @@ describe('the command of the workflow (CLI)', () => {
       if (original === undefined) delete process.env.TEN_X_CHAT_HOME;
       else process.env.TEN_X_CHAT_HOME = original;
     }
-    // The follow did not end on the empty history: the event was printed.
     expect(printed.join('\n')).toContain('the review approved the change');
   });
 

@@ -212,6 +212,9 @@ function waitFor(ms: number, signal?: AbortSignal): Promise<void> {
   return new Promise((resolve) => {
     if (signal?.aborted) return resolve();
     const timer = setTimeout(done, ms);
+    // The wait of a follow is not work that keeps the process alive: a follow
+    // that was ended by its terminal state never holds the command open.
+    timer.unref?.();
     function done(): void {
       clearTimeout(timer);
       signal?.removeEventListener('abort', done);
@@ -234,8 +237,9 @@ function waitFor(ms: number, signal?: AbortSignal): Promise<void> {
  * The record of the state and the event of it are two writes (`move()` writes
  * the record first and appends the event after), so a terminal state is not a
  * proof that the history is complete: the follow waits for two quiet polls
- * after it. An empty history is not a proof either — the terminal event may
- * still be on its way.
+ * after it, and only once it printed something. An empty history is not a
+ * proof either — a follow that saw no event keeps waiting, because the event of
+ * the terminal state may still be on its way.
  */
 export async function followEvents(
   id: string,
@@ -264,9 +268,10 @@ export async function followEvents(
     }
     if (isTerminal(record.state)) {
       settled = fresh.length > 0 ? 0 : settled + 1;
-      // Two quiet polls after the terminal state: the event of it is written
-      // between the two.
-      if (settled >= 2) return;
+      // The event of the terminal state is written after the record: the
+      // follow ends only once it printed something and two polls saw nothing
+      // new. A history that is empty is not a history that is complete.
+      if (seen > 0 && settled >= 2) return;
     } else {
       settled = 0;
     }
