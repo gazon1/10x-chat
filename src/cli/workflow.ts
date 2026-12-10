@@ -230,15 +230,20 @@ function waitFor(ms: number, signal?: AbortSignal): Promise<void> {
  * appends are single writes at the end of the file), and the follow ends when
  * the workflow reached a terminal state and its last event was printed. A
  * workflow that is not over yet keeps the follow open: a Ctrl+C ends it.
+ *
+ * The record of the state and the event of it are two writes (`move()` writes
+ * the record first and appends the event after), so a terminal state is not a
+ * proof that the history is complete: the follow waits for two quiet polls
+ * after it. An empty history is not a proof either — the terminal event may
+ * still be on its way.
  */
-async function followEvents(
+export async function followEvents(
   id: string,
-  options: { json: boolean; signal?: AbortSignal },
+  options: { json: boolean; signal?: AbortSignal; pollMs?: number },
 ): Promise<void> {
+  const pollMs = options.pollMs ?? FOLLOW_POLL_MS;
   let seen = 0;
-  // The polls that saw a terminal state and no new event. The record of the
-  // state and the event of it are two writes: a follow that ends on the first
-  // terminal state could miss the event that follows it.
+  // The polls that saw a terminal state and no new event.
   let settled = 0;
   for (;;) {
     const events = await readEvents(id);
@@ -248,7 +253,7 @@ async function followEvents(
     for (const event of fresh) console.log(formatEvent(event, options.json));
     seen = events.length;
     if (options.signal?.aborted) return;
-    let record: WorkflowRecord | undefined;
+    let record: WorkflowRecord;
     try {
       record = await loadWorkflow(id);
     } catch (error) {
@@ -260,12 +265,12 @@ async function followEvents(
     if (isTerminal(record.state)) {
       settled = fresh.length > 0 ? 0 : settled + 1;
       // Two quiet polls after the terminal state: the event of it is written
-      // between the two, and a follow that never saw a new event ends too.
-      if (settled >= 2 || seen === 0) return;
+      // between the two.
+      if (settled >= 2) return;
     } else {
       settled = 0;
     }
-    await waitFor(FOLLOW_POLL_MS, options.signal);
+    await waitFor(pollMs, options.signal);
   }
 }
 

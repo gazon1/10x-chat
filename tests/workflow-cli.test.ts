@@ -4,8 +4,14 @@ import { chmod, mkdir, mkdtemp, readFile, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { promisify } from 'node:util';
-import { describe, expect, it } from 'vitest';
-import { agentOptionOf, exitCodeOf, resumeBackendOf, startOptionsOf } from '../src/cli/workflow.js';
+import { describe, expect, it, vi } from 'vitest';
+import {
+  agentOptionOf,
+  exitCodeOf,
+  followEvents,
+  resumeBackendOf,
+  startOptionsOf,
+} from '../src/cli/workflow.js';
 import { hashRequirements } from '../src/pipeline/requirements.js';
 import { appendEvent, listWorkflows, loadWorkflow, saveWorkflow } from '../src/workflow/store.js';
 import type { WorkflowRecord } from '../src/workflow/types.js';
@@ -151,6 +157,75 @@ describe('the command of the workflow (CLI)', () => {
 
     expect(res.code).toBe(1);
     expect(res.output).toContain('Workflow not found');
+  });
+
+  it('waits for the terminal event of a workflow that has no history yet', async () => {
+    // The record of the state and the event of it are two writes: a follow that
+    // ends on the terminal state alone would miss the event that follows it.
+    const home = await mkdtemp(path.join(os.tmpdir(), '10x-chat-workflow-cli-'));
+    const original = process.env.TEN_X_CHAT_HOME;
+    process.env.TEN_X_CHAT_HOME = home;
+    const id = 'issue-59-20260101000000-abcd1234';
+    const printed: string[] = [];
+    const log = vi.spyOn(console, 'log').mockImplementation((line: unknown) => {
+      printed.push(String(line));
+    });
+    try {
+      // The workflow is over, and its history is empty for now: the event of
+      // the terminal state is written after the record.
+      await saveWorkflow(aRecord(id));
+      const follow = followEvents(id, { json: true, pollMs: 50 });
+      // The event arrives after the first read of the follow.
+      await new Promise((resolve) => setTimeout(resolve, 10));
+      await appendEvent(id, {
+        at: '2026-01-01T00:00:00.000Z',
+        state: 'completed',
+        detail: 'the review approved the change',
+      });
+      await follow;
+    } finally {
+      log.mockRestore();
+      if (original === undefined) delete process.env.TEN_X_CHAT_HOME;
+      else process.env.TEN_X_CHAT_HOME = original;
+    }
+    // The follow did not end on the empty history: the event was printed.
+    expect(printed.join('\n')).toContain('the review approved the change');
+  });
+
+  it('prints the terminal event that comes after the first read', async () => {
+    // The race in its narrow form: the first read already sees the terminal
+    // state, and the event is appended while the follow is polling.
+    const home = await mkdtemp(path.join(os.tmpdir(), '10x-chat-workflow-cli-'));
+    const original = process.env.TEN_X_CHAT_HOME;
+    process.env.TEN_X_CHAT_HOME = home;
+    const id = 'issue-59-20260101000000-abcd1234';
+    const printed: string[] = [];
+    const log = vi.spyOn(console, 'log').mockImplementation((line: unknown) => {
+      printed.push(String(line));
+    });
+    try {
+      await saveWorkflow(aRecord(id));
+      await appendEvent(id, {
+        at: '2026-01-01T00:00:00.000Z',
+        state: 'implementation-running',
+        detail: 'the agent of the iteration 1 was started',
+      });
+      const follow = followEvents(id, { json: true, pollMs: 50 });
+      // The event arrives while the follow polls, after it read the terminal
+      // state once.
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      await appendEvent(id, {
+        at: '2026-01-01T00:01:00.000Z',
+        state: 'completed',
+        detail: 'the review approved the change',
+      });
+      await follow;
+    } finally {
+      log.mockRestore();
+      if (original === undefined) delete process.env.TEN_X_CHAT_HOME;
+      else process.env.TEN_X_CHAT_HOME = original;
+    }
+    expect(printed.join('\n')).toContain('the review approved the change');
   });
 
   it('refuses the controls that the runtime does not offer instead of emulating them', async () => {
